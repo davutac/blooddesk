@@ -150,7 +150,7 @@ uint32_t bd_service_state(void);
 int32_t bd_service_on(void);                          // it runs, or is about to
 uint32_t bd_service_setup(uint32_t on, const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len); // like bd_monitor_setup
 uint32_t bd_program_path(uint8_t *buf, size_t len);    // the copy that runs in the background, in UTF-8. 0: none on this system
-uint32_t bd_renew(void);                              // puts this version there, and starts the service again. Like bd_monitor_setup
+uint32_t bd_renew(void);                              // puts this version there, or tells macOS about it, and starts the service again. Like bd_monitor_setup
 uint32_t bd_service_run(const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len); // in the service itself, until it is stopped
 uint32_t bd_service_wish(const uint8_t *owner, size_t len); // in what it runs: BD_GO_ON, BD_END or, once nobody visits, BD_END_SOON
 // For a program without a window, from its main thread: first of all with 0, and then again and again. Else

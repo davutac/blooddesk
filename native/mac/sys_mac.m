@@ -3,14 +3,17 @@
 #import "bd_mac.h"
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Security/Security.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <fcntl.h>
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <netinet/in.h>
 #import <netinet/ip.h>
 #import <pthread.h>
 #import <signal.h>
+#import <sys/file.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
 
@@ -37,7 +40,7 @@ int32_t bd_reopen(void) {
     NSTask *t = [NSTask new];
     t.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
     // Not before we are gone: the ports are ours until then. And a new one, because `open` would otherwise ask
-    // the one in the background, which may be about to end for the same update.
+    // the one in the background, which is still of the version before.
     t.arguments = @[ @"-c", @"while kill -0 \"$1\"; do sleep 0.1; done; exec open -n \"$2\"", @"sh", @(getpid()).stringValue, path ];
     t.standardInput = t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
     return [t launchAndReturnError:nil];
@@ -61,33 +64,96 @@ static BOOL has_agent(void) {
     return has;
 }
 
+// macOS starts only the very program it was told about when the agent was registered. To another one, such as a
+// newer version in the same place, it may say no, over and over, and still call the agent enabled. So this
+// writes down which program that was.
+#define KNOWN @"BackgroundProgram"
+
+// The program that is on the disk now. After an update that is not the one that asks.
+static NSDictionary *program(void) {
+    SecStaticCodeRef it = NULL;
+    CFDictionaryRef about = NULL;
+    NSURL *app = NSBundle.mainBundle.bundleURL;
+    if (!SecStaticCodeCreateWithPath((__bridge CFURLRef)app, kSecCSDefaultFlags, &it)) SecCodeCopySigningInformation(it, kSecCSDefaultFlags, &about);
+    NSData *hash = about ? ((__bridge NSDictionary *)about)[(__bridge NSString *)kSecCodeInfoUnique] : nil;
+    if (about) CFRelease(about);
+    if (it) CFRelease(it);
+    return hash ? @{@"path" : app.path, @"hash" : hash} : nil;
+}
+
+static BOOL is_known(void) {
+    CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication); // another BloodDesk may have written it
+    NSDictionary *known = [NSUserDefaults.standardUserDefaults dictionaryForKey:KNOWN], *now = program();
+    if (!now) return YES;
+    // Versions up to 0.5.0 did not write it down.
+    if (!known) return NO;
+    // A second copy leaves the first one alone.
+    if (![known[@"path"] isEqual:now[@"path"]]) return [NSFileManager.defaultManager fileExistsAtPath:known[@"path"]];
+    return [known[@"hash"] isEqual:now[@"hash"]];
+}
+
 uint32_t bd_service_state(void) {
     if (!has_agent()) return BD_SERVICE_NONE;
     SMAppServiceStatus s = agent().status;
-    return s == SMAppServiceStatusEnabled ? BD_SERVICE_READY : s == SMAppServiceStatusRequiresApproval ? BD_SERVICE_BLOCKED : BD_SERVICE_OFFERED;
+    if (s == SMAppServiceStatusEnabled) return is_known() ? BD_SERVICE_READY : BD_SERVICE_OLD;
+    return s == SMAppServiceStatusRequiresApproval ? BD_SERVICE_BLOCKED : BD_SERVICE_OFFERED;
 }
 
-// macOS keeps it running for as long as it is enabled.
-int32_t bd_service_on(void) { return has_agent() && agent().status == SMAppServiceStatusEnabled; }
+static _Atomic int renewing;
+
+// macOS keeps it running for as long as it is enabled. It stays ours while it makes way for a newer version.
+int32_t bd_service_on(void) { return has_agent() && (renewing || agent().status == SMAppServiceStatusEnabled); }
+
+static uint32_t enable(void) {
+    NSError *e = nil;
+    BOOL on = [agent() registerAndReturnError:&e], asks = !on && agent().status == SMAppServiceStatusRequiresApproval;
+    if (!on && !asks) return e.code ? (uint32_t)labs(e.code) : 1;
+    [NSUserDefaults.standardUserDefaults setObject:program() forKey:KNOWN];
+    CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+    if (asks) [SMAppService openSystemSettingsLoginItems];
+    return 0;
+}
+
+// Ends the one in the background, and has macOS start the program that is on the disk now.
+static uint32_t enable_again(void) {
+    dispatch_semaphore_t gone = dispatch_semaphore_create(0);
+    uint32_t failed = 0;
+    renewing = 1;
+    [agent() unregisterWithCompletionHandler:^(NSError *e) {
+        (void)e; // whatever is in the way of this is in the way of the rest
+        dispatch_semaphore_signal(gone);
+    }];
+    // It says goodbye to its visitors first.
+    dispatch_semaphore_wait(gone, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+    // For a moment after that macOS may still refuse. Without this nobody would share the computer any more.
+    for (int i = 0; i < 20 && (failed = enable()); i++) usleep(250 * 1000);
+    renewing = 0;
+    return failed;
+}
 
 uint32_t bd_service_setup(uint32_t on, const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len) {
     (void)owner, (void)owner_len, (void)home, (void)home_len;
     if (!has_agent()) return 1;
     NSError *e = nil;
-    if (on ? [agent() registerAndReturnError:&e] : [agent() unregisterAndReturnError:&e]) return 0;
-    if (on && agent().status == SMAppServiceStatusRequiresApproval) {
-        [SMAppService openSystemSettingsLoginItems];
-        return 0;
-    }
-    return e.code ? (uint32_t)e.code : 1;
+    if (on) return agent().status == SMAppServiceStatusEnabled ? enable_again() : enable();
+    if ([agent() unregisterAndReturnError:&e]) return 0;
+    return e.code ? (uint32_t)labs(e.code) : 1;
 }
 
-// It is this very app, and changes with it. bd_service_wish sees to that.
+// It is this very app, so there is no copy to ask or to replace.
 uint32_t bd_program_path(uint8_t *buf, size_t len) {
     (void)buf, (void)len;
     return 0;
 }
-uint32_t bd_renew(void) { return 0; }
+
+uint32_t bd_renew(void) {
+    // The window and `blooddesk update` may both get here. The second one finds nothing left to do.
+    int turn = open(NSBundle.mainBundle.executablePath.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (turn >= 0) flock(turn, LOCK_EX);
+    uint32_t failed = bd_service_state() == BD_SERVICE_OLD ? enable_again() : 0;
+    if (turn >= 0) close(turn);
+    return failed;
+}
 
 uint32_t bd_service_run(const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len) {
     (void)owner, (void)owner_len, (void)home, (void)home_len;
@@ -103,16 +169,12 @@ static void on_end(int unused) {
 
 uint32_t bd_service_wish(const uint8_t *owner, size_t len) {
     (void)owner, (void)len;
-    static ino_t born;
-    struct stat now;
-    BOOL there = !stat(NSBundle.mainBundle.executablePath.fileSystemRepresentation, &now);
-    if (!born) {
-        signal(SIGTERM, on_end); // a visitor should hear that it is over
-        born = there ? now.st_ino : 1;
-    }
-    if (told_to_end) return BD_END;
-    // After an update macOS starts the new version once this one has ended.
-    return there && now.st_ino != born ? BD_END_SOON : BD_GO_ON;
+    static BOOL listens;
+    if (!listens) signal(SIGTERM, on_end); // a visitor should hear that it is over
+    listens = YES;
+    // After an update it goes on as it is. If it ended by itself, macOS might not start the new version, see
+    // KNOWN. bd_renew ends it, and sees to that.
+    return told_to_end ? BD_END : BD_GO_ON;
 }
 
 // The BloodDesk that has a window, if one is open.

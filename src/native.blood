@@ -227,7 +227,8 @@ pub shareable extern service Native {
     fn service_setup(on: u32, owner: [u8], home: [u8]) -> u32 = "bd_service_setup";
     /// Where the copy of this program is that runs in the background. 0: this system has none.
     fn program(mut out: [u8]) -> u32 = "bd_program_path";
-    /// Puts this version in its place, and starts the service again if it was running. Whose it is and what is
+    /// Puts this version in its place, and starts the service again if it was running. On macOS there is no copy,
+    /// but the system has to be told about the new program. Whose it is and what is
     /// set up stays as it was. Like `monitor_setup`.
     fn renew() -> u32 = "bd_renew";
     /// What Windows starts: keeps a BloodDesk running in the background until it is told to stop.

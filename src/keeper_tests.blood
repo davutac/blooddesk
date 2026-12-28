@@ -122,3 +122,52 @@ test "the owner's window decides about visitors of the one in the background" {
         }
     }
 }
+
+@tag("video")
+test "a new version waits for visitors of the one in the background, but not for one that is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+        let seed = std.enc.hex_str(bd.crypt.random32()?)
+        let back = desk_with(seed)
+        defer back.close()
+        back.config.with { mut c => c.sharing = true }
+        let me = bd.crypt.Identity.from_seed(bd.crypt.random32()?)
+        let book = bd.viewer.Book.new("Ann", .Some(me), bd.config.ViewerConfig {}, .None)
+        defer book.close()
+        let seat = bd.viewer.Seat.new(6)
+        defer seat.close()
+        let told: Atomic<bool> = Atomic.new(false)
+        let free: Atomic<bool> = Atomic.new(false)
+        let port: u16 = 0
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(back, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer back.stop.store(true, .Release)
+            assert soon() { back.status.with { st => st.port != 0 } }
+            port = back.status.with { st => st.port }
+            seat.begin(bd.viewer.Order { to: "127.0.0.1:$port", password: .Some(back.status.with { st => st.password.clone() }), hidden: true })
+            let visit = fork { seat.serve(book) }
+            defer visit.join_ok()
+            defer seat.leave()
+            assert soon() { back.status.with { st => st.viewers.len() == 1 } }
+            let front = desk_with(seed)
+            defer front.close()
+            let waited = fork {
+                wait_until_free(front, port) { told.store(true, .Release) }
+                free.store(true, .Release)
+            }
+            defer waited.join_ok()
+            assert soon() { told.load(.Acquire) }
+            assert !free.load(.Acquire)
+            seat.leave()
+            assert soon() { free.load(.Acquire) }
+        }
+        let late = desk_with(seed)
+        defer late.close()
+        told.store(false, .Release)
+        wait_until_free(late, port) { told.store(true, .Release) }
+        assert !told.load(.Acquire)
+    }
+}
