@@ -9,7 +9,7 @@ pub struct Hidden {
 }
 
 /// Does to the real text what the person did to the dots.
-pub fn Hidden.edit(mut h: Hidden, move c: ui.FieldChange) {
+pub fn Hidden.edit(mut h: Hidden, move c: ui.FieldChange, trim_paste: bool = true) {
     let count = chars(h.text)
     let from = std.num.min(std.num.min(c.selection.anchor, c.selection.caret) / DOT.len(), count)
     let to = std.num.min(std.num.max(c.selection.anchor, c.selection.caret) / DOT.len(), count)
@@ -21,7 +21,7 @@ pub fn Hidden.edit(mut h: Hidden, move c: ui.FieldChange) {
         }
         .Type => words = c.text.clone()
         .Commit => words = c.text.clone()
-        .Paste => words = c.text.trim().clone()
+        .Paste => words = if trim_paste { c.text.trim().clone() } else { c.text.clone() }
         .Backspace => { if from == to && from > 0 { from -= 1 } }
         .ForwardDelete => { if from == to && to < count { to += 1 } }
         .Cut => {}
@@ -29,18 +29,21 @@ pub fn Hidden.edit(mut h: Hidden, move c: ui.FieldChange) {
         .Undo => return
         .Redo => return
     }
-    h.text = "${h.text[0..offset(h.text, from)]}$words${h.text[offset(h.text, to)..]}"
-    let dots = ""
-    for _i in 0..chars(h.text) { dots.push(DOT) }
-    h.dots.set(dots)
+    let next = "${h.text[0..offset(h.text, from)]}$words${h.text[offset(h.text, to)..]}"
+    h.set(next)
     let at = (from + chars(words)) * DOT.len()
     h.dots.select(at, at)
 }
 
-pub fn Hidden.clear(mut h: Hidden) {
-    h.text = ""
-    h.dots.set("")
+/// Keep the mask in sync even when the owner edits a revealed password.
+pub fn Hidden.set(mut h: Hidden, move text: str) {
+    h.text = move text
+    let dots = ""
+    for _i in 0..chars(h.text) { dots.push(DOT) }
+    h.dots.set(dots)
 }
+
+pub fn Hidden.clear(mut h: Hidden) { h.set("") }
 
 priv fn chars(s: str) -> u64 {
     let n: u64 = 0

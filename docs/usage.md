@@ -33,9 +33,20 @@ A green dot marks the tabs that are connected.
 The plus, or Command-T, goes there for the next address. Command-W closes a tab, but never Home. On
 Windows both work with Ctrl.
 
+**Connecting.** Hover over a computer on Home and click Connect, double-click the computer, or select it
+with Tab and press Enter. You can also type a computer name or IP address and press Enter. Click an
+address under your own computer's name to copy it. If two addresses are shown, each copies separately.
+
 **Getting in.** A computer lets a visitor in with its password. The password is new at every start and
 after every visit, unless you set your own. You can also let everybody on your own network in without
 a password. That is off until you turn it on.
+
+On a first visit, compare the fingerprint in the password prompt with the one in Settings on the other
+computer. The button next to the fingerprint in Settings copies it. If BloodDesk warns that the identity
+has changed, close the tab unless you can verify the new fingerprint.
+
+To set a password, choose "My own" in Settings. The eye shows or hides what you type. Save applies the
+change and Escape discards it. Once you have set a password, the pencil on Home opens the editor.
 
 **Several visitors.** Up to eight people can be in the same computer at once. They see the same picture,
 which is as large as the largest of their screens can use and as heavy as the slowest of their

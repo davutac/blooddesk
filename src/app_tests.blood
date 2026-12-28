@@ -168,6 +168,26 @@ test "opening a computer twice stays with one tab, and starts over once the visi
     }
 }
 
+test "rotating a password only clears its own copy feedback" {
+    let a = App { name: "Study" }
+    a.take_code("abc-def-ghj")
+    a.copied = .Some(.Password)
+    a.take_code("abc-def-ghj")
+    assert a.copied == .Some(.Password)
+    a.take_code("222-333-444")
+    assert a.copied.is_none()
+    a.copied = .Some(.Address { index: 0 })
+    a.take_code("222-333-445")
+    assert a.copied == .Some(.Address { index: 0 })
+}
+
+test "going home discards an unfinished password" {
+    let a = App { name: "Study", page: .Settings, choosing: true, show_draft: true }
+    a.draft.set("unfinished")
+    let _ = a.go_home()
+    assert a.draft.text.is_empty() && !a.choosing && !a.show_draft
+}
+
 test "Windows gets no title bar from the toolkit, because ours is there" {
     for own_buttons in [false, true] {
         let a = App { name: "x", own_buttons }
