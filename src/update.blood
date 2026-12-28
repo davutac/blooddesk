@@ -6,7 +6,7 @@
 namespace bd.update
 
 /// The packaging script and the release workflow read it from here.
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.5.1"
 const RELEASES: str = "https://github.com/davutac/blooddesk/releases"
 /// The public half of that key. The other one is a secret of the repository.
 const KEY: str = "47f51ede39d0960a8831879355c2a598f09e7de8d75de9633a8d143ba89473e0"
