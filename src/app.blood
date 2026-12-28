@@ -506,17 +506,22 @@ priv fn work(around: Around) -> u64 needs { bd.native.System, std.sys.Dns } {
     done
 }
 
-pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "BloodDesk", ui.app.WindowSpec {
+priv fn window_spec(a: App) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
         kind: .Standard {
             initial_size: a.size
             min: .Some(ui.Size.new(bd.face.MIN_W, bd.face.MIN_H))
-            toolbar: .Unified {}
+            // On Windows the toolkit would draw its own three buttons over ours, and take the clicks on the tabs.
+            toolbar: if a.own_buttons { .None } else { .Unified {} }
             tabbed: true
         }
         theme: .Dark
         motion: if a.calm { .Reduced } else { .Full }
-    })
+    }
+}
+
+pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "BloodDesk", window_spec(a))
     sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
     let soon = a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking }) || a.own_buttons && !a.under && a.is_live()
     sh.every(if soon { "soon" } else { "tick" }, std.time.millis(if soon { SOON_MS } else { TICK_MS }), .Tick)
