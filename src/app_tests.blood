@@ -167,3 +167,11 @@ test "opening a computer twice stays with one tab, and starts over once the visi
         assert a.tabs.len() == 2 && a.tabs[1].seat != seat
     }
 }
+
+test "Windows gets no title bar from the toolkit, because ours is there" {
+    for own_buttons in [false, true] {
+        let a = App { name: "x", own_buttons }
+        let .Standard { unified_toolbar, .. } = window_spec(a).kind.surface_mode(false) else { assert false }
+        assert unified_toolbar != own_buttons
+    }
+}
