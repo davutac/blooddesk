@@ -514,17 +514,22 @@ priv fn work(around: Around) -> u64 needs { bd.native.System, std.sys.Dns } {
     done
 }
 
-pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "BloodDesk", ui.app.WindowSpec {
+priv fn window_spec(a: App) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
         kind: .Standard {
             initial_size: a.size
             min: .Some(ui.Size.new(bd.face.MIN_W, bd.face.MIN_H))
-            toolbar: .Unified {}
+            // On Windows the toolkit would draw its own three buttons over ours, and take the clicks on the tabs.
+            toolbar: if a.own_buttons { .None } else { .Unified {} }
             tabbed: true
         }
         theme: .Dark
         motion: if a.calm { .Reduced } else { .Full }
-    })
+    }
+}
+
+pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "BloodDesk", window_spec(a))
     sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
     let soon = a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking }) || a.own_buttons && !a.under && a.is_live()
     sh.every(if soon { "soon" } else { "tick" }, std.time.millis(if soon { SOON_MS } else { TICK_MS }), .Tick)
@@ -564,6 +569,7 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.calm = bd.native.Native.is_calm() != 0
     let st = desk.status.with { s => s.clone() }
     a.background = st.background
+    a.viewers = st.viewers.clone()
     if st.background {
         a.access = st.access
         a.access_us = 0
@@ -589,7 +595,6 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.tick_update(around, now)
     a.choices = desk.config.with { c => Choices.of(c) }
     a.take_code(st.password)
-    a.viewers = st.viewers.clone()
     a.fingerprint = st.fingerprint.clone()
     a.sharing = if st.port == 0 && around.failed.load(.Acquire) {
         .Failed
@@ -626,8 +631,7 @@ priv fn App.tick_update(mut a: App, around: Around, now: u64) needs { bd.native.
     a.update = around.update.with { u => u.clone() }
     if a.update.doing is .Loading { a.loaded = bd.native.Native.fetched() }
     if a.can_update && a.looks && (a.looked_us == 0 || now > a.looked_us + NEWS_EVERY_US) { a.look(around, now) }
-    // On Windows an administrator has to allow the rest. macOS does it by itself.
-    if a.finish_us is .Some(t) && now > t && a.fitting.is_none() {
+    if a.finish_us is .Some(t) && now > t && a.fitting.is_none() && a.may_finish() {
         a.finish_us = .None
         // Another version, but only one that is older gets replaced.
         a.service = bd.native.Native.service_state()
@@ -635,6 +639,11 @@ priv fn App.tick_update(mut a: App, around: Around, now: u64) needs { bd.native.
         if a.service == bd.native.SERVICE_OLD || a.helper == bd.native.HELPER_OLD { a.fit(around, .Version, true) }
     }
 }
+
+/// Whether an older version in the background may be replaced now, which ends the visits there. On Windows an
+/// administrator has to allow it, and that may be the visitor who started the update. macOS asks nobody, so
+/// there it can wait for them to leave.
+pub fn App.may_finish(a: App) -> bool { a.own_buttons || !a.background || a.viewers.is_empty() }
 
 priv fn App.look(mut a: App, around: Around, now: u64) {
     a.looked_us = now

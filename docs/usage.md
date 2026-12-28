@@ -20,7 +20,8 @@ the disk image it came in.
   window opens and that copy is older, however the newer version got here, BloodDesk replaces it and starts
   the service again. Windows asks for an administrator for that. If nobody allows it, BloodDesk asks again at
   its next start. Visits through the service end with it, and can begin again right away.
-- On a Mac, the part in the background changes to the new version by itself once nobody is visiting.
+- On a Mac, the new version also takes over the part in the background when its window opens, or right after
+  `blooddesk update`, and macOS asks nobody for that. While someone is visiting, it waits until they leave.
 
 **Uninstalling** on Windows, from the list of installed apps, also removes what runs in the background, the
 helper and the virtual monitor. Windows asks for an administrator if any of them is there. Your settings stay
