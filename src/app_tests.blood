@@ -154,3 +154,23 @@ test "opening a computer twice stays with one tab, and starts over once the visi
         assert a.tabs.len() == 2 && a.tabs[1].seat != seat
     }
 }
+
+test "rotating a password only clears its own copy feedback" {
+    let a = App { name: "Study" }
+    a.take_code("abc-def-ghj")
+    a.copied = .Some(.Password)
+    a.take_code("abc-def-ghj")
+    assert a.copied == .Some(.Password)
+    a.take_code("222-333-444")
+    assert a.copied.is_none()
+    a.copied = .Some(.Address { index: 0 })
+    a.take_code("222-333-445")
+    assert a.copied == .Some(.Address { index: 0 })
+}
+
+test "going home discards an unfinished password" {
+    let a = App { name: "Study", page: .Settings, choosing: true, show_draft: true }
+    a.draft.set("unfinished")
+    let _ = a.go_home()
+    assert a.draft.text.is_empty() && !a.choosing && !a.show_draft
+}

@@ -1,0 +1,92 @@
+/// The little desktops on Home and in a tab. These are illustrations, never live pictures.
+namespace bd.face
+
+/// Puts one shape at `x`, `y` of a stack.
+priv fn mark(key: str, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Color, mut v: ui.View<bd.app.Msg>) {
+    v.col(key, ui.Box { w: pt(x + w), h: pt(y + h), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
+        v.rect("m", ui.Box { style: v.style(ui.Style { bg: .Some(color), radius }), w: pt(w), h: pt(h) })
+    }
+}
+
+const STAND_H: f32 = 14.0
+
+/// A desktop in miniature. It lights up on hover and stays lit during a visit.
+priv fn draw_screen(key: str, w: f32, h: f32, os: u8, lit: f32, mut v: ui.View<bd.app.Msg>, cursor: bool = false) {
+    let back = ui.Color.mix_srgb(rgb(0x1E1E21), rgb(0x2B3648), lit)
+    let soft = ui.Color.mix_srgb(rgb(0x303034), rgb(0x3D4B62), lit)
+    let hard = ui.Color.mix_srgb(rgb(0x141416), rgb(0x344157), lit)
+    let u = h / 100.0
+    let mac = os == bd.wire.OS_MAC
+    let style = v.style(ui.Style { bg: .Some(back), radius: std.f32.clamp(9.0 * u, 4.0, 12.0), clip_children: true })
+    v.stack(key, ui.Box { style, w: pt(w), h: pt(h) }) { mut v =>
+        let x = w * 0.21
+        let y = h * 0.22
+        let width = w * 0.50
+        mark("window", x, y, width, 48.0 * u, 5.0 * u, hard, mut v)
+        v.canvas_static("desktop", ui.Size { w, h }) { mut c =>
+            let bar = ui.canvas.StrokeStyle { width: 10.0 * u, ink: soft, caps: ui.CAP_ROUND }
+            path([(x + 5.0 * u, y + 5.0 * u), (x + width - 5.0 * u, y + 5.0 * u)], bar, mut c)
+            if h >= 50.0 {
+                for i in 0..3u64 {
+                    let left = if mac { x + 7.0 * u } else { x + width - 19.0 * u }
+                    let at = left + i.to_f32() * 6.0 * u
+                    path([(at, y + 5.0 * u), (at + u, y + 5.0 * u)], ui.canvas.StrokeStyle { width: 2.6 * u, ink: back, caps: ui.CAP_ROUND }, mut c)
+                }
+                let line = ui.canvas.StrokeStyle { width: 3.0 * u, ink: back, caps: ui.CAP_ROUND }
+                for i in 0..3u64 {
+                    let top = y + (19.0 + 8.0 * i.to_f32()) * u
+                    let end = if i == 2 { 0.36 } else { 0.58 }
+                    path([(x + 8.0 * u, top), (x + width * end, top)], line, mut c)
+                }
+            }
+            if mac {
+                path([(0.0, 3.0 * u), (w, 3.0 * u)], ui.canvas.StrokeStyle { width: 6.0 * u, ink: soft }, mut c)
+            }
+            if mac || os == bd.wire.OS_WINDOWS {
+                let tray = if mac { 91.0 * u } else { 94.0 * u }
+                let side = if mac { w * 0.5 - 26.0 * u } else { 0.0 }
+                path([(side, tray), (w - side, tray)], ui.canvas.StrokeStyle { width: 11.0 * u, ink: soft, caps: ui.CAP_ROUND }, mut c)
+                if h < 50.0 { return }
+                for i in 0..7u64 {
+                    let pos = w * 0.5 + (i.to_f32() - 3.0) * 8.0 * u
+                    path([(pos - 2.4 * u, tray), (pos + 2.4 * u, tray)], ui.canvas.StrokeStyle { width: 4.8 * u, ink: back }, mut c)
+                }
+            }
+            if !cursor { return }
+            // The visitor's pointer, just over the edge of the window.
+            let tip = ui.canvas.Pt.new(w * 0.63, 53.0 * u)
+            let notch = tip.translate(10.0 * u, 10.0 * u)
+            let ink = rgb(SOFT)
+            c.tri_solid(tip, tip.translate(6.5 * u, 18.5 * u), notch, ink, ui.engine.TRI_SHARP_CA)
+            c.tri_solid(tip, notch, tip.translate(18.5 * u, 6.5 * u), ink, ui.engine.TRI_SHARP_AB)
+        }
+    }
+    v.decorative()
+}
+
+/// A narrow bezel around a desktop, leaving room below for a stand or keyboard.
+priv fn bezel(w: f32, h: f32, os: u8, lit: f32, mut v: ui.View<bd.app.Msg>, cursor: bool = false) {
+    let body = v.style(ui.Style { bg: .Some(rgb(GROUND)), radius: 8.0, border: .Some(rgb(0x3A3A3D)), border_w: 1.0 })
+    v.col("bezel", ui.Box { style: body, w: pt(w), h: pt(h), pad: ui.Insets.all(4.0) }) { mut v =>
+        draw_screen("picture", w - 8.0, h - 8.0, os, lit, mut v, cursor)
+    }
+}
+
+/// A small monitor, including its foot.
+priv fn monitor(key: str, w: f32, h: f32, os: u8, lit: f32, mut v: ui.View<bd.app.Msg>, cursor: bool = false) {
+    v.col(key, ui.Box { w: pt(w), h: pt(h), align: .Center }) { mut v =>
+        bezel(w, h - STAND_H, os, lit, mut v, cursor)
+        v.rect("neck", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(0x3A3A3D)) }), w: pt(w * 0.18), h: pt(11.0) })
+        v.rect("foot", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(DIM)), radius: 1.5 }), w: pt(w * 0.42), h: pt(3.0) })
+    }
+    v.decorative()
+}
+
+/// The other end of the connection in an empty network.
+priv fn laptop(mut v: ui.View<bd.app.Msg>) {
+    v.col("laptop", ui.Box { w: pt(124.0), h: pt(82.0), align: .Center, justify: .End }) { mut v =>
+        bezel(106.0, 66.0, bd.wire.OS_WINDOWS, 0.0, mut v, true)
+        v.rect("base", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(DIM)), radius: 2.5 }), w: .Fill, h: pt(5.0) })
+    }
+    v.decorative()
+}

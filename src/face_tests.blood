@@ -73,7 +73,7 @@ test "the plus finds the address field, and home has no cross" {
     let sh = ui.FakeShell {}
     let text = ui.OutlineText {}
     let _ = w.step_with(a, mut sh, text, paint)
-    ui.dispatch_with(mut w, mut a, .Address, paint, { mut _a, move _m, move c =>
+    ui.dispatch_with(mut w, mut a, .FocusHome { page: .Connect }, paint, { mut _a, move _m, move c =>
         c.focus(address_id())
         c
     })
@@ -203,7 +203,7 @@ test "a computer with an open tab says so, and its button leads there" {
     let asking: bd.viewer.Stage = .Asking { chosen: false, note: "", fingerprint: "" }
     let ended: bd.viewer.Stage = .Ended { title: "Disconnected", text: "" }
     for near in [true, false] {
-        for (stage, more) in [(bd.viewer.Stage.Live, ", Connected"), (bd.viewer.Stage.Reaching, ", Connecting"), (asking.clone(), ", Waiting for the password"), (ended.clone(), "")] {
+        for (stage, more) in [(bd.viewer.Stage.Live, ", Connected"), (bd.viewer.Stage.Reaching, ", Connecting"), (asking.clone(), ", Needs password"), (ended.clone(), "")] {
             let a = with_tabs(1, WIDTH)
             a.tabs[0].face = bd.viewer.Face { stage: stage.clone(), whom: "aa" }
             if near { a.spots = [spot.clone()] } else { a.recent = [spot.clone()] }
@@ -212,7 +212,7 @@ test "a computer with an open tab says so, and its button leads there" {
             let sh = ui.FakeShell {}
             let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
             let item = if near { list.child("tiles").child("line").index(0).child("aa") } else { list.child("aa") }
-            let way = if near { item.child("top").child("enter") } else { item }
+            let way = if near { item.child("top").child("enter") } else { item.child("way") }
             assert w.a11y.speak(item) == "button, Attic, macOS$more"
             assert w.slab.v.decl.find(way.child("show")).is_some() == !more.is_empty()
             assert w.slab.v.decl.find(way.child("connect")).is_some() == more.is_empty()
@@ -248,7 +248,7 @@ priv fn seen(w: ui.Scene<bd.app.Msg>, id: ui.Id) -> f32 {
 /// Hands one input to the page and draws it again. Visits are only written down, in a text that home does not show.
 priv fn give(mut w: ui.Scene<bd.app.Msg>, mut a: bd.app.App, mut sh: ui.FakeShell, ev: ui.Input) {
     w.input_with(mut a, ev, paint, { mut a, move m, move c =>
-        if m is .Visit { spot } { a.draft.push(spot.name) }
+        if m is .Visit { spot } { a.fingerprint.push(spot.name) }
         c
     })
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
@@ -266,8 +266,8 @@ test "the button of a computer comes with the mouse, and one press on it is enou
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
         let home = if near { list.child("tiles").child("line").index(0) } else { list }
         let (first, second) = (home.child("aa"), home.child("bb"))
-        let one = if near { first.child("top").child("enter").child("connect") } else { first.child("connect") }
-        let two = if near { second.child("top").child("enter").child("connect") } else { second.child("connect") }
+        let one = if near { first.child("top").child("enter").child("connect") } else { first.child("way").child("connect") }
+        let two = if near { second.child("top").child("enter").child("connect") } else { second.child("way").child("connect") }
         assert seen(w, one) == 0.0 && seen(w, two) == 0.0
         let .Some(card) = w.rect_of(first) else { assert false; return }
         let .Some(button) = w.rect_of(one) else { assert false; return }
@@ -287,22 +287,24 @@ test "the button of a computer comes with the mouse, and one press on it is enou
         for n in 1..=3u32 {
             give(mut w, mut a, mut sh, .Down { x, y })
             give(mut w, mut a, mut sh, .Up { x, y })
-            assert a.draft == if n < 2 { "" } else { "Attic" }
+            assert a.fingerprint == if n < 2 { "" } else { "Attic" }
         }
-        a.draft = ""
+        a.fingerprint = ""
         give(mut w, mut a, mut sh, .Down { x: bx, y: by })
         give(mut w, mut a, mut sh, .Up { x: bx, y: by })
-        assert a.draft == "Attic"
+        assert a.fingerprint == "Attic"
 
-        // The keyboard goes from computer to computer, and Return visits.
+        // Even with a partly typed address, Return belongs to the computer that has focus.
+        a.to = "another"
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
         for (key, name) in [(ui.KeyIn.Enter, "Barn"), (ui.KeyIn.Space, "Barn")] {
-            a.draft = ""
+            a.fingerprint = ""
             give(mut w, mut a, mut sh, .Move { x: 4.0, y: HEIGHT - 4.0 })
             w.input_with(mut a, .Focus { id: first }, paint, { mut _a, move _m, move c => c })
             give(mut w, mut a, mut sh, .Key { key: .Tab })
             assert w.focused() == second
             give(mut w, mut a, mut sh, .Key { key })
-            assert a.draft == name
+            assert a.fingerprint == name
         }
     }
 }
@@ -330,6 +332,17 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
         w.input_with(mut said, ev, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
             match m {
                 .Options => s.push("close")
+                .Copy { item } => match item {
+                    .Address { index } => s.push("address $index")
+                    .Password => s.push("password")
+                    .Fingerprint => s.push("fingerprint")
+                }
+                .Go => s.push("go")
+                .ChangeOwn => s.push("change")
+                .RevealDraft => s.push("reveal")
+                .GoOn => s.push("confirm")
+                .Leave { .. } => s.push("leave")
+                .Open { page } => s.push("$page")
                 .Pick { what, value } => s.push("$what=$value")
                 .Unfold { sheet } => s.push("$sheet")
                 .Window { what } => s.push("window $what")
@@ -399,5 +412,151 @@ test "the options are as high as what is in them, and never higher than the wind
                 if height > MIN_H { assert std.f32.abs(panel.h - list.h) < 0.5 }
             }
         }
+    }
+}
+
+test "copy controls stay separate at the smallest window size" {
+    let a = bd.app.App { name: "Study", sharing: .On, width: MIN_W, height: MIN_H, addrs: ["192.168.201.123", "192.168.202.123"] }
+    a.take_code("abc-def-ghj")
+    let top = me_id().child("top")
+    let addresses = top.child("who").child("addresses")
+    for i in 0..2u64 {
+        assert press(a, addresses.child("ip").index(i), .None, .None) == "address $i"
+    }
+    let copy = top.child("lock").child("code").child("Copy password")
+    assert press(a, copy, .None, .None) == "password"
+    a.copied = .Some(.Password)
+    assert press(a, copy, .None, .None) == "password"
+    a.page = .Settings
+    a.fingerprint = "K7QF-2MPA-9XTR"
+    let card = root_id().child("home").child("settings").child("all").child("list").child("card")
+    a.height = 960.0
+    assert press(a, card.child("identity").child("Copy fingerprint"), .None, .None) == "fingerprint"
+}
+
+test "typing an address leaves the field and the Connect button in place" {
+    let a = bd.app.App { name: "Study", width: MIN_W, height: MIN_H, sharing: .On }
+    let w = ui.Scene.open<bd.app.Msg>(1_024, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let go = root_id().child("home").child("connect").child("head").child("go").child("connect")
+    let .Some(field) = w.rect_of(address_id()) else { assert false; return }
+    let .Some(button) = w.rect_of(go) else { assert false; return }
+    assert field.x + field.w < button.x && button.x + button.w <= MIN_W
+    assert press(a, go, .None, .None) == ""
+    a.to = "192.168.1.23"
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    assert w.rect_of(address_id()) == .Some(field)
+    assert w.rect_of(go) == .Some(button)
+    assert press(a, go, .None, .None) == "go"
+}
+
+/// Press Return after a field first appears, just as a change of stage brings it to the front.
+priv fn submit(mut a: bd.app.App) -> str {
+    let w = ui.Scene.open<bd.app.Msg>(1_024, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    ui.dispatch_with(mut w, mut a, .Tick, paint, { mut a, move _m, move c =>
+        if a.page is .Settings { a.choosing = true } else if !a.tabs.is_empty() { a.front = 1 }
+        c.focus(if a.front == 0 && a.page is .Connect { address_id() } else { prompt_id(a) })
+        c
+    })
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    assert !w.focused().is_none()
+    let said = ""
+    w.input_with(mut said, .Key { key: .Enter }, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
+        match m {
+            .Go => s.push("go")
+            .SaveOwn => s.push("save")
+            _ => s.push("else")
+        }
+        c
+    })
+    said
+}
+
+test "Return works from the address, both password prompts, and retry" {
+    let a = bd.app.App { name: "Study", to: "other" }
+    assert submit(mut a) == "go"
+    let b = bd.app.App { name: "Study", page: .Settings }
+    b.draft.set("abcdefgh")
+    assert submit(mut b) == "save"
+    assert press(b, ui.Id.none(), .None, .Some(.Escape)) == "Page.Settings"
+    for chosen in [true, false] {
+        let c = with_tabs(1, MIN_W)
+        c.tabs[0].face.stage = .Asking { chosen, note: "", fingerprint: "" }
+        c.tabs[0].typed = "abc-def-ghj"
+        c.tabs[0].hidden.text = "abcdefgh"
+        assert submit(mut c) == "go"
+    }
+    let d = with_tabs(1, MIN_W)
+    d.tabs[0].face.stage = .Ended { title: "Disconnected", text: "" }
+    assert submit(mut d) == "go"
+}
+
+test "a changed fingerprint needs a deliberate choice" {
+    let a = with_tabs(1, MIN_W)
+    a.front = 1
+    a.tabs[0].face.stage = .Changed { fingerprint: "K7QF-2MPA-9XTR" }
+    assert prompt_id(a).is_none()
+    assert press(a, ui.Id.none(), .None, .Some(.Enter)) == ""
+    let row = root_id().child("page1").child("words").child("do")
+    assert press(a, row.child("leave"), .None, .None) == "leave"
+    assert press(a, row.child("anyway"), .None, .None) == "confirm"
+}
+
+test "the guest list opens on whole rows and leaves space to connect" {
+    let a = bd.app.App { name: "Study", sharing: .Busy, width: MIN_W, height: MIN_H, viewers: guests(8), update: newer() }
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let list = me_id().child("guests")
+    let .Some(box) = w.rect_of(list) else { assert false; return }
+    let .Some(field) = w.rect_of(address_id()) else { assert false; return }
+    assert std.f32.floor(box.h / GUEST_H) * GUEST_H == box.h
+    assert box.y + box.h < field.y && field.y + field.h < MIN_H
+    give(mut w, mut a, mut sh, .Wheel { x: box.x + 8.0, y: box.y + 8.0, dy: 800.0 })
+    let .Some(last) = w.rect_of(list.child("guest").index(8).child("act")) else { assert false; return }
+    assert last.y >= box.y && last.y + last.h <= box.y + box.h
+}
+
+test "the pencil opens the password editor and revealing a draft is optional" {
+    let a = bd.app.App { name: "Study", sharing: .On, width: MIN_W, height: MIN_H }
+    a.choices.own = true
+    let edit = me_id().child("top").child("lock").child("code").child("Change password")
+    assert press(a, edit, .None, .None) == "change"
+    a.page = .Settings
+    a.choosing = true
+    a.draft.set("example draft")
+    let row = root_id().child("home").child("settings").child("all").child("list").child("sharing").child("choose")
+    assert prompt_id(a) == row.child("draft")
+    assert press(a, row.child("show"), .None, .None) == "reveal"
+    a.show_draft = true
+    assert prompt_id(a) == row.child("visible")
+    assert press(a, row.child("show"), .None, .None) == "reveal"
+    assert press(a, row.child("cancel"), .None, .None) == "Page.Settings"
+}
+
+test "the network grid leaves room for a focus ring and grows with the window" {
+    let list = root_id().child("home").child("connect").child("list")
+    let tiles = list.child("tiles")
+    for (width, columns) in [(MIN_W, 4u64), (WIDTH, 4), (1_340.0, 5)] {
+        let a = with_tabs(0, width)
+        for i in 0..6u64 {
+            a.spots.push(bd.app.Spot { key: "pc$i", name: "Study $i", os: bd.wire.OS_MAC, addr: "192.168.201.23" })
+        }
+        let w = ui.Scene.open<bd.app.Msg>(2_048, width, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let .Some(box) = w.rect_of(list) else { assert false; return }
+        let .Some(first) = w.rect_of(tiles.child("line").index(0).child("pc0")) else { assert false; return }
+        let .Some(last) = w.rect_of(tiles.child("line").index(0).child("pc${columns - 1}")) else { assert false; return }
+        assert first.x >= box.x + RING && first.y >= box.y + RING
+        assert last.x + last.w <= box.x + box.w - RING
+        assert w.rect_of(tiles.child("line").index(1).child("pc$columns")).is_some()
     }
 }

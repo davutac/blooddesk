@@ -41,3 +41,13 @@ test "a selection past the end does no harm" {
     h.edit(change(.Cut, 0, 900, ""))
     assert h.text == "" && h.dots.value == ""
 }
+
+test "hiding a draft preserves the characters the owner entered" {
+    let h = Hidden {}
+    h.set("键🔑")
+    assert h.dots.value == "••"
+    h.edit(change(.Paste, 2, 2, " end "), false)
+    assert h.text == "键🔑 end " && h.dots.value == "•••••••"
+    h.clear()
+    assert h.text.is_empty() && h.dots.value.is_empty()
+}
