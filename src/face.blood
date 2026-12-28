@@ -767,7 +767,7 @@ pub fn price(a: bd.app.App) -> str {
 /// A newer version, or what is left to do for it.
 priv fn draw_news(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let ready = a.update.doing is .Nothing || a.update.doing is .Looking
-    let text = if a.fitting.is_some() { WAITING } else if ready { "${news(a)} ${price(a)}" } else { news(a) }
+    let text = if a.fitting.is_some() { waiting(a) } else if ready { "${news(a)} ${price(a)}" } else { news(a) }
     if a.fitting.is_none() && !(a.update.news is .Newer { .. }) { return }
     draw_line("news", text.trim(), mut v) { mut v =>
         if ready && a.fitting.is_none() { main_button("update", "Update", 72.0, 28.0, a.update.doing is .Nothing, .Update, mut v) }
@@ -1310,6 +1310,12 @@ priv fn draw_spinner(mut v: ui.View<bd.app.Msg>) {
 const LIST_W: f32 = 560.0
 const WAITING: str = "Waiting for Windows, which asks an administrator first."
 
+/// What is going on while something is being set up. Only Windows asks someone.
+pub fn waiting(a: bd.app.App) -> str {
+    if a.own_buttons { return WAITING }
+    if a.fitting == .Some(.Version) { "Updating the part in the background." } else { "Setting up the part in the background." }
+}
+
 priv fn draw_settings(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let c = a.choices
     let side = std.f32.floor((page_w(a) - LIST_W) / 2.0) + REACH
@@ -1402,8 +1408,9 @@ priv fn draw_version(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 pub fn service_note(a: bd.app.App) -> str {
     let windows = a.own_buttons
     if a.fitting == .Some(.Service) && windows { return WAITING }
-    if a.fitting == .Some(.Version) && a.service == bd.native.SERVICE_OLD { return WAITING }
+    if a.fitting == .Some(.Version) && a.service == bd.native.SERVICE_OLD { return waiting(a) }
     if a.service == bd.native.SERVICE_BLOCKED { return "macOS wants you to allow BloodDesk under Login Items first." }
+    if a.service == bd.native.SERVICE_OLD && !a.may_finish() { return "BloodDesk was updated. This part follows once nobody is connected." }
     if a.service == bd.native.SERVICE_OLD { return "BloodDesk was updated. Turn this on again to update this part too." }
     if a.service == bd.native.SERVICE_READY && windows && !a.choices.own && !a.choices.open_lan {
         return "After a restart nobody can read a rotating password. Set your own."

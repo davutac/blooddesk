@@ -184,6 +184,17 @@ test "an update says how far it is, and what it ends" {
     assert price(b) == ""
 }
 
+test "only Windows is said to ask an administrator, and a Mac says what an update waits for" {
+    let a = bd.app.App { name: "x", service: bd.native.SERVICE_OLD, fitting: .Some(.Version) }
+    assert service_note(a) == "Updating the part in the background."
+    a.own_buttons = true
+    assert service_note(a) == WAITING
+    let b = bd.app.App { name: "x", service: bd.native.SERVICE_OLD, background: true, viewers: guests(1) }
+    assert service_note(b).contains("once nobody is connected")
+    b.viewers = []
+    assert service_note(b).contains("Turn this on again")
+}
+
 test "the settings say which version this is only where it can change" {
     for can in [true, false] {
         let a = bd.app.App { name: "x", page: .Settings, can_update: can, update: newer() }

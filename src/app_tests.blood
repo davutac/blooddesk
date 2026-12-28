@@ -24,6 +24,19 @@ test "the Return key belongs to the page only where the page waits for it" {
     assert a.wants_go()
 }
 
+test "an older version in the background keeps its visitors on a Mac, where nobody has to allow the new one" {
+    let a = App { name: "x", background: true }
+    assert a.may_finish()
+    a.viewers = [bd.wire.Visitor { session: 1, name: "Ann", allow: 0, id: "aa" }]
+    assert !a.may_finish()
+    // Those of the window itself have nothing to do with that one.
+    a.background = false
+    assert a.may_finish()
+    a.background = true
+    a.own_buttons = true
+    assert a.may_finish()
+}
+
 test "closing a tab brings up its neighbour, and home after the last" {
     assert next_front([5, 6, 7], 1) == 7
     assert next_front([5, 6, 7], 2) == 6

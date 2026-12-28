@@ -5,6 +5,8 @@ namespace bd.keeper
 
 /// The background speaks up every two seconds. After this long without a word it is gone.
 const SILENCE_US: u64 = 6_000_000
+/// How long it may take to answer at all.
+const ANSWER_US: u64 = 3_000_000
 
 /// Stands in for `bd.host.run` for as long as something else shares this computer.
 pub fn run(desk: bd.host.Desk) needs { bd.native.System } {
@@ -70,6 +72,27 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
         if orders != 0 { link.tell(sock, .Order(orders)) }
         for m in desk.take_orders() { link.tell(sock, m) }
         link.flush(sock)
+    }
+}
+
+/// Waits until nobody is visiting the one in the background at `port`. If it does not answer either, there is
+/// nobody to wait for. `busy` is called once if someone is there.
+pub fn wait_until_free(desk: bd.host.Desk, port: u16, busy: () -> ()) needs { bd.native.System } {
+    scope {
+        let watched = fork { attend(desk, port) }
+        defer watched.join_ok()
+        defer desk.stop.store(true, .Release)
+        let until_us = bd.link.now_us() + ANSWER_US
+        let told = false
+        loop {
+            let (answers, guests) = desk.status.with { st => (st.background, !st.viewers.is_empty()) }
+            if answers && !guests || !answers && (told || bd.link.now_us() > until_us) { break }
+            if guests && !told {
+                told = true
+                busy()
+            }
+            std.tasks.sleep(std.time.millis(100)) catch { _ => break }
+        }
     }
 }
 

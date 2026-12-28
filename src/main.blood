@@ -49,8 +49,12 @@ pub fn main() -> u8 {
             if verb == "helper" { return extra(.Helper, args[1] == "on") }
             if verb == "service" { return extra(.Service, args[1] == "on") }
         }
-        // What the window starts with an administrator's rights when the part in the background is older.
-        if verb == "renew" && args.len() == 1 { return extra(.Version, true) }
+        // What the window starts with an administrator's rights when the part in the background is older, and
+        // `blooddesk update` on a Mac.
+        if verb == "renew" && args.len() == 1 {
+            if std.os.target() is .MacOs { let_visitors_finish() }
+            return extra(.Version, true)
+        }
         if verb == "service" && args.len() == 4 { return serve(args[1], args[2], args[3]) }
         if verb == "helper" && args.len() > 1 { return help(args) }
         if verb == "selftest" { return selftest(args) }
@@ -141,12 +145,36 @@ priv fn find() -> u8 needs { bd.native.System, std.sys.Stdio } {
     tell(text)
 }
 
-priv fn update() -> u8 needs { bd.native.Native, std.sys.Stdio } {
+/// Visitors stay with an older version in the background until they leave.
+priv fn let_visitors_finish() needs { bd.native.System, std.sys.Env, std.sys.Stdio } {
+    if bd.native.Native.service_state() != bd.native.SERVICE_OLD { return }
+    let desk = bd.host.Desk.new(bd.config.load_host(bd.config.folder()), "")
+    defer desk.close()
+    bd.keeper.wait_until_free(desk, bd.wire.PORT) { let _ = tell("Someone is connected. The part in the background is updated once they leave.\n") }
+}
+
+/// Has the version that was just put in the place of this one update the part in the background. macOS asks
+/// nobody about that, so it needs no window.
+priv fn renew_from_new() -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let ask = std.sys.command(std.sys.Process.self_path() catch { _ => return say("cannot find the new version") })
+    ask.args = ["renew"]
+    ask.stdout = .Inherit
+    ask.stderr = .Inherit
+    let end = std.sys.Process.run_status(ask) catch { _ => return say("the new version does not start") }
+    if end.status is .Code { code: 0 } { 0 } else { 1 }
+}
+
+priv fn update() -> u8 needs { bd.native.Native, std.sys.Process, std.sys.Stdio } {
     if bd.native.Native.update_can() == 0 { return say("this copy of BloodDesk does not update itself") }
     match bd.update.look() {
         .Newer { release } => {
             let _ = tell("Getting BloodDesk ${release.version}\n")
+            let shares = bd.native.Native.service_on() != 0
             if bd.update.install(release) is .Some(why) { return say(why) }
+            if std.os.target() is .MacOs && shares {
+                let _ = tell("BloodDesk ${release.version} is in place.\n")
+                return renew_from_new()
+            }
             let more = if bd.native.Native.service_state() == bd.native.SERVICE_OLD { " Its window then updates the part in the background too." } else { "" }
             tell("BloodDesk ${release.version} is in place, and runs from the next start on.$more\n")
         }
