@@ -1,0 +1,188 @@
+// The whole surface between BloodDesk and an operating system. mac/*.m and win/*.c each implement it;
+// everything else, including all handling of untrusted network data, is Blood.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+// Events the host side raises.
+enum {
+    BD_VIDEO = 1,       // a: key frame, b: codec, ts: capture time, payload: length-prefixed units
+    BD_AUDIO = 2,       // payload: 5 ms of 48 kHz stereo s16, or nothing when silence follows. On BD_SOUND's queue
+    BD_CLIPBOARD = 3,   // payload: UTF-8
+    BD_CURSOR = 4,      // a: w << 16 | h, b: hot x << 16 | hot y, c: scale, payload: RGBA. w = 0 hides it
+    BD_DISPLAYS = 5,    // displays came, went or changed
+    BD_CAPTURE_LOST = 6, // capture stopped by itself
+    BD_AWAY = 7         // a: what only the helper could reach, and there is none. 1: the screen, 2: the program in front, 0: nothing
+};
+// Events the viewer side raises. BD_CLIPBOARD is shared.
+enum {
+    BD_KEY = 20,        // a: HID usage, b: down
+    BD_BUTTON = 21,     // a: button, b: down, c: x, d: y
+    BD_MOVE = 22,       // c: x, d: y, in 65535ths of the picture
+    BD_WHEEL = 23,      // a, b: dx, dy as i32, in tenths of a point
+    BD_BLUR = 24,       // the window lost the keyboard: let go of everything
+    BD_MENU = 25,       // a: BD_MENU_*, b: value
+    BD_DECODE_FAILED = 26,
+    BD_SHOWN = 27,      // while something is measured. ts: capture time, a: decoded at, b: presented at
+    BD_POKE = 28        // nothing happened: whoever waits should look around
+};
+enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8 };
+// Events belong to a side: the host, or one of the views, which are 1 to BD_VIEWS. What the host hears has
+// its own, so that it never waits for a picture to go out.
+enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };
+// The HDR ones: 10 bits, BT.2020 colours, the PQ curve, limited range. The white of ordinary windows is
+// always BD_WHITE nits, whatever it is on the screen that is shared, and is put at one's own white again.
+enum { BD_HEVC = 1, BD_HEVC_422 = 2, BD_AV1 = 4, BD_HEVC_HDR = 8, BD_AV1_HDR = 16, BD_HDR = BD_HEVC_HDR | BD_AV1_HDR };
+#define BD_WHITE 203
+enum { BD_CAN_CAPTURE = 1, BD_CAN_CONTROL = 2, BD_WALLED = 4, BD_PUBLIC = 8 }; // the last two: the firewall keeps others out, or does so because this network counts as public
+enum { BD_MINIMIZE = 1, BD_ZOOM = 2, BD_FILL = 3 };
+enum { BD_MONITOR_NONE = 0, BD_MONITOR_OFFERED = 1, BD_MONITOR_READY = 2, BD_MONITOR_OLD = 3 }; // OLD: it has to be set up again
+enum { BD_HELPER_NONE = 0, BD_HELPER_OFFERED = 1, BD_HELPER_READY = 2, BD_HELPER_OLD = 3 }; // OLD: of another version
+enum { BD_SERVICE_NONE = 0, BD_SERVICE_OFFERED = 1, BD_SERVICE_READY = 2, BD_SERVICE_OLD = 3, BD_SERVICE_BLOCKED = 4 }; // BLOCKED: the owner has to allow it first
+// How this computer is shared in the background. OFF: its owner does not want that now. WAITING: it cannot yet. BUSY: someone is here.
+enum { BD_TRAY_NONE = 0, BD_TRAY_OFF = 1, BD_TRAY_WAITING = 2, BD_TRAY_ON = 3, BD_TRAY_BUSY = 4 };
+enum { BD_GO_ON = 0, BD_END = 1, BD_END_SOON = 2 };
+enum { BD_POINT_GONE = 0, BD_POINT_DOWN = 1, BD_POINT_MOVE = 2, BD_POINT_UP = 3 };
+
+typedef struct {
+    uint32_t kind, a, b, c, d, ts, len;
+} BdEvent;
+
+typedef struct {
+    uint32_t w, h, hz;
+    uint32_t hdr;         // it shows HDR now. From bd_screen: one of the screens here could
+} BdDisplay;
+
+// A part of the desktop: in points on macOS, in pixels on Windows. y grows downwards on both.
+typedef struct {
+    int32_t x, y, w, h;
+} BdPlace;
+
+// How much sound from the other side waits to be played, and how often it has run out so far.
+typedef struct {
+    uint32_t held_us, gaps;
+} BdHeard;
+
+typedef struct {
+    uint32_t display, codec, w, h, fps, kbps;
+    uint32_t audio;       // capture sound too
+    uint32_t cursor;      // draw the pointer into the picture
+    uint32_t synthetic;   // a moving test picture instead of the screen
+} BdCapture;
+
+typedef struct {
+    uint32_t scale;
+    uint32_t hidden;      // decode only: there is no window
+    uint32_t measure;     // raise BD_SHOWN for every frame, whatever bd_view_stats says
+} BdView;
+
+// Waits for the next event of a side, which only one thread may do. 1: *ev is filled. 0: timed out.
+int32_t bd_wait(uint32_t side, BdEvent *ev, uint32_t timeout_ms);
+// Copies out the payload of the event the last bd_wait returned.
+void bd_take(uint32_t side, uint8_t *buf, size_t len);
+void bd_poke(uint32_t side);
+
+// System.
+uint32_t bd_clock_us(void);
+uint32_t bd_encoders(void);
+uint32_t bd_decoders(void);
+uint32_t bd_access(void);
+void bd_ask_access(uint32_t what);
+uint32_t bd_wall_open(void);                          // lets others through the firewall. Like bd_monitor_setup
+int32_t bd_reopen(void);                              // starts this program again once it has ended
+// Newer versions. src/update.blood decides what is one, these do what only the system can.
+int32_t bd_update_can(void);                          // this copy may replace itself
+int64_t bd_fetch(const uint8_t *url, size_t len, uint8_t *out, size_t room); // waits. How long it is, -404 and the like, or -1
+uint64_t bd_fetched(void);                            // how much has arrived so far
+void bd_fetch_stop(void);                             // ends that, for good
+uint32_t bd_update_put(const uint8_t *file, size_t len); // puts it where this program is. 0, or the system's error
+void bd_update_done(uint32_t old);                    // in the new one: waits for the old one, a process, to end and tidies up
+void bd_leave(uint32_t status);                       // ends this program right here
+uint32_t bd_name(uint8_t *buf, size_t len);           // what its owner calls this computer, in UTF-8. 0: the system does not say
+int32_t bd_is_calm(void);                             // the system asks for less motion
+uint32_t bd_displays(BdDisplay *out, size_t max);
+void bd_screen(BdDisplay *out);                       // the screen this program is on
+int32_t bd_is_on_link(uint32_t ipv4);                 // in a subnet of one of our interfaces
+void bd_tune_socket(uint64_t socket);
+void bd_multicast_from(uint64_t socket, uint32_t ipv4); // send multicast through this interface
+void bd_aim(uint64_t socket, uint32_t ipv4);         // what follows goes there. 0: nowhere yet, for a new socket
+void bd_clipboard_watch(uint32_t side, uint32_t on);  // a view hears of changes only while it is in front
+void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len);
+
+// Host.
+int32_t bd_capture_start(const BdCapture *c);         // again to change a running capture
+void bd_capture_stop(void);
+void bd_key_frame(void);
+void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d);
+void bd_input_release(uint32_t what);                 // lets go of the mouse buttons (1), the keys (2) or both (3)
+uint32_t bd_mouse_idle(void);                         // how long ago someone at this computer used its mouse, in ms. UINT32_MAX: not during this visit
+// Shows where a visitor means, with their name next to it: from DOWN to UP it follows them, then it goes by
+// itself, or at once with GONE. A click here takes it away, and still reaches what is under it. Positions
+// are 65535ths of the shared display, colours 0xRRGGBB. Only DOWN needs the last two.
+void bd_point(uint32_t who, uint32_t what, uint32_t x, uint32_t y, uint32_t color, const uint8_t *name, size_t len);
+// Says at the bottom of the screen that the visitor `who` came or left: their name, and then what they did. Several
+// of them stack up. They wait until the desktop is there to see, but this never does. Texts are UTF-8.
+void bd_notice(uint32_t who, uint32_t came, const uint8_t *name, size_t name_len, const uint8_t *words, size_t words_len);
+// The sizes a display can take, the largest first. 0: this system does not let one choose.
+uint32_t bd_sizes(uint32_t display, BdDisplay *out, size_t max);
+// Gives a display one of its sizes for as long as this program runs, or with a width of 0 the size it had
+// before. 0: it stays as it is.
+int32_t bd_resize(uint32_t display, uint32_t w, uint32_t h);
+void bd_resize_undo(void);                            // every display as it was before
+int32_t bd_is_bare(void);                             // 1: no monitor is attached, so nobody minds what size it is. -1: cannot tell now
+// A virtual monitor for computers without one, which then draw at the full rate and in any size.
+uint32_t bd_monitor_state(void);
+uint32_t bd_monitor_setup(uint32_t on);               // asks for an administrator, and waits. 0, or the system's error
+int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz); // 1: the desktop is on it now
+void bd_monitor_hdr(uint32_t on);                     // switches that one to HDR or back, never a real one
+void bd_monitor_hide(void);                           // soon after. Showing it again before that keeps it
+// Windows hides administrator prompts and the lock screen from ordinary programs. A helper with the
+// system's own rights copies them during a visit, and takes the visitor's input to all programs.
+uint32_t bd_helper_state(void);
+uint32_t bd_helper_setup(uint32_t on);                // like bd_monitor_setup
+uint32_t bd_helper_run(uint32_t whom, uint32_t number); // in the helper itself, until it is done. 0, 0: in its service
+
+// BloodDesk in the background: the same program without a window. Windows starts it with the computer,
+// macOS when the owner signs in. Texts are UTF-8. `owner` is a SID, or empty for whoever asks; macOS has no
+// use for it. `home` is the folder with the settings.
+void bd_keep_private(const uint8_t *folder, size_t len); // lets only the owner in
+uint32_t bd_service_state(void);
+int32_t bd_service_on(void);                          // it runs, or is about to
+uint32_t bd_service_setup(uint32_t on, const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len); // like bd_monitor_setup
+uint32_t bd_program_path(uint8_t *buf, size_t len);    // the copy that runs in the background, in UTF-8. 0: none on this system
+uint32_t bd_renew(void);                              // puts this version there, and starts the service again. Like bd_monitor_setup
+uint32_t bd_service_run(const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len); // in the service itself, until it is stopped
+uint32_t bd_service_wish(const uint8_t *owner, size_t len); // in what it runs: BD_GO_ON, BD_END or, once nobody visits, BD_END_SOON
+// For a program without a window, from its main thread: first of all with 0, and then again and again. Else
+// macOS shows it in the Dock while someone visits. Takes that many milliseconds, in which it does what only
+// the main thread can.
+void bd_stay_hidden(uint32_t ms);
+// Shows that in the menu bar, or next to the clock on Windows, with a menu that opens the window. `words` say
+// it too. NONE takes it away. From the main thread, again and again. 1: the owner turned sharing on or off.
+int32_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint8_t *home, size_t home_len);
+
+// Viewer. Each view draws one remote screen inside the program's own window, below the band of tabs.
+// These come from the thread that owns the session:
+int32_t bd_view_open(uint32_t view, const BdView *v);
+void bd_view_close(uint32_t view);
+void bd_view_scale(uint32_t view, uint32_t scale);
+void bd_view_allow(uint32_t view, uint32_t bits);     // 1: the mouse is that of the remote computer. 32: a click points at something
+void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t codec, uint32_t key, uint32_t ts);
+void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *pcm, size_t len); // after `lost` blocks that never came. Nothing: silence follows
+void bd_sound_told(BdHeard *out);
+void bd_view_cursor(uint32_t view, uint32_t size, uint32_t hot, uint32_t scale, const uint8_t *rgba, size_t len);
+// Numbers over the picture, in lines of a name, a tab and a value. Where the program draws above the
+// picture, it shows them itself. Every frame raises BD_SHOWN until they are taken away with no text.
+void bd_view_stats(uint32_t view, const uint8_t *text, size_t len);
+// And these from the main thread, where the window lives:
+// Brings one view to the front. 0: none. 1: its picture lies under what this program draws, which has
+// to stay clear there. `covered`: the program shows something over the picture, and has the mouse and the
+// keyboard until that is gone.
+int32_t bd_view_show(uint32_t view, uint32_t covered);
+void bd_view_pick(uint32_t view, uint32_t what, uint32_t value); // a choice from the options. The view's session hears it as BD_MENU
+// The band of tabs, and the part of it that moves the window. 1: the window fills the screen.
+int32_t bd_band(uint32_t height, uint32_t from, uint32_t to);
+uint32_t bd_rooms(BdPlace *out, size_t max);          // what each screen leaves for windows, the main one first
+void bd_window_put(const BdPlace *at, uint32_t zoomed); // where the window goes when it opens. No width: anywhere
+int32_t bd_window_where(BdPlace *out);                // where it is, or was before it filled the screen. 2: it is maximised
+void bd_window(uint32_t what);                        // BD_MINIMIZE, BD_ZOOM, which also leaves full screen, or BD_FILL, which goes there

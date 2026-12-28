@@ -1,0 +1,291 @@
+namespace bd.rate
+
+priv fn governor(p: bd.wire.Profile) -> Governor {
+    let want = bd.wire.Want { profile: p, screen_w: 2560, screen_h: 1440, hz: 120 }
+    Governor.new(want, bd.wire.CODEC_HEVC, 3024, 1964, 120)
+}
+
+test "profiles differ where it matters" {
+    let fast = governor(.Fast).plan()
+    let auto = governor(.Auto).plan()
+    let quality = governor(.Quality).plan()
+    assert fast.w <= 1920 && fast.h <= 1200
+    assert fast.fps == 120
+    assert auto.w <= 2560 && auto.h <= 1440
+    assert auto.fps == 120
+    assert quality.w == 3024 && quality.h == 1964
+    assert fast.kbps < auto.kbps && auto.kbps < quality.kbps
+}
+
+test "auto goes beyond 60 frames only where every frame stays sharp" {
+    let want = bd.wire.Want { profile: .Auto, screen_w: 5120, screen_h: 2880, hz: 120 }
+    let small = Governor.new(want, bd.wire.CODEC_HEVC, 2560, 1440, 144)
+    let large = Governor.new(want, bd.wire.CODEC_HEVC, 5120, 2880, 120)
+    let slow = Governor.new(want, bd.wire.CODEC_HEVC, 2560, 1440, 60)
+    assert small.plan().fps == 120 && large.plan().fps == 60 && slow.plan().fps == 60
+    // Half as many bits again for twice the frames.
+    assert small.plan().kbps == 30_000 && large.plan().kbps == 20_000 && slow.plan().kbps == 20_000
+    // One hiccup is not a bad connection. Several are.
+    let _ = small.on_report(bd.wire.Report { kbps: 30_000, queue_us: 50_000 }, 1_000_000)
+    assert small.plan().fps == 120
+    let _ = small.on_report(bd.wire.Report { kbps: 30_000, queue_us: 50_000 }, 2_000_000)
+    assert small.plan().fps == 60
+}
+
+test "a display that changes at the start of a visit still gets all its frames" {
+    let want = bd.wire.Want { profile: .Auto, screen_w: 5120, screen_h: 2880, hz: 120 }
+    let g = Governor.new(want, bd.wire.CODEC_HEVC, 5120, 2880, 120)
+    g.set_display(2560, 1440, 120)
+    assert g.plan().fps == 120 && g.plan().kbps == 30_000
+    // Later on, what the connection has shown counts.
+    let _ = g.on_report(bd.wire.Report { kbps: 10_000, queue_us: 150_000 }, 1_000_000)
+    let known = g.plan().kbps
+    g.set_display(2560, 1440, 144)
+    assert g.plan().kbps == known && g.plan().fps == 60
+}
+
+test "sizes are even, keep their shape and are never enlarged" {
+    for size in [(3024u32, 1964u32), (1920, 1080), (1367, 769), (5120, 1440), (1080, 1920)] {
+        let (w, h) = fit(size.0, size.1, 1920, 1200)
+        assert w % 2 == 0 && h % 2 == 0
+        assert w <= size.0 && h <= size.1
+        assert w <= 1920 && h <= 1200
+        let skew = w.to_i64() * size.1.to_i64() - h.to_i64() * size.0.to_i64()
+        assert (if skew < 0 { - skew } else { skew }) < 3 * std.num.max(size.0, size.1).to_i64()
+    }
+}
+
+/// The best of the sizes Windows offers without a monitor, and one it might.
+priv fn suits(w: u32, h: u32) -> Option<(u32, u32)> {
+    let some: Vec<(u32, u32)> = [(3840, 2160), (2560, 1600), (2560, 1440), (1920, 1440), (1920, 1200), (1920, 1080), (1280, 1024), (1024, 768)]
+    let all = [bd.wire.Size { w: s.0, h: s.1 } for s in some]
+    best_size(all, w, h).map { move s => (s.w, s.h) }
+}
+
+test "a display nobody looks at takes the size that suits the visitor" {
+    assert suits(5120, 2880) == .Some((2560, 1440))
+    assert suits(3024, 1964) == .Some((2560, 1600))
+    assert suits(1920, 1080) == .Some((1920, 1080))
+    assert suits(1440, 900) == .Some((1024, 768))
+    assert suits(640, 480) == .None
+    assert best_size([], 1920, 1080) == .None
+}
+
+test "a display made for the visitor has the shape of their screen" {
+    assert ideal_size(5120, 2880) == bd.wire.Size { w: 2560, h: 1440 }
+    assert ideal_size(3024, 1964) == bd.wire.Size { w: 2462, h: 1600 }
+    assert ideal_size(3440, 1440) == bd.wire.Size { w: 2560, h: 1070 }
+    assert ideal_size(1440, 900) == bd.wire.Size { w: 1440, h: 900 }
+}
+
+test "the best shared hardware codec wins" {
+    let hevc = bd.wire.CODEC_HEVC
+    let sharp = bd.wire.CODEC_HEVC_422
+    let av1 = bd.wire.CODEC_AV1
+    assert choose_codec(hevc | av1, hevc | av1, .Auto) == .Some(av1)
+    assert choose_codec(hevc | sharp, hevc | sharp | av1, .Auto) == .Some(hevc)
+    assert choose_codec(hevc | sharp, hevc | sharp, .Quality) == .Some(sharp)
+    assert choose_codec(hevc | sharp, hevc, .Quality) == .Some(hevc)
+    assert choose_codec(hevc, av1, .Auto) == .None
+}
+
+test "HDR comes first where both ends have it" {
+    let (hevc, sharp, av1) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_HEVC_422, bd.wire.CODEC_AV1)
+    let (hevc_hdr, av1_hdr) = (bd.wire.CODEC_HEVC_HDR, bd.wire.CODEC_AV1_HDR)
+    let all = hevc | sharp | av1 | hevc_hdr | av1_hdr
+    for p in [bd.wire.Profile.Auto, .Fast, .Quality] {
+        assert choose_codec(all, all, p) == .Some(av1_hdr)
+        assert choose_codec(all, all & ~av1_hdr, p) == .Some(hevc_hdr)
+        // An older program at the other end knows neither.
+        assert choose_codec(all, hevc | av1, p) == .Some(av1)
+        assert choose_codec(hevc, all, p) == .Some(hevc)
+    }
+}
+
+/// Runs a governor against a link that carries `link_kbps`, and answers where it ends up.
+priv fn settle(mut g: Governor, link_kbps: u32, seconds: u64) -> u32 {
+    let queue: u64 = 0
+    let peak: u32 = 0
+    for i in 0..seconds * 20 {
+        let now = (i + 1) * 50_000
+        let sent = g.plan().kbps
+        // Whatever does not fit queues up in the network.
+        if sent > link_kbps {
+            queue += (sent - link_kbps).to_u64() * 50_000 / link_kbps.to_u64()
+        } else {
+            queue = queue.saturating_sub((link_kbps - sent).to_u64() * 50_000 / link_kbps.to_u64())
+        }
+        let r = bd.wire.Report { kbps: std.num.min(sent, link_kbps), queue_us: queue.to_u32() }
+        let _ = g.on_report(r, now)
+        if i > seconds * 10 { peak = std.num.max(peak, queue.to_u32()) }
+    }
+    peak
+}
+
+test "it finds a slow link's speed and keeps the delay down" {
+    let g = governor(.Auto)
+    let worst = settle(mut g, 8_000, 30)
+    assert g.plan().kbps < 9_500
+    assert g.plan().kbps > 4_000
+    assert worst < 120_000
+    assert g.plan().w > 2_200
+}
+
+test "a very slow link gets a smaller picture that stays legible" {
+    let g = governor(.Auto)
+    let _ = settle(mut g, 2_200, 30)
+    assert g.plan().kbps < 2_800
+    assert g.plan().w < 2_000
+    assert g.plan().fps == 30
+}
+
+test "it uses a fast link and stops at the profile's ceiling" {
+    let g = governor(.Auto)
+    let _ = settle(mut g, 900_000, 30)
+    assert g.plan().kbps == 90_000
+    assert g.plan().w > 2_200
+    let steady = Governor.new(g.want, bd.wire.CODEC_HEVC, 3024, 1964, 60)
+    let _ = settle(mut steady, 900_000, 30)
+    assert steady.plan().kbps == 60_000
+}
+
+test "a still screen does not raise the bitrate" {
+    let g = governor(.Auto)
+    let before = g.plan()
+    for i in 1..200u64 { let _ = g.on_report(bd.wire.Report { kbps: 40 }, i * 50_000) }
+    assert g.plan() == before
+}
+
+test "a late packet on a quiet screen does not cut the bitrate" {
+    let l = Loss {}
+    let g = governor(.Auto)
+    let before = g.plan()
+    let loss = l.sample(1, 1)
+    assert loss > 0
+    assert !g.on_report(bd.wire.Report { loss }, 1_000_000)
+    assert g.plan() == before
+    // The following reports count packets together, not percentages of different sample sizes.
+    assert l.sample(99, 0) == 10
+    assert l.sample(0, 0) == 10
+    assert l.sample(0, 0) == 10
+    assert l.sample(0, 0) == 0
+}
+
+test "sustained loss still cuts the bitrate and ages out" {
+    let l = Loss {}
+    let g = governor(.Auto)
+    let before = g.plan()
+    for _i in 0..4u64 { let _ = l.sample(30, 0) }
+    for _i in 0..3u64 { let _ = l.sample(30, 3) }
+    let loss = l.sample(30, 3)
+    assert loss == 100
+    assert g.on_report(bd.wire.Report { loss }, 1_000_000)
+    assert g.plan().kbps < before.kbps
+    for _i in 0..3u64 { let _ = l.sample(30, 0) }
+    assert l.sample(30, 0) == 0
+}
+
+test "queueing shows only when several round trips agree" {
+    let p = Pulse {}
+    let now: u64 = 0
+    for _i in 0..10u64 {
+        now += 50_000
+        p.on_pong(5_000, now)
+    }
+    assert p.queue_us() == 0 && p.rtt_us == 5_000
+    p.on_pong(60_000, now + 50_000)
+    assert p.queue_us() == 0
+    p.on_pong(55_000, now + 100_000)
+    p.on_pong(70_000, now + 150_000)
+    assert p.queue_us() == 50_000
+    p.on_pong(5_500, now + 200_000)
+    assert p.queue_us() == 500
+}
+
+test "a longer path becomes the new normal" {
+    let p = Pulse {}
+    p.on_pong(5_000, 1)
+    let now: u64 = 0
+    for _i in 0..500u64 {
+        now += 50_000
+        p.on_pong(30_000, now)
+    }
+    assert p.queue_us() == 0
+}
+
+test "a viewer looking elsewhere gets a frame a second" {
+    let g = governor(.Fast)
+    let want = g.want
+    want.hz = 1
+    g.set_want(want, bd.wire.CODEC_HEVC)
+    assert g.plan().fps == 1
+    want.hz = 120
+    g.set_want(want, bd.wire.CODEC_HEVC)
+    assert g.plan().fps == 120
+    // Nothing between that and what still feels like moving.
+    want.hz = 15
+    g.set_want(want, bd.wire.CODEC_HEVC)
+    assert g.plan().fps == 30
+}
+
+test "alone, a viewer gets their own plan" {
+    let bits = bd.wire.CODEC_HEVC | bd.wire.CODEC_AV1
+    for p in [bd.wire.Profile.Fast, .Auto, .Quality] {
+        let g = governor(p)
+        assert together([g], bits, bits) == g.plan()
+    }
+}
+
+test "several share what the slowest connection carries, at the size of the largest screen" {
+    let bits = bd.wire.CODEC_HEVC | bd.wire.CODEC_AV1
+    let large = governor(.Auto)
+    let small = Governor.new(bd.wire.Want { screen_w: 1280, screen_h: 800, hz: 60 }, bd.wire.CODEC_HEVC, 3024, 1964, 120)
+    let slow = governor(.Auto)
+    let _ = settle(mut slow, 2_200, 30)
+    for all in [[large, small], [small, large]] {
+        let p = together(all, bits, bits)
+        assert (p.w, p.h) == (large.plan().w, large.plan().h)
+        assert p.kbps == small.plan().kbps && p.fps == 60 && p.codec == bd.wire.CODEC_AV1
+    }
+    for all in [[large, slow, small], [slow, small, large]] {
+        let p = together(all, bits, bd.wire.CODEC_HEVC)
+        assert p.kbps == slow.plan().kbps && p.fps == 30 && p.w < large.plan().w
+        assert p.codec == bd.wire.CODEC_HEVC
+    }
+}
+
+test "someone looking elsewhere does not slow down the others" {
+    let bits = bd.wire.CODEC_HEVC
+    let here = governor(.Auto)
+    let away = governor(.Auto)
+    away.want.hz = 1
+    assert together([away, here], bits, bits).fps == here.plan().fps
+    assert together([here, away], bits, bits).fps == here.plan().fps
+    assert together([away, away], bits, bits).fps == 1
+    // Nor do they lose their bits by coming and going.
+    let want = here.want
+    want.hz = 1
+    let back = governor(.Auto)
+    back.set_want(want, bits)
+    assert back.plan().fps == 1 && back.plan().kbps == here.plan().kbps
+    assert together([back, here], bits, bits) == here.plan()
+}
+
+test "a visitor in a hurry does not blur the picture for the others" {
+    let bits = bd.wire.CODEC_HEVC
+    let p = together([governor(.Fast), governor(.Auto)], bits, bits)
+    assert p.kbps == governor(.Fast).plan().kbps && p.fps == 60
+    assert together([governor(.Fast), governor(.Fast)], bits, bits).fps == 120
+}
+
+test "everyone gets a codec they all have" {
+    let (hevc, sharp, av1) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_HEVC_422, bd.wire.CODEC_AV1)
+    let all = hevc | sharp | av1
+    let picky = governor(.Quality)
+    picky.codec = sharp
+    let plain = governor(.Auto)
+    plain.codec = av1
+    assert together([plain, picky], all, all).codec == sharp
+    assert together([picky, plain], all, hevc | av1).codec == av1
+    assert together([picky, plain], all, hevc).codec == hevc
+}

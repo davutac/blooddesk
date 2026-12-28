@@ -1,0 +1,279 @@
+/// Everything that crosses the network: packet types, datagram frames, and the messages carried by
+/// the reliable channel.
+namespace bd.wire
+
+pub const VERSION: u8 = 1
+pub const PORT: u16 = 47800
+pub const DISCOVERY_PORT: u16 = 47801
+
+/// Largest UDP payload we send. 1232 fits every IPv6 path and common VPN tunnels unfragmented.
+pub const MTU: u64 = 1232
+/// Type byte, session id, packet number.
+pub const HEADER: u64 = 13
+pub const TAG: u64 = 16
+/// Largest plaintext in one packet.
+pub const BODY_MAX: u64 = 1203
+pub const VIDEO_HEAD: u64 = 14
+/// Encoded video bytes in one packet.
+pub const CHUNK: u64 = 1189
+/// Reliable-channel bytes in one packet, after its six byte header.
+pub const SEGMENT: u64 = 1190
+
+// Outer packet types.
+pub const P_HELLO: u8 = 0x48
+pub const P_REPLY: u8 = 0x52
+pub const P_DATA: u8 = 0x44
+
+// First byte of a decrypted packet.
+pub const F_VIDEO: u8 = 1
+pub const F_AUDIO: u8 = 2
+pub const F_SEGMENT: u8 = 3
+pub const F_ACK: u8 = 4
+pub const F_MOVE: u8 = 5
+pub const F_NACK: u8 = 6
+pub const F_REPORT: u8 = 7
+pub const F_PING: u8 = 8
+pub const F_PONG: u8 = 9
+/// A question with the viewer's clock, and the answer: that again, and the host's. A host from before
+/// this existed does not answer.
+pub const F_CLOCK: u8 = 10
+
+// What the host lets a viewer do. The host enforces these; the viewer only displays them.
+pub const ALLOW_MOUSE: u8 = 1
+pub const ALLOW_KEYBOARD: u8 = 2
+pub const ALLOW_CLIPBOARD: u8 = 4
+pub const ALLOW_AUDIO: u8 = 8
+pub const ALLOW_ALL: u8 = 15
+/// Only in `Msg.Allowed`, in place of `ALLOW_MOUSE`: someone over there is using the mouse. It comes back.
+pub const MOUSE_TAKEN: u8 = 16
+/// Only there too: this host shows where someone without the mouse points. One from before that exists does not.
+pub const CAN_POINT: u8 = 32
+
+// What the owner's window asks of the BloodDesk in the background, as a bit set in `Msg.Order`: a new
+// rotating password, the settings file is new, start over. The background says the second one too.
+pub const ORDER_ROTATE: u8 = 1
+pub const ORDER_SAVED: u8 = 2
+pub const ORDER_RESTART: u8 = 4
+
+/// In `Msg.Away`. Nothing, the whole screen, or only the mouse and the keyboard, because of the program in
+/// front.
+pub const AWAY_NOT: u8 = 0
+pub const AWAY_SCREEN: u8 = 1
+pub const AWAY_INPUT: u8 = 2
+
+// Codecs, as a bit set in `Msg.Auth.decodes` and as single values in `Msg.Stream.codec`.
+pub const CODEC_HEVC: u32 = 1
+pub const CODEC_HEVC_422: u32 = 2
+pub const CODEC_AV1: u32 = 4
+/// These two in HDR: 10 bits, the colours of BT.2020 and the curve of BT.2100 (PQ), where the white of
+/// ordinary windows is always 203 nits. Whoever shows it puts that at their own white.
+pub const CODEC_HEVC_HDR: u32 = 8
+pub const CODEC_AV1_HDR: u32 = 16
+pub const CODECS_HDR: u32 = 24
+
+pub const OS_MAC: u8 = 1
+pub const OS_WINDOWS: u8 = 2
+
+/// Longest text the clipboard sync carries.
+pub const CLIP_MAX: u64 = 4_194_304
+/// Longest reliable message either side accepts.
+pub const MSG_MAX: u64 = 4_259_840
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Profile {
+    Auto
+    Fast
+    Quality
+}
+
+/// What the viewer asks for. The host may give less.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Want {
+    pub profile: Profile = .Auto
+    /// The viewer's screen in pixels, and its refresh rate. Nothing larger or faster is useful.
+    pub screen_w: u32 = 1920
+    pub screen_h: u32 = 1080
+    pub hz: u32 = 60
+    pub display: u8 = 0
+    pub audio: bool = true
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Refusal {
+    WrongPassword
+    LockedOut
+    NoCodec
+    NoCapture
+    /// As many are connected as fit.
+    Full
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Ending {
+    ViewerLeft
+    HostEnded
+    Replaced
+}
+
+/// Of a display, in pixels. Without a width it stands for the display's own size.
+@derive(Copy, Eq, Show, bind.Pack, std.Json)
+pub struct Size {
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
+/// Someone who is connected, as the owner's window sees them.
+@derive(Eq, Show, bind.Pack)
+pub struct Visitor {
+    pub session: u32
+    pub name: str
+    /// What the owner lets them do, as `ALLOW_*`.
+    pub allow: u8
+    /// What this computer knows them by, as hex. Empty when they did not say.
+    pub id: str = ""
+}
+
+/// A message on the reliable, ordered channel. New ones go to the end: whoever does not know them yet
+/// passes over them.
+@derive(Eq, Show, bind.Pack)
+pub enum Msg {
+    // Viewer to host.
+    Auth { proof: Vec<u8>, name: str, decodes: u32, want: Want }
+    Want(Want)
+    Key { hid: u16, down: bool }
+    Button { button: u8, down: bool, x: u16, y: u16, seq: u32 }
+    Wheel { dx: i32, dy: i32 }
+    ReleaseAll
+    // Host to viewer.
+    Refused { why: Refusal, tries_left: u8 }
+    Welcome { name: str, os: u8, displays: u8 }
+    Allowed(u8)
+    Stream { codec: u32, w: u32, h: u32, fps: u32 }
+    Cursor { w: u16, h: u16, hot_x: u16, hot_y: u16, scale: u8, rgba: Vec<u8> }
+    CursorHidden
+    // Both ways.
+    Clip(str)
+    Bye(Ending)
+    // Host to viewer: the sizes the display can take, and the one the viewer chose.
+    Sizes { chosen: Size, all: Vec<Size> }
+    // Viewer to host.
+    Resize(Size)
+    // Host to viewer: what Windows keeps from the host right now, one of `AWAY_*`.
+    Away(u8)
+    // The owner's window to the BloodDesk in the background: the proof that both belong to this computer.
+    Keep(Vec<u8>)
+    // Back: what the window shows. `access` is `Native.access`, `askers` are addresses.
+    State { password: str, viewers: Vec<Visitor>, access: u32, askers: Vec<u32> }
+    // To the background again: some of `ORDER_*`. From it: `ORDER_SAVED`.
+    Order(u8)
+    // Host to viewer: another viewer chose this display, for everyone.
+    Looking(u8)
+    // Viewer to host: what the host may know this viewer by, from `Identity.known_to`.
+    Me(Vec<u8>)
+    // Viewer to host: what of `Allowed` the viewer wants at all.
+    Uses(u8)
+    // The owner's window to the BloodDesk in the background: what one visitor may do from now on, and who
+    // has to go.
+    Grant { session: u32, allow: u8 }
+    Dismiss(u32)
+    // Viewer to host: in place of `Auth.decodes` from now on.
+    Decodes(u32)
+    // Viewer to host: shows the people there what this viewer means, from pressing the button until letting
+    // go of it. `Move`s in between take it along.
+    Point { down: bool, x: u16, y: u16, seq: u32 }
+}
+
+pub fn is_av1(codec: u32) -> bool { codec & (CODEC_AV1 | CODEC_AV1_HDR) != 0 }
+
+/// What people call a codec.
+pub fn codec_name(codec: u32) -> str {
+    let name = if is_av1(codec) { "AV1" } else if codec == CODEC_HEVC_422 { "HEVC 4:2:2" } else { "HEVC" }
+    if codec & CODECS_HDR != 0 { "$name HDR" } else { name }
+}
+
+pub fn encode(m: Msg) -> Vec<u8> {
+    let out: Vec<u8> = []
+    m.pack(mut out.items)
+    out
+}
+
+pub fn decode(bytes: [u8]) -> Msg fails { std.Malformed } {
+    let r = bind.reader_with_limit(bytes, MSG_MAX) catch {
+        bind.TooLarge { .. } => fail std.Malformed { at: 0 }
+    }
+    let m: Msg = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    m
+}
+
+/// The viewer's view of the network, sent about twenty times a second.
+@derive(Copy, Eq, Show)
+pub struct Report {
+    /// Bytes of video received since the last report, as a rate.
+    pub kbps: u32 = 0
+    /// Video packets that had to be asked for again, per thousand.
+    pub loss: u16 = 0
+    /// How much longer packets take now than at best, in microseconds.
+    pub queue_us: u32 = 0
+    pub rtt_us: u32 = 0
+    /// The viewer cannot continue without a key frame.
+    pub need_key: bool = false
+}
+
+pub fn Report.write(r: Report, mut out: std.bytes.Bytes) {
+    out.push_byte(F_REPORT)
+    out.push_u32_le(r.kbps)
+    out.push_u16_le(r.loss)
+    out.push_u32_le(r.queue_us)
+    out.push_u32_le(r.rtt_us)
+    out.push_byte(if r.need_key { 1 } else { 0 })
+}
+
+/// Reads a report whose `F_REPORT` byte is already consumed.
+pub fn Report.read(mut r: std.bytes.Reader) -> Option<Report> {
+    let kbps = r.u32_le()?
+    let loss = r.u16_le()?
+    let queue_us = r.u32_le()?
+    let rtt_us = r.u32_le()?
+    let need_key = r.bool()?
+    .Some(Report { kbps, loss, queue_us, rtt_us, need_key })
+}
+
+/// A pointer position, in 65535ths of the shared display. Moves are not resent: a newer one is on
+/// its way, and `seq` lets the host drop any that arrive late.
+@derive(Copy, Eq, Show)
+pub struct Move {
+    pub seq: u32
+    pub x: u16
+    pub y: u16
+}
+
+pub fn Move.write(m: Move, mut out: std.bytes.Bytes) {
+    out.push_byte(F_MOVE)
+    out.push_u32_le(m.seq)
+    out.push_u16_le(m.x)
+    out.push_u16_le(m.y)
+}
+
+pub fn Move.read(mut r: std.bytes.Reader) -> Option<Move> {
+    let seq = r.u32_le()?
+    let x = r.u16_le()?
+    let y = r.u16_le()?
+    .Some(Move { seq, x, y })
+}
+
+/// Whether sequence number `a` comes after `b`, across wraparound.
+pub fn after(a: u32, b: u32) -> bool {
+    let d = a.wrapping_sub(b)
+    d != 0 && d < 0x8000_0000
+}
+
+/// Text from the network, made safe to show: no control characters, and not endless.
+pub fn printable(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if out.len() >= 64 { break }
+        if c >= 32 && !(c >= 127 && c < 160) { out.push_char(c) }
+    }
+    out
+}

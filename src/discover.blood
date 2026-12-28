@@ -1,0 +1,136 @@
+/// Finding other BloodDesk computers on this network. A query goes to a multicast group; each host
+/// that wants to be found answers the asker directly. Answers are only hints: who a computer really
+/// is gets proved when connecting.
+namespace bd.discover
+
+const GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0xEFFF_4744)
+const QUERY: [u8; 4] = b"BDQ1"
+const ANSWER: [u8; 4] = b"BDA1"
+const FIXED: u64 = 44
+const NAME_MAX: u64 = 64
+/// A computer that has not answered for this long is gone.
+const FORGET_US: u64 = 10_000_000
+
+@derive(Eq, Show)
+pub struct Peer {
+    pub name: str
+    pub addr: std.sys.SocketAddr
+    pub os: u8
+    pub identity: [u8; 32]
+    pub seen_us: u64 = 0
+}
+
+pub fn query(nonce: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(QUERY)
+    out.push_u32_le(nonce)
+    out
+}
+
+/// The nonce of a well formed query.
+pub fn read_query(packet: [u8]) -> Option<u32> {
+    if packet.len() != 8 || packet[0..4] != QUERY { return .None }
+    .Some(std.bytes.load_u32_le(packet, 4))
+}
+
+pub fn answer(nonce: u32, port: u16, os: u8, identity: [u8; 32], name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ANSWER)
+    out.push_u32_le(nonce)
+    out.push_u16_le(port)
+    out.push_byte(os)
+    out.push_bytes(identity)
+    let n: view str = bd.crypt.clip_text(name, NAME_MAX)
+    out.push_byte(n.len().to_u8())
+    out.push_str(n)
+    out
+}
+
+/// Reads an answer to our query `nonce` that came from `from`.
+pub fn read_answer(packet: [u8], nonce: u32, from: std.sys.SocketAddr, now_us: u64) -> Option<Peer> {
+    if packet.len() < FIXED || packet[0..4] != ANSWER || std.bytes.load_u32_le(packet, 4) != nonce { return .None }
+    if packet.len() != FIXED + packet[FIXED - 1].to_u64() { return .None }
+    let port = std.bytes.load_u16_le(packet, 8)
+    .Some(Peer {
+        name: bd.wire.printable(std.text.from_utf8_lossy(packet[FIXED..]))
+        addr: from.with_port(port)
+        os: packet[10]
+        identity: bd.crypt.array32(packet[11..FIXED - 1])
+        seen_us: now_us
+    })
+}
+
+/// The computers heard from lately, in a steady order.
+pub struct Peers {
+    pub list: Vec<Peer> = []
+}
+
+pub fn Peers.heard(mut p: Peers, peer: Peer) {
+    let at = p.list.find_index { q => q.identity == peer.identity }
+    if at is .Some(i) {
+        // Answers come over every shared network. Keep the address already shown while it works.
+        if p.list[i].addr == peer.addr || peer.seen_us > p.list[i].seen_us + FORGET_US / 2 { p.list[i] = peer.clone() }
+    } else if p.list.len() < 64 {
+        p.list.push(peer.clone())
+        p.list.sort_by { a, b => a.name.cmp(b.name) }
+    }
+}
+
+pub fn Peers.forget(mut p: Peers, now_us: u64) {
+    p.list.retain { q => now_us < q.seen_us + FORGET_US }
+}
+
+/// Who asked lately. Many routers carry a query from Wi-Fi to cable but not the other way, so one of
+/// two computers would never hear the other. But whoever asks is there, and can be asked directly.
+pub struct Askers {
+    list: Vec<(std.sys.Ipv4Addr, u64)> = []
+}
+
+pub fn Askers.heard(mut a: Askers, from: std.sys.SocketAddr, now_us: u64) {
+    let .V4 { ip, .. } = from else { return }
+    if a.list.find_index({ x => x.0 == ip }) is .Some(i) {
+        a.list[i] = (ip, now_us)
+    } else if a.list.len() < 64 {
+        a.list.push((ip, now_us))
+    }
+}
+
+/// Forgets the silent and names the rest.
+pub fn Askers.recent(mut a: Askers, now_us: u64) -> Vec<std.sys.Ipv4Addr> {
+    a.list.retain { x => now_us < x.1 + FORGET_US }
+    [x.0 for x in a.list]
+}
+
+/// Opens the socket that hears queries, once `join` was called. Only one program per computer can have it.
+pub fn listen() -> std.os.Fd needs { std.sys.Net, bd.native.Native } fails { std.sys.IoError } {
+    let sock = std.sys.bind_udp(std.sys.SocketAddr.unspecified(bd.wire.DISCOVERY_PORT))?
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true)?
+    bd.link.aim(sock, 0)
+    move sock
+}
+
+/// Listens on every network this computer is part of and that is not in `joined` yet. Networks come and go,
+/// and when a computer starts they come late.
+pub fn join(sock: std.os.Fd, mut joined: Vec<std.sys.Ipv4Addr>) needs { std.sys.Net } {
+    let mine = std.sys.Net.local_addrs() catch { _ => return }
+    joined.retain { ip => mine.contains(ip) }
+    for ip in mine {
+        // An interface without multicast is simply not listened to.
+        if !joined.contains(ip) && (try std.sys.Net.join_multicast_v4(sock, GROUP, ip)).is_ok() { joined.push(ip) }
+    }
+}
+
+/// Asks on every network this computer is part of, and each of `known` directly.
+pub fn ask(sock: std.os.Fd, nonce: u32, known: [std.sys.Ipv4Addr]) needs { std.sys.Net, std.tasks.Tasks, bd.native.Native } {
+    let packet = query(nonce)
+    let to = std.sys.SocketAddr.v4(GROUP, bd.wire.DISCOVERY_PORT)
+    let mine = std.sys.Net.local_addrs() catch { _ => return }
+    for ip in mine {
+        bd.native.with_socket(sock) { s => bd.native.Native.multicast_from(s, ip.bits()) }
+        let _ = try std.sys.Net.send_to(sock, to, packet)
+    }
+    for ip in known {
+        if !mine.contains(ip) { bd.link.transmit(sock, std.sys.SocketAddr.v4(ip, bd.wire.DISCOVERY_PORT), packet) }
+    }
+}

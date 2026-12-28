@@ -1,0 +1,64 @@
+; BloodDesk's virtual monitor.
+
+[Version]
+Signature = "$Windows NT$"
+Class = Display
+ClassGuid = {4D36E968-E325-11CE-BFC1-08002BE10318}
+ClassVer = 2.0
+Provider = %Maker%
+CatalogFile = blooddesk-monitor.cat
+DriverVer = 12/28/2026,1.2.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Maker% = Models,NTamd64.10.0...17763
+
+[Models.NTamd64.10.0...17763]
+%Device% = Monitor, Root\BloodDeskMonitor
+
+[SourceDisksNames]
+1 = %Device%
+
+[SourceDisksFiles]
+blooddesk-monitor.dll = 1
+
+; It runs from where Windows keeps its drivers, so that removing it leaves nothing behind.
+[DestinationDirs]
+Files = 13
+
+[Files]
+blooddesk-monitor.dll
+
+[Monitor.NT]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT
+CopyFiles = Files
+
+[Monitor.NT.HW]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT.HW
+AddReg = Settings
+
+; Windows itself, administrators, and whoever is signed in at this computer may ask for the monitor.
+[Settings]
+HKR,, "UpperFilters", 0x00010000, "IndirectKmd"
+HKR, "WUDF", "DeviceGroupId", 0x00000000, "BloodDeskMonitor"
+HKR,, Security,, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGWGX;;;IU)"
+
+[Monitor.NT.Services]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT.Services
+
+[Monitor.NT.Wdf]
+UmdfService = BloodDeskMonitor,Umdf
+UmdfServiceOrder = BloodDeskMonitor
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[Umdf]
+UmdfLibraryVersion = 2.15.0
+UmdfExtensions = IddCx0102
+ServiceBinary = %13%\blooddesk-monitor.dll
+
+[Strings]
+Maker = "BloodDesk"
+Device = "BloodDesk monitor"

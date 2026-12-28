@@ -1,0 +1,982 @@
+/// Visits other computers: connects, shows their screens, and sends them the keyboard and mouse.
+///
+/// Each visit has a `Seat`, which the window reads and a worker serves. While a visit is live a second
+/// task waits for local input and sends it the moment it happens.
+namespace bd.viewer
+
+const SILENCE_US: u64 = 8_000_000
+const REPORT_US: u64 = 50_000
+/// The host forgets a greeting after two minutes. A password typed later than this needs a new one.
+const STALE_US: u64 = 100_000_000
+/// Frames per second for a screen nobody is looking at.
+const AWAY_HZ: u32 = 1
+
+/// Whom to visit.
+@derive(Eq, Show)
+pub struct Order {
+    /// An address, a name, or either with a port.
+    pub to: str = ""
+    /// Tried before asking.
+    pub password: Option<str> = .None
+    /// Decodes without a window, and with nobody there to ask.
+    pub hidden: bool = false
+    /// Records when each frame was ready.
+    pub measure: bool = false
+    /// Takes HDR, whether or not a screen here can show it.
+    pub hdr: bool = false
+}
+
+/// How a visit is going.
+@derive(Eq, Show)
+pub enum Stage {
+    Reaching
+    /// Needs the password. `fingerprint` is empty for a computer visited before.
+    Asking { chosen: bool, note: str, fingerprint: str }
+    /// Another computer than last time answers at this address.
+    Changed { fingerprint: str }
+    Checking
+    Live
+    Ended { title: str, text: str }
+}
+
+/// What a tab shows of its visit.
+@derive(Eq, Show)
+pub struct Face {
+    pub stage: Stage = .Reaching
+    /// What the other computer calls itself, once it has answered.
+    pub host: str = ""
+    /// Its identity as hex, known from then on.
+    pub whom: str = ""
+    /// What the host lets the person here do, and what they want to.
+    pub allow: u8 = 0
+    pub uses: u8 = bd.wire.ALLOW_ALL
+    /// The host shows where someone without the mouse points.
+    pub can_point: bool = false
+    pub stream: str = ""
+    pub displays: u8 = 1
+    /// The numbers over the picture, as `bd.stats` tells them. Empty when nobody wants them.
+    pub stats: str = ""
+}
+
+/// The sizes the display over there can take, and the one chosen from here.
+@derive(Eq, Show)
+priv struct Sizes {
+    chosen: bd.wire.Size = bd.wire.Size {}
+    all: Vec<bd.wire.Size> = []
+}
+
+/// Sizes to choose from. More than any computer offers.
+const SIZES_MAX: u64 = 64
+
+/// What all visits have in common.
+pub struct Book {
+    /// What this computer calls itself.
+    pub name: str
+    /// Who this computer is. Without it nobody can tell that it was there before.
+    me: Option<bd.crypt.Identity>
+    pub prefs: std.sync.Mutex<bd.config.ViewerConfig>
+    /// The folder for settings and who answered where. Without one nothing is remembered.
+    pub home: Option<str>
+}
+
+pub fn Book.new(name: str, me: Option<bd.crypt.Identity>, move prefs: bd.config.ViewerConfig, home: Option<str>) -> Book {
+    Book { name: name.clone(), me, prefs: std.sync.Mutex.new(move prefs), home: home.clone() }
+}
+
+pub fn Book.close(move b: Book) {
+    let Book { prefs, .. } = move b
+    let _ = std.sync.Mutex.into_inner(move prefs)
+}
+
+/// What the person wants now, and what the host was last asked for.
+@derive(Copy)
+priv struct Wishes {
+    now: bd.wire.Want = bd.wire.Want {}
+    asked: bd.wire.Want = bd.wire.Want {}
+}
+
+/// The meeting place of the window and the tasks of one visit. End it with `Seat.close`.
+pub struct Seat {
+    /// The native view this visit draws in.
+    pub side: u32
+    /// Taken, from `begin` until everything about the visit is over.
+    pub busy: Atomic<bool>
+    /// The person wants to leave.
+    pub stop: Atomic<bool>
+    /// Every frame of a visit that is measured.
+    pub shown: std.sync.Mutex<Vec<bd.stats.Shown>>
+    pub received: Atomic<u64>
+    order: std.sync.Mutex<Order>
+    face: std.sync.Mutex<Face>
+    /// What the person typed or decided: empty, or one. Consent to a changed computer is an empty text.
+    answer: std.sync.Mutex<Vec<str>>
+    link: std.sync.Mutex<Vec<bd.link.Link>>
+    /// The identity of the host.
+    whom: std.sync.Mutex<str>
+    want: std.sync.Mutex<Wishes>
+    /// What the person wants to do there, as `bd.wire.ALLOW_*`. Only they change it.
+    uses: Atomic<u32>
+    sizes: std.sync.Mutex<Sizes>
+    /// Someone is looking at this one.
+    front: Atomic<bool>
+    /// The live part is over, so `control` can go.
+    over: Atomic<bool>
+    /// Swap Command and Control.
+    swap: Atomic<bool>
+    /// This computer can show HDR, and the person wants that.
+    can_hdr: Atomic<bool>
+    hdr: Atomic<bool>
+    scale: Atomic<u32>
+    rtt_us: Atomic<u32>
+    /// Show numbers over the picture, and the frames since they were last told.
+    stats: Atomic<bool>
+    fresh: std.sync.Mutex<Vec<bd.stats.Shown>>
+    /// The decoder lost its place and needs a key frame.
+    bad_picture: Atomic<bool>
+}
+
+pub fn Seat.new(side: u32) -> Seat {
+    Seat {
+        side
+        busy: Atomic.new(false)
+        stop: Atomic.new(false)
+        shown: std.sync.Mutex.new([])
+        received: Atomic.new(0)
+        order: std.sync.Mutex.new(Order {})
+        face: std.sync.Mutex.new(Face {})
+        answer: std.sync.Mutex.new([])
+        link: std.sync.Mutex.new([])
+        whom: std.sync.Mutex.new("")
+        uses: Atomic.new(bd.wire.ALLOW_ALL.to_u32())
+        want: std.sync.Mutex.new(Wishes {})
+        sizes: std.sync.Mutex.new(Sizes {})
+        front: Atomic.new(true)
+        over: Atomic.new(false)
+        swap: Atomic.new(false)
+        can_hdr: Atomic.new(false)
+        hdr: Atomic.new(true)
+        scale: Atomic.new(0)
+        rtt_us: Atomic.new(0)
+        stats: Atomic.new(false)
+        fresh: std.sync.Mutex.new([])
+        bad_picture: Atomic.new(false)
+    }
+}
+
+pub fn Seat.close(move s: Seat) {
+    let Seat { shown, fresh, order, face, answer, link, whom, want, sizes, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move whom)
+    let _ = std.sync.Mutex.into_inner(move sizes)
+    let _ = std.sync.Mutex.into_inner(move shown)
+    let _ = std.sync.Mutex.into_inner(move fresh)
+    let _ = std.sync.Mutex.into_inner(move order)
+    let _ = std.sync.Mutex.into_inner(move face)
+    let _ = std.sync.Mutex.into_inner(move answer)
+    let _ = std.sync.Mutex.into_inner(move link)
+    let _ = std.sync.Mutex.into_inner(move want)
+}
+
+/// Takes the seat for a visit, which starts once a worker calls `serve`. The seat must not be busy.
+pub fn Seat.begin(seat: Seat, order: Order) {
+    seat.busy.store(true, .Release)
+    seat.stop.store(false, .Release)
+    seat.front.store(true, .Release)
+    seat.received.store(0, .Relaxed)
+    seat.rtt_us.store(0, .Relaxed)
+    seat.shown.with { mut v => v.clear() }
+    seat.answer.with { mut a => a.clear() }
+    seat.order.with { mut o => o = order.clone() }
+    seat.face.with { mut f => f = Face {} }
+    seat.sizes.with { mut z => z = Sizes {} }
+}
+
+/// The pictures shown and the bytes received so far.
+pub fn Seat.tally(seat: Seat) -> (Vec<bd.stats.Shown>, u64) {
+    (seat.shown.with { v => v.clone() }, seat.received.load(.Relaxed))
+}
+
+/// Whether a visit has the seat.
+pub fn Seat.taken(seat: Seat) -> bool { seat.busy.load(.Acquire) }
+
+/// Ends the visit from this side.
+pub fn Seat.leave(seat: Seat) needs { bd.native.Native } {
+    seat.stop.store(true, .Release)
+    bd.native.Native.poke(seat.side)
+}
+
+pub fn Seat.look(seat: Seat) -> Face { seat.face.with { f => f.clone() } }
+
+/// Hands over a password, or with an empty text the consent to go on with a changed computer.
+pub fn Seat.reply(seat: Seat, text: str) {
+    seat.answer.with { mut a =>
+        a.clear()
+        a.push(text.clone())
+    }
+}
+
+/// Says whether anyone is looking. A screen in the background costs next to nothing.
+pub fn Seat.set_front(seat: Seat, on: bool) needs { bd.native.Native } {
+    if seat.front.swap(on, .AcqRel) != on { bd.native.Native.poke(seat.side) }
+}
+
+/// What can be changed about a live visit, and how it is now.
+@derive(Eq, Show)
+pub struct Options {
+    /// `bd.wire.Profile` as a number.
+    pub profile: u32 = 0
+    /// 0 fits the picture to the window, 1 stretches it, and from 10 on it is a percentage.
+    pub scale: u32 = 0
+    /// What the person wants to use there, and what the host lets them, as `bd.wire.ALLOW_*`.
+    pub uses: u8 = bd.wire.ALLOW_ALL
+    pub may: u8 = bd.wire.ALLOW_ALL
+    pub swap: bool = false
+    pub stats: bool = false
+    /// Nothing when no screen here can show it.
+    pub hdr: Option<bool> = .None
+    pub display: u32 = 0
+    pub displays: u32 = 1
+    /// 0 for the display's own size, or one more than the place in `sizes`.
+    pub size: u32 = 0
+    /// Empty where they cannot be chosen.
+    pub sizes: Vec<bd.wire.Size> = []
+    /// What arrives, and from how far away.
+    pub about: str = ""
+}
+
+pub fn Seat.options(seat: Seat) -> Options {
+    let w = seat.want.with { w => w.now }
+    let f = seat.look()
+    // Someone at the mouse over there takes it for a moment only.
+    let may = if f.allow & bd.wire.MOUSE_TAKEN != 0 { f.allow | bd.wire.ALLOW_MOUSE } else { f.allow }
+    // Only someone who may use the mouse there may change the display.
+    let sizes = if may & bd.wire.ALLOW_MOUSE != 0 { seat.sizes.with { z => z.clone() } } else { Sizes {} }
+    let rtt = seat.rtt_us.load(.Relaxed)
+    Options {
+        profile: profile_code(w.profile), scale: seat.scale.load(.Relaxed), uses: f.uses, may
+        swap: seat.swap.load(.Relaxed), stats: seat.stats.load(.Relaxed)
+        hdr: if seat.can_hdr.load(.Relaxed) { .Some(seat.hdr.load(.Relaxed)) } else { .None }
+        display: w.display.to_u32(), displays: f.displays.to_u32()
+        size: if sizes.all.find_index({ z => z == sizes.chosen }) is .Some(i) { i.to_u32() + 1 } else { 0 }
+        sizes: sizes.all.clone()
+        about: if f.stream.is_empty() || rtt == 0 { f.stream.clone() } else { "${f.stream}, ${trip(rtt)}" }
+    }
+}
+
+/// Shows a choice as made. The visit hears of it at the same time, and answers for itself soon after.
+pub fn Options.pick(mut o: Options, what: u32, value: u32) {
+    if what == bd.native.MENU_PROFILE { o.profile = value }
+    if what == bd.native.MENU_SCALE { o.scale = value }
+    if what == bd.native.MENU_USES { o.uses = value.to_u8() }
+    if what == bd.native.MENU_DISPLAY { o.display = value }
+    if what == bd.native.MENU_SIZE { o.size = value }
+    if what == bd.native.MENU_SWAP { o.swap = value != 0 }
+    if what == bd.native.MENU_STATS { o.stats = value != 0 }
+    if what == bd.native.MENU_HDR { o.hdr = .Some(value != 0) }
+}
+
+/// A round trip in words.
+pub fn trip(us: u32) -> str {
+    if us < 1_000 { "under 1 ms away" } else { "${(us + 500) / 1_000} ms away" }
+}
+
+/// What the person wants to do there.
+priv fn Seat.wants(seat: Seat, what: u8) -> bool { seat.uses.load(.Acquire) & what.to_u32() != 0 }
+
+/// Whether a click shows the people there something instead of clicking: for someone who may not use the
+/// mouse there, or does not want to. Not while the mouse is only taken, because it comes back in a moment.
+pub fn points(f: Face) -> bool {
+    f.can_point && !(f.allow & (bd.wire.ALLOW_MOUSE | bd.wire.MOUSE_TAKEN) != 0 && f.uses & bd.wire.ALLOW_MOUSE != 0)
+}
+
+/// The codecs to ask for. HDR is only among them for someone who can see the difference and wants to.
+priv fn Seat.decodes(seat: Seat) -> u32 needs { bd.native.Native } {
+    let all = bd.native.Native.decoders()
+    if seat.can_hdr.load(.Acquire) && seat.hdr.load(.Acquire) { all } else { all & ~bd.wire.CODECS_HDR }
+}
+
+/// Has what the host allows and what the person wants take effect on this side.
+priv fn Seat.settle(seat: Seat) needs { bd.native.Native } {
+    // Both can change at the same time, so whoever comes second has to see what the first one did.
+    seat.face.with { mut f =>
+        f.uses = seat.uses.load(.Acquire).to_u8()
+        let now = f.allow & f.uses
+        bd.native.Native.view_allow(seat.side, (if points(f) { now | bd.wire.CAN_POINT } else { now }).to_u32())
+        bd.native.Native.clipboard_watch(seat.side, flag(now & bd.wire.ALLOW_CLIPBOARD != 0))
+    }
+}
+
+priv fn Seat.at(seat: Seat, move stage: Stage) { seat.face.with { mut f => f.stage = move stage } }
+
+priv fn Seat.on_link(seat: Seat, f: |mut bd.link.Link| -> ()) {
+    seat.link.with { mut l =>
+        if !l.is_empty() { f(mut l[0]) }
+    }
+}
+
+/// What to ask the host for, if that is news.
+priv fn Seat.wish(seat: Seat) -> Option<bd.wire.Want> {
+    let front = seat.front.load(.Acquire)
+    seat.want.with { mut w =>
+        let next = w.now
+        if !front {
+            next.hz = AWAY_HZ
+            next.audio = false
+        }
+        if next == w.asked { return .None }
+        w.asked = next
+        .Some(next)
+    }
+}
+
+/// Why a visit ended, for the person to read.
+@derive(Eq, Show)
+priv struct Parting { title: str, text: str = "" }
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Waiting
+    In
+    Refused { why: bd.wire.Refusal, left: u8 }
+    Over(bd.wire.Ending)
+}
+
+/// The receiving half of a session.
+priv struct Session {
+    session: u32
+    opener: bd.crypt.Opener
+    inbox: bd.channel.Inbox = bd.channel.Inbox {}
+    frames: bd.video.Assembler = bd.video.Assembler {}
+    pulse: bd.rate.Pulse = bd.rate.Pulse {}
+    loss: bd.rate.Loss = bd.rate.Loss {}
+    phase: Phase = .Waiting
+    host: str
+    os: u8 = 0
+    allow: u8 = 0
+    heard_us: u64
+    reported_us: u64 = 0
+    bytes: u64 = 0
+    /// Totals at the last report.
+    received: u64 = 0
+    repaired: u64 = 0
+    sound: Option<u32> = .None
+    /// The stream, as the host announced it.
+    picture: str = ""
+    fps: u32 = 0
+    /// Someone wants the numbers.
+    counting: bool = false
+    /// What the host cannot reach on its own computer, and what the person here was told about it.
+    away: u8 = bd.wire.AWAY_NOT
+    told_away: u8 = bd.wire.AWAY_NOT
+    meter: bd.stats.Meter = bd.stats.Meter {}
+    /// The size this computer was given last time, until it can be given again.
+    recall: bd.wire.Size = bd.wire.Size {}
+    packet: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    plain: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn profile_of(n: u8) -> bd.wire.Profile {
+    if n == 1 { .Fast } else if n == 2 { .Quality } else { .Auto }
+}
+
+priv fn profile_code(p: bd.wire.Profile) -> u32 {
+    match p {
+        .Auto => 0
+        .Fast => 1
+        .Quality => 2
+    }
+}
+
+/// Splits `host[:port]` and finds the host's IPv4 address.
+pub fn resolve(to: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let parts = to.trim().split(":")
+    if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() { return .None }
+    let host = parts[0].clone()
+    let port = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { bd.wire.PORT.to_u64() }
+    if port == 0 || port > 65_535 { return .None }
+    let found = std.sys.Dns.resolve(host) catch { _ => return .None }
+    for a in found {
+        if (try std.sys.Ipv4Addr.parse(a)).ok() is .Some(ip) { return .Some(std.sys.SocketAddr.v4(ip, port.to_u16())) }
+    }
+    .None
+}
+
+priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+/// Carries out the visit the seat was taken for, from the first hello to the last goodbye.
+pub fn Seat.serve(seat: Seat, book: Book) needs { bd.native.System, std.sys.Dns } {
+    let o = seat.order.with { o => o.clone() }
+    let prefs = book.prefs.with { p => p.clone() }
+    let screen = bd.native.screen()
+    seat.scale.store(prefs.scale, .Relaxed)
+    seat.stats.store(prefs.stats, .Release)
+    seat.hdr.store(prefs.hdr, .Release)
+    seat.can_hdr.store((o.hdr || !o.hidden && screen.hdr != 0) && bd.native.Native.decoders() & bd.wire.CODECS_HDR != 0, .Release)
+    seat.want.with { mut w =>
+        w.now = bd.wire.Want { profile: profile_of(prefs.profile), screen_w: screen.w, screen_h: screen.h, hz: screen.hz }
+    }
+    let view = bd.native.View { scale: prefs.scale, hidden: flag(o.hidden), measure: flag(o.measure) }
+    let why: Option<Parting> = if bd.native.Native.view_open(seat.side, view) == 0 {
+        .Some(Parting { title: "This computer cannot show the picture", text: "BloodDesk needs a graphics chip that supports Metal or Direct3D 11." })
+    } else {
+        visit(seat, book, o)
+    }
+    bd.native.Native.view_close(seat.side)
+    seat.link.with { mut l => l.clear() }
+    seat.busy.store(false, .Release)
+    let p = why ?? Parting { title: "Disconnected" }
+    seat.at(.Ended { title: p.title.clone(), text: p.text.clone() })
+}
+
+/// The whole visit. Answers why it ended, or nothing when the person left.
+priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.native.System, std.sys.Dns } {
+    let sock = bd.link.open_socket(std.sys.SocketAddr.unspecified(0)) catch { _ => return no_socket() }
+    defer std.sys.Net.close_quiet(move sock)
+    let ears = bd.link.Ears.open(sock) catch { _ => return no_socket() }
+    defer ears.close()
+    let .Some(to) = resolve(o.to) else {
+        return .Some(Parting { title: "Cannot find “${o.to}”", text: "Check the name or address." })
+    }
+    let note = ""
+    let given = o.password.clone()
+    while !seat.stop.load(.Acquire) {
+        seat.at(.Reaching)
+        let .Some((answer, keys)) = greet(seat.stop, sock, mut ears, to) else {
+            if seat.stop.load(.Acquire) { return .None }
+            return .Some(Parting {
+                title: "No answer from ${o.to}"
+                text: "Check that BloodDesk is open there, and that no firewall blocks UDP port ${to.port()}."
+            })
+        }
+        let greeted = bd.link.now_us()
+        let host = bd.wire.printable(answer.name)
+        let identity = std.enc.hex_str(answer.identity)
+        seat.face.with { mut f =>
+            f.host = host.clone()
+            f.whom = identity.clone()
+        }
+        let trust: bd.config.Trust = if book.home.is_some() { book.prefs.with { p => p.trust(to.text(), identity) } } else { .Known }
+        if trust is .Changed {
+            seat.at(.Changed { fingerprint: bd.crypt.fingerprint(answer.identity) })
+            if seat.wait_reply().is_none() { return .None }
+        }
+        let proof: Vec<u8> = []
+        if !(answer.lock is .Open) {
+            let typed = given.take() ?? ""
+            if typed.is_empty() {
+                if o.hidden { return .Some(Parting { title: "$host needs a password" }) }
+                seat.at(.Asking {
+                    chosen: answer.lock is .Chosen, note: note.clone()
+                    fingerprint: if trust is .Known { "" } else { bd.crypt.fingerprint(answer.identity) }
+                })
+                let .Some(text) = seat.wait_reply() else { return .None }
+                if bd.link.now_us() > greeted + STALE_US {
+                    given = .Some(text)
+                    continue
+                }
+                typed = text
+            }
+            seat.at(.Checking)
+            let key = bd.crypt.stretch(bd.password.canonical(typed, answer.lock), answer.salt, answer.mem_kib, answer.iterations)
+            proof.push_bytes(bd.crypt.prove(key, keys.binding))
+        }
+        let bd.crypt.Keys { sealer, opener, .. } = move keys
+        let (last, uses) = book.prefs.with { p => (p.about(identity), p.uses_of(identity)) }
+        seat.whom.with { mut w => w = identity.clone() }
+        seat.uses.store(uses.to_u32(), .Release)
+        seat.want.with { mut w =>
+            w.now.display = last.display
+            w.now.audio = uses & bd.wire.ALLOW_AUDIO != 0
+        }
+        let _ = seat.wish()
+        let asked = seat.want.with { w => w.asked }
+        let decodes = seat.decodes()
+        seat.link.with { mut l =>
+            l.clear()
+            l.push(bd.link.Link { session: answer.session, peer: to, sealer: move sealer })
+            l[0].tell(sock, .Auth { proof, name: book.name.clone(), decodes, want: asked })
+            if book.me is .Some(me) { l[0].tell(sock, .Me(me.known_to(answer.identity).to_vec())) }
+            l[0].tell(sock, .Uses(uses))
+        }
+        seat.sizes.with { mut z => z = Sizes {} }
+        // That size was chosen for the first display.
+        let recall = if last.display == 0 { last.size } else { bd.wire.Size {} }
+        let s = Session { session: answer.session, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall }
+        while s.phase is .Waiting && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {}
+        match s.phase {
+            .Refused { why, left } => {
+                if !(why is .WrongPassword) || o.hidden { return .Some(refusal(why, host)) }
+                note = if left == 0 { "That was the last try for now. Wait half a minute." } else if left == 1 { "Wrong password. 1 try left." } else { "Wrong password. $left tries left." }
+                continue
+            }
+            .Waiting => return if seat.stop.load(.Acquire) { .None } else { .Some(Parting { title: "$host stopped answering" }) }
+            _ => {}
+        }
+        if book.home is .Some(home) {
+            book.prefs.with { mut p =>
+                p.pin(to.text(), identity, host, s.os)
+                // Only a convenience: without it the next visit asks to compare fingerprints again.
+                let _ = try bd.config.save_viewer(home, p)
+            }
+        }
+        seat.over.store(false, .Release)
+        seat.at(.Live)
+        scope {
+            let hands = fork { control(seat, book, sock, uses.to_u32(), decodes) }
+            defer hands.join_ok()
+            while s.phase is .In && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {}
+            seat.over.store(true, .Release)
+            bd.native.Native.poke(seat.side)
+        }
+        bd.native.Native.clipboard_watch(seat.side, 0)
+        return s.leave(seat, book, sock, mut ears)
+    }
+    .None
+}
+
+priv fn no_socket() -> Option<Parting> {
+    .Some(Parting { title: "Cannot open a network socket", text: "The system refused. Closing other programs may help." })
+}
+
+/// What the person answers, or nothing when they leave instead.
+priv fn Seat.wait_reply(seat: Seat) -> Option<str> needs { std.tasks.Tasks } {
+    seat.answer.with { mut a => a.clear() }
+    while !seat.stop.load(.Acquire) {
+        let got: Option<str> = seat.answer.with { mut a => (try a.pop()).ok() }
+        if got.is_some() { return got }
+        std.tasks.sleep(std.time.millis(30)) catch { _ => return .None }
+    }
+    .None
+}
+
+/// Exchanges hellos. Nothing when nobody answers for five seconds, or after `stop`.
+pub fn greet(stop: Atomic<bool>, sock: std.os.Fd, mut ears: bd.link.Ears, to: std.sys.SocketAddr) -> Option<(bd.crypt.Answer, bd.crypt.Keys)>
+    needs { bd.native.System } {
+    let offer = bd.crypt.offer() catch { _ => return .None }
+    let packet = std.bytes.Bytes.new()
+    for _try in 0..20u64 {
+        if stop.load(.Acquire) { return .None }
+        bd.link.transmit(sock, to, offer.packet)
+        let until = bd.link.now_us() + 250_000
+        while bd.link.now_us() < until {
+            ears.wait(50)
+            while bd.link.receive(sock, mut packet) is .Some(from) {
+                if from != to { continue }
+                let met = bd.crypt.finish(offer, packet) catch { _ => continue }
+                return .Some(move met)
+            }
+        }
+    }
+    .None
+}
+
+priv fn refusal(why: bd.wire.Refusal, host: str) -> Parting {
+    match why {
+        .WrongPassword => Parting { title: "Wrong password" }
+        .LockedOut => Parting { title: "Too many wrong passwords", text: "$host is not taking more guesses from here for a while." }
+        .NoCodec => Parting { title: "No common video codec", text: "BloodDesk needs HEVC or AV1 in hardware on both computers." }
+        .Full => Parting { title: "$host is full", text: "As many people are connected as BloodDesk lets in at once." }
+        .NoCapture => Parting { title: "$host may not record its screen", text: "Its owner has to allow BloodDesk under Screen Recording in System Settings." }
+    }
+}
+
+/// Waits for packets, handles them, and does what is due. Answers whether to go on.
+priv fn Session.step(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd, mut ears: bd.link.Ears) -> bool needs { bd.native.System } {
+    let waiting = seat.link.with { l => l.any({ x => !x.outbox.is_idle() }) }
+    let wait = s.frames.wait_ms(bd.link.now_us(), s.pulse.rtt_us.to_u64())
+    ears.wait(if waiting { std.num.min(wait, 4) } else { wait })
+    for _i in 0..512u64 {
+        if bd.link.receive(sock, mut s.packet).is_none() { break }
+        if bd.crypt.session_of(s.packet) != .Some(s.session) { continue }
+        if s.opener.open(s.packet, mut s.plain).is_none() || s.plain.is_empty() { continue }
+        s.heard_us = bd.link.now_us()
+        s.meter.bytes += s.plain.len()
+        s.on_frame(seat, book, sock)
+    }
+    let now = bd.link.now_us()
+    s.catch_up(seat, sock, now)
+    now < s.heard_us + SILENCE_US && !s.inbox.broken
+}
+
+/// One decrypted packet, in `s.plain`.
+priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd) needs { bd.native.System } {
+    let kind = s.plain.view_of()[0]
+    let body: [u8] = s.plain.view_of()[1..]
+    if kind == bd.wire.F_VIDEO {
+        s.bytes += body.len()
+        s.frames.on_chunk(body, s.heard_us)
+        // Show it before reading on: the next packet may be a millisecond away.
+        s.show(seat)
+    } else if kind == bd.wire.F_AUDIO {
+        if body.len() < 4 { return }
+        let seq = std.bytes.load_u32_le(body, 0)
+        let lost: u32 = 0
+        if s.sound is .Some(last) {
+            if !bd.wire.after(seq, last) { return }
+            let missing = seq.wrapping_sub(last) - 1
+            // After that many it was not wanted for a while, or the connection was gone.
+            if missing <= 20 { lost = missing }
+        }
+        s.sound = .Some(seq)
+        if seat.wants(bd.wire.ALLOW_AUDIO) { bd.native.Native.view_audio(seat.side, lost, body[4..]) }
+    } else if kind == bd.wire.F_SEGMENT {
+        let ready: Vec<Vec<u8>> = []
+        s.inbox.on_segment(body, mut ready)
+        for raw in ready {
+            let m = bd.wire.decode(raw) catch { _ => continue }
+            s.on_message(seat, book, sock, m)
+        }
+    } else if kind == bd.wire.F_ACK {
+        seat.on_link { mut l => l.on_ack(sock, body) }
+    } else if kind == bd.wire.F_PONG && body.len() == 4 {
+        let sent = std.bytes.load_u32_le(body, 0)
+        s.pulse.on_pong(clock32(s.heard_us).wrapping_sub(sent), s.heard_us)
+        seat.rtt_us.store(s.pulse.rtt_us, .Relaxed)
+        let rtt = s.pulse.rtt_us.to_u64()
+        seat.on_link { mut l => l.rtt_us = rtt }
+    } else if kind == bd.wire.F_CLOCK && body.len() == 8 {
+        s.meter.compare(std.bytes.load_u32_le(body, 0), std.bytes.load_u32_le(body, 4), bd.native.Native.clock_us(), s.heard_us)
+    }
+}
+
+priv fn clock32(us: u64) -> u32 { (us & 0xFFFF_FFFF).to_u32() }
+
+/// Hands every frame that is complete to the decoder.
+priv fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
+    while s.frames.pop(s.heard_us) is .Some(f) {
+        if !bd.video.units_ok(f.data, f.codec) {
+            seat.bad_picture.store(true, .Release)
+            continue
+        }
+        let _ = seat.received.fetch_add(f.data.len(), .Relaxed)
+        if s.counting { s.meter.hand(f.ts, bd.native.Native.clock_us()) }
+        bd.native.Native.view_video(seat.side, f.data, f.codec, flag(f.key), f.ts)
+    }
+}
+
+priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd, m: bd.wire.Msg) needs { bd.native.System } {
+    match m {
+        .Refused { why, tries_left } => s.phase = .Refused { why, left: tries_left }
+        .Welcome { os, displays, .. } => {
+            s.phase = .In
+            s.os = os
+            let mine = if std.os.target() is .Windows { bd.wire.OS_WINDOWS } else { bd.wire.OS_MAC }
+            let chosen: Option<bool> = book.prefs.with { p => p.swap }
+            seat.swap.store(chosen ?? (os != mine), .Release)
+            seat.face.with { mut f => f.displays = displays }
+        }
+        .Allowed(bits) => {
+            s.allow = bits
+            seat.face.with { mut f =>
+                f.allow = bits & ~bd.wire.CAN_POINT
+                f.can_point = bits & bd.wire.CAN_POINT != 0
+            }
+            seat.settle()
+        }
+        .Stream { codec, w, h, fps } => {
+            let name = bd.wire.codec_name(codec)
+            s.picture = "$w × $h, $name"
+            s.fps = fps
+            seat.face.with { mut f => f.stream = "$w × $h, $fps fps, $name" }
+        }
+        .Cursor { w, h, hot_x, hot_y, scale, rgba } => {
+            if w <= 256 && h <= 256 && rgba.len() == w.to_u64() * h.to_u64() * 4 {
+                bd.native.Native.view_cursor(seat.side, w.to_u32() << 16 | h.to_u32(), hot_x.to_u32() << 16 | hot_y.to_u32(), scale.to_u32(), rgba)
+            }
+        }
+        .CursorHidden => bd.native.Native.view_cursor(seat.side, 0, 0, 1, [])
+        .Clip(text) => {
+            if s.allow & bd.wire.ALLOW_CLIPBOARD != 0 && seat.wants(bd.wire.ALLOW_CLIPBOARD) && text.len() <= bd.wire.CLIP_MAX { bd.native.Native.clipboard_set(seat.side, text) }
+        }
+        .Sizes { chosen, all } => {
+            let some = all.slice(0, std.num.min(all.len(), SIZES_MAX))
+            let again = std.mem.replace(mut s.recall, bd.wire.Size {})
+            if again.w != 0 && again != chosen && some.contains(again) {
+                seat.on_link { mut l => l.tell(sock, .Resize(again)) }
+            }
+            seat.sizes.with { mut z =>
+                z.chosen = chosen
+                z.all = some.clone()
+            }
+        }
+        .Away(what) => s.away = what
+        .Looking(display) => {
+            // Not a wish of its own: asking for it would undo what someone chose in the meantime.
+            seat.want.with { mut w =>
+                w.now.display = display
+                w.asked.display = display
+            }
+        }
+        .Bye(why) => s.phase = .Over(why)
+        // The rest only goes the other way.
+        _ => {}
+    }
+}
+
+/// Asks for what is missing, acknowledges what came, and reports how the network does.
+priv fn Session.catch_up(mut s: Session, seat: Seat, sock: std.os.Fd, now: u64) needs { bd.native.System } {
+    let due: Vec<Vec<u8>> = []
+    s.frames.repair(now, s.pulse.rtt_us.to_u64()) { frame, missing =>
+        let b = std.bytes.Bytes.new()
+        b.push_byte(bd.wire.F_NACK)
+        b.push_u32_le(frame)
+        for i in missing { b.push_u16_le(i) }
+        due.push(b.view_of().to_vec())
+    }
+    if s.inbox.owes_ack {
+        let b = std.bytes.Bytes.new()
+        s.inbox.write_ack(mut b)
+        due.push(b.view_of().to_vec())
+    }
+    if s.phase is .In && now > s.reported_us + REPORT_US {
+        due.push(s.report(seat, now))
+        let ping = std.bytes.Bytes.new()
+        ping.push_byte(bd.wire.F_PING)
+        ping.push_u32_le(clock32(now))
+        due.push(ping.view_of().to_vec())
+        if s.counting {
+            let ask = std.bytes.Bytes.new()
+            ask.push_byte(bd.wire.F_CLOCK)
+            ask.push_u32_le(bd.native.Native.clock_us())
+            due.push(ask.view_of().to_vec())
+        }
+    }
+    seat.on_link { mut l =>
+        for p in due { l.send(sock, p) }
+        l.flush(sock)
+    }
+    if s.phase is .In { s.tell_stats(seat, now) }
+}
+
+/// Said over the picture while the host cannot do everything. Lines without a tab are words.
+priv fn away_words(what: u8) -> str {
+    if what == bd.wire.AWAY_SCREEN {
+        "An administrator prompt or the lock\nscreen is open there. To see it here,\nturn on “Administrator prompts” in the\nBloodDesk settings of that computer."
+    } else if what == bd.wire.AWAY_INPUT {
+        "The program in front there runs as\nadministrator and ignores your mouse\nand keyboard. To use it from here, turn\non “Administrator prompts” in the\nBloodDesk settings of that computer."
+    } else {
+        ""
+    }
+}
+
+/// Keeps what is written over the picture up to date: numbers, for as long as someone wants them, and why
+/// there may be nothing to see.
+priv fn Session.tell_stats(mut s: Session, seat: Seat, now: u64) needs { bd.native.Native } {
+    let on = seat.stats.load(.Acquire)
+    let news = s.away != s.told_away
+    if on == s.counting && !news && (!on || now < s.meter.from_us + bd.stats.WINDOW_US) { return }
+    s.told_away = s.away
+    if on && !s.counting { s.meter = bd.stats.Meter {} }
+    s.counting = on
+    let fresh = seat.fresh.with { mut v => std.mem.take(mut v) }
+    let text = if on {
+        let k = bd.stats.Known {
+            picture: s.picture.clone(), fps: s.fps, rtt_us: s.pulse.rtt_us, queue_us: s.pulse.queue_us()
+            received: s.frames.received, repaired: s.frames.repaired, sound: s.heard(seat)
+        }
+        s.meter.tell(now, k, fresh)
+    } else { "" }
+    let words = away_words(s.away)
+    if words != "" { text = if on { "$words\n$text" } else { words } }
+    bd.native.Native.view_stats(seat.side, text)
+    seat.face.with { mut f => f.stats = text.clone() }
+}
+
+/// How the sound is doing, for the numbers.
+priv fn Session.heard(s: Session, seat: Seat) -> bd.stats.Sound needs { bd.native.Native } {
+    if s.allow & bd.wire.ALLOW_AUDIO == 0 { return .Refused }
+    if !seat.wants(bd.wire.ALLOW_AUDIO) { return .Off }
+    let h = bd.native.Heard {}
+    bd.native.Native.sound_told(mut h)
+    .On { held_us: h.held_us, gaps: h.gaps }
+}
+
+priv fn Session.report(mut s: Session, seat: Seat, now: u64) -> Vec<u8> {
+    let spent = std.num.max(now - s.reported_us, 1)
+    let got = s.frames.received - s.received
+    let lost = s.frames.repaired - s.repaired
+    let need_key = s.frames.need_key || seat.bad_picture.load(.Acquire)
+    seat.bad_picture.store(false, .Release)
+    let r = bd.wire.Report {
+        kbps: if s.reported_us == 0 { 0 } else { (s.bytes * 8_000 / spent).to_u32() }
+        loss: s.loss.sample(got, lost)
+        queue_us: s.pulse.queue_us(), rtt_us: s.pulse.rtt_us, need_key
+    }
+    s.reported_us = now
+    s.bytes = 0
+    s.received = s.frames.received
+    s.repaired = s.frames.repaired
+    let b = std.bytes.Bytes.new()
+    r.write(mut b)
+    b.view_of().to_vec()
+}
+
+/// Says goodbye if this side is the one leaving. Answers what the person should be told.
+priv fn Session.leave(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd, mut ears: bd.link.Ears) -> Option<Parting>
+    needs { bd.native.System } {
+    match s.phase {
+        .Over(.Replaced) => return .Some(Parting { title: "Another connection to ${s.host} took over" })
+        .Over(_) => return .Some(Parting { title: "${s.host} ended the session" })
+        _ => {}
+    }
+    if !seat.stop.load(.Acquire) { return .Some(Parting { title: "The connection to ${s.host} was lost" }) }
+    seat.on_link { mut l =>
+        l.tell(sock, .ReleaseAll)
+        l.tell(sock, .Bye(.ViewerLeft))
+    }
+    let until = bd.link.now_us() + 300_000
+    while bd.link.now_us() < until && seat.link.with({ l => l.any({ x => !x.outbox.is_idle() }) }) {
+        let _ = s.step(seat, book, sock, mut ears)
+    }
+    .None
+}
+
+/// Sends what the person at this computer does, the moment they do it. The host knows already that they
+/// want to use `told`, and see one of the codecs in `decodes`.
+priv fn control(seat: Seat, book: Book, sock: std.os.Fd, told: u32, decodes: u32) needs { bd.native.System } {
+    let known = told
+    let offered = decodes
+    let ev = bd.native.Event {}
+    let seq: u32 = 0
+    let body = std.bytes.Bytes.new()
+    let measured = seat.order.with { o => o.measure }
+    // They hold the button down to show something.
+    let pointing = false
+    while !seat.over.load(.Acquire) {
+        if seat.wish() is .Some(w) { seat.on_link { mut l => l.tell(sock, .Want(w)) } }
+        let uses = seat.uses.load(.Acquire)
+        if uses != known {
+            known = uses
+            seat.on_link { mut l =>
+                // A key held across the change would never be let go.
+                l.tell(sock, .ReleaseAll)
+                l.tell(sock, .Uses(uses.to_u8()))
+            }
+        }
+        let now = seat.decodes()
+        if now != offered {
+            offered = now
+            seat.on_link { mut l => l.tell(sock, .Decodes(now)) }
+        }
+        if bd.native.Native.wait(seat.side, mut ev, 250) == 0 { continue }
+        let shows = seat.face.with { f => points(f) }
+        if ev.kind == bd.native.BLUR { pointing = false }
+        if ev.kind == bd.native.MOVE {
+            if !pointing && (shows || !seat.wants(bd.wire.ALLOW_MOUSE)) { continue }
+            seq = seq.wrapping_add(1)
+            body.clear()
+            bd.wire.Move { seq, x: ev.c.to_u16(), y: ev.d.to_u16() }.write(mut body)
+            seat.on_link { mut l => l.send(sock, body) }
+        } else if ev.kind == bd.native.BUTTON && (shows || pointing) {
+            let down = ev.b != 0
+            // Only the first button points, and it does not let go of what it did not press.
+            if ev.a != 0 || !down && !pointing { continue }
+            pointing = down
+            seq = seq.wrapping_add(1)
+            let m = bd.wire.Msg.Point { down, x: ev.c.to_u16(), y: ev.d.to_u16(), seq }
+            seat.on_link { mut l => l.tell(sock, m) }
+        } else if ev.kind == bd.native.MENU {
+            // A key held across the change would never be let go.
+            if ev.a == bd.native.MENU_SWAP { seat.on_link { mut l => l.tell(sock, .ReleaseAll) } }
+            if ev.a == bd.native.MENU_SIZE {
+                let size = seat.pick_size(book, ev.b)
+                seat.on_link { mut l => l.tell(sock, .Resize(size)) }
+            } else if ev.a == bd.native.MENU_USES {
+                seat.use_only(book, ev.b.to_u8())
+            } else {
+                seat.on_menu(book, ev.a, ev.b)
+            }
+        } else if ev.kind == bd.native.SHOWN {
+            let one = bd.stats.Shown { ts: ev.ts, decoded_us: ev.a, shown_us: ev.b }
+            if measured { seat.shown.with { mut v => v.push(one) } }
+            if seat.stats.load(.Relaxed) { seat.fresh.with { mut v => v.push(one) } }
+        } else if ev.kind == bd.native.DECODE_FAILED {
+            seat.bad_picture.store(true, .Release)
+        } else if ev.kind == bd.native.CLIPBOARD {
+            let text = std.text.from_utf8_lossy(bd.native.payload(seat.side, ev))
+            if seat.wants(bd.wire.ALLOW_CLIPBOARD) { seat.on_link { mut l => l.tell(sock, .Clip(text.clone())) } }
+        } else if ev.kind == bd.native.KEY && !seat.wants(bd.wire.ALLOW_KEYBOARD) {
+            continue
+        } else if (ev.kind == bd.native.BUTTON || ev.kind == bd.native.WHEEL) && !seat.wants(bd.wire.ALLOW_MOUSE) {
+            continue
+        } else {
+            if ev.kind == bd.native.BUTTON { seq = seq.wrapping_add(1) }
+            if input_message(ev, seq, seat.swap.load(.Acquire)) is .Some(m) {
+                seat.on_link { mut l => l.tell(sock, m) }
+            }
+        }
+    }
+}
+
+/// What a local key, click or turn of the wheel is called on the wire.
+priv fn input_message(ev: bd.native.Event, seq: u32, swap: bool) -> Option<bd.wire.Msg> {
+    if ev.kind == bd.native.KEY { return .Some(.Key { hid: swapped(ev.a, swap).to_u16(), down: ev.b != 0 }) }
+    if ev.kind == bd.native.BUTTON {
+        return .Some(.Button { button: ev.a.to_u8(), down: ev.b != 0, x: ev.c.to_u16(), y: ev.d.to_u16(), seq })
+    }
+    if ev.kind == bd.native.WHEEL { return .Some(.Wheel { dx: ev.a.cast_signed(), dy: ev.b.cast_signed() }) }
+    if ev.kind == bd.native.BLUR { return .Some(.ReleaseAll) }
+    .None
+}
+
+/// Trades Control and Command (the Windows key) when asked: `C` with either then copies everywhere.
+priv fn swapped(hid: u32, swap: bool) -> u32 {
+    if !swap { return hid }
+    if hid == 0xE0 { 0xE3 } else if hid == 0xE3 { 0xE0 } else if hid == 0xE4 { 0xE7 } else if hid == 0xE7 { 0xE4 } else { hid }
+}
+
+/// The size at a place in the options, which is what this computer gets next time too.
+priv fn Seat.pick_size(seat: Seat, book: Book, place: u32) -> bd.wire.Size needs { std.sys.Fs } {
+    let size = seat.sizes.with { z => if place == 0 { bd.wire.Size {} } else { z.all.get_cloned(place.to_u64() - 1) ?? bd.wire.Size {} } }
+    // The others may come in another order next time.
+    if seat.want.with({ w => w.now.display }) == 0 {
+        let whom = seat.whom.with { w => w.clone() }
+        book.change { mut p => p.note(whom) { mut k => k.size = size } }
+    }
+    size
+}
+
+/// Changes what is remembered about other computers.
+priv fn Book.change(book: Book, edit: |mut bd.config.ViewerConfig| -> ()) needs { std.sys.Fs } {
+    book.prefs.with { mut p =>
+        edit(mut p)
+        if book.home is .Some(dir) {
+            // Losing a preference is not worth interrupting anyone for.
+            let _ = try bd.config.save_viewer(dir, p)
+        }
+    }
+}
+
+/// Does only this over there, as `bd.wire.ALLOW_*`, from now on and next time.
+pub fn Seat.use_only(seat: Seat, book: Book, uses: u8) needs { bd.native.Native, std.sys.Fs } {
+    seat.uses.store(uses.to_u32(), .Release)
+    seat.want.with { mut w => w.now.audio = uses & bd.wire.ALLOW_AUDIO != 0 }
+    seat.settle()
+    let whom = seat.whom.with { w => w.clone() }
+    book.change { mut p => p.use_only(whom, uses) }
+    // `control` tells the host.
+    bd.native.Native.poke(seat.side)
+}
+
+/// A choice from the options: takes effect now and next time.
+priv fn Seat.on_menu(seat: Seat, book: Book, what: u32, value: u32) needs { bd.native.Native, std.sys.Fs } {
+    if what == bd.native.MENU_SWAP { seat.swap.store(value != 0, .Release) }
+    if what == bd.native.MENU_STATS { seat.stats.store(value != 0, .Release) }
+    if what == bd.native.MENU_HDR { seat.hdr.store(value != 0, .Release) }
+    if what == bd.native.MENU_SCALE {
+        seat.scale.store(value, .Relaxed)
+        bd.native.Native.view_scale(seat.side, value)
+    }
+    seat.want.with { mut w =>
+        if what == bd.native.MENU_PROFILE { w.now.profile = profile_of(value.to_u8()) }
+        if what == bd.native.MENU_DISPLAY { w.now.display = value.to_u8() }
+    }
+    let whom = seat.whom.with { w => w.clone() }
+    book.change { mut p =>
+        if what == bd.native.MENU_PROFILE { p.profile = value.to_u8() }
+        if what == bd.native.MENU_SCALE { p.scale = value }
+        if what == bd.native.MENU_SWAP { p.swap = .Some(value != 0) }
+        if what == bd.native.MENU_STATS { p.stats = value != 0 }
+        if what == bd.native.MENU_HDR { p.hdr = value != 0 }
+        if what == bd.native.MENU_DISPLAY { p.note(whom) { mut k => k.display = value.to_u8() } }
+    }
+}

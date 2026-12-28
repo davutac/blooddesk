@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="ink" cx="30%" cy="37%" r="71%">
+      <stop stop-color="#FF5945"/>
+      <stop offset=".48" stop-color="#F9152D"/>
+      <stop offset=".86" stop-color="#AD002A"/>
+      <stop offset="1" stop-color="#FF2348"/>
+    </radialGradient>
+    <linearGradient id="light" x1="80%" y1="0%" x2="15%" y2="100%">
+      <stop stop-color="#FFF1DD" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#FFB096" stop-opacity=".1"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ink)" d="M489 133 C493 115 511 115 515 133
+    C551 300 790 364 790 568 C790 729 667 846 501 846
+    C334 846 215 732 215 572 C215 381 446 310 489 133Z"/>
+  <path fill="url(#light)" d="M398 366 C325 413 266 485 269 569 C270 603 306 606 313 570
+    C322 489 354 437 414 382 Q435 358 422 355 Q413 354 398 366Z"/>
+  <!-- The visitor arrow from native/bd_point.h, with its rounded fill and white rim. -->
+  <g transform="translate(487 511) scale(20)" stroke-linejoin="round">
+    <path d="M0 0 5.8 16.4 8.9 8.9 16.4 5.8Z" stroke="#ffffff" stroke-width="3.8" fill="#ffffff"/>
+    <path d="M0 0 5.8 16.4 8.9 8.9 16.4 5.8Z" stroke="#16131E" stroke-width="1.6" fill="#16131E"/>
+  </g>
+</svg>

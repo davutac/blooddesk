@@ -1,0 +1,43 @@
+namespace bd.hidden
+
+/// What the field reports when `op` happens with the selection between dots `anchor` and `caret`.
+priv fn change(op: ui.FieldOperation, anchor: u64, caret: u64, text: str) -> ui.FieldChange {
+    ui.FieldChange { operation: op, selection: ui.doc.Selection { anchor: anchor * DOT.len(), caret: caret * DOT.len() }, text: text.clone() }
+}
+
+test "what is typed stays off the screen" {
+    let h = Hidden {}
+    for c in ["p", "ä", "s", "🔑"] {
+        let at = chars(h.text)
+        h.edit(change(.Type, at, at, c))
+    }
+    assert h.text == "päs🔑"
+    assert h.dots.value == "••••"
+}
+
+test "edits land on the character under the dot" {
+    let h = Hidden {}
+    h.edit(change(.Paste, 0, 0, " swördfish\n"))
+    assert h.text == "swördfish"
+    // A selection may run backwards.
+    h.edit(change(.Type, 4, 2, "o"))
+    assert h.text == "swodfish"
+    assert h.dots.value.len() == 8 * DOT.len()
+    h.edit(change(.Backspace, 3, 3, ""))
+    assert h.text == "swdfish"
+    h.edit(change(.ForwardDelete, 0, 0, ""))
+    assert h.text == "wdfish"
+    h.edit(change(.Cut, 1, 6, ""))
+    assert h.text == "w"
+    h.edit(change(.Backspace, 0, 0, ""))
+    h.edit(change(.ForwardDelete, 1, 1, ""))
+    h.edit(change(.Undo, 0, 0, ""))
+    assert h.text == "w"
+}
+
+test "a selection past the end does no harm" {
+    let h = Hidden {}
+    h.edit(change(.Type, 7, 90, "a"))
+    h.edit(change(.Cut, 0, 900, ""))
+    assert h.text == "" && h.dots.value == ""
+}

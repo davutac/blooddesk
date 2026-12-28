@@ -1,0 +1,218 @@
+/// What BloodDesk remembers: `host.json` for sharing this computer, `viewer.json` for visiting others,
+/// `window.json` for where its window was, `update.json` for newer versions.
+namespace bd.config
+
+/// Computers remembered, the latest visited first.
+const KNOWN_MAX: u64 = 100
+/// Visitors remembered, the latest changed first.
+const RULES_MAX: u64 = 100
+
+@derive(std.Json, Eq, Show)
+pub struct Chosen {
+    pub salt: str
+    /// The password after Argon2id. The password itself is never written down.
+    pub key: str
+}
+
+/// What the owner decided for one visitor.
+@derive(std.Json, Eq, Show)
+pub struct Rule {
+    /// `bd.wire.Visitor.id`.
+    pub id: str
+    pub name: str
+    pub allow: u8
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HostConfig {
+    /// Who this computer is to viewers, as hex. Private.
+    pub seed: str = ""
+    /// Only the BloodDesk in the background keeps to this. A window that shares by itself starts with it on.
+    pub sharing: bool = true
+    /// Lets computers on this network in without a password.
+    pub open_lan: bool = false
+    /// What someone new may do, as `bd.wire.ALLOW_*`.
+    pub allow: u8 = 15
+    /// Those who may do something else.
+    pub visitors: Vec<Rule> = []
+    pub chosen: Option<Chosen> = .None
+    /// Ask for the chosen password rather than the rotating one.
+    pub use_chosen: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Known {
+    pub addr: str
+    pub identity: str
+    pub name: str
+    /// `bd.wire.OS_*`, or 0.
+    pub os: u8 = 0
+    /// What its first display was last set to from here.
+    pub size: bd.wire.Size = bd.wire.Size {}
+    /// The display last looked at.
+    pub display: u8 = 0
+    /// What the person here wants to use there, as `bd.wire.ALLOW_*`, once they have decided.
+    pub uses: Option<u8> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ViewerConfig {
+    pub known: Vec<Known> = []
+    pub profile: u8 = 0
+    pub scale: u32 = 0
+    /// Play the sound of a computer that nothing was decided for.
+    pub sound: bool = true
+    /// Swap Command and Control. Unset means: when the two systems differ.
+    pub swap: Option<bool> = .None
+    /// Show numbers over the picture: frame rate, bitrate, delay.
+    pub stats: bool = false
+    /// Show HDR where both screens can.
+    pub hdr: bool = true
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct WindowConfig {
+    /// Without a width there is nothing to remember yet.
+    pub at: bd.native.Place = bd.native.Place {}
+    /// Maximised on Windows. `at` is where it was before.
+    pub zoomed: bool = false
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct UpdateConfig {
+    /// Look for newer versions without being asked.
+    pub looks: bool = true
+}
+
+/// Where the files live. `BLOODDESK_HOME` overrides it. The rest of the program is handed the answer:
+/// the environment may only be read before there are threads.
+pub fn folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOODDESK_HOME") is .Some(p) { return p }
+    if std.os.target() is .Windows {
+        std.path.join(std.sys.Env.var_non_empty("APPDATA") ?? ".", "BloodDesk")
+    } else {
+        std.path.join(std.sys.Env.var_non_empty("HOME") ?? ".", "Library/Application Support/BloodDesk")
+    }
+}
+
+/// Reads one of the files. A missing or damaged one gives the defaults.
+priv fn load<T: std.Json>(home: str, name: str, move fallback: T) -> T needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(home, name)) catch { _ => return fallback }
+    std.json.decode(text) catch { _ => fallback }
+}
+
+/// Replaces one of the files in a single step, so that a crash leaves the old one whole.
+priv fn save<T: std.Json>(home: str, name: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    let path = std.path.join(home, name)
+    let next = "$path.new"
+    std.sys.write_text(next, std.json.encode(value))?
+    std.sys.Fs.rename(next, path)?
+}
+
+pub fn load_host(home: str) -> HostConfig needs { std.sys.Fs } { load(home, "host.json", HostConfig {}) }
+pub fn load_viewer(home: str) -> ViewerConfig needs { std.sys.Fs } { load(home, "viewer.json", ViewerConfig {}) }
+pub fn load_window(home: str) -> WindowConfig needs { std.sys.Fs } { load(home, "window.json", WindowConfig {}) }
+pub fn load_update(home: str) -> UpdateConfig needs { std.sys.Fs } { load(home, "update.json", UpdateConfig {}) }
+
+pub fn save_host(home: str, c: HostConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "host.json", c)? }
+pub fn save_viewer(home: str, c: ViewerConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "viewer.json", c)? }
+pub fn save_window(home: str, c: WindowConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "window.json", c)? }
+pub fn save_update(home: str, c: UpdateConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "update.json", c)? }
+
+/// 32 bytes written as hex, or nothing when they are not.
+pub fn bytes32(hex: str) -> Option<[u8; 32]> {
+    let raw = (try std.enc.hex_decode_vec(hex)).ok()?
+    if raw.len() != 32 { return .None }
+    .Some(bd.crypt.array32(raw))
+}
+
+pub fn bytes16(hex: str) -> Option<[u8; 16]> {
+    let raw = (try std.enc.hex_decode_vec(hex)).ok()?
+    if raw.len() != 16 { return .None }
+    let out: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut out, raw)
+    .Some(out)
+}
+
+/// Who this computer is. A configuration that does not say yet gets a new identity, and has to be saved.
+pub fn HostConfig.identity(mut c: HostConfig) -> bd.crypt.Identity needs { std.sys.Random } fails { std.os.Errno } {
+    let seed = bytes32(c.seed) ?? bd.crypt.random32()?
+    c.seed = std.enc.hex_str(seed)
+    bd.crypt.Identity.from_seed(seed)
+}
+
+/// What the viewer knows about the computer that answered at `addr`.
+@derive(Copy, Eq, Show)
+pub enum Trust {
+    Known
+    New
+    /// A different computer used to answer at this address.
+    Changed
+}
+
+pub fn ViewerConfig.trust(c: ViewerConfig, addr: str, identity: str) -> Trust {
+    // A known computer may move to another address.
+    if c.known.any({ k => k.identity == identity }) { return .Known }
+    if c.known.any({ k => k.addr == addr }) { .Changed } else { .New }
+}
+
+/// Remembers who answers at `addr`, in place of anyone who did before, and puts it first.
+pub fn ViewerConfig.pin(mut c: ViewerConfig, addr: str, identity: str, name: str, os: u8) {
+    let one = c.about(identity)
+    one.addr = addr.clone()
+    one.name = name.clone()
+    one.os = os
+    let known: Vec<Known> = [move one]
+    for k in c.known {
+        if known.len() == KNOWN_MAX { break }
+        if k.addr != addr && k.identity != identity { known.push(k.clone()) }
+    }
+    c.known = known
+}
+
+/// What is remembered about the computer that is `identity`.
+pub fn ViewerConfig.about(c: ViewerConfig, identity: str) -> Known {
+    for k in c.known {
+        if k.identity == identity { return k.clone() }
+    }
+    Known { addr: "", identity: identity.clone(), name: "" }
+}
+
+/// What the person here wants to use on that computer.
+pub fn ViewerConfig.uses_of(c: ViewerConfig, identity: str) -> u8 {
+    c.about(identity).uses ?? if c.sound { bd.wire.ALLOW_ALL } else { bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO }
+}
+
+/// Has only `uses` be used on that computer. New ones start with sound if it was wanted last.
+pub fn ViewerConfig.use_only(mut c: ViewerConfig, identity: str, uses: u8) {
+    if (c.uses_of(identity) ^ uses) & bd.wire.ALLOW_AUDIO != 0 { c.sound = uses & bd.wire.ALLOW_AUDIO != 0 }
+    c.note(identity) { mut k => k.uses = .Some(uses) }
+}
+
+/// Changes what is remembered about a computer, if it is one that was visited before.
+pub fn ViewerConfig.note(mut c: ViewerConfig, identity: str, edit: |mut Known| -> ()) {
+    for k in mut c.known {
+        if k.identity == identity { edit(mut k) }
+    }
+}
+
+/// What the visitor `id` may do.
+pub fn HostConfig.allow_for(c: HostConfig, id: str) -> u8 {
+    for r in c.visitors {
+        if r.id == id { return r.allow & bd.wire.ALLOW_ALL }
+    }
+    c.allow
+}
+
+/// Remembers what the owner decided for a visitor. Whoever may do the same as everyone new needs no rule.
+pub fn HostConfig.decide(mut c: HostConfig, id: str, name: str, allow: u8) {
+    if id.is_empty() { return }
+    let list: Vec<Rule> = []
+    if allow != c.allow { list.push(Rule { id: id.clone(), name: name.clone(), allow }) }
+    for r in c.visitors {
+        if list.len() == RULES_MAX { break }
+        if r.id != id { list.push(r.clone()) }
+    }
+    c.visitors = list
+}

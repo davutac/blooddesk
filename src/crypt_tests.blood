@@ -1,0 +1,109 @@
+namespace bd.crypt
+
+priv fn answer(name: str) -> Answer {
+    Answer {
+        session: 77, identity: [0; 32], salt: [9; 16], mem_kib: 1024, iterations: KDF_ITERATIONS
+        lock: .Rotating, name: name.clone()
+    }
+}
+
+test "a handshake gives both sides matching keys" {
+    provide { std.sys.Random.Live } {
+        let me = Identity.from_seed(random32()?)
+        let o = offer()?
+        let (reply, host) = accept(o.packet, me, answer("Studio"))?
+        assert reply.len() < HELLO_PADDED
+        let (a, viewer) = finish(o, reply)?
+        assert a.name == "Studio"
+        assert a.session == 77
+        assert a.identity == me.public
+        assert a.lock is .Rotating
+        assert host.binding == viewer.binding
+
+        let wire = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        viewer.sealer.seal(77, "hello", mut wire)
+        assert session_of(wire) == .Some(77)
+        assert host.opener.open(wire, mut plain) == .Some(1)
+        assert plain.to_str()? == "hello"
+        host.sealer.seal(77, "hi", mut wire)
+        assert viewer.opener.open(wire, mut plain) == .Some(1)
+        assert plain.to_str()? == "hi"
+        // Each direction has its own key.
+        assert host.opener.open(wire, mut plain) == .None
+    }
+}
+
+test "a tampered reply is refused" {
+    provide { std.sys.Random.Live } {
+        let me = Identity.from_seed(random32()?)
+        let o = offer()?
+        let (reply, _keys) = accept(o.packet, me, answer("Studio"))?
+        for at in [9u64, 41, 73, 90, 96] {
+            let bad = reply.clone()
+            bad.set(at, bad.byte(at) ^ 1)
+            assert (try finish(o, bad)).is_err()
+        }
+        let other = offer()?
+        assert (try finish(other, reply)).is_err()
+        assert (try finish(o, reply.view_range(0, 40))).is_err()
+    }
+}
+
+test "replayed, forged and ancient packets are dropped" {
+    provide { std.sys.Random.Live } {
+        let me = Identity.from_seed(random32()?)
+        let o = offer()?
+        let (reply, host) = accept(o.packet, me, answer("x"))?
+        let (_a, viewer) = finish(o, reply)?
+        let packets: Vec<std.bytes.Bytes> = []
+        for i in 0..3000u64 {
+            let w = std.bytes.Bytes.new()
+            viewer.sealer.seal(1, "p${i}", mut w)
+            packets.push(move w)
+        }
+        let plain = std.bytes.Bytes.new()
+        assert host.opener.open(packets[5], mut plain) == .Some(6)
+        assert host.opener.open(packets[5], mut plain) == .None
+        assert host.opener.open(packets[2], mut plain) == .Some(3)
+        assert host.opener.open(packets[2], mut plain) == .None
+        assert host.opener.open(packets[2999], mut plain) == .Some(3000)
+        assert host.opener.open(packets[2999], mut plain) == .None
+        // Inside the window but unseen is fine; outside it is too old to judge.
+        assert host.opener.open(packets[2000], mut plain) == .Some(2001)
+        assert host.opener.open(packets[2000], mut plain) == .None
+        assert host.opener.open(packets[100], mut plain) == .None
+        let forged = packets[2500].clone()
+        forged.set(20, forged.byte(20) ^ 1)
+        assert host.opener.open(forged, mut plain) == .None
+        assert host.opener.open(packets[2500], mut plain) == .Some(2501)
+    }
+}
+
+test "a proof needs the right password, salt and session" {
+    let k = stretch("correct horse", [1; 16], 1024, 1)
+    assert prove(k, [2; 32]) == prove(stretch("correct horse", [1; 16], 1024, 1), [2; 32])
+    assert prove(k, [2; 32]) != prove(k, [3; 32])
+    assert k != stretch("correct horsf", [1; 16], 1024, 1)
+    assert k != stretch("correct horse", [2; 16], 1024, 1)
+}
+
+test "fingerprints are short and stable" {
+    let f = fingerprint([7; 32])
+    assert f.len() == 14
+    assert f == fingerprint([7; 32])
+    assert f != fingerprint([8; 32])
+}
+
+test "text is cut between characters" {
+    assert clip_text("héllo", 2) == "h"
+    assert clip_text("hi", 64) == "hi"
+}
+
+test "every computer knows a visitor by something else" {
+    let (ann, bob) = (Identity.from_seed([1; 32]), Identity.from_seed([2; 32]))
+    let (attic, barn) = (Identity.from_seed([3; 32]).public, Identity.from_seed([4; 32]).public)
+    assert ann.known_to(attic) == ann.known_to(attic)
+    assert ann.known_to(attic) != ann.known_to(barn) && ann.known_to(attic) != bob.known_to(attic)
+    assert ann.known_to(attic) != ann.public
+}

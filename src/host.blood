@@ -1,0 +1,1332 @@
+/// Shares this computer: lets viewers in, sends them picture and sound, and does what they ask. All of them
+/// see the same picture, which is encoded once and is what the slowest connection can carry.
+///
+/// Two threads. `serve` receives, decides and keeps time; `pump` waits for the encoder and the other
+/// local events and sends them. They meet in `Desk`.
+namespace bd.host
+
+/// A viewer that has not been heard for this long is gone.
+const SILENCE_US: u64 = 8_000_000
+/// How long someone may take to type a password.
+const PATIENCE_US: u64 = 120_000_000
+/// How long to keep repeating a last message nobody acknowledges.
+const FAREWELL_US: u64 = 2_000_000
+const CALLERS_MAX: u64 = 16
+const GUESTS_MAX: u64 = 8
+/// Someone who has just come does not change the size of a display that others look at already.
+const MANNERS_US: u64 = 3_000_000
+/// A viewer reports about twenty times a second. One that has been silent for this long while the same
+/// computer comes in again has lost its connection.
+const HICCUP_US: u64 = 1_500_000
+const KEEPERS_MAX: u64 = 4
+/// The owner's window hears at least this often from the BloodDesk in the background.
+const TELL_EVERY_US: u64 = 2_000_000
+const ACCESS_EVERY_US: u64 = 2_000_000
+const GIVE_WAY_US: u64 = 1_000_000
+/// Between looks for networks this computer has joined or left.
+const JOIN_EVERY_US: u64 = 5_000_000
+const HELLOS_PER_S: u32 = 40
+/// How long the mouse stays with someone at this computer after they last used it.
+const HAND_MS: u32 = 1_000
+/// Longest message accepted from someone who has not proved the password.
+const STRANGER_MSG_MAX: u64 = 4096
+/// Packets of one frame sent back to back; a normal frame fits. Longer ones are spread out a little
+/// so that they do not overflow a router's queue.
+const BURST: u64 = 64
+const BATCH: u64 = 16
+/// How long a connection that lost something is not trusted with sound.
+const LOSSY_US: u64 = 10_000_000
+
+@derive(Copy)
+pub struct Options {
+    pub port: u16 = bd.wire.PORT
+    pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED
+    /// Shares a moving test picture and leaves the real screen, keyboard and mouse alone.
+    pub synthetic: bool = false
+    /// Does not answer searches of the network.
+    pub quiet: bool = false
+    /// Ends once there is a BloodDesk in the background, which shares this computer then.
+    pub gives_way: bool = false
+}
+
+/// What the owner sees.
+@derive(Eq, Show)
+pub struct Status {
+    /// The port in use, once sharing works.
+    pub port: u16 = 0
+    /// The rotating password.
+    pub password: str = ""
+    /// Who is connected.
+    pub viewers: Vec<bd.wire.Visitor> = []
+    pub fingerprint: str = ""
+    /// All this comes from the BloodDesk in the background, which has this `access` to the computer.
+    pub background: bool = false
+    pub access: u32 = 0
+}
+
+/// The meeting place of the owner's window and the two threads. End it with `Desk.close`.
+pub struct Desk {
+    /// What this computer calls itself.
+    pub name: str
+    pub config: std.sync.Mutex<bd.config.HostConfig>
+    pub status: std.sync.Mutex<Status>
+    pub stop: Atomic<bool>
+    /// The owner wants a new rotating password.
+    pub rotate: Atomic<bool>
+    /// What the owner wants of the viewers, as `Msg.Grant` and `Msg.Dismiss`.
+    pub orders: std.sync.Mutex<Vec<bd.wire.Msg>>
+    /// For the BloodDesk in the background: the settings file is new, and it should start over.
+    pub saved: Atomic<bool>
+    pub restart: Atomic<bool>
+    /// The one in the background changed the settings file, which the owner's window has to read again.
+    pub renewed: Atomic<bool>
+    /// There, whether the owner's window is open.
+    pub kept: Atomic<bool>
+    /// Other computers here that look for company.
+    pub askers: std.sync.Mutex<bd.discover.Askers>
+    /// Sharing has ended, for now or for good.
+    over: Atomic<bool>
+    /// The way to each viewer.
+    links: std.sync.Mutex<Vec<bd.link.Link>>
+    history: std.sync.Mutex<bd.video.History>
+    /// `Msg.Away` as it was last told.
+    away: Atomic<u32>
+    capture_lost: Atomic<bool>
+    displays_changed: Atomic<bool>
+    /// Kilobits per second the encoder is set to.
+    kbps: Atomic<u32>
+}
+
+/// `config` must have its identity.
+pub fn Desk.new(move config: bd.config.HostConfig, name: str) -> Desk {
+    Desk {
+        name: name.clone()
+        config: std.sync.Mutex.new(move config)
+        status: std.sync.Mutex.new(Status {})
+        stop: Atomic.new(false)
+        rotate: Atomic.new(false)
+        orders: std.sync.Mutex.new([])
+        saved: Atomic.new(false)
+        restart: Atomic.new(false)
+        renewed: Atomic.new(false)
+        kept: Atomic.new(false)
+        over: Atomic.new(false)
+        askers: std.sync.Mutex.new(bd.discover.Askers {})
+        links: std.sync.Mutex.new([])
+        history: std.sync.Mutex.new(bd.video.History {})
+        away: Atomic.new(0)
+        capture_lost: Atomic.new(false)
+        displays_changed: Atomic.new(false)
+        kbps: Atomic.new(0)
+    }
+}
+
+priv fn Desk.is_over(d: Desk) -> bool { d.stop.load(.Acquire) || d.over.load(.Acquire) }
+
+pub fn Desk.close(move d: Desk) {
+    let Desk { config, status, orders, askers, links, history, .. } = move d
+    let _ = std.sync.Mutex.into_inner(move config)
+    let _ = std.sync.Mutex.into_inner(move orders)
+    let _ = std.sync.Mutex.into_inner(move status)
+    let _ = std.sync.Mutex.into_inner(move askers)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move history)
+}
+
+/// Takes in what the settings in `home` say by now.
+pub fn Desk.read_again(desk: Desk, home: str) needs { std.sys.Fs } {
+    let now = bd.config.load_host(home)
+    // In the moment of a change there may be nothing to read.
+    if bd.config.bytes32(now.seed).is_some() { desk.config.with { mut c => c = now.clone() } }
+}
+
+/// Turns sharing on or off for the owner's window, which may be closed.
+pub fn Desk.flip_sharing(desk: Desk, home: str) needs { std.sys.Fs } {
+    desk.read_again(home)
+    let now = desk.config.with { mut c =>
+        c.sharing = !c.sharing
+        c.clone()
+    }
+    if (try bd.config.save_host(home, now)).is_ok() { desk.renewed.store(true, .Release) }
+}
+
+/// Lets a visitor do something else from now on.
+pub fn Desk.grant(desk: Desk, session: u32, allow: u8) {
+    desk.orders.with { mut o => o.push(.Grant { session, allow }) }
+    // The owner sees it at once. Whoever shares this computer will say the same in a moment.
+    desk.status.with { mut st =>
+        for v in mut st.viewers {
+            if v.session == session { v.allow = allow }
+        }
+    }
+}
+
+/// Has a visitor leave.
+pub fn Desk.dismiss(desk: Desk, session: u32) { desk.orders.with { mut o => o.push(.Dismiss(session)) } }
+
+/// What the owner wants of the viewers since the last look.
+pub fn Desk.take_orders(desk: Desk) -> Vec<bd.wire.Msg> { desk.orders.with { mut o => std.mem.take(mut o) } }
+
+/// A rotating or chosen password, ready to check proofs against.
+@derive(Copy)
+priv struct Secret {
+    salt: [u8; 16]
+    key: [u8; 32]
+}
+
+/// Someone who has said hello. Only the password message is accepted from here.
+priv struct Caller {
+    client: u32
+    link: bd.link.Link
+    opener: bd.crypt.Opener
+    inbox: bd.channel.Inbox
+    binding: [u8; 32]
+    lock: bd.password.Lock
+    secret: Secret
+    reply: std.bytes.Bytes
+    until_us: u64
+    /// Was told to go. Stays only until that message is acknowledged.
+    done: bool = false
+}
+
+/// A viewer that is in.
+priv struct Guest {
+    session: u32
+    name: str
+    /// As in `bd.wire.Visitor`.
+    id: str = ""
+    /// The address they came from.
+    home: str
+    /// What the owner lets them do, and what they want to.
+    allow: u8
+    uses: u8 = bd.wire.ALLOW_ALL
+    /// What they were last told they may do, as `granted` says, and what they do of it.
+    may: Option<u8> = .None
+    gets: u8 = 0
+    lock: bd.password.Lock
+    opener: bd.crypt.Opener
+    inbox: bd.channel.Inbox
+    governor: bd.rate.Governor
+    decodes: u32
+    came_us: u64
+    heard_us: u64
+    move_seq: u32 = 0
+    /// The keys and mouse buttons they hold down, and where they last had the pointer.
+    keys: Vec<u16> = []
+    buttons: Vec<u8> = []
+    x: u16 = 0
+    y: u16 = 0
+    /// They hold the button down to show something, and the colour of their pointer.
+    pointing: bool = false
+    color: u32
+}
+
+/// What all guests share.
+priv struct Stage {
+    /// Someone hears of what is copied here.
+    clip: bool = false
+    capture: Option<bd.native.Capture> = .None
+    /// The display they look at. Whoever chose last chose for everyone.
+    display: u8 = 0
+    /// What they made of each display. Without a width: left as it is.
+    sizes: [bd.wire.Size; 16] = [bd.wire.Size {}; 16]
+    /// This computer has no monitor of its own.
+    bare: bool = false
+    /// That display shows HDR.
+    hdr: bool = false
+    key_frame_us: u64 = 0
+    restart_us: u64 = 0
+}
+
+/// The owner's window, looking at the BloodDesk in the background.
+priv struct Keeper {
+    link: bd.link.Link
+    opener: bd.crypt.Opener
+    inbox: bd.channel.Inbox
+    heard_us: u64
+    told: Option<bd.wire.Msg> = .None
+    told_us: u64 = 0
+}
+
+priv struct Server {
+    me: bd.crypt.Identity
+    name: str
+    synthetic: bool
+    rotating: Secret
+    guard: bd.password.Guard = bd.password.Guard {}
+    repairs: Vec<std.bytes.Bytes> = video_buffers()
+    callers: Vec<Caller> = []
+    guests: Vec<Guest> = []
+    stage: Stage = Stage {}
+    keepers: Vec<Keeper> = []
+    /// What the system lets this program do, and when that was last asked for the owner's window.
+    access: u32 = 0
+    access_us: u64 = 0
+    hellos: u32 = 0
+    hellos_from_us: u64 = 0
+    plain: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn os_code() -> u8 { if std.os.target() is .Windows { bd.wire.OS_WINDOWS } else { bd.wire.OS_MAC } }
+
+/// Who is connected, in words.
+pub fn who(viewers: [bd.wire.Visitor]) -> str {
+    let names = [v.name.clone() for v in viewers]
+    if names.is_empty() { return "Nobody is connected" }
+    let last = names.len() - 1
+    if last == 0 { return "${names[0]} is connected" }
+    if last > 2 { return "${names[0]}, ${names[1]} and ${last - 1} others are connected" }
+    "${std.text.join(names[0..last].to_vec(), ", ")} and ${names[last]} are connected"
+}
+
+/// This computer's name, as people know it.
+pub fn computer_name() -> str needs { bd.native.Native, std.sys.Env } {
+    let buf: [u8; 256] = [0; 256]
+    let n = std.num.min(bd.native.Native.name(mut buf).to_u64(), 256)
+    let given = bd.wire.printable(std.text.from_utf8_lossy(buf[0..n]))
+    if !given.trim().is_empty() { return given }
+    short_name(std.sys.Env.hostname() ?? "")
+}
+
+/// The first part of a name on the network. The rest is the network's own.
+pub fn short_name(full: str) -> str {
+    let end = full.find(".") ?? full.len()
+    let name = bd.wire.printable(full[0..end])
+    if name.is_empty() { "Computer" } else { name }
+}
+
+/// Turns a password the owner chose into what is kept of it.
+pub fn choose(password: str) -> bd.config.Chosen needs { std.sys.Random } fails { std.os.Errno } {
+    let s = make_secret(password)?
+    bd.config.Chosen { salt: std.enc.hex_str(s.salt), key: std.enc.hex_str(s.key) }
+}
+
+priv fn make_secret(text: str) -> Secret needs { std.sys.Random } fails { std.os.Errno } {
+    let salt: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut salt, std.sys.Random.bytes(16)?)
+    Secret { salt, key: bd.crypt.stretch(text, salt, bd.crypt.KDF_MEM_KIB, bd.crypt.KDF_ITERATIONS) }
+}
+
+/// Shares this computer until `desk.stop`, or until it has to give way.
+pub fn run(desk: Desk, o: Options) needs { bd.native.System } fails { std.sys.IoError, std.os.Errno } {
+    let sock = bd.link.open_socket(std.sys.SocketAddr.v4(o.ip, o.port))?
+    defer std.sys.Net.close_quiet(move sock)
+    let me = desk.config.with { mut c => c.identity()? }
+    let port = std.sys.Net.local_port(sock)?
+    desk.over.store(false, .Release)
+    scope {
+        let media = fork { pump(desk, sock) }
+        defer media.join_ok()
+        let sound = fork { pass_sound(desk, sock) }
+        defer sound.join_ok()
+        let ears = fork {
+            if !o.quiet { answer_queries(desk, me, port) }
+        }
+        defer ears.join_ok()
+        serve(desk, sock, me, port, o)?
+    }
+}
+
+/// Tells anyone on this network who asks that this computer is here.
+priv fn answer_queries(desk: Desk, me: bd.crypt.Identity, port: u16) needs { bd.native.System } {
+    while !desk.is_over() {
+        // Another BloodDesk on this computer may answer already. Connecting by address still works.
+        hear_queries(desk, me, port) catch { _ => {} }
+        std.tasks.sleep(std.time.millis(500)) catch { _ => return }
+    }
+}
+
+priv fn hear_queries(desk: Desk, me: bd.crypt.Identity, port: u16) needs { bd.native.System } fails { std.sys.IoError } {
+    let sock = bd.discover.listen()?
+    defer std.sys.Net.close_quiet(move sock)
+    let ears = bd.link.Ears.open(sock)?
+    defer ears.close()
+    let packet = std.bytes.Bytes.with_capacity(64)
+    let joined: Vec<std.sys.Ipv4Addr> = []
+    let joined_us: u64 = 0
+    while !desk.is_over() {
+        let now = bd.link.now_us()
+        if joined_us == 0 || now > joined_us + JOIN_EVERY_US {
+            joined_us = now
+            bd.discover.join(sock, mut joined)
+        }
+        ears.wait(250)
+        while bd.link.receive(sock, mut packet) is .Some(from) {
+            let .Some(nonce) = bd.discover.read_query(packet) else { continue }
+            if !is_local(from) { continue }
+            desk.askers.with { mut a => a.heard(from, bd.link.now_us()) }
+            if !desk.config.with({ c => c.sharing }) { continue }
+            bd.link.transmit(sock, from, bd.discover.answer(nonce, port, os_code(), me.public, desk.name))
+        }
+    }
+}
+
+priv fn is_local(a: std.sys.SocketAddr) -> bool needs { bd.native.Native } {
+    match a {
+        .V4 { ip, .. } => bd.native.Native.is_on_link(ip.bits()) != 0
+        .V6 { .. } => false
+    }
+}
+
+/// Whether a packet came from this very computer.
+priv fn is_ours(a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip, .. } => ip.bits() >> 24 == 127
+        .V6 { .. } => false
+    }
+}
+
+priv fn serve(desk: Desk, sock: std.os.Fd, me: bd.crypt.Identity, port: u16, o: Options)
+    needs { bd.native.System } fails { std.sys.IoError, std.os.Errno } {
+    // However this ends, the other threads must not go on without it.
+    defer {
+        desk.over.store(true, .Release)
+        desk.kept.store(false, .Release)
+        desk.status.with { mut st => st = Status {} }
+    }
+    // Asking the system takes a moment the first time. Better now than when someone connects.
+    let _ = bd.native.Native.encoders()
+    let s = Server {
+        me, synthetic: o.synthetic
+        name: desk.name.clone()
+        rotating: new_password(desk)?
+    }
+    desk.status.with { mut st =>
+        st.port = port
+        st.fingerprint = bd.crypt.fingerprint(me.public)
+    }
+    let ears = bd.link.Ears.open(sock)?
+    defer ears.close()
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    let looked_us = bd.link.now_us()
+    while !desk.is_over() {
+        if o.gives_way && bd.link.now_us() > looked_us + GIVE_WAY_US {
+            looked_us = bd.link.now_us()
+            if bd.native.Native.service_on() != 0 { break }
+        }
+        ears.wait(if s.is_busy(desk) { 5 } else if s.guests.is_empty() { 100 } else { 25 })
+        // Bounded, so that a flood cannot keep time from passing.
+        for _i in 0..512u64 {
+            let .Some(from) = bd.link.receive(sock, mut packet) else { break }
+            s.on_packet(desk, sock, from, packet)
+        }
+        s.tick(desk, sock)?
+    }
+    s.end_all(desk, sock)
+    s.tick(desk, sock)?
+    for k in mut s.keepers { k.link.tell(sock, .Bye(.HostEnded)) }
+}
+
+priv fn new_password(desk: Desk) -> Secret needs { std.sys.Random } fails { std.os.Errno } {
+    let text = bd.password.generate()?
+    let secret = make_secret(bd.password.canonical(text, .Rotating))?
+    desk.status.with { mut st => st.password = text.clone() }
+    secret
+}
+
+/// Whether something is waiting for an acknowledgement.
+priv fn Server.is_busy(s: Server, desk: Desk) -> bool {
+    s.callers.any({ c => !c.link.outbox.is_idle() }) || s.keepers.any({ k => !k.link.outbox.is_idle() }) || desk.links.with { l => l.any({ x => !x.outbox.is_idle() }) }
+}
+
+priv fn Server.on_packet(mut s: Server, desk: Desk, sock: std.os.Fd, from: std.sys.SocketAddr, packet: [u8]) needs { bd.native.System } {
+    if packet.is_empty() { return }
+    if packet[0] == bd.wire.P_HELLO {
+        s.on_hello(desk, sock, from, packet)
+        return
+    }
+    let .Some(session) = bd.crypt.session_of(packet) else { return }
+    if s.guest_of(session) is .Some(i) {
+        if s.guests[i].opener.open(packet, mut s.plain).is_none() || s.plain.is_empty() { return }
+        s.on_guest(desk, sock, i, from)
+        return
+    }
+    if s.keepers.find_index({ k => k.link.session == session }) is .Some(i) {
+        if s.keepers[i].link.peer != from { return }
+        if s.keepers[i].opener.open(packet, mut s.plain).is_none() || s.plain.is_empty() { return }
+        s.on_keeper(desk, sock, i)
+        return
+    }
+    let .Some(i) = s.callers.find_index({ c => c.link.session == session }) else { return }
+    if s.callers[i].link.peer != from { return }
+    if s.callers[i].opener.open(packet, mut s.plain).is_none() || s.plain.is_empty() { return }
+    s.on_caller(desk, sock, i)
+}
+
+priv fn Server.guest_of(s: Server, session: u32) -> Option<u64> { s.guests.find_index { g => g.session == session } }
+
+priv fn Server.on_hello(mut s: Server, desk: Desk, sock: std.os.Fd, from: std.sys.SocketAddr, packet: [u8]) needs { bd.native.System } {
+    let client = bd.crypt.hello_client(packet) catch { _ => return }
+    let (sharing, open_lan, chosen) = desk.config.with { c =>
+        (c.sharing, c.open_lan, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
+    }
+    // The owner's window has to get through to turn it on again.
+    if !sharing && !is_ours(from) { return }
+    // Our reply got lost: say the same again.
+    if s.callers.find_index({ c => c.client == client && c.link.peer == from }) is .Some(i) {
+        bd.link.transmit(sock, from, s.callers[i].reply)
+        return
+    }
+    let now = bd.link.now_us()
+    if now > s.hellos_from_us + 1_000_000 {
+        s.hellos_from_us = now
+        s.hellos = 0
+    }
+    s.hellos += 1
+    if s.hellos > HELLOS_PER_S { return }
+    let lock: bd.password.Lock = if open_lan && is_local(from) { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
+    let secret = chosen ?? s.rotating
+    let session = bd.crypt.random_u32() catch { _ => return }
+    let a = bd.crypt.Answer {
+        session, identity: s.me.public, salt: secret.salt, mem_kib: bd.crypt.KDF_MEM_KIB
+        iterations: bd.crypt.KDF_ITERATIONS, lock, name: s.name.clone()
+    }
+    let (reply, keys) = bd.crypt.accept(packet, s.me, a) catch { _ => return }
+    bd.link.transmit(sock, from, reply)
+    if s.callers.len() >= CALLERS_MAX { let _ = s.callers.try_remove(0) }
+    let bd.crypt.Keys { sealer, opener, binding } = move keys
+    s.callers.push(Caller {
+        client
+        link: bd.link.Link { session, peer: from, sealer: move sealer }
+        opener: move opener
+        inbox: bd.channel.Inbox { limit: STRANGER_MSG_MAX }
+        binding, lock, secret
+        reply: move reply
+        until_us: now + PATIENCE_US
+    })
+}
+
+priv fn read_secret(c: Option<bd.config.Chosen>) -> Option<Secret> {
+    if c is .Some(x) {
+        let salt = bd.config.bytes16(x.salt)?
+        let key = bd.config.bytes32(x.key)?
+        return .Some(Secret { salt, key })
+    }
+    .None
+}
+
+/// A decrypted packet, in `s.plain`, from someone who is not in yet.
+priv fn Server.on_caller(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64) needs { bd.native.System } {
+    let kind = s.plain.view_of()[0]
+    if kind == bd.wire.F_ACK {
+        s.callers[i].link.on_ack(sock, s.plain.view_of()[1..])
+        return
+    }
+    if kind != bd.wire.F_SEGMENT { return }
+    let ready: Vec<Vec<u8>> = []
+    s.callers[i].inbox.on_segment(s.plain.view_of()[1..], mut ready)
+    s.callers[i].inbox.write_ack(mut s.plain)
+    s.callers[i].link.send(sock, s.plain)
+    let session = s.callers[i].link.session
+    for raw in ready {
+        let m = bd.wire.decode(raw) catch { _ => continue }
+        // Whoever gets in with one message may have sent the next ones right behind it.
+        if s.guest_of(session) is .Some(k) {
+            s.obey(desk, sock, k, m)
+        } else if s.keepers.any({ k => k.link.session == session }) {
+            heed(desk, m)
+        } else if s.callers.find_index({ c => c.link.session == session && !c.done }) is .Some(k) {
+            s.hear(desk, sock, k, m)
+        }
+    }
+}
+
+/// The message of a caller who wants to come in.
+priv fn Server.hear(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64, m: bd.wire.Msg) needs { bd.native.System } {
+    if m is .Keep(proof) { s.keep(desk, sock, i, proof) }
+    if m is .Auth { proof, name, decodes, want } {
+        if !desk.config.with({ c => c.sharing }) { return }
+        let why = s.judge(i, proof, decodes)
+        if why is .Some(refusal) {
+            s.refuse(desk, sock, i, refusal)
+        } else {
+            s.admit(desk, sock, i, name, decodes, want)
+        }
+    }
+}
+
+/// Lets the owner's window look, if it is one.
+priv fn Server.keep(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64, proof: [u8]) needs { bd.native.System } {
+    let real = is_ours(s.callers[i].link.peer) && std.crypto.ct_eq(proof, s.me.vouch(s.callers[i].binding))
+    let .Some(c) = s.callers.try_remove(i) else { return }
+    if !real { return }
+    if s.keepers.len() >= KEEPERS_MAX { let _ = s.keepers.try_remove(0) }
+    let Caller { link, opener, inbox, .. } = move c
+    // It may have read the settings before they last changed.
+    link.tell(sock, .Order(bd.wire.ORDER_SAVED))
+    s.keepers.push(Keeper { link: move link, opener: move opener, inbox: move inbox, heard_us: bd.link.now_us() })
+    s.tell_keepers(desk, sock)
+}
+
+/// A decrypted packet, in `s.plain`, from the owner's window.
+priv fn Server.on_keeper(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64) needs { bd.native.System } {
+    let kind = s.plain.view_of()[0]
+    s.keepers[i].heard_us = bd.link.now_us()
+    if kind == bd.wire.F_ACK {
+        s.keepers[i].link.on_ack(sock, s.plain.view_of()[1..])
+        return
+    }
+    if kind != bd.wire.F_SEGMENT { return }
+    let ready: Vec<Vec<u8>> = []
+    s.keepers[i].inbox.on_segment(s.plain.view_of()[1..], mut ready)
+    s.keepers[i].inbox.write_ack(mut s.plain)
+    s.keepers[i].link.send(sock, s.plain)
+    for raw in ready {
+        let m = bd.wire.decode(raw) catch { _ => continue }
+        heed(desk, m)
+    }
+}
+
+/// Does what the owner's window says.
+priv fn heed(desk: Desk, m: bd.wire.Msg) {
+    match m {
+        .Order(what) => {
+            if what & bd.wire.ORDER_ROTATE != 0 { desk.rotate.store(true, .Release) }
+            if what & bd.wire.ORDER_SAVED != 0 { desk.saved.store(true, .Release) }
+            if what & bd.wire.ORDER_RESTART != 0 { desk.restart.store(true, .Release) }
+        }
+        .Grant { session, allow } => desk.grant(session, allow)
+        .Dismiss(session) => desk.dismiss(session)
+        _ => {}
+    }
+}
+
+/// Tells the owner's window what is new, and now and then that this is still here.
+priv fn Server.tell_keepers(mut s: Server, desk: Desk, sock: std.os.Fd) needs { bd.native.System } {
+    let now = bd.link.now_us()
+    s.keepers.retain { k => !k.inbox.broken && now < k.heard_us + SILENCE_US }
+    desk.kept.store(!s.keepers.is_empty(), .Release)
+    let renewed = desk.renewed.swap(false, .AcqRel)
+    if s.keepers.is_empty() { return }
+    if s.access_us == 0 || now > s.access_us + ACCESS_EVERY_US {
+        s.access = bd.native.Native.access()
+        s.access_us = now
+    }
+    let access = s.access
+    let askers = desk.askers.with { mut a => a.recent(now).map { ip => ip.bits() } }
+    let news = desk.status.with { st => bd.wire.Msg.State { password: st.password.clone(), viewers: st.viewers.clone(), access, askers } }
+    for k in mut s.keepers {
+        if renewed { k.link.tell(sock, .Order(bd.wire.ORDER_SAVED)) }
+        let same = if k.told is .Some(old) { old == news } else { false }
+        if !same || now > k.told_us + TELL_EVERY_US {
+            k.link.tell(sock, news)
+            k.told = .Some(news.clone())
+            k.told_us = now
+        }
+        k.link.flush(sock)
+    }
+}
+
+/// Why this caller may not come in, if so.
+priv fn Server.judge(s: Server, i: u64, proof: [u8], decodes: u32) -> Option<bd.wire.Refusal> needs { bd.native.System } {
+    let c: view Caller = s.callers[i]
+    if !(c.lock is .Open) {
+        if s.guard.is_locked(c.link.peer.ip().text(), bd.link.now_us()) { return .Some(.LockedOut) }
+        if !std.crypto.ct_eq(proof, bd.crypt.prove(c.secret.key, c.binding)) { return .Some(.WrongPassword) }
+    }
+    // Only someone who may come in learns what this computer can do.
+    if !s.can_show(decodes & s.common()) { return .Some(.NoCodec) }
+    if s.guests.len() >= GUESTS_MAX { return .Some(.Full) }
+    if !s.synthetic && bd.native.Native.access() & bd.native.CAN_CAPTURE == 0 { return .Some(.NoCapture) }
+    .None
+}
+
+priv fn Server.refuse(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64, why: bd.wire.Refusal) needs { bd.native.System } {
+    let now = bd.link.now_us()
+    let left: u32 = 0
+    if why is .WrongPassword {
+        let (tries, rotate) = s.guard.wrong_guess(s.callers[i].link.peer.ip().text(), now)
+        left = tries
+        if rotate { desk.rotate.store(true, .Release) }
+    }
+    s.callers[i].done = true
+    s.callers[i].until_us = now + FAREWELL_US
+    s.callers[i].link.tell(sock, .Refused { why, tries_left: left.to_u8() })
+}
+
+/// Whether there is a picture for someone with these codecs, also once this computer is no longer in HDR.
+priv fn Server.can_show(s: Server, decodes: u32) -> bool needs { bd.native.Native } {
+    bd.rate.choose_codec(bd.native.Native.encoders() & ~bd.wire.CODECS_HDR, decodes, .Auto).is_some()
+}
+
+/// The codecs for the display they look at. Without HDR there, its codecs would only cost time.
+priv fn Server.encodes(s: Server) -> u32 needs { bd.native.Native } {
+    let all = bd.native.Native.encoders()
+    if s.stage.hdr { all } else { all & ~bd.wire.CODECS_HDR }
+}
+
+priv fn Server.codec_for(s: Server, decodes: u32, p: bd.wire.Profile) -> u32 needs { bd.native.Native } {
+    bd.rate.choose_codec(s.encodes(), decodes, p) ?? bd.wire.CODEC_HEVC
+}
+
+/// The codecs everyone who is in can show.
+priv fn Server.common(s: Server) -> u32 {
+    let bits: u32 = std.u32.MAX
+    for g in s.guests { bits &= g.decodes }
+    bits
+}
+
+priv fn Server.admit(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64, name: str, decodes: u32, asked: bd.wire.Want) needs { bd.native.System } {
+    let want = asked
+    let .Some(c) = s.callers.try_remove(i) else { return }
+    let Caller { link, opener, inbox, lock, .. } = move c
+    let home = link.peer.ip().text()
+    s.guard.right_guess(home)
+    inbox.limit = bd.wire.MSG_MAX
+    let now = bd.link.now_us()
+    let first = s.guests.is_empty()
+    if first {
+        // Before anything else, because another display may belong to another graphics chip.
+        if !s.synthetic { let _ = suit(want, s.real_display(want.display), is_hdr(decodes)) }
+        s.stage = Stage { display: s.real_display(want.display), bare: bd.native.Native.is_bare() == 1 }
+    }
+    let all = bd.native.displays()
+    let d = display_of(all, s.stage.display)
+    s.stage.hdr = s.is_bright(d)
+    let session = link.session
+    link.sound = want.audio
+    link.tell(sock, .Welcome { name: s.name.clone(), os: os_code(), displays: all.len().to_u8() })
+    if s.stage.display != want.display {
+        want.display = s.stage.display
+        link.tell(sock, .Looking(want.display))
+    }
+    let away = desk.away.load(.Acquire)
+    if !first && away != 0 { link.tell(sock, .Away((away & 0xFF).to_u8())) }
+    desk.links.with { mut l => l.push(move link) }
+    s.guests.push(Guest {
+        session, name: bd.wire.printable(name), home: home.clone(), lock
+        allow: desk.config.with { c => c.allow }
+        opener: move opener
+        inbox: move inbox
+        governor: bd.rate.Governor.new(want, s.codec_for(decodes, want.profile), d.w, d.h, d.hz)
+        decodes, came_us: now, heard_us: now
+        // The session is a random number.
+        color: color_for(s.guests.map({ g => g.color }), session)
+    })
+    let back = false
+    while s.guests.find_index({ g => g.session != session && g.home == home && now > g.heard_us + HICCUP_US }) is .Some(old) {
+        s.end(desk, sock, old, .Some(.Replaced))
+        back = true
+    }
+    if s.guest_of(session) is .Some(k) { let _ = s.review(desk, sock, k) }
+    s.follow_clip()
+    s.tell_who(desk)
+    // Nobody should be visited without seeing it. Someone whose connection had a hiccup never left.
+    if !back && s.guest_of(session) is .Some(k) { s.announce(session, s.guests[k].name, true) }
+    let told = s.apply(desk, sock)
+    if !first {
+        // The others have the picture already. This one has to hear what it is, and see all of it.
+        if s.stage.capture is .Some(p) && !told { desk.on_link(session) { mut l => l.tell(sock, .Stream { codec: p.codec, w: p.w, h: p.h, fps: p.fps }) } }
+        bd.native.Native.key_frame()
+    }
+    // A new encoder also starts with a key frame. Count from here, after display setup, so the
+    // first report cannot put a second full picture in the queue before the first one arrives.
+    s.stage.key_frame_us = bd.link.now_us()
+    if !s.synthetic { s.tell_sizes(desk, sock, .Some(session)) }
+}
+
+/// Tells the people here that someone came or left.
+priv fn Server.announce(s: Server, session: u32, name: str, came: bool) needs { bd.native.Native } {
+    // Nobody visits a test picture.
+    if s.synthetic { return }
+    bd.native.Native.notice(session, flag(came), name_of(name), news(came, os_code()))
+}
+
+/// What a visitor just did, after their name.
+pub fn news(came: bool, os: u8) -> str {
+    if !came { "disconnected" } else if os == bd.wire.OS_MAC { "connected to your Mac" } else { "connected to your PC" }
+}
+
+/// What to call a visitor, who may not have said.
+priv fn name_of(name: str) -> str { if name.is_empty() { "Visitor" } else { name.clone() } }
+
+priv fn Server.tell_who(s: Server, desk: Desk) {
+    let who = s.guests.map { g => bd.wire.Visitor { session: g.session, name: g.name.clone(), allow: g.allow, id: g.id.clone() } }
+    desk.status.with { mut st => st.viewers = who.clone() }
+}
+
+/// The display viewers asked for, or the first one if it is not there. A test picture has no display.
+priv fn Server.real_display(s: Server, i: u8) -> u8 needs { bd.native.Native } {
+    if s.synthetic || i.to_u64() < bd.native.displays().len() { i } else { 0 }
+}
+
+priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+/// What a visitor may do of what the owner allows. There is one pointer, and whoever sits at this computer
+/// comes first: while they use the mouse, which they last did `idle_ms` ago, the visitor's has to wait.
+pub fn granted(allow: u8, idle_ms: u32) -> u8 {
+    if allow & bd.wire.ALLOW_MOUSE == 0 || idle_ms >= HAND_MS { return allow }
+    (allow & ~bd.wire.ALLOW_MOUSE) | bd.wire.MOUSE_TAKEN
+}
+
+/// The pointers of visitors. White letters are easy to read on all of them.
+const COLORS: [u32; 8] = [0xE5391C, 0xC75C00, 0x0E8A47, 0x07858C, 0x0B7BDB, 0x5457F0, 0x9340F5, 0xD91C93]
+
+/// The colour that `dice`, any number, picks among those nobody has yet.
+pub fn color_for(taken: [u32], dice: u32) -> u32 {
+    let free = [c for c in COLORS if !taken.any({ t => t == c })]
+    if free.is_empty() { COLORS[dice.to_u64() % COLORS.len()] } else { free[dice.to_u64() % free.len()] }
+}
+
+/// Whether someone with these codecs wants to see HDR.
+priv fn is_hdr(decodes: u32) -> bool { decodes & bd.wire.CODECS_HDR != 0 }
+
+priv fn display_of(all: [bd.native.Display], i: u8) -> bd.native.Display {
+    if i.to_u64() < all.len() { return all[i.to_u64()] }
+    if all.is_empty() { bd.native.Display { w: 1920, h: 1080, hz: 60 } } else { all[0] }
+}
+
+/// Whether a computer has just lost its last monitor, or got one. `now` is what `Native.is_bare` says.
+priv fn bared(before: bool, now: i32) -> Option<bool> {
+    if now < 0 || before == (now == 1) { .None } else { .Some(now == 1) }
+}
+
+/// Gives the display the size to start from: its own, or without a monitor, when nobody else minds, the
+/// one that suits the visitor.
+priv fn suit(want: bd.wire.Want, display: u8, hdr: bool) -> bool needs { bd.native.Native } {
+    let i = display.to_u32()
+    if bd.native.Native.is_bare() == 1 {
+        // Better still is a virtual monitor, if this computer has one: it comes in the right size.
+        let ideal = bd.rate.ideal_size(want.screen_w, want.screen_h)
+        if i == 0 && bd.native.Native.monitor_show(ideal.w, ideal.h, std.num.clamp(want.hz, 60, 120)) != 0 {
+            bd.native.Native.monitor_hdr(flag(hdr))
+            return bd.native.Native.resize(i, 0, 0) != 0
+        }
+        if bd.rate.best_size(bd.native.sizes(i), want.screen_w, want.screen_h) is .Some(best) {
+            return bd.native.Native.resize(i, best.w, best.h) != 0
+        }
+    }
+    bd.native.Native.resize(i, 0, 0) != 0
+}
+
+/// Runs `f` with the way to one viewer, if that one is in.
+priv fn Desk.on_link(desk: Desk, session: u32, f: |mut bd.link.Link| -> ()) {
+    desk.links.with { mut l =>
+        if l.find_index({ x => x.session == session }) is .Some(i) { f(mut l[i]) }
+    }
+}
+
+/// Runs `f` with the way to each viewer that `only` names, or to all.
+priv fn Desk.on_links(desk: Desk, only: Option<u32>, f: |mut bd.link.Link| -> ()) {
+    desk.links.with { mut l =>
+        for x in mut l {
+            if only.is_none() || only == .Some(x.session) { f(mut x) }
+        }
+    }
+}
+
+/// Makes the encoder follow the plan, and tells the viewers when the picture changes. Answers whether it did.
+priv fn Server.apply(mut s: Server, desk: Desk, sock: std.os.Fd) -> bool needs { bd.native.System } {
+    if s.guests.is_empty() { return false }
+    let p = bd.rate.together(s.guests.map({ g => g.governor }), s.encodes(), s.common())
+    let next = bd.native.Capture {
+        display: s.stage.display.to_u32(), codec: p.codec, w: p.w, h: p.h, fps: p.fps, kbps: p.kbps
+        audio: flag(s.guests.any({ g => g.governor.want.audio && g.gets & bd.wire.ALLOW_AUDIO != 0 }))
+        // Someone who cannot move the pointer has none of their own to look at.
+        cursor: flag(s.guests.any({ g => g.gets & bd.wire.ALLOW_MOUSE == 0 }))
+        synthetic: flag(s.synthetic)
+    }
+    if s.stage.capture == .Some(next) { return false }
+    let news = if s.stage.capture is .Some(old) {
+        old.codec != next.codec || old.w != next.w || old.h != next.h || old.fps != next.fps
+    } else {
+        true
+    }
+    desk.kbps.store(p.kbps, .Relaxed)
+    if bd.native.Native.capture_start(next) == 0 { desk.capture_lost.store(true, .Release) }
+    s.stage.capture = .Some(next)
+    if news {
+        desk.on_links(.None) { mut l => l.tell(sock, .Stream { codec: p.codec, w: p.w, h: p.h, fps: p.fps }) }
+    }
+    news
+}
+
+/// A decrypted packet, in `s.plain`, from viewer `i`.
+priv fn Server.on_guest(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64, from: std.sys.SocketAddr) needs { bd.native.System } {
+    let now = bd.link.now_us()
+    let session = s.guests[i].session
+    s.guests[i].heard_us = now
+    let body: [u8] = s.plain.view_of()[1..]
+    let kind = s.plain.view_of()[0]
+    // It proved who it is, so follow it when it changes networks.
+    desk.on_link(session) { mut l =>
+        if l.peer != from { l.peer = from }
+    }
+    if kind == bd.wire.F_MOVE {
+        let r = std.bytes.Reader.new(body)
+        if bd.wire.Move.read(mut r) is .Some(m) {
+            let points = s.guests[i].pointing
+            if (points || s.may_point(i)) && bd.wire.after(m.seq, s.guests[i].move_seq) {
+                s.guests[i].move_seq = m.seq
+                s.guests[i].x = m.x
+                s.guests[i].y = m.y
+                if points { s.point(i, bd.native.POINT_MOVE) } else { bd.native.Native.input(bd.native.MOVE, 0, 0, m.x.to_i32(), m.y.to_i32()) }
+            }
+        }
+    } else if kind == bd.wire.F_SEGMENT {
+        let ready: Vec<Vec<u8>> = []
+        s.guests[i].inbox.on_segment(body, mut ready)
+        for raw in ready {
+            let m = bd.wire.decode(raw) catch { _ => continue }
+            if m is .Bye(_) {
+                s.end(desk, sock, i, .None)
+                return
+            }
+            s.obey(desk, sock, i, m)
+        }
+    } else if kind == bd.wire.F_ACK {
+        desk.on_link(session) { mut l => l.on_ack(sock, body) }
+    } else if kind == bd.wire.F_NACK {
+        if body.len() < 4 { return }
+        let wanted: Vec<u16> = []
+        let at: u64 = 4
+        while at + 2 <= body.len() {
+            wanted.push(std.bytes.load_u16_le(body, at))
+            at += 2
+        }
+        send_chunks(desk, sock, .Some(session), std.bytes.load_u32_le(body, 0), wanted, mut s.repairs)
+    } else if kind == bd.wire.F_REPORT {
+        let r = std.bytes.Reader.new(body)
+        let .Some(report) = bd.wire.Report.read(mut r) else { return }
+        desk.on_link(session) { mut l =>
+            l.rtt_us = std.num.clamp(report.rtt_us, 200, 1_000_000).to_u64()
+            if report.loss != 0 { l.lossy_until_us = now + LOSSY_US }
+        }
+        if report.need_key && now > s.stage.key_frame_us + std.num.max(report.rtt_us.to_u64() * 2, 150_000) {
+            s.stage.key_frame_us = now
+            bd.native.Native.key_frame()
+        }
+        if s.guests[i].governor.on_report(report, now) { let _ = s.apply(desk, sock) }
+    } else if kind == bd.wire.F_PING && body.len() == 4 {
+        let pong: [u8; 5] = [bd.wire.F_PONG, body[0], body[1], body[2], body[3]]
+        desk.on_link(session) { mut l => l.send(sock, pong) }
+    } else if kind == bd.wire.F_CLOCK && body.len() == 4 {
+        let told = std.bytes.Bytes.new()
+        told.push_byte(bd.wire.F_CLOCK)
+        told.push_bytes(body)
+        told.push_u32_le(bd.native.Native.clock_us())
+        desk.on_link(session) { mut l => l.send(sock, told) }
+    }
+}
+
+/// Tells one viewer, or all, which sizes the display they look at can take.
+priv fn Server.tell_sizes(s: Server, desk: Desk, sock: std.os.Fd, whom: Option<u32>) needs { bd.native.System } {
+    let i = s.stage.display
+    if i >= 16 { return }
+    let all = bd.native.sizes(i.to_u32())
+    if all.is_empty() { return }
+    let m = bd.wire.Msg.Sizes { chosen: s.stage.sizes[i.to_u64()], all: move all }
+    desk.on_links(whom) { mut l => l.tell(sock, m) }
+}
+
+/// Gives the display the viewers look at the size that viewer `who` wants, or its own again.
+priv fn Server.resize(mut s: Server, desk: Desk, sock: std.os.Fd, who: u64, to: bd.wire.Size) needs { bd.native.System } {
+    let i = s.stage.display
+    if i >= 16 || to == s.stage.sizes[i.to_u64()] { return }
+    if to.w != 0 && !bd.native.sizes(i.to_u32()).contains(to) { return }
+    // The capture would lose the display in the middle of the change, and take a moment to notice.
+    bd.native.Native.capture_stop()
+    s.stage.capture = .None
+    let done = if to.w == 0 { suit(s.guests[who].governor.want, i, is_hdr(s.guests[who].decodes)) } else { bd.native.Native.resize(i.to_u32(), to.w, to.h) != 0 }
+    if done { s.stage.sizes[i.to_u64()] = to }
+    s.look_again()
+    let _ = s.apply(desk, sock)
+    s.tell_sizes(desk, sock, .None)
+}
+
+/// Plans for the display as it is now.
+priv fn Server.look_again(mut s: Server) needs { bd.native.Native } {
+    let d = display_of(bd.native.displays(), s.stage.display)
+    s.stage.hdr = s.is_bright(d)
+    let encodes = s.encodes()
+    for g in mut s.guests {
+        g.governor.set_display(d.w, d.h, d.hz)
+        g.governor.codec = bd.rate.choose_codec(encodes, g.decodes, g.governor.want.profile) ?? bd.wire.CODEC_HEVC
+    }
+}
+
+/// Whether the picture of a display is HDR. The test picture is what those who look at it can show.
+priv fn Server.is_bright(s: Server, d: bd.native.Display) -> bool { s.synthetic || d.hdr != 0 }
+
+/// Asked for every move and click, so that a hand on the mouse here wins at once and not at the next `tick`.
+priv fn Server.may_point(s: Server, i: u64) -> bool needs { bd.native.Native } {
+    granted(s.guests[i].gets, bd.native.Native.mouse_idle()) & bd.wire.ALLOW_MOUSE != 0
+}
+
+/// Whether viewer `i` may change what everyone looks at.
+priv fn Server.may_arrange(s: Server, i: u64) -> bool { s.guests[i].allow & bd.wire.ALLOW_MOUSE != 0 }
+
+/// Does what a message from viewer `i` asks, as far as the owner allows it.
+priv fn Server.obey(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64, m: bd.wire.Msg) needs { bd.native.System } {
+    let session = s.guests[i].session
+    match m {
+        .Key { hid, down } => {
+            if s.guests[i].gets & bd.wire.ALLOW_KEYBOARD != 0 && hid < 256 {
+                s.guests[i].keys.retain { k => k != hid }
+                if down { s.guests[i].keys.push(hid) }
+                bd.native.Native.input(bd.native.KEY, hid.to_i32(), if down { 1 } else { 0 }, 0, 0)
+            }
+        }
+        .Button { button, down, x, y, seq } => {
+            if button < 5 && s.may_point(i) {
+                // Moves from before the click that arrive after it are stale.
+                if bd.wire.after(seq, s.guests[i].move_seq) { s.guests[i].move_seq = seq }
+                s.guests[i].x = x
+                s.guests[i].y = y
+                s.guests[i].buttons.retain { b => b != button }
+                if down { s.guests[i].buttons.push(button) }
+                bd.native.Native.input(bd.native.BUTTON, button.to_i32(), if down { 1 } else { 0 }, x.to_i32(), y.to_i32())
+            }
+        }
+        .Wheel { dx, dy } => {
+            if s.may_point(i) {
+                bd.native.Native.input(bd.native.WHEEL, std.num.clamp(dx, -20_000, 20_000), std.num.clamp(dy, -20_000, 20_000), 0, 0)
+            }
+        }
+        .Point { down, x, y, seq } => {
+            // Whoever has the mouse can show things with that.
+            let has_mouse = s.guests[i].allow & s.guests[i].uses & bd.wire.ALLOW_MOUSE != 0
+            if if down { has_mouse } else { !s.guests[i].pointing } { return }
+            if bd.wire.after(seq, s.guests[i].move_seq) { s.guests[i].move_seq = seq }
+            s.guests[i].x = x
+            s.guests[i].y = y
+            s.guests[i].pointing = down
+            s.point(i, if down { bd.native.POINT_DOWN } else { bd.native.POINT_UP })
+        }
+        .ReleaseAll => s.let_go(i, bd.wire.ALLOW_ALL)
+        .Clip(text) => {
+            if s.guests[i].gets & bd.wire.ALLOW_CLIPBOARD != 0 && text.len() <= bd.wire.CLIP_MAX {
+                bd.native.Native.clipboard_set(bd.native.HOST, text)
+                // To this computer that is no news, but it is to the others.
+                desk.on_links(.None) { mut l =>
+                    if l.session != session && l.gets & bd.wire.ALLOW_CLIPBOARD != 0 { l.tell(sock, .Clip(text.clone())) }
+                }
+            }
+        }
+        .Want(asked) => {
+            let want = asked
+            want.display = s.real_display(want.display)
+            // Someone who only looks does not turn the others' heads.
+            if s.guests.len() > 1 && !s.may_arrange(i) { want.display = s.stage.display }
+            let moved = want.display != s.stage.display
+            if !moved && want.display != asked.display { desk.on_link(session) { mut l => l.tell(sock, .Looking(want.display)) } }
+            s.guests[i].governor.set_want(want, s.codec_for(s.guests[i].decodes, want.profile))
+            desk.on_link(session) { mut l => l.sound = want.audio }
+            if moved {
+                s.stage.display = want.display
+                // Everyone hears it, also who chose it. If two choose at once, both end up with the last one.
+                desk.on_links(.None) { mut l => l.tell(sock, .Looking(want.display)) }
+            }
+            s.look_again()
+            let _ = s.apply(desk, sock)
+            if moved && !s.synthetic { s.tell_sizes(desk, sock, .None) }
+        }
+        .Resize(to) => {
+            let barges = s.guests.len() > 1 && bd.link.now_us() < s.guests[i].came_us + MANNERS_US
+            if s.may_arrange(i) && !barges && !s.synthetic { s.resize(desk, sock, i, to) }
+        }
+        .Me(id) => {
+            if id.len() != 32 || !s.guests[i].id.is_empty() { return }
+            let known = std.enc.hex_str(id)
+            s.guests[i].allow = desk.config.with { c => c.allow_for(known) }
+            s.guests[i].id = move known
+            s.tell_who(desk)
+            s.settle(desk, sock)
+        }
+        .Decodes(bits) => {
+            if !s.can_show(bits) { return }
+            s.guests[i].decodes = bits
+            // To the others a display that turns black for a moment is worse than one that shows more than they see.
+            if s.guests.len() == 1 && !s.synthetic { bd.native.Native.monitor_hdr(flag(is_hdr(bits))) }
+            s.look_again()
+            let _ = s.apply(desk, sock)
+        }
+        .Uses(bits) => {
+            s.guests[i].uses = bits & bd.wire.ALLOW_ALL
+            s.settle(desk, sock)
+        }
+        _ => {}
+    }
+}
+
+/// Shows the people here where viewer `i` points, or no longer, as `bd.native.POINT_*`.
+priv fn Server.point(s: Server, i: u64, what: u32) needs { bd.native.Native } {
+    // A test picture is nowhere on this screen.
+    if s.synthetic { return }
+    let g: view Guest = s.guests[i]
+    bd.native.Native.point(g.session, what, g.x.to_u32(), g.y.to_u32(), g.color, name_of(g.name))
+}
+
+/// Lets go of the keys and mouse buttons that viewer `i` holds down, as far as `what`, a set of
+/// `bd.wire.ALLOW_*`, names them. What another one holds stays as it is.
+priv fn Server.let_go(mut s: Server, i: u64, what: u8) needs { bd.native.Native } {
+    let both: u8 = 0
+    if what & bd.wire.ALLOW_KEYBOARD != 0 {
+        let keys = std.mem.take(mut s.guests[i].keys)
+        if s.guests.all({ g => g.keys.is_empty() }) {
+            both |= bd.wire.ALLOW_KEYBOARD
+        } else {
+            for k in keys { bd.native.Native.input(bd.native.KEY, k.to_i32(), 0, 0, 0) }
+        }
+    }
+    if what & bd.wire.ALLOW_MOUSE != 0 {
+        if s.guests[i].pointing {
+            s.guests[i].pointing = false
+            s.point(i, bd.native.POINT_UP)
+        }
+        let buttons = std.mem.take(mut s.guests[i].buttons)
+        if s.guests.all({ g => g.buttons.is_empty() }) {
+            both |= bd.wire.ALLOW_MOUSE
+        } else {
+            let (x, y) = (s.guests[i].x, s.guests[i].y)
+            for b in buttons { bd.native.Native.input(bd.native.BUTTON, b.to_i32(), 0, x.to_i32(), y.to_i32()) }
+        }
+    }
+    if both != 0 { bd.native.Native.input_release(both.to_u32()) }
+}
+
+/// Works out anew what viewer `i` may do. Takes effect here, not in the viewer. Answers whether anything
+/// changed.
+priv fn Server.review(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64) -> bool needs { bd.native.System } {
+    let g: view Guest = s.guests[i]
+    let may = granted(g.allow, bd.native.Native.mouse_idle())
+    let gets = may & g.uses
+    let (session, news, lost) = (g.session, g.may != .Some(may), g.gets & ~gets)
+    if !news && gets == g.gets { return false }
+    s.guests[i].may = .Some(may)
+    s.guests[i].gets = gets
+    // A key or button held at that moment would otherwise stay down.
+    s.let_go(i, lost)
+    desk.on_link(session) { mut l =>
+        l.gets = gets
+        if news { l.tell(sock, .Allowed(may | bd.wire.CAN_POINT)) }
+    }
+    true
+}
+
+/// Has every change of what the viewers may do take effect.
+priv fn Server.settle(mut s: Server, desk: Desk, sock: std.os.Fd) needs { bd.native.System } {
+    let changed = false
+    for i in 0..s.guests.len() {
+        if s.review(desk, sock, i) { changed = true }
+    }
+    if !changed { return }
+    s.follow_clip()
+    let _ = s.apply(desk, sock)
+}
+
+/// Keeps an eye on what is copied here for as long as someone gets it.
+priv fn Server.follow_clip(mut s: Server) needs { bd.native.Native } {
+    let on = s.guests.any { g => g.gets & bd.wire.ALLOW_CLIPBOARD != 0 }
+    if on == s.stage.clip { return }
+    s.stage.clip = on
+    bd.native.Native.clipboard_watch(bd.native.HOST, flag(on))
+}
+
+/// Does what the owner wants of the viewers.
+priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: std.os.Fd) needs { bd.native.System } {
+    for m in desk.take_orders() {
+        if m is .Grant { session, allow } {
+            if s.guest_of(session) is .Some(i) {
+                s.guests[i].allow = allow & bd.wire.ALLOW_ALL
+                s.tell_who(desk)
+            }
+        }
+        if m is .Dismiss(session) {
+            if s.guest_of(session) is .Some(i) { s.end(desk, sock, i, .Some(.HostEnded)) }
+        }
+    }
+}
+
+/// Everything that happens because time passed.
+priv fn Server.tick(mut s: Server, desk: Desk, sock: std.os.Fd) needs { bd.native.System } fails { std.os.Errno } {
+    let now = bd.link.now_us()
+    s.follow_orders(desk, sock)
+    if desk.rotate.load(.Acquire) {
+        desk.rotate.store(false, .Release)
+        s.rotating = new_password(desk)?
+    }
+    for c in mut s.callers { c.link.flush(sock) }
+    s.callers.retain { c => now < c.until_us && !(c.done && c.link.outbox.is_idle()) }
+    s.tell_keepers(desk, sock)
+    if !desk.config.with({ c => c.sharing }) { s.end_all(desk, sock) }
+    while s.guests.find_index({ g => g.inbox.broken || now > g.heard_us + SILENCE_US }) is .Some(i) { s.end(desk, sock, i, .Some(.HostEnded)) }
+    if s.guests.is_empty() { return }
+    s.settle(desk, sock)
+    if desk.displays_changed.load(.Acquire) {
+        desk.displays_changed.store(false, .Release)
+        if !s.synthetic && bared(s.stage.bare, bd.native.Native.is_bare()) is .Some(bare) {
+            // Someone who sits down at a monitor should not get a second, invisible one next to it.
+            s.stage.bare = bare
+            if bare { let _ = suit(s.guests[0].governor.want, s.stage.display, is_hdr(s.guests[0].decodes)) } else { bd.native.Native.monitor_hide() }
+        }
+        s.look_again()
+        let _ = s.apply(desk, sock)
+        let m = bd.wire.Msg.Welcome { name: s.name.clone(), os: os_code(), displays: bd.native.displays().len().to_u8() }
+        desk.on_links(.None) { mut l => l.tell(sock, m) }
+        if !s.synthetic { s.tell_sizes(desk, sock, .None) }
+    }
+    // The system stops a capture when a display sleeps or goes away. Keep trying, gently.
+    if desk.capture_lost.load(.Acquire) && now > s.stage.restart_us + 1_000_000 {
+        desk.capture_lost.store(false, .Release)
+        s.stage.restart_us = now
+        s.stage.capture = .None
+        bd.native.Native.capture_stop()
+        // A display that was asleep only says how large it is once it wakes. And a visit that began on the
+        // lock screen could not choose a size yet.
+        if !s.synthetic && s.stage.sizes[std.num.min(s.stage.display, 15).to_u64()].w == 0 { let _ = suit(s.guests[0].governor.want, s.stage.display, is_hdr(s.guests[0].decodes)) }
+        s.look_again()
+        let _ = s.apply(desk, sock)
+    }
+    for g in mut s.guests {
+        if !g.inbox.owes_ack { continue }
+        g.inbox.write_ack(mut s.plain)
+        let ack: [u8] = s.plain
+        desk.on_link(g.session) { mut l => l.send(sock, ack) }
+    }
+    desk.on_links(.None) { mut l => l.flush(sock) }
+}
+
+priv fn Server.end_all(mut s: Server, desk: Desk, sock: std.os.Fd) needs { bd.native.System } {
+    while !s.guests.is_empty() { s.end(desk, sock, 0, .Some(.HostEnded)) }
+}
+
+/// Ends the visit of viewer `i`. `why` is told to them unless they left by themselves.
+priv fn Server.end(mut s: Server, desk: Desk, sock: std.os.Fd, i: u64, why: Option<bd.wire.Ending>) needs { bd.native.System } {
+    s.let_go(i, bd.wire.ALLOW_ALL)
+    s.point(i, bd.native.POINT_GONE)
+    let .Some(g) = s.guests.try_remove(i) else { return }
+    let Guest { session, name, opener, inbox, lock, .. } = move g
+    let taken = desk.links.with { mut l =>
+        if l.find_index({ x => x.session == session }) is .Some(at) { l.try_remove(at) } else { Option<bd.link.Link>.None }
+    }
+    s.tell_who(desk)
+    if !(why is .Some(.Replaced)) { s.announce(session, name, false) }
+    if s.guests.is_empty() {
+        bd.native.Native.capture_stop()
+        if !s.synthetic {
+            bd.native.Native.resize_undo()
+            bd.native.Native.monitor_hide()
+        }
+        s.follow_clip()
+        s.stage = Stage {}
+        desk.away.store(0, .Release)
+    } else {
+        s.follow_clip()
+        let _ = s.apply(desk, sock)
+    }
+    // Whoever saw the password once should not be able to come back with it.
+    if lock is .Rotating { desk.rotate.store(true, .Release) }
+    let .Some(link) = move taken else { return }
+    let .Some(reason) = why else { return }
+    link.tell(sock, .Bye(reason))
+    s.callers.push(Caller {
+        client: 0
+        link: move link
+        opener: move opener
+        inbox: move inbox
+        binding: [0; 32], lock, secret: s.rotating
+        reply: std.bytes.Bytes.new()
+        until_us: bd.link.now_us() + FAREWELL_US
+        done: true
+    })
+}
+
+/// Sends what this computer plays. A big picture takes a while to go out, and sound does not wait for it.
+priv fn pass_sound(desk: Desk, sock: std.os.Fd) needs { bd.native.System } {
+    let ev = bd.native.Event {}
+    let count: u32 = 0
+    let last = std.bytes.Bytes.new()
+    while !desk.is_over() {
+        if bd.native.Native.wait(bd.native.SOUND, mut ev, 100) == 0 || ev.kind != bd.native.AUDIO { continue }
+        count = count.wrapping_add(1)
+        let body = std.bytes.Bytes.with_capacity(bd.wire.MTU)
+        body.push_byte(bd.wire.F_AUDIO)
+        body.push_u32_le(count)
+        body.push_bytes(bd.native.payload(bd.native.SOUND, ev))
+        let now = bd.link.now_us()
+        desk.on_links(.None) { mut l =>
+            if l.sound && l.gets & bd.wire.ALLOW_AUDIO != 0 {
+                // Before the new one: the viewer passes over anything older than what it has.
+                if now < l.lossy_until_us && !last.is_empty() { l.send(sock, last) }
+                l.send(sock, body)
+            }
+        }
+        last = move body
+    }
+}
+
+/// Sends what the encoder and the rest of this computer produce, as soon as they do.
+priv fn pump(desk: Desk, sock: std.os.Fd) needs { bd.native.System } {
+    let ev = bd.native.Event {}
+    let frame: u32 = 0
+    let batch = video_buffers()
+    while !desk.is_over() {
+        if bd.native.Native.wait(bd.native.HOST, mut ev, 100) == 0 { continue }
+        let data = bd.native.payload(bd.native.HOST, ev)
+        if ev.kind == bd.native.VIDEO {
+            let count = bd.video.chunk_count(data.len())
+            if count == 0 || count > bd.video.MAX_CHUNKS { continue }
+            frame = frame.wrapping_add(1)
+            let head = bd.video.Head { key: ev.a != 0, codec: ev.b, frame, index: 0, count: count.to_u16(), ts: ev.ts }
+            // A viewer can ask for a lost chunk before the whole frame has gone out.
+            desk.history.with { mut h => h.keep(head, move data) }
+            send_chunks(desk, sock, .None, frame, [], mut batch)
+        } else if ev.kind == bd.native.CLIPBOARD {
+            let text = std.text.from_utf8_lossy(data)
+            desk.on_links(.None) { mut l =>
+                if l.gets & bd.wire.ALLOW_CLIPBOARD != 0 { l.tell(sock, .Clip(text.clone())) }
+            }
+        } else if ev.kind == bd.native.CURSOR {
+            let m = cursor_message(ev, move data)
+            desk.on_links(.None) { mut l => l.tell(sock, m) }
+        } else if ev.kind == bd.native.DISPLAYS {
+            desk.displays_changed.store(true, .Release)
+        } else if ev.kind == bd.native.CAPTURE_LOST {
+            desk.capture_lost.store(true, .Release)
+        } else if ev.kind == bd.native.AWAY {
+            desk.away.store(ev.a, .Release)
+            desk.on_links(.None) { mut l => l.tell(sock, .Away((ev.a & 0xFF).to_u8())) }
+        }
+    }
+}
+
+priv fn cursor_message(ev: bd.native.Event, move rgba: Vec<u8>) -> bd.wire.Msg {
+    if ev.a == 0 { return .CursorHidden }
+    .Cursor {
+        w: (ev.a >> 16).to_u16(), h: (ev.a & 0xFFFF).to_u16()
+        hot_x: (ev.b >> 16).to_u16(), hot_y: (ev.b & 0xFFFF).to_u16()
+        scale: ev.c.to_u8(), rgba: move rgba
+    }
+}
+
+priv fn video_buffers() -> Vec<std.bytes.Bytes> {
+    [std.bytes.Bytes.with_capacity(bd.wire.BODY_MAX) for _i in 0..BATCH]
+}
+
+/// Sends a frame to everyone or repairs one viewer's losses. Each thread reuses its own buffers.
+priv fn send_chunks(desk: Desk, sock: std.os.Fd, whom: Option<u32>, frame: u32, wanted: [u16], mut batch: Vec<std.bytes.Bytes>) needs { bd.native.System } {
+    let started = bd.link.now_us()
+    // Eight times the average rate, and never below 300 Mbit/s.
+    let mbps = std.num.max(desk.kbps.load(.Relaxed).to_u64() * 8 / 1_000, 300)
+    loop (from: u64 = 0) {
+        let (n, more) = desk.history.with { h => h.batch(frame, wanted, from, mut batch) }
+        // No socket operation holds the history lock. Let sound and acknowledgements in between batches.
+        if n != 0 {
+            desk.on_links(whom) { mut l =>
+                for i in 0..n { l.send(sock, batch[i]) }
+            }
+        }
+        if !more { break }
+        let to = from + batch.len()
+        // Repairs run on the thread that receives input, so it must not sleep here.
+        if whom.is_none() && to > BURST {
+            let due = started + (to - BURST) * bd.wire.MTU * 8 / mbps
+            let now = bd.link.now_us()
+            if due > now + 500 {
+                std.tasks.sleep(std.time.nanos((due - now) * 1_000)) catch { _ => return }
+            }
+        }
+        continue(to)
+    }
+}

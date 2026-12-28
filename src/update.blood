@@ -1,0 +1,134 @@
+/// Newer versions: where they are, whether they are genuine, and getting them.
+///
+/// Every release on GitHub comes with `release.txt`, a list of its files that ends in a signature. Only what
+/// that list names is ever used. So whoever changes a file over there, or on its way here, gets nowhere
+/// without the key that releases are signed with.
+namespace bd.update
+
+/// The packaging script and the release workflow read it from here.
+pub const VERSION: str = "0.4.0"
+const RELEASES: str = "https://github.com/davutac/blooddesk/releases"
+/// The public half of that key. The other one is a secret of the repository.
+const KEY: str = "47f51ede39d0960a8831879355c2a598f09e7de8d75de9633a8d143ba89473e0"
+const LIST_MAX: u64 = 4_096
+const FILE_MAX: u64 = 268_435_456
+const SEAL: str = "\nseal "
+
+/// What a release has for a system like this one.
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str
+    pub file: str
+    pub size: u64
+    /// SHA-256, as hex.
+    pub sum: str
+}
+
+@derive(Eq, Show)
+pub enum News {
+    /// Nobody has looked yet.
+    Unknown
+    /// This is the latest version.
+    Latest
+    Newer { release: Release }
+    Failed { why: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Doing {
+    Nothing
+    Looking
+    Loading
+    /// The new version is where this one was, and waits for this one to end.
+    Placed
+}
+
+/// What the window knows about newer versions.
+@derive(Eq, Show)
+pub struct State {
+    pub news: News = .Unknown
+    pub doing: Doing = .Nothing
+    /// Why the last attempt to install one failed, until the window has seen it.
+    pub trouble: str = ""
+}
+
+/// The three numbers of a version like `1.20.3`.
+priv fn numbers(version: str) -> Option<[u64; 3]> {
+    let parts = version.split(".")
+    if parts.len() != 3 { return .None }
+    let out: [u64; 3] = [0; 3]
+    for i in 0..3u64 { out[i] = std.num.parse_u64(parts[i]) catch { _ => return .None } }
+    .Some(out)
+}
+
+pub fn is_newer(version: str, than: str) -> bool {
+    let .Some(a) = numbers(version) else { return false }
+    let .Some(b) = numbers(than) else { return false }
+    for i in 0..3u64 {
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    false
+}
+
+/// Whether the program that answered `--version` with `said` is older than this one. One that has no answer
+/// does not work, so it counts as older too.
+pub fn is_older(said: Option<str>) -> bool {
+    let .Some(text) = said else { return true }
+    let parts = text.trim().split(" ")
+    parts.len() == 2 && parts[0] == "blooddesk" && is_newer(VERSION, parts[1])
+}
+
+/// Which of a release's files is for this system. The others, a disk image and a setup, are for people. What
+/// the setup installs is the portable program, so both update the same way.
+pub fn file_name() -> str { if std.os.target() is .Windows { "BloodDesk-windows-portable.exe" } else { "BloodDesk-mac-arm64.zip" } }
+
+/// What a list says about `file`, or nothing unless it was signed with the other half of `key`:
+///
+///     blooddesk 1.20.3
+///     <SHA-256> <size> <file>
+///     seal <signature of all the lines above>
+pub fn read_list(list: [u8], key: [u8; 32], file: str) -> Option<Release> {
+    let text = std.text.from_utf8_slice(list) catch { _ => return .None }
+    let at = text.find(SEAL) catch { _ => return .None }
+    let signed = text[0..at + 1].clone()
+    let seal = std.enc.hex_decode_vec(text[at + SEAL.len()..].trim()) catch { _ => return .None }
+    if seal.len() != 64 || std.crypto.ed25519_verify_bytes(key, std.bytes.of_str(signed), seal) != .Valid { return .None }
+    let lines = signed.lines()
+    let head = lines[0].split(" ")
+    if head.len() != 2 || head[0] != "blooddesk" || numbers(head[1]).is_none() { return .None }
+    for line in lines[1..] {
+        let parts = line.split(" ")
+        if parts.len() != 3 || parts[2] != file { continue }
+        let size = std.num.parse_u64(parts[1]) catch { _ => return .None }
+        if size == 0 || size > FILE_MAX { return .None }
+        return .Some(Release { version: head[1].clone(), file: file.clone(), size, sum: parts[0].clone() })
+    }
+    .None
+}
+
+/// Asks GitHub for the latest release. Takes as long as the network does.
+pub fn look() -> News needs { bd.native.Native } {
+    let list: Vec<u8> = Vec.filled(LIST_MAX, 0)
+    let n = bd.native.Native.fetch("$RELEASES/latest/download/release.txt", mut list)
+    if n == -404 { return .Failed { why: "GitHub has no release of BloodDesk yet." } }
+    if n < 0 { return .Failed { why: "GitHub cannot be reached right now." } }
+    let .Some(key) = bd.config.bytes32(KEY) else { return .Unknown }
+    let .Some(release) = read_list(list[0..n.to_u64()], key, file_name()) else {
+        return .Failed { why: "The latest release is not signed the way it should be, so BloodDesk leaves it alone." }
+    }
+    if is_newer(release.version, VERSION) { .Newer { release } } else { .Latest }
+}
+
+/// Whether `data` is the file that was released.
+pub fn Release.is_it(r: Release, data: [u8]) -> bool { data.len() == r.size && std.enc.hex_str(std.crypto.sha256(data)) == r.sum }
+
+/// Puts a release where this program is, which goes on as it was until it ends. Answers what went wrong, if
+/// anything did, and then nothing has changed.
+pub fn install(r: Release) -> Option<str> needs { bd.native.Native } {
+    let data: Vec<u8> = Vec.filled(r.size, 0)
+    let n = bd.native.Native.fetch("$RELEASES/download/v${r.version}/${r.file}", mut data)
+    if n < 0 { return .Some("BloodDesk ${r.version} could not be downloaded.") }
+    if n.to_u64() != r.size || !r.is_it(data) { return .Some("What arrived is not what was released, so nothing was installed.") }
+    let failed = bd.native.Native.update_put(data)
+    if failed == 0 { .None } else { .Some("BloodDesk could not replace itself (error $failed). It has to be in a folder it may write to.") }
+}

@@ -1,0 +1,403 @@
+namespace bd.face
+
+priv fn with_tabs(n: u32, width: f32) -> bd.app.App {
+    let a = bd.app.App { name: "x", width }
+    for i in 1..=n { a.tabs.push(bd.app.Tab { id: i, seat: 0, to: "", name: "" }) }
+    a
+}
+
+test "there is always something to drag the window by" {
+    for own_buttons in [false, true] {
+        for n in 0..=8u32 {
+            for width in [MIN_W, WIDTH, 2_400.0] {
+                let a = with_tabs(n, width)
+                a.own_buttons = own_buttons
+                a.front = n
+                if n > 0 { a.tabs[n.to_u64() - 1].face = bd.viewer.Face { stage: .Live, allow: 0 } }
+                let (from, to) = free_strip(a)
+                assert width - from - to >= 24.0
+            }
+        }
+    }
+}
+
+test "full screen has a way out next to what else is in the band" {
+    for n in 0..=1u32 {
+        let a = with_tabs(n, WIDTH)
+        a.front = n
+        let before = right_w(a)
+        a.full = true
+        assert right_w(a) == before + TAB_H + TAB_GAP
+        // Windows has its three buttons there all the time.
+        a.own_buttons = true
+        assert buttons_w(a) == 3.0 * BUTTON_W
+    }
+}
+
+test "someone using the mouse over there does not move the tabs" {
+    for n in 1..=8u32 {
+        for width in [MIN_W, WIDTH, 2_400.0] {
+            let a = with_tabs(n, width)
+            a.front = n
+            a.tabs[n.to_u64() - 1].face = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_ALL }
+            let before = tab_w(a)
+            a.tabs[n.to_u64() - 1].face.allow = bd.host.granted(bd.wire.ALLOW_ALL, 0)
+            assert tab_w(a) == before
+        }
+    }
+    let a = with_tabs(1, WIDTH)
+    a.tabs[0].face = bd.viewer.Face { stage: .Live, allow: bd.host.granted(bd.wire.ALLOW_ALL, 0) }
+    assert shown_limits(a, 0) == "Mouse in use"
+}
+
+test "wheels start at the old password and stop at the new one" {
+    let a = bd.app.App { name: "x" }
+    a.take_code("abc-def-ghj")
+    a.take_code("222-333-444")
+    let to = a.turns.to_f32() * PASSING
+    assert glyph(a, 0, to - PASSING) == "a" && glyph(a, 8, to - PASSING) == "j"
+    assert glyph(a, 0, to) == "2" && glyph(a, 8, to) == "4"
+    assert glyph(a, 4, to - 1.0).len() == 1
+    // Nothing to show before the first password, and dots for one the owner chose.
+    assert glyph(bd.app.App { name: "x" }, 0, 0.0) == ""
+    a.choices.own = true
+    assert glyph(a, 0, to) == "•"
+}
+
+priv fn paint(a: bd.app.App, mut v: ui.View<bd.app.Msg>) { draw(ui.app.MAIN, a, mut v) }
+
+test "the plus finds the address field, and home has no cross" {
+    let a = with_tabs(1, WIDTH)
+    let w = ui.Scene.open<bd.app.Msg>(1_024, WIDTH, HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(a, mut sh, text, paint)
+    ui.dispatch_with(mut w, mut a, .Address, paint, { mut _a, move _m, move c =>
+        c.focus(address_id())
+        c
+    })
+    let _ = w.step_with(a, mut sh, text, paint)
+    assert w.focused() == address_id()
+    let band = root_id().child("band")
+    assert w.slab.v.decl.find(band.child("tab1").child("end")).is_some()
+    assert w.slab.v.decl.find(band.child("home")).is_some() && w.slab.v.decl.find(band.child("home").child("end")).is_none()
+}
+
+/// Visitors with the sessions 1 to `n`, who may use everything.
+priv fn guests(n: u32) -> Vec<bd.wire.Visitor> { [bd.wire.Visitor { session: i, name: "Attic", allow: bd.wire.ALLOW_ALL } for i in 1..=n] }
+
+priv fn me_id() -> ui.Id { root_id().child("home").child("connect").child("this").child("me") }
+
+test "the password stays in sight while someone is connected" {
+    for n in 1..=5u32 {
+        let a = bd.app.App { name: "x", width: MIN_W, sharing: .Busy, viewers: guests(n) }
+        let w = ui.Scene.open<bd.app.Msg>(1_024, MIN_W, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        assert w.slab.v.decl.find(me_id().child("top").child("lock").child("code")).is_some()
+        assert w.slab.v.decl.find(me_id().child("guests")).is_some()
+    }
+}
+
+test "every visitor has switches of their own, and a screen reader says whose" {
+    let a = bd.app.App { name: "x", sharing: .Busy, viewers: guests(2) }
+    a.viewers[1].name = "Barn"
+    a.viewers[1].allow = bd.wire.ALLOW_MOUSE
+    let w = ui.Scene.open<bd.app.Msg>(1_024, WIDTH, HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let list = me_id().child("guests")
+    let barn = list.child("guest").index(2).child("may")
+    assert w.a11y.speak(barn.child("Mouse").child("switch")) == "Mouse for Barn, switch, checked"
+    assert w.a11y.speak(barn.child("Sound").child("switch")) == "Sound for Barn, switch"
+}
+
+test "what the person here does not want to use counts as a limit too" {
+    let a = with_tabs(1, WIDTH)
+    a.tabs[0].face = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_ALL }
+    assert limits(a.tabs[0]) == ""
+    a.tabs[0].face.uses = bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_KEYBOARD
+    assert limits(a.tabs[0]) == "Mouse only"
+    // Whoever does not use the mouse does not care who else does.
+    a.tabs[0].face.uses = bd.wire.ALLOW_KEYBOARD
+    a.tabs[0].face.allow = bd.host.granted(bd.wire.ALLOW_ALL, 0)
+    assert limits(a.tabs[0]) == "Keyboard only"
+}
+
+test "home says when the firewall keeps others out, and what to press" {
+    let fine = bd.native.CAN_CAPTURE | bd.native.CAN_CONTROL
+    for (more, button) in [(0u32, ""), (bd.native.WALLED, "allow"), (bd.native.PUBLIC, "settings")] {
+        let a = bd.app.App { name: "x", width: MIN_W, sharing: .On, access: fine | more }
+        let w = ui.Scene.open<bd.app.Msg>(1_024, MIN_W, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let row = me_id().child("access")
+        assert w.slab.v.decl.find(row).is_some() == (more != 0)
+        for name in ["allow", "settings", "reopen"] { assert w.slab.v.decl.find(row.child(name)).is_some() == (name == button) }
+    }
+}
+
+priv fn newer() -> bd.update.State {
+    bd.update.State { news: .Newer { release: bd.update.Release { version: "9.1.0", file: "x", size: 200, sum: "" } } }
+}
+
+test "home offers a newer version once nothing else is in the way" {
+    let fine = bd.native.CAN_CAPTURE | bd.native.CAN_CONTROL
+    for (access, doing, line, button) in [
+        (fine, bd.update.Doing.Nothing, true, true), (fine, bd.update.Doing.Loading, true, false), (fine, bd.update.Doing.Placed, true, false)
+        (fine | bd.native.WALLED, bd.update.Doing.Nothing, false, false)
+    ] {
+        let a = bd.app.App { name: "x", width: MIN_W, sharing: .On, access, update: newer() }
+        a.update.doing = doing
+        let w = ui.Scene.open<bd.app.Msg>(1_024, MIN_W, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let row = me_id().child("news")
+        assert w.slab.v.decl.find(row).is_some() == line
+        assert w.slab.v.decl.find(row.child("update")).is_some() == button
+    }
+}
+
+test "an update says how far it is, and what it ends" {
+    let a = bd.app.App { name: "x", update: newer() }
+    assert news(a) == "BloodDesk 9.1.0 is available." && price(a) == ""
+    a.update.doing = .Loading
+    a.loaded = 50
+    assert news(a) == "Getting BloodDesk 9.1.0: 25 %"
+    a.viewers = guests(1)
+    assert price(a).contains("password here changes")
+    a.choices.own = true
+    assert price(a) == "Updating ends the open connections."
+    // On a Mac they are with the one in the background, which waits for them to leave.
+    a.background = true
+    assert price(a) == ""
+    a.own_buttons = true
+    assert price(a) != ""
+    let b = with_tabs(1, WIDTH)
+    assert price(b) != ""
+    b.tabs[0].face.stage = .Ended { title: "", text: "" }
+    assert price(b) == ""
+}
+
+test "the settings say which version this is only where it can change" {
+    for can in [true, false] {
+        let a = bd.app.App { name: "x", page: .Settings, can_update: can, update: newer() }
+        let w = ui.Scene.open<bd.app.Msg>(1_024, WIDTH, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let card = root_id().child("home").child("settings").child("all").child("list").child("card")
+        assert w.slab.v.decl.find(card.child("version").child("update")).is_some() == can
+        assert w.slab.v.decl.find(card.child("looks")).is_some() == can
+    }
+}
+
+test "a computer with an open tab says so, and its button leads there" {
+    let spot = bd.app.Spot { key: "aa", name: "Attic", os: bd.wire.OS_MAC, addr: "10.0.0.2" }
+    let list = root_id().child("home").child("connect").child("list")
+    let asking: bd.viewer.Stage = .Asking { chosen: false, note: "", fingerprint: "" }
+    let ended: bd.viewer.Stage = .Ended { title: "Disconnected", text: "" }
+    for near in [true, false] {
+        for (stage, more) in [(bd.viewer.Stage.Live, ", Connected"), (bd.viewer.Stage.Reaching, ", Connecting"), (asking.clone(), ", Waiting for the password"), (ended.clone(), "")] {
+            let a = with_tabs(1, WIDTH)
+            a.tabs[0].face = bd.viewer.Face { stage: stage.clone(), whom: "aa" }
+            if near { a.spots = [spot.clone()] } else { a.recent = [spot.clone()] }
+            let w = ui.Scene.open<bd.app.Msg>(1_024, WIDTH, HEIGHT)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+            let item = if near { list.child("tiles").child("line").index(0).child("aa") } else { list.child("aa") }
+            let way = if near { item.child("top").child("enter") } else { item }
+            assert w.a11y.speak(item) == "button, Attic, macOS$more"
+            assert w.slab.v.decl.find(way.child("show")).is_some() == !more.is_empty()
+            assert w.slab.v.decl.find(way.child("connect")).is_some() == more.is_empty()
+        }
+    }
+}
+
+test "the tab of a connected computer carries a dot, however narrow it is" {
+    let band = root_id().child("band")
+    for n in [2u32, 8] {
+        let a = with_tabs(n, MIN_W)
+        for t in mut a.tabs { t.name = "Attic" }
+        a.tabs[0].face.stage = .Live
+        let w = ui.Scene.open<bd.app.Msg>(1_024, MIN_W, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        for (tab, live) in [("tab1", true), ("tab2", false)] {
+            let at = band.child(tab)
+            let dot = if tab_w(a) < TAB_SNUG { at.child("dot") } else { at.child("mark").child("badge") }
+            assert w.slab.v.decl.find(dot).is_some() == live
+            assert w.a11y.speak(at).contains("Attic, Connected") == live
+        }
+    }
+}
+
+/// How much of `id` is to be seen, from 0 to 1.
+priv fn seen(w: ui.Scene<bd.app.Msg>, id: ui.Id) -> f32 {
+    let .Some(i) = w.slab.shown.find(id) else { return -1.0 }
+    w.slab.shown.alpha[i]
+}
+
+/// Hands one input to the page and draws it again. Visits are only written down, in a text that home does not show.
+priv fn give(mut w: ui.Scene<bd.app.Msg>, mut a: bd.app.App, mut sh: ui.FakeShell, ev: ui.Input) {
+    w.input_with(mut a, ev, paint, { mut a, move m, move c =>
+        if m is .Visit { spot } { a.draft.push(spot.name) }
+        c
+    })
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+}
+
+test "the button of a computer comes with the mouse, and one press on it is enough" {
+    let list = root_id().child("home").child("connect").child("list")
+    for near in [true, false] {
+        let a = with_tabs(0, WIDTH)
+        let spots: Vec<bd.app.Spot> = [bd.app.Spot { key: "aa", name: "Attic", os: bd.wire.OS_MAC, addr: "10.0.0.2" }, bd.app.Spot { key: "bb", name: "Barn", os: bd.wire.OS_MAC, addr: "10.0.0.3" }]
+        if near { a.spots = spots.clone() } else { a.recent = spots.clone() }
+        let w = ui.Scene.open<bd.app.Msg>(1_024, WIDTH, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let home = if near { list.child("tiles").child("line").index(0) } else { list }
+        let (first, second) = (home.child("aa"), home.child("bb"))
+        let one = if near { first.child("top").child("enter").child("connect") } else { first.child("connect") }
+        let two = if near { second.child("top").child("enter").child("connect") } else { second.child("connect") }
+        assert seen(w, one) == 0.0 && seen(w, two) == 0.0
+        let .Some(card) = w.rect_of(first) else { assert false; return }
+        let .Some(button) = w.rect_of(one) else { assert false; return }
+
+        // Onto the computer, then onto its button, and away again.
+        let (x, y) = (card.x + 4.0, card.y + 4.0)
+        give(mut w, mut a, mut sh, .Move { x, y })
+        assert seen(w, one) == 1.0 && seen(w, two) == 0.0
+        let (bx, by) = (button.x + button.w * 0.5, button.y + button.h * 0.5)
+        give(mut w, mut a, mut sh, .Move { x: bx, y: by })
+        assert seen(w, one) == 1.0 && seen(w, two) == 0.0
+        give(mut w, mut a, mut sh, .Move { x: 4.0, y: HEIGHT - 4.0 })
+        assert seen(w, one) == 0.0
+
+        // One click beside the button does nothing at all, the second visits, the third is no other pair.
+        give(mut w, mut a, mut sh, .Move { x, y })
+        for n in 1..=3u32 {
+            give(mut w, mut a, mut sh, .Down { x, y })
+            give(mut w, mut a, mut sh, .Up { x, y })
+            assert a.draft == if n < 2 { "" } else { "Attic" }
+        }
+        a.draft = ""
+        give(mut w, mut a, mut sh, .Down { x: bx, y: by })
+        give(mut w, mut a, mut sh, .Up { x: bx, y: by })
+        assert a.draft == "Attic"
+
+        // The keyboard goes from computer to computer, and Return visits.
+        for (key, name) in [(ui.KeyIn.Enter, "Barn"), (ui.KeyIn.Space, "Barn")] {
+            a.draft = ""
+            give(mut w, mut a, mut sh, .Move { x: 4.0, y: HEIGHT - 4.0 })
+            w.input_with(mut a, .Focus { id: first }, paint, { mut _a, move _m, move c => c })
+            give(mut w, mut a, mut sh, .Key { key: .Tab })
+            assert w.focused() == second
+            give(mut w, mut a, mut sh, .Key { key })
+            assert a.draft == name
+        }
+    }
+}
+
+/// A visit with its options open.
+priv fn with_options(move now: bd.viewer.Options, height: f32) -> bd.app.App {
+    let a = with_tabs(1, MIN_W)
+    a.height = height
+    a.front = 1
+    a.tabs[0].face.stage = .Live
+    a.options = .Some(bd.app.Drawer { tab: 1, now: move now })
+    a
+}
+
+/// Presses the middle of `id`, or another place, and answers what that asked for.
+priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.KeyIn>) -> str {
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let (x, y) = at ?? (if w.rect_of(id) is .Some(r) { (r.x + r.w * 0.5, r.y + r.h * 0.5) } else { (-1.0, -1.0) })
+    let events: Vec<ui.Input> = if key is .Some(k) { [.Key { key: k }] } else { [.Move { x, y }, .Down { x, y }, .Up { x, y }] }
+    let said = ""
+    for ev in events {
+        w.input_with(mut said, ev, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
+            match m {
+                .Options => s.push("close")
+                .Pick { what, value } => s.push("$what=$value")
+                .Unfold { sheet } => s.push("$sheet")
+                .Window { what } => s.push("window $what")
+                _ => s.push("else")
+            }
+            c
+        })
+    }
+    said
+}
+
+priv fn options_id() -> ui.Id { ui.key("window").child("options") }
+
+priv fn list_id() -> ui.Id { options_id().child("place").child("panel").child("all").child("list") }
+
+test "the options close with a click beside them, wherever that is, and with Escape" {
+    let a = with_options(bd.viewer.Options {}, MIN_H)
+    let none = ui.key("none")
+    for at in [(4.0f32, 4.0f32), (4.0, MIN_H - 4.0), (MIN_W * 0.5, MIN_H * 0.5), (MIN_W - 2.0, MIN_H - 2.0), (MIN_W - 40.0, BAND * 0.5)] {
+        assert press(a, none, .Some(at), .None) == "close"
+    }
+    assert press(a, none, .None, .Some(.Escape)) == "close"
+    // The panel itself is not beside it.
+    assert press(a, list_id().child("rule"), .None, .None) == ""
+}
+
+test "each option says what it changes to" {
+    let list = list_id()
+    let o = bd.viewer.Options { hdr: .Some(true), displays: 2, sizes: [bd.wire.Size { w: 1_920, h: 1_080 }] }
+    let a = with_options(o.clone(), HEIGHT)
+    assert press(a, list.child("quality").child("is").child("over").child("Best"), .None, .None) == "${bd.native.MENU_PROFILE}=2"
+    assert press(a, list.child("size").child("is").child("over").child("Zoom"), .None, .None) == "${bd.native.MENU_SCALE}=100"
+    assert press(a, list.child("one").child("Keyboard"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_KEYBOARD}"
+    assert press(a, list.child("hdr"), .None, .None) == "${bd.native.MENU_HDR}=0"
+    assert press(a, list.child("swap"), .None, .None) == "${bd.native.MENU_SWAP}=1"
+    assert press(a, list.child("sizes"), .None, .None) == "${bd.app.Sheet.Sizes}"
+    assert press(a, list.child("full"), .None, .None) == "window ${bd.native.FILL}"
+    a.options = .Some(bd.app.Drawer { tab: 1, sheet: .Sizes, now: o.clone() })
+    assert press(a, list.child("one1"), .None, .None) == "${bd.native.MENU_SIZE}=1"
+    assert press(a, list.child("back"), .None, .None) == "${bd.app.Sheet.All}"
+    a.options = .Some(bd.app.Drawer { tab: 1, sheet: .Displays, now: o.clone() })
+    assert press(a, list.child("one1"), .None, .None) == "${bd.native.MENU_DISPLAY}=1"
+}
+
+test "what the other computer does not allow cannot be switched on" {
+    let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_MOUSE }, HEIGHT)
+    assert press(a, list_id().child("one").child("Mouse"), .None, .None) == ""
+    assert press(a, list_id().child("two").child("Sound"), .None, .None) != ""
+}
+
+test "the options are as high as what is in them, and never higher than the window" {
+    let sizes = [bd.wire.Size { w: 1_920, h: 1_080 } for _i in 0..40u64]
+    let few = bd.viewer.Options {}
+    let many = bd.viewer.Options { scale: 150, hdr: .Some(false), displays: 3, about: "x", sizes: sizes.clone() }
+    for o in [few, many] {
+        for sheet in [bd.app.Sheet.All, .Displays, .Sizes] {
+            let a = with_options(o.clone(), 2_400.0)
+            a.options = .Some(bd.app.Drawer { tab: 1, sheet, now: o.clone() })
+            for height in [2_400.0f32, MIN_H] {
+                a.height = height
+                let w = ui.Scene.open<bd.app.Msg>(2_048, MIN_W, height)
+                w.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+                let (.Some(panel), .Some(list)) = (w.rect_of(options_id().child("place").child("panel")), w.rect_of(list_id())) else { assert false; return }
+                assert panel.y + panel.h <= height - PANEL_AIR && panel.x >= 0.0 && panel.x + panel.w <= MIN_W
+                if height > MIN_H { assert std.f32.abs(panel.h - list.h) < 0.5 }
+            }
+        }
+    }
+}

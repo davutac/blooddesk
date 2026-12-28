@@ -1,0 +1,231 @@
+namespace bd.video
+
+priv struct Run {
+    shown: Vec<u32> = []
+    keys_asked: u64 = 0
+    wrong: u64 = 0
+}
+
+priv fn body_of(frame: u32) -> Vec<u8> {
+    std.rand.stream_bytes(frame.to_u64(), 1 + (frame.to_u64() * 7919) % 60_000)
+}
+
+/// Sends `frames` frames at 60 fps over a link with `loss_pct` loss and a 4 ms round trip.
+priv fn play(frames: u32, loss_pct: u64, seed: u64) -> Run {
+    let rng = std.rand.seeded(seed)
+    let out = Run {}
+    let hist = History {}
+    let batch = [std.bytes.Bytes.new() for _i in 0..16u64]
+    let asm = Assembler {}
+    let scratch = std.bytes.Bytes.new()
+    let want_key = true
+    let now: u64 = 1_000
+    for f in 0..frames {
+        let data = body_of(f)
+        let count = chunk_count(data.len()).to_u16()
+        let head = Head { key: want_key, codec: bd.wire.CODEC_HEVC, frame: f, index: 0, count, ts: f }
+        want_key = false
+        let air: Vec<Vec<u8>> = []
+        for i in 0..count {
+            write_chunk(mut scratch, Head { index: i, ..head }, data)
+            air.push(scratch.view_of().to_vec())
+        }
+        hist.keep(head, move data)
+        // Four 4 ms ticks per frame.
+        for _t in 0..4u64 {
+            for p in air {
+                if rng.below(100) >= loss_pct { asm.on_chunk(p.view_of()[1..], now) }
+            }
+            air = []
+            while asm.pop(now) is .Some(fr) {
+                if fr.data != body_of(fr.frame) { out.wrong += 1 }
+                out.shown.push(fr.frame)
+            }
+            let asked: Vec<(u32, Vec<u16>)> = []
+            asm.repair(now, 4_000) { frame, idx =>
+                asked.push((frame, idx.to_vec()))
+            }
+            for q in asked {
+                loop (from: u64 = 0) {
+                    let (n, more) = hist.batch(q.0, q.1, from, mut batch)
+                    for i in 0..n { air.push(batch[i].view_of().to_vec()) }
+                    if !more { break }
+                    continue(from + batch.len())
+                }
+            }
+            if asm.need_key && f > 0 && !want_key {
+                want_key = true
+                out.keys_asked += 1
+            }
+            now += 4_000
+        }
+    }
+    out
+}
+
+test "every frame plays, in order, on a clean link" {
+    let r = play(120, 0, 1)
+    assert r.shown.len() == 120
+    assert r.wrong == 0
+    assert r.keys_asked == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_batch(h: History, frame: u32, wanted: [u16], from: u64, mut bodies: Vec<std.bytes.Bytes>) -> (u64, bool) {
+    h.batch(frame, wanted, from, mut bodies)
+}
+
+test "batches reuse their buffers, including for repairs after the history wraps" {
+    let hist = History {}
+    let bodies = [std.bytes.Bytes.with_capacity(bd.wire.BODY_MAX) for _i in 0..3u64]
+    let scratch = std.bytes.Bytes.new()
+    assert hist.batch(0, [], 0, mut bodies) == (0, false)
+    for frame in 0..(HISTORY * 2 + 1) {
+        let data = std.rand.stream_bytes(frame, bd.wire.CHUNK * 4 + 1)
+        let head = Head { key: frame == 0, codec: bd.wire.CODEC_HEVC, frame: frame.to_u32(), index: 0, count: 5, ts: 10 }
+        hist.keep(head, data.clone())
+        for from in [0u64, 3] {
+            let (n, more) = fill_batch(hist, head.frame, [], from, mut bodies)
+            assert n == std.num.min(3, 5 - from) && more == (from == 0)
+            for i in 0..n {
+                write_chunk(mut scratch, Head { index: (from + i).to_u16(), ..head }, data)
+                assert bodies[i].view_of() == scratch.view_of()
+            }
+        }
+        if frame >= HISTORY {
+            assert hist.batch((frame - HISTORY).to_u32(), [], 0, mut bodies) == (0, false)
+        }
+    }
+    // A request can reach back into history, and a bad index does not displace a good one.
+    assert fill_batch(hist, 60, [4, 6, 1, 0], 0, mut bodies) == (2, true)
+    assert std.bytes.load_u32_le(bodies[0], 2) == 60
+    assert std.bytes.load_u16_le(bodies[0], 6) == 4 && std.bytes.load_u16_le(bodies[1], 6) == 1
+    assert fill_batch(hist, 60, [4, 6, 1, 0], 3, mut bodies) == (1, false)
+    assert std.bytes.load_u16_le(bodies[0], 6) == 0
+}
+
+priv fn arrive(mut a: Assembler, index: u16, count: u16, now_us: u64) {
+    let h = Head { key: true, codec: bd.wire.CODEC_HEVC, frame: 1, index, count, ts: 0 }
+    let b = std.bytes.Bytes.new()
+    let data: Vec<u8> = Vec.filled(count.to_u64() * bd.wire.CHUNK, 7)
+    write_chunk(mut b, h, data)
+    a.on_chunk(b.view_of()[1..], now_us)
+}
+
+priv fn asks(mut a: Assembler, now_us: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    a.repair(now_us, 4_000) { frame, missing =>
+        assert frame == 1 && !missing.is_empty()
+        for i in missing { out.push(i) }
+    }
+    out
+}
+
+test "a missing last packet is repaired even when the picture stops changing" {
+    let a = Assembler {}
+    arrive(mut a, 0, 3, 1_000)
+    arrive(mut a, 1, 3, 2_500)
+    assert a.wait_ms(2_500, 4_000) == 2
+    arrive(mut a, 1, 3, 4_000)
+    assert asks(mut a, 4_499).is_empty()
+    assert asks(mut a, 4_500) == [2]
+    assert asks(mut a, 14_499).is_empty()
+    assert asks(mut a, 14_500) == [2]
+    arrive(mut a, 2, 3, 15_000)
+    assert a.pop(15_000) is .Some(_)
+    assert a.repaired == 1
+}
+
+test "new gaps are reported without repeating earlier requests" {
+    let a = Assembler {}
+    arrive(mut a, 1, 5, 1_000)
+    assert asks(mut a, 1_000) == [0]
+    arrive(mut a, 3, 5, 1_200)
+    assert asks(mut a, 1_200) == [2]
+    assert asks(mut a, 3_200) == [4]
+    arrive(mut a, 0, 5, 4_000)
+    assert asks(mut a, 4_000).is_empty()
+    arrive(mut a, 4, 5, 4_500)
+    arrive(mut a, 2, 5, 5_000)
+    assert a.pop(5_000) is .Some(_)
+    assert a.repaired == 3
+}
+
+test "two missing frames do not each wait for the same retry timer" {
+    let a = Assembler {}
+    let b = std.bytes.Bytes.new()
+    let asked: Vec<u32> = []
+    for frame in [1u32, 4, 2, 3] {
+        let h = Head { key: frame == 1, codec: bd.wire.CODEC_HEVC, frame, index: 0, count: 1, ts: 0 }
+        write_chunk(mut b, h, [7])
+        a.on_chunk(b.view_of()[1..], 20_000)
+        while a.pop(20_000).is_some() {}
+        a.repair(20_000, 4_000) { which, missing =>
+            assert missing.is_empty()
+            asked.push(which)
+        }
+    }
+    assert asked == [2, 3]
+}
+
+test "a large frame still being sent in batches needs no repair" {
+    let a = Assembler {}
+    for i in 0..32u16 {
+        let t = 1_000 + i.to_u64() * 100 + (i / 16).to_u64() * 30_000
+        arrive(mut a, i, 32, t)
+        if i == 15 { assert asks(mut a, t + 25_000).is_empty() }
+        assert asks(mut a, t).is_empty()
+    }
+    assert a.pop(35_000) is .Some(_)
+    assert a.repaired == 0
+}
+
+test "ordinary loss is repaired without a key frame" {
+    let r = play(300, 2, 7)
+    assert r.wrong == 0
+    assert r.keys_asked == 0
+    assert r.shown.len() >= 298
+}
+
+test "terrible loss still never shows a damaged or late frame" {
+    for seed in 1..=4u64 {
+        let r = play(200, 35, seed)
+        assert r.wrong == 0
+        assert r.shown.len() > 60
+        for i in 1..r.shown.len() { assert r.shown[i] > r.shown[i - 1] }
+    }
+}
+
+test "malformed chunks are ignored" {
+    let a = Assembler {}
+    a.on_chunk([], 1)
+    a.on_chunk([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9], 1)
+    a.on_chunk([1, 0, 0, 0, 0, 5, 0, 5, 0, 0, 0, 0, 0, 9], 1)
+    a.on_chunk([1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 9], 1)
+    assert a.pop(2) is .None
+    assert a.received == 0
+}
+
+test "only well formed units reach the decoder" {
+    assert units_ok([0, 0, 0, 2, 1, 2, 0, 0, 0, 3, 1, 2, 3], bd.wire.CODEC_HEVC)
+    assert !units_ok([], bd.wire.CODEC_HEVC)
+    assert !units_ok([0, 0, 0, 9, 1, 2], bd.wire.CODEC_HEVC)
+    assert !units_ok([0, 0, 0, 2, 1, 2, 0], bd.wire.CODEC_HEVC)
+    assert !units_ok([255, 255, 255, 255, 1, 2], bd.wire.CODEC_HEVC)
+    assert !units_ok([0, 0, 0, 0], bd.wire.CODEC_HEVC)
+}
+
+test "AV1 units are checked before native code sees them" {
+    let av1 = bd.wire.CODEC_AV1
+    // A temporal delimiter, then a three byte frame.
+    assert units_ok([0x12, 0, 0x32, 3, 7, 8, 9], av1)
+    // An extension byte after the header.
+    assert units_ok([0x36, 0, 1, 7], av1)
+    assert !units_ok([], av1)
+    // Longer than what follows, cut off inside its size, and without a size.
+    assert !units_ok([0x32, 4, 7, 8, 9], av1)
+    assert !units_ok([0x32], av1)
+    assert !units_ok([0x36], av1)
+    assert !units_ok([0x32, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], av1)
+    assert !units_ok([0x30, 1, 7], av1)
+}

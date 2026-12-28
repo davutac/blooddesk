@@ -1,0 +1,151 @@
+/// A reliable, ordered message channel over datagrams, for everything that must arrive: keys, clicks,
+/// settings, clipboard. Pure state machines: the caller owns the socket and the clock.
+namespace bd.channel
+
+/// Segments allowed in flight.
+const WINDOW: u64 = 256
+const FIN: u8 = 1
+
+priv struct Segment {
+    data: Vec<u8>
+    fin: bool
+    sent_us: u64 = 0
+    tries: u32 = 0
+    acked: bool = false
+}
+
+pub struct Outbox {
+    segs: Vec<Segment> = []
+    /// Segments before this index are acknowledged and waiting to be dropped.
+    head: u64 = 0
+    /// Sequence number of `segs[head]`.
+    base: u32 = 0
+}
+
+pub fn Outbox.push(mut o: Outbox, msg: [u8]) {
+    let at: u64 = 0
+    loop (from: u64 = at) {
+        let to = std.num.min(from + bd.wire.SEGMENT, msg.len())
+        o.segs.push(Segment { data: msg[from..to].to_vec(), fin: to == msg.len() })
+        if to == msg.len() { break }
+        continue(to)
+    }
+}
+
+pub fn Outbox.is_idle(o: Outbox) -> bool { o.head == o.segs.len() }
+
+/// How long to wait for an acknowledgement before sending again.
+priv fn patience(rtt_us: u64, tries: u32) -> u64 {
+    let once = std.num.max(rtt_us * 3 / 2 + 8_000, 15_000)
+    std.num.min(once << std.num.min(tries, 6).to_u64() >> 1, 1_000_000)
+}
+
+/// Hands every segment that is due to `send`, as a frame body.
+pub fn Outbox.flush(mut o: Outbox, now_us: u64, rtt_us: u64, mut scratch: std.bytes.Bytes, send: [u8] -> ()) {
+    let end = std.num.min(o.segs.len(), o.head + WINDOW)
+    for i in o.head..end {
+        let s: view Segment = o.segs[i]
+        if s.acked { continue }
+        if s.tries > 0 && now_us < s.sent_us + patience(rtt_us, s.tries) { continue }
+        scratch.clear()
+        scratch.push_byte(bd.wire.F_SEGMENT)
+        scratch.push_u32_le(o.base.wrapping_add((i - o.head).to_u32()))
+        scratch.push_byte(if s.fin { FIN } else { 0 })
+        scratch.push_bytes(s.data)
+        o.segs[i].sent_us = now_us
+        o.segs[i].tries += 1
+        send(scratch)
+    }
+}
+
+/// Takes in an acknowledgement: everything before `next` arrived, and bit `i` of `more` says that
+/// `next + 1 + i` did too.
+pub fn Outbox.on_ack(mut o: Outbox, next: u32, more: u64, now_us: u64, rtt_us: u64) {
+    let waiting = o.segs.len() - o.head
+    let done = next.wrapping_sub(o.base).to_u64()
+    // Older than what we already know, or made up.
+    if done > waiting { return }
+    o.head += done
+    o.base = next
+    let highest: u64 = 0
+    for bit in 0..64u64 {
+        let i = o.head + 1 + bit
+        if (more >> bit) & 1 == 1 && i < o.segs.len() {
+            o.segs[i].acked = true
+            highest = i
+        }
+    }
+    // Later segments overtook these, so they are lost rather than late.
+    if highest > o.head + 2 {
+        for i in o.head..highest - 2 {
+            if !o.segs[i].acked && o.segs[i].tries > 0 && now_us > o.segs[i].sent_us + rtt_us {
+                o.segs[i].tries = 0
+            }
+        }
+    }
+    if o.head == o.segs.len() {
+        o.segs.clear()
+        o.head = 0
+    } else if o.head >= 512 {
+        let drop = o.head
+        let i: u64 = 0
+        o.segs.retain { _ =>
+            i += 1
+            i > drop
+        }
+        o.head = 0
+    }
+}
+
+pub struct Inbox {
+    next: u32 = 0
+    held: Map<u32, (bool, Vec<u8>)> = Map.new()
+    partial: Vec<u8> = []
+    /// Set when a segment came in that has not been acknowledged yet.
+    pub owes_ack: bool = false
+    /// The longest message to accept.
+    pub limit: u64 = bd.wire.MSG_MAX
+    /// The peer sent a longer one.
+    pub broken: bool = false
+}
+
+/// Takes in the body of an `F_SEGMENT` frame, after its type byte. Completed messages go to `ready`.
+pub fn Inbox.on_segment(mut b: Inbox, body: [u8], mut ready: Vec<Vec<u8>>) {
+    if body.len() < 5 || b.broken { return }
+    let seq = std.bytes.load_u32_le(body, 0)
+    let fin = body[4] == FIN
+    b.owes_ack = true
+    let ahead = seq.wrapping_sub(b.next)
+    if ahead.to_u64() >= WINDOW { return }
+    if ahead > 0 {
+        if !b.held.contains(seq) { b.held.insert(seq, (fin, body[5..].to_vec())) }
+        return
+    }
+    b.take(fin, body[5..], mut ready)
+    while b.held.remove(b.next) is .Some(part) {
+        b.take(part.0, part.1, mut ready)
+    }
+}
+
+priv fn Inbox.take(mut b: Inbox, fin: bool, data: [u8], mut ready: Vec<Vec<u8>>) {
+    b.next = b.next.wrapping_add(1)
+    if b.partial.len() + data.len() > b.limit {
+        b.broken = true
+        return
+    }
+    b.partial.push_bytes(data)
+    if fin { ready.push(std.mem.take(mut b.partial)) }
+}
+
+/// Writes the acknowledgement this side owes.
+pub fn Inbox.write_ack(mut b: Inbox, mut out: std.bytes.Bytes) {
+    let more: u64 = 0
+    for i in 0..64u32 {
+        if b.held.contains(b.next.wrapping_add(1 + i)) { more |= 1u64 << i }
+    }
+    out.clear()
+    out.push_byte(bd.wire.F_ACK)
+    out.push_u32_le(b.next)
+    out.push_u64_le(more)
+    b.owes_ack = false
+}

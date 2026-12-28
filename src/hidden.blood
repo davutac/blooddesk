@@ -1,0 +1,56 @@
+/// A password as it is typed: a dot for every character on screen, the real text kept beside it.
+namespace bd.hidden
+
+const DOT: str = "•"
+
+pub struct Hidden {
+    pub text: str = ""
+    pub dots: ui.TextField = ui.TextField {}
+}
+
+/// Does to the real text what the person did to the dots.
+pub fn Hidden.edit(mut h: Hidden, move c: ui.FieldChange) {
+    let count = chars(h.text)
+    let from = std.num.min(std.num.min(c.selection.anchor, c.selection.caret) / DOT.len(), count)
+    let to = std.num.min(std.num.max(c.selection.anchor, c.selection.caret) / DOT.len(), count)
+    let words = ""
+    match c.operation {
+        .Select => {
+            h.dots.select(c.selection.anchor, c.selection.caret)
+            return
+        }
+        .Type => words = c.text.clone()
+        .Commit => words = c.text.clone()
+        .Paste => words = c.text.trim().clone()
+        .Backspace => { if from == to && from > 0 { from -= 1 } }
+        .ForwardDelete => { if from == to && to < count { to += 1 } }
+        .Cut => {}
+        // The dots have no history worth going back to.
+        .Undo => return
+        .Redo => return
+    }
+    h.text = "${h.text[0..offset(h.text, from)]}$words${h.text[offset(h.text, to)..]}"
+    let dots = ""
+    for _i in 0..chars(h.text) { dots.push(DOT) }
+    h.dots.set(dots)
+    let at = (from + chars(words)) * DOT.len()
+    h.dots.select(at, at)
+}
+
+pub fn Hidden.clear(mut h: Hidden) {
+    h.text = ""
+    h.dots.set("")
+}
+
+priv fn chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+/// Where character `n` starts, in bytes.
+priv fn offset(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _i in 0..n { at += std.text.decode_char(s, at).len }
+    at
+}

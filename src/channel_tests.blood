@@ -1,0 +1,83 @@
+namespace bd.channel
+
+/// Runs `msgs` over a link that drops, repeats and reorders, and answers what came out.
+priv fn carry(msgs: Vec<Vec<u8>>, loss_pct: u64, seed: u64) -> (Vec<Vec<u8>>, u64) {
+    let rng = std.rand.seeded(seed)
+    let tx = Outbox {}
+    let rx = Inbox {}
+    for m in msgs { tx.push(m) }
+    let got: Vec<Vec<u8>> = []
+    let scratch = std.bytes.Bytes.new()
+    let now: u64 = 1
+    let sent: u64 = 0
+    while !tx.is_idle() && now < 60_000_000 {
+        let air: Vec<Vec<u8>> = []
+        tx.flush(now, 2_000, mut scratch) { p =>
+            air.push(p.to_vec())
+        }
+        sent += air.len()
+        rng.shuffle(mut air.view_of_mut())
+        for p in air {
+            if rng.below(100) < loss_pct { continue }
+            rx.on_segment(p.view_of()[1..], mut got)
+            if rng.below(10) == 0 { rx.on_segment(p.view_of()[1..], mut got) }
+        }
+        now += 2_000
+        if rx.owes_ack {
+            rx.write_ack(mut scratch)
+            if rng.below(100) >= loss_pct {
+                let r = std.bytes.Reader.new(scratch.view_of()[1..])
+                tx.on_ack(r.u32_le() ?? 0, r.u64_le() ?? 0, now, 2_000)
+            }
+        }
+    }
+    (move got, sent)
+}
+
+priv fn sample(n: u64) -> Vec<Vec<u8>> {
+    let msgs: Vec<Vec<u8>> = []
+    for i in 0..n { msgs.push(std.rand.stream_bytes(i, i * 137 % 5000)) }
+    msgs
+}
+
+test "messages arrive whole and in order on a clean link" {
+    let msgs = sample(200)
+    let (got, sent) = carry(msgs, 0, 1)
+    assert got == msgs
+    // Nothing is sent twice when nothing is lost.
+    let need: u64 = 0
+    for m in msgs { need += std.num.max((m.len() + 1189) / 1190, 1) }
+    assert sent == need
+}
+
+test "messages survive heavy loss, repeats and reordering" {
+    let msgs = sample(120)
+    for seed in 1..=6u64 {
+        let (got, _sent) = carry(msgs, 30, seed)
+        assert got == msgs
+    }
+}
+
+test "a clipboard sized message gets through" {
+    let msgs: Vec<Vec<u8>> = [std.rand.stream_bytes(3, 1_000_000)]
+    let (got, _sent) = carry(msgs, 5, 9)
+    assert got == msgs
+}
+
+test "empty messages are messages" {
+    let msgs: Vec<Vec<u8>> = [[], [1], []]
+    let (got, _sent) = carry(msgs, 0, 2)
+    assert got == msgs
+}
+
+test "made up acknowledgements and segments change nothing" {
+    let tx = Outbox {}
+    tx.push("hi")
+    tx.on_ack(900, 0, 5, 1)
+    assert !tx.is_idle()
+    let rx = Inbox {}
+    let got: Vec<Vec<u8>> = []
+    rx.on_segment([1, 2], mut got)
+    rx.on_segment([0, 0, 0, 9, 1, 7], mut got)
+    assert got.is_empty()
+}

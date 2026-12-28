@@ -1,0 +1,124 @@
+namespace bd.keeper
+
+priv fn desk_with(seed: str) -> bd.host.Desk {
+    bd.host.Desk.new(bd.config.HostConfig { seed: seed.clone(), sharing: false }, "Attic")
+}
+
+/// Waits up to three seconds for something to become true.
+priv fn soon(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _i in 0..150u64 {
+        if is_so() { return true }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => return false }
+    }
+    false
+}
+
+@tag("video")
+test "the owner's window sees the one in the background, and tells it what to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+        let seed = std.enc.hex_str(bd.crypt.random32()?)
+        let back = desk_with(seed)
+        defer back.close()
+        let front = desk_with(seed)
+        defer front.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(back, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer back.stop.store(true, .Release)
+            assert soon() { back.status.with { st => st.port != 0 } }
+            let port = back.status.with { st => st.port }
+            let watched = fork { attend(front, port) }
+            defer watched.join_ok()
+            defer front.stop.store(true, .Release)
+            // Sharing is off, but that must not keep the owner out.
+            assert soon() { front.status.with { st => st.background } }
+            let first = back.status.with { st => st.password.clone() }
+            assert front.status.with({ st => st.password == first && st.port == port })
+            assert back.kept.load(.Acquire)
+            front.rotate.store(true, .Release)
+            front.saved.store(true, .Release)
+            assert soon() { back.saved.load(.Acquire) }
+            assert soon() { front.status.with { st => st.password != first && !st.password.is_empty() } }
+            assert !back.restart.load(.Acquire)
+            // The menu bar and the taskbar change the settings behind the window's back.
+            assert soon() { front.renewed.swap(false, .AcqRel) }
+            back.renewed.store(true, .Release)
+            assert soon() { front.renewed.load(.Acquire) }
+        }
+        assert !front.status.with({ st => st.background })
+    }
+}
+
+@tag("video")
+test "someone with another seed learns nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+        let back = desk_with(std.enc.hex_str(bd.crypt.random32()?))
+        defer back.close()
+        let front = desk_with(std.enc.hex_str(bd.crypt.random32()?))
+        defer front.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(back, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer back.stop.store(true, .Release)
+            assert soon() { back.status.with { st => st.port != 0 } }
+            attend(front, back.status.with({ st => st.port }))
+            assert !front.status.with({ st => st.background }) && !back.kept.load(.Acquire)
+        }
+    }
+}
+
+@tag("video")
+test "the owner's window decides about visitors of the one in the background" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+        let seed = std.enc.hex_str(bd.crypt.random32()?)
+        let back = desk_with(seed)
+        defer back.close()
+        // Neither the clipboard nor the mouse, which belong to whoever uses this computer.
+        back.config.with { mut c =>
+            c.sharing = true
+            c.allow = bd.wire.ALLOW_KEYBOARD
+        }
+        let front = desk_with(seed)
+        defer front.close()
+        let me = bd.crypt.Identity.from_seed(bd.crypt.random32()?)
+        let book = bd.viewer.Book.new("Ann", .Some(me), bd.config.ViewerConfig {}, .None)
+        defer book.close()
+        let seat = bd.viewer.Seat.new(6)
+        defer seat.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(back, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer back.stop.store(true, .Release)
+            assert soon() { back.status.with { st => st.port != 0 } }
+            let port = back.status.with { st => st.port }
+            let watched = fork { attend(front, port) }
+            defer watched.join_ok()
+            defer front.stop.store(true, .Release)
+            assert soon() { front.status.with { st => st.background } }
+            seat.begin(bd.viewer.Order { to: "127.0.0.1:$port", password: .Some(front.status.with { st => st.password.clone() }), hidden: true })
+            let visit = fork { seat.serve(book) }
+            defer visit.join_ok()
+            defer seat.leave()
+            assert soon() { seat.look().allow == bd.wire.ALLOW_KEYBOARD }
+            // Enough to know her again.
+            assert soon() { front.status.with { st => st.viewers.len() == 1 && st.viewers[0].id.len() == 64 } }
+            let ann = front.status.with { st => st.viewers[0].clone() }
+            assert ann.name == "Ann" && ann.allow == bd.wire.ALLOW_KEYBOARD
+            front.grant(ann.session, 0)
+            assert soon() { seat.look().allow == 0 }
+            assert soon() { back.status.with { st => st.viewers.len() == 1 && st.viewers[0].allow == 0 } }
+            front.dismiss(ann.session)
+            assert soon() { seat.look().stage is .Ended { .. } }
+            assert soon() { front.status.with { st => st.viewers.is_empty() } }
+        }
+    }
+}

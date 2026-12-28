@@ -1,0 +1,215 @@
+namespace bd.host
+
+test "whoever sits at the computer has the mouse first" {
+    let held = granted(bd.wire.ALLOW_ALL, 0)
+    assert held & bd.wire.ALLOW_MOUSE == 0
+    assert held == bd.wire.ALLOW_KEYBOARD | bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_AUDIO | bd.wire.MOUSE_TAKEN
+    assert granted(bd.wire.ALLOW_ALL, HAND_MS - 1) == held
+    assert granted(bd.wire.ALLOW_ALL, HAND_MS) == bd.wire.ALLOW_ALL
+    assert granted(bd.wire.ALLOW_ALL, std.u32.MAX) == bd.wire.ALLOW_ALL
+}
+
+test "a mouse that is not allowed is not taken either" {
+    for idle in [0u32, HAND_MS, std.u32.MAX] {
+        assert granted(bd.wire.ALLOW_KEYBOARD, idle) == bd.wire.ALLOW_KEYBOARD
+        assert granted(0, idle) == 0
+    }
+}
+
+test "what was granted stays the same when asked again" {
+    let held = granted(bd.wire.ALLOW_ALL, 0)
+    assert granted(held, 0) == held
+    assert granted(held, std.u32.MAX) & bd.wire.ALLOW_MOUSE == 0
+}
+
+test "no two visitors point in the same colour" {
+    for dice in [0u32, 1, 7, 12_345, std.u32.MAX] {
+        let taken: Vec<u32> = []
+        for i in 0..COLORS.len() {
+            let c = color_for(taken, dice.wrapping_mul(i.to_u32() + 1))
+            assert COLORS[0..].any({ x => x == c }) && !taken.contains(c)
+            taken.push(c)
+        }
+        // More than fit. Better a colour twice than none.
+        let again = color_for(taken, dice)
+        assert COLORS[0..].any({ x => x == again })
+    }
+    assert color_for([], 0) != color_for([], 1)
+}
+
+test "a virtual monitor makes room for a real one" {
+    assert bared(true, 0) == .Some(false)
+    assert bared(false, 1) == .Some(true)
+    assert bared(true, 1).is_none()
+    assert bared(false, 0).is_none()
+}
+
+test "a moment without any picture changes nothing" {
+    assert bared(true, -1).is_none()
+    assert bared(false, -1).is_none()
+}
+
+priv fn named(names: [str]) -> Vec<bd.wire.Visitor> { [bd.wire.Visitor { session: 0, name: n.clone(), allow: 0 } for n in names] }
+
+test "who is connected, in words" {
+    assert who([]) == "Nobody is connected"
+    assert who(named(["Attic"])) == "Attic is connected"
+    assert who(named(["Attic", "Barn"])) == "Attic and Barn are connected"
+    assert who(named(["Attic", "Barn", "Cellar"])) == "Attic, Barn and Cellar are connected"
+    assert who(named(["Attic", "Barn", "Cellar", "Den", "Eaves"])) == "Attic, Barn and 3 others are connected"
+}
+
+/// Whether something becomes true within eight seconds.
+priv fn soon(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _i in 0..400u64 {
+        if is_so() { return true }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => return false }
+    }
+    false
+}
+
+/// What the visitor `name` may do, as the owner's window shows it.
+priv fn allowed(desk: Desk, name: str) -> Option<u8> {
+    desk.status.with { st =>
+        if st.viewers.find_index({ v => v.name == name }) is .Some(i) { .Some(st.viewers[i].allow) } else { Option<u8>.None }
+    }
+}
+
+/// What the only visitor there is gets.
+priv fn gets(desk: Desk) -> Option<u8> { desk.links.with { l => if l.len() == 1 { .Some(l[0].gets) } else { Option<u8>.None } } }
+
+const HERE: Options = Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true }
+
+// These leave the clipboard out, because it is the one of the computer they run on, and the mouse, because
+// somebody may be using it.
+
+@tag("video")
+test "what one visitor may do is nothing to the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+        let (home, ann) = (bd.crypt.random32()?, bd.crypt.Identity.from_seed(bd.crypt.random32()?))
+        let known = std.enc.hex_str(ann.known_to(bd.crypt.Identity.from_seed(home).public))
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(home), allow: bd.wire.ALLOW_KEYBOARD }
+        // She was here before.
+        config.decide(known, "Ann", 0)
+        let desk = Desk.new(move config, "Attic")
+        defer desk.close()
+        let (hers, his) = (bd.viewer.Book.new("Ann", .Some(ann), bd.config.ViewerConfig {}, .None), bd.viewer.Book.new("Bob", .None, bd.config.ViewerConfig {}, .None))
+        defer hers.close()
+        defer his.close()
+        let (one, two) = (bd.viewer.Seat.new(3), bd.viewer.Seat.new(4))
+        defer one.close()
+        defer two.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try run(desk, HERE)
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert soon() { desk.status.with { st => st.port != 0 } }
+            let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+            let order = bd.viewer.Order { to: "127.0.0.1:$port", password: .Some(password.clone()), hidden: true }
+            one.begin(order)
+            let first = fork { one.serve(hers) }
+            defer first.join_ok()
+            defer one.leave()
+            two.begin(order)
+            let second = fork { two.serve(his) }
+            defer second.join_ok()
+            defer two.leave()
+            assert soon() { two.look().allow == bd.wire.ALLOW_KEYBOARD && allowed(desk, "Bob") == .Some(bd.wire.ALLOW_KEYBOARD) }
+            assert soon() { one.look().stage is .Live && one.look().allow == 0 && allowed(desk, "Ann") == .Some(0) }
+            assert desk.status.with({ st => st.viewers.any({ v => v.id == known && v.name == "Ann" }) })
+            let ids = desk.status.with { st => st.viewers.map { v => v.session } }
+            let (ann_at, bob_at) = desk.status.with { st => if st.viewers[0].name == "Ann" { (ids[0], ids[1]) } else { (ids[1], ids[0]) } }
+            // The defaults are for those who come later.
+            desk.config.with { mut c => c.allow = 0 }
+            desk.grant(ann_at, bd.wire.ALLOW_KEYBOARD)
+            assert allowed(desk, "Ann") == .Some(bd.wire.ALLOW_KEYBOARD)
+            assert soon() { one.look().allow == bd.wire.ALLOW_KEYBOARD }
+            assert two.look().allow == bd.wire.ALLOW_KEYBOARD
+            desk.grant(bob_at, 0)
+            assert soon() { two.look().allow == 0 }
+            assert one.look().allow == bd.wire.ALLOW_KEYBOARD
+            // One leaves, the other stays.
+            desk.dismiss(bob_at)
+            assert soon() { two.look().stage is .Ended { .. } }
+            assert one.look().stage is .Live && allowed(desk, "Ann") == .Some(bd.wire.ALLOW_KEYBOARD) && allowed(desk, "Bob").is_none()
+        }
+    }
+}
+
+@tag("video")
+test "what a visitor does not want stays off, also the next time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+        let home = std.test.TempDir.with_prefix("blooddesk")?
+        defer home.close_quiet()
+        let me = bd.crypt.Identity.from_seed(bd.crypt.random32()?)
+        let seed = bd.crypt.random32()?
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(seed), allow: bd.wire.ALLOW_KEYBOARD, open_lan: true }
+        let desk = Desk.new(move config, "Attic")
+        defer desk.close()
+        let attic = std.enc.hex_str(bd.crypt.Identity.from_seed(seed).public)
+        scope {
+            let served = fork {
+                let r: Option<()> = try run(desk, HERE)
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert soon() { desk.status.with { st => st.port != 0 } }
+            let without = bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_KEYBOARD
+            for again in [false, true] {
+                let book = bd.viewer.Book.new("Ann", .Some(me), bd.config.load_viewer(home.path()), .Some(home.path()))
+                defer book.close()
+                let seat = bd.viewer.Seat.new(5)
+                defer seat.close()
+                scope {
+                    let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+                    seat.begin(bd.viewer.Order { to: "127.0.0.1:$port", password: .Some(password), hidden: true })
+                    let visit = fork { seat.serve(book) }
+                    defer visit.join_ok()
+                    defer seat.leave()
+                    assert soon() { seat.look().stage is .Live && seat.look().allow == bd.wire.ALLOW_KEYBOARD }
+                    if again {
+                        assert soon() { gets(desk) == .Some(0) && seat.look().uses == without }
+                        // On her side it is hers to change, and she gets no more than the owner allows.
+                        seat.use_only(book, bd.wire.ALLOW_ALL)
+                        assert soon() { gets(desk) == .Some(bd.wire.ALLOW_KEYBOARD) }
+                    } else {
+                        assert soon() { gets(desk) == .Some(bd.wire.ALLOW_KEYBOARD) }
+                        seat.use_only(book, without)
+                        assert soon() { gets(desk) == .Some(0) }
+                        assert seat.look().uses == without
+                        assert bd.config.load_viewer(home.path()).about(attic).uses == .Some(without)
+                    }
+                    // Nothing changes for the owner.
+                    assert allowed(desk, "Ann") == .Some(bd.wire.ALLOW_KEYBOARD)
+                }
+                assert soon() { desk.status.with { st => st.viewers.is_empty() } }
+            }
+        }
+    }
+}
+
+test "the people here read what a visitor did, and to which kind of computer" {
+    assert news(true, bd.wire.OS_WINDOWS) == "connected to your PC"
+    assert news(true, bd.wire.OS_MAC) == "connected to your Mac"
+    assert news(false, bd.wire.OS_WINDOWS) == "disconnected"
+}
+
+test "sharing turned off without the window keeps what the window wrote down" {
+    provide { std.sys.MemFs } {
+        let seed = std.enc.hex_str([7; 32])
+        let desk = Desk.new(bd.config.HostConfig { seed: seed.clone() }, "Attic")
+        defer desk.close()
+        bd.config.save_host("/home", bd.config.HostConfig { seed: seed.clone(), open_lan: true })?
+        desk.flip_sharing("/home")
+        let now = bd.config.load_host("/home")
+        assert !now.sharing && now.open_lan && now.seed == seed
+        assert desk.config.with { c => c == now }
+        assert desk.renewed.load(.Acquire)
+        desk.flip_sharing("/home")
+        assert bd.config.load_host("/home").sharing
+    }
+}

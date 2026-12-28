@@ -1,0 +1,316 @@
+// macOS: privacy permissions, sharing in the background, network interfaces, clipboard.
+#import "../bd_queue.h"
+#import "bd_mac.h"
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <ServiceManagement/ServiceManagement.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <netinet/in.h>
+#import <netinet/ip.h>
+#import <pthread.h>
+#import <signal.h>
+#import <sys/socket.h>
+#import <sys/stat.h>
+
+uint32_t bd_access(void) {
+    return (CGPreflightScreenCaptureAccess() ? BD_CAN_CAPTURE : 0) | (CGPreflightPostEventAccess() ? BD_CAN_CONTROL : 0);
+}
+
+uint32_t bd_wall_open(void) { return 0; }
+
+void bd_ask_access(uint32_t what) {
+    // The system asks once. After that the switch is only in System Settings, so open it too.
+    BOOL capture = what == BD_CAN_CAPTURE;
+    BOOL granted = capture ? CGRequestScreenCaptureAccess() : CGRequestPostEventAccess();
+    if (granted) return;
+    NSString *pane = capture ? @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" : @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:pane]];
+    });
+}
+
+int32_t bd_reopen(void) {
+    NSBundle *b = NSBundle.mainBundle;
+    NSString *path = [b.bundlePath hasSuffix:@".app"] ? b.bundlePath : b.executablePath;
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    // Not before we are gone: the ports are ours until then. And a new one, because `open` would otherwise ask
+    // the one in the background, which may be about to end for the same update.
+    t.arguments = @[ @"-c", @"while kill -0 \"$1\"; do sleep 0.1; done; exec open -n \"$2\"", @"sh", @(getpid()).stringValue, path ];
+    t.standardInput = t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    return [t launchAndReturnError:nil];
+}
+
+void bd_leave(uint32_t status) { _exit((int)status); }
+
+// ---------------------------------------------------------------- in the background
+
+#define AGENT @"app.blooddesk.background.plist" // in the app, see scripts/package-mac.sh
+
+static SMAppService *agent(void) { return [SMAppService agentServiceWithPlistName:AGENT]; }
+
+static BOOL has_agent(void) {
+    static BOOL has;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *plist = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/Library/LaunchAgents/" AGENT];
+        has = [NSFileManager.defaultManager fileExistsAtPath:plist];
+    });
+    return has;
+}
+
+uint32_t bd_service_state(void) {
+    if (!has_agent()) return BD_SERVICE_NONE;
+    SMAppServiceStatus s = agent().status;
+    return s == SMAppServiceStatusEnabled ? BD_SERVICE_READY : s == SMAppServiceStatusRequiresApproval ? BD_SERVICE_BLOCKED : BD_SERVICE_OFFERED;
+}
+
+// macOS keeps it running for as long as it is enabled.
+int32_t bd_service_on(void) { return has_agent() && agent().status == SMAppServiceStatusEnabled; }
+
+uint32_t bd_service_setup(uint32_t on, const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len) {
+    (void)owner, (void)owner_len, (void)home, (void)home_len;
+    if (!has_agent()) return 1;
+    NSError *e = nil;
+    if (on ? [agent() registerAndReturnError:&e] : [agent() unregisterAndReturnError:&e]) return 0;
+    if (on && agent().status == SMAppServiceStatusRequiresApproval) {
+        [SMAppService openSystemSettingsLoginItems];
+        return 0;
+    }
+    return e.code ? (uint32_t)e.code : 1;
+}
+
+// It is this very app, and changes with it. bd_service_wish sees to that.
+uint32_t bd_program_path(uint8_t *buf, size_t len) {
+    (void)buf, (void)len;
+    return 0;
+}
+uint32_t bd_renew(void) { return 0; }
+
+uint32_t bd_service_run(const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len) {
+    (void)owner, (void)owner_len, (void)home, (void)home_len;
+    return 1;
+}
+
+static volatile sig_atomic_t told_to_end;
+
+static void on_end(int unused) {
+    (void)unused;
+    told_to_end = 1;
+}
+
+uint32_t bd_service_wish(const uint8_t *owner, size_t len) {
+    (void)owner, (void)len;
+    static ino_t born;
+    struct stat now;
+    BOOL there = !stat(NSBundle.mainBundle.executablePath.fileSystemRepresentation, &now);
+    if (!born) {
+        signal(SIGTERM, on_end); // a visitor should hear that it is over
+        born = there ? now.st_ino : 1;
+    }
+    if (told_to_end) return BD_END;
+    // After an update macOS starts the new version once this one has ended.
+    return there && now.st_ino != born ? BD_END_SOON : BD_GO_ON;
+}
+
+// The BloodDesk that has a window, if one is open.
+static NSRunningApplication *the_window(void) {
+    for (NSRunningApplication *a in [NSRunningApplication runningApplicationsWithBundleIdentifier:NSBundle.mainBundle.bundleIdentifier ?: @""])
+        if (a.processIdentifier != getpid() && a.activationPolicy == NSApplicationActivationPolicyRegular) return a;
+    return nil;
+}
+
+static NSWorkspaceOpenConfiguration *new_window(void) {
+    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
+    how.addsToRecentItems = NO;
+    how.createsNewApplicationInstance = YES; // this one, which has no window, would do otherwise
+    return how;
+}
+
+void bd_open_window(void) {
+    NSRunningApplication *window = the_window();
+    if (window) [window activateWithOptions:NSApplicationActivateAllWindows];
+    else [NSWorkspace.sharedWorkspace openApplicationAtURL:NSBundle.mainBundle.bundleURL configuration:new_window() completionHandler:nil];
+}
+
+// With something in the menu bar, macOS counts this program as a running BloodDesk, and asks it when someone
+// opens BloodDesk.
+@interface BdHidden : NSObject <NSApplicationDelegate>
+@end
+
+@implementation BdHidden
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)any {
+    (void)any;
+    // Being opened put it into the Dock and to the front. On its way back macOS brings up whatever was in front
+    // before, so the window comes after that.
+    [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        bd_open_window();
+    });
+    return NO;
+}
+@end
+
+static _Atomic int hidden, wanted, is_app;
+
+int bd_be_app(void) {
+    if (!hidden && !is_app) is_app = NSApplicationLoad();
+    wanted = 1;
+    return is_app;
+}
+
+void bd_stay_hidden(uint32_t ms) {
+    static BdHidden *it;
+    @autoreleasepool {
+        if (!hidden) {
+            // Read when it becomes an app. Changing that afterwards would show it in the Dock for a moment.
+            ((NSMutableDictionary *)NSBundle.mainBundle.infoDictionary)[@"LSUIElement"] = @"1";
+            hidden = 1;
+        }
+        if (!wanted || !pthread_main_np()) {
+            usleep(ms * 1000);
+            return;
+        }
+        if (!it) {
+            it = [BdHidden new];
+            NSApplication.sharedApplication.delegate = it;
+            [NSApp finishLaunching];
+            is_app = 1;
+        }
+        NSDate *end = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+        for (NSEvent *e; (e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:end inMode:NSDefaultRunLoopMode dequeue:YES]);) [NSApp sendEvent:e];
+    }
+}
+
+void bd_keep_private(const uint8_t *folder, size_t len) {
+    @autoreleasepool {
+        NSString *path = [[NSString alloc] initWithBytes:folder length:len encoding:NSUTF8StringEncoding];
+        if (path.length) chmod(path.fileSystemRepresentation, 0700);
+    }
+}
+
+// ---------------------------------------------------------------- the rest
+
+uint32_t bd_name(uint8_t *buf, size_t len) {
+    NSString *name = CFBridgingRelease(SCDynamicStoreCopyComputerName(NULL, NULL));
+    NSUInteger n = 0;
+    [name getBytes:buf maxLength:len usedLength:&n encoding:NSUTF8StringEncoding options:0 range:NSMakeRange(0, name.length) remainingRange:NULL];
+    return (uint32_t)n;
+}
+
+int32_t bd_is_calm(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+
+int32_t bd_is_on_link(uint32_t ip) {
+    struct ifaddrs *all = NULL;
+    if ((ip >> 24) == 127) return 1;
+    if (getifaddrs(&all)) return 0;
+    int32_t found = 0;
+    for (struct ifaddrs *i = all; i && !found; i = i->ifa_next) {
+        if (!i->ifa_addr || !i->ifa_netmask || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP)) continue;
+        // Tunnels reach far beyond this network, so they do not count as local.
+        if (i->ifa_flags & (IFF_POINTOPOINT | IFF_LOOPBACK)) continue;
+        uint32_t mine = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        uint32_t mask = ntohl(((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
+        found = mask != 0 && (mine & mask) == (ip & mask);
+    }
+    freeifaddrs(all);
+    return found;
+}
+
+void bd_tune_socket(uint64_t s) {
+    int fd = (int)s;
+    // Room for a whole key frame, and Wi-Fi's low delay queue.
+    for (int size = 8 << 20; size >= 1 << 18; size /= 2)
+        if (!setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size)) break;
+    for (int size = 4 << 20; size >= 1 << 18; size /= 2)
+        if (!setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size)) break;
+    int service = NET_SERVICE_TYPE_RV;
+    setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service, sizeof service);
+    // Visitors come while our window is hidden, which is when macOS slows a program down.
+    static id<NSObject> quick;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        quick = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"Sharing this computer"];
+    });
+}
+
+void bd_multicast_from(uint64_t s, uint32_t ip) {
+    struct in_addr a = {htonl(ip)};
+    setsockopt((int)s, IPPROTO_IP, IP_MULTICAST_IF, &a, sizeof a);
+}
+
+// macOS reaches the computers around it directly, whatever a VPN offers.
+void bd_aim(uint64_t s, uint32_t ip) { (void)s, (void)ip; }
+
+// ---------------------------------------------------------------- clipboard
+
+BOOL bd_view_in_front(uint32_t view); // view_mac.m, main thread
+
+static dispatch_source_t watchers[BD_VIEWS + 1];
+static NSInteger seen[BD_VIEWS + 1];
+static pthread_mutex_t clip_lock = PTHREAD_MUTEX_INITIALIZER;
+#define CLIP_MAX (4u << 20)
+
+static BOOL is_private(NSPasteboard *p) {
+    // Password managers mark what they copy. That never leaves this computer.
+    for (NSString *t in @[ @"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType" ])
+        if ([p.types containsObject:t]) return YES;
+    return NO;
+}
+
+static void look(uint32_t side) {
+    if (side != BD_HOST && !bd_view_in_front(side)) return;
+    NSPasteboard *p = NSPasteboard.generalPasteboard;
+    pthread_mutex_lock(&clip_lock);
+    NSInteger now = p.changeCount;
+    BOOL fresh = now != seen[side];
+    seen[side] = now;
+    pthread_mutex_unlock(&clip_lock);
+    if (!fresh || is_private(p)) return;
+    NSData *text = [[p stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
+    if (text.length && text.length <= CLIP_MAX) bd_push(&bd_queues[side], (BdEvent){.kind = BD_CLIPBOARD}, text.bytes, text.length);
+}
+
+void bd_clipboard_watch(uint32_t side, uint32_t on) {
+    if (side > BD_VIEWS) return;
+    pthread_mutex_lock(&clip_lock);
+    BOOL running = watchers[side] != nil;
+    if (on && !running) {
+        // A viewer offers what is already there, so that copying first and connecting second works.
+        seen[side] = side != BD_HOST ? -1 : NSPasteboard.generalPasteboard.changeCount;
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, side != BD_HOST ? dispatch_get_main_queue() : dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(t, DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(t, ^{
+            @autoreleasepool {
+                look(side);
+            }
+        });
+        dispatch_resume(t);
+        watchers[side] = t;
+    } else if (!on && running) {
+        dispatch_source_cancel(watchers[side]);
+        watchers[side] = nil;
+    }
+    pthread_mutex_unlock(&clip_lock);
+}
+
+void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len) {
+    if (side > BD_VIEWS) return;
+    @autoreleasepool {
+        NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        NSPasteboard *p = NSPasteboard.generalPasteboard;
+        if (!s) return;
+        pthread_mutex_lock(&clip_lock);
+        // The same text again is not a change. Without this, two computers that visit each other
+        // would pass it back and forth forever.
+        if (![[p stringForType:NSPasteboardTypeString] isEqualToString:s]) {
+            [p clearContents];
+            [p setString:s forType:NSPasteboardTypeString];
+        }
+        // What came from this side is not news to it. To the others it is.
+        seen[side] = p.changeCount;
+        pthread_mutex_unlock(&clip_lock);
+    }
+}

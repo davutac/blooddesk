@@ -1,0 +1,68 @@
+namespace bd.wire
+
+test "messages survive a round trip" {
+    let all: Vec<Msg> = [
+        .Auth { proof: [1, 2, 3], name: "Ada", decodes: CODEC_HEVC | CODEC_AV1, want: Want {} },
+        .Want(Want { profile: .Quality, display: 2, audio: false }),
+        .Key { hid: 0xE3, down: true },
+        .Button { button: 1, down: false, x: 65535, y: 7, seq: 9 },
+        .Wheel { dx: -120, dy: 240 },
+        .ReleaseAll,
+        .Refused { why: .WrongPassword, tries_left: 4 },
+        .Welcome { name: "Büro", os: OS_WINDOWS, displays: 2 },
+        .Allowed(ALLOW_ALL),
+        .Stream { codec: CODEC_HEVC, w: 3024, h: 1964, fps: 60 },
+        .Decodes(CODEC_HEVC | CODEC_AV1_HDR),
+        .Cursor { w: 1, h: 1, hot_x: 0, hot_y: 0, scale: 2, rgba: [255, 0, 0, 255] },
+        .CursorHidden,
+        .Clip("héllo"),
+        .Bye(.Replaced),
+        .Sizes { chosen: Size {}, all: [Size { w: 2560, h: 1440 }, Size { w: 1024, h: 768 }] },
+        .Resize(Size { w: 2560, h: 1440 }),
+        .Away(AWAY_INPUT),
+        .State { password: "abc-def-ghj", viewers: [Visitor { session: 7, name: "Ada", allow: 5, id: "aa" }], access: 3, askers: [1] },
+        .Order(ORDER_ROTATE),
+        .Looking(2),
+        .Me([1, 2, 3]),
+        .Uses(ALLOW_MOUSE),
+        .Grant { session: 7, allow: ALLOW_KEYBOARD },
+        .Dismiss(7),
+        .Point { down: true, x: 65535, y: 7, seq: 9 },
+    ]
+    for m in all {
+        assert decode(encode(m))? == m
+    }
+}
+
+test "garbage is refused, not trusted" {
+    assert (try decode([])).is_err()
+    assert (try decode([255, 255, 255])).is_err()
+    let good = encode(.Allowed(3))
+    good.push(0)
+    assert (try decode(good)).is_err()
+    // A length that claims far more than the message holds.
+    assert (try decode([12, 255, 255, 255, 255, 15])).is_err()
+}
+
+test "reports and moves round trip" {
+    let out = std.bytes.Bytes.new()
+    let rep = Report { kbps: 40_000, loss: 12, queue_us: 900, rtt_us: 1500, need_key: true }
+    rep.write(mut out)
+    let r = std.bytes.Reader.new(out.view_of()[1..])
+    assert Report.read(mut r) == .Some(rep)
+    out.clear()
+    let m = Move { seq: 5, x: 1, y: 65535 }
+    m.write(mut out)
+    let q = std.bytes.Reader.new(out.view_of()[1..])
+    assert Move.read(mut q) == .Some(m)
+    let short = std.bytes.Reader.new(out.view_of()[1..4])
+    assert Move.read(mut short) == .None
+}
+
+test "sequence numbers compare across the wrap" {
+    assert after(1, 0)
+    assert !after(0, 0)
+    assert !after(0, 1)
+    assert after(3, 0xFFFF_FFF0)
+    assert !after(0xFFFF_FFF0, 3)
+}

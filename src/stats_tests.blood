@@ -1,0 +1,82 @@
+namespace bd.stats
+
+priv fn value(text: str, name: str) -> str {
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts[0] == name { return parts[1].clone() }
+    }
+    ""
+}
+
+test "a second of frames becomes numbers, and the next one starts from nothing" {
+    let m = Meter {}
+    let k = Known { picture: "2560 × 1440, AV1", fps: 60, rtt_us: 2_140, queue_us: 0, received: 1_000, repaired: 10 }
+    // Before the first second there is nothing to count.
+    let first = m.tell(5_000_000, k, [])
+    assert value(first, "Picture") == "2560 × 1440, AV1"
+    assert value(first, "Frame rate") == "–" && value(first, "Bitrate") == "–" && value(first, "Delay") == "–"
+    assert value(first, "Round trip") == "2.1 ms"
+    // This clock runs a million microseconds behind the host's.
+    m.compare(100, 1_000_000 + 1_100, 2_100, 5_000_000)
+    let shown: Vec<Shown> = []
+    for i in 0..58u32 {
+        let ts = 2_000_000 + i * 16_000
+        m.hand(ts, ts - 1_000_000 + 6_000)
+        shown.push(Shown { ts, decoded_us: ts - 1_000_000 + 9_000, shown_us: ts - 1_000_000 + 18_000 })
+    }
+    m.bytes = 2_925_000
+    k.received = 3_000
+    k.repaired = 15
+    let text = m.tell(6_000_000, k, shown)
+    assert value(text, "Frame rate") == "58 of 60 fps"
+    assert value(text, "Bitrate") == "23.4 Mbit/s"
+    assert value(text, "Decoding") == "3.0 ms"
+    assert value(text, "Delay") == "18.0 ms"
+    assert value(text, "Packet loss") == "0.3%"
+    let still = m.tell(7_000_000, k, [])
+    assert value(still, "Frame rate") == "0 of 60 fps" && value(still, "Bitrate") == "0.0 Mbit/s"
+    assert value(still, "Packet loss") == "–"
+}
+
+test "a picture drawn again is not another frame, and one without a time still says when it was decoded" {
+    let m = Meter {}
+    m.compare(0, 0, 0, 1)
+    m.hand(1_000, 3_000)
+    let again = [Shown { ts: 1_000, decoded_us: 5_000, shown_us: 0 }, Shown { ts: 1_000, decoded_us: 900_000, shown_us: 0 }]
+    let text = m.tell(1_000_000, Known {}, again)
+    assert value(text, "Delay") == "4.0 ms until decoded"
+    assert value(text, "Decoding") == "2.0 ms"
+}
+
+test "the quickest round trip decides how far apart the clocks are, until it is old" {
+    let m = Meter {}
+    m.compare(1_000, 51_000, 3_000, 10)
+    assert m.ahead == .Some(49_000)
+    m.compare(5_000, 60_000, 25_000, 20)
+    assert m.ahead == .Some(49_000)
+    m.compare(5_000, 55_500, 6_000, 30)
+    assert m.ahead == .Some(50_000)
+    m.compare(5_000, 65_000, 25_000, 30 + COMPARED_US)
+    assert m.ahead == .Some(50_000)
+    // Clocks of 32 bits wrap around.
+    let w = Meter {}
+    w.compare(std.u32.MAX - 9, 500, 10, 10)
+    assert w.ahead == .Some(500)
+    assert since(std.u32.MAX, 9) == 10 && since(10, 5) == 0
+}
+
+test "frames that never come out of the decoder do not pile up" {
+    let m = Meter {}
+    for i in 0..1_000u32 { m.hand(i, i) }
+    assert m.handed.len() == HANDED_MAX && m.handed[0].ts == 936
+}
+
+test "sound says how much of it waits, and how often it ran out since the numbers are shown" {
+    let m = Meter {}
+    assert value(m.tell(1_000_000, Known {}, []), "Sound") == "off"
+    assert value(m.tell(2_000_000, Known { sound: .Refused }, []), "Sound") == "not allowed"
+    let n = Meter {}
+    assert value(n.tell(1_000_000, Known { sound: .On { held_us: 26_000, gaps: 7 } }, []), "Sound") == "26.0 ms buffered, no gaps"
+    assert value(n.tell(2_000_000, Known { sound: .On { held_us: 31_250, gaps: 8 } }, []), "Sound") == "31.3 ms buffered, 1 gap"
+    assert value(n.tell(3_000_000, Known { sound: .On { held_us: 40_000, gaps: 10 } }, []), "Sound") == "40.0 ms buffered, 3 gaps"
+}

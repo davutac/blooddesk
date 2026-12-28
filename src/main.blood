@@ -1,0 +1,277 @@
+/// The `blooddesk` program.
+namespace bd.main
+
+const USAGE: str = """
+BloodDesk: a small, fast remote desktop for macOS and Windows.
+
+  blooddesk                       open the window and share this computer
+  blooddesk connect HOST[:PORT]   the same, and visit a computer right away
+  blooddesk host                  share this computer without a window, until Ctrl-C
+  blooddesk find                  list computers on this network
+  blooddesk update                get the latest version, if this one is older
+  blooddesk service on|off        share this computer in the background from when it starts, or no longer
+  blooddesk monitor on|off        set up a virtual monitor on a Windows computer without one, or remove it
+  blooddesk helper on|off         let visitors answer administrator prompts on Windows, or no longer
+  blooddesk selftest              measure this computer with a test picture
+      [--seconds N] [--profile auto|fast|quality] [--hdr] [--window] [--port N] [--via HOST:PORT]
+  blooddesk licenses              show the license of BloodDesk, and those of what it is made with
+
+BLOODDESK_PASSWORD, when set, is used by `connect` instead of asking.
+BLOODDESK_HOME, when set, is where settings are kept.
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, ui.WindowHost } {
+        let args = std.os.args()
+        let verb = if args.is_empty() { "" } else { args[0].clone() }
+        if verb == "" {
+            // `blooddesk update` leaves the version before it behind on Windows.
+            bd.native.Native.update_done(0)
+            return window(bd.app.Start {})
+        }
+        if verb == "connect" && args.len() == 2 {
+            let password = std.sys.Env.var_non_empty("BLOODDESK_PASSWORD")
+            return window(bd.app.Start { visit: .Some(bd.viewer.Order { to: args[1].clone(), password }) })
+        }
+        if verb == "background" { return background(args[1..]) }
+        if verb == "host" && args.len() == 1 { return host() }
+        // What "Allow" starts with an administrator's rights.
+        if verb == "firewall" && args.len() == 1 { bd.native.Native.leave(bd.native.Native.wall_open()) }
+        if verb == "find" && args.len() == 1 { return find() }
+        if verb == "update" && args.len() == 1 { return update() }
+        // What an older version starts in its place, on Windows, with the number of its process.
+        if verb == "updated" && args.len() == 2 {
+            bd.native.Native.update_done((std.num.parse_u64(args[1]) ?? 0).to_u32())
+            return window(bd.app.Start {})
+        }
+        if args.len() == 2 && (args[1] == "on" || args[1] == "off") {
+            if verb == "monitor" { return extra(.Monitor, args[1] == "on") }
+            if verb == "helper" { return extra(.Helper, args[1] == "on") }
+            if verb == "service" { return extra(.Service, args[1] == "on") }
+        }
+        // What the window starts with an administrator's rights when the part in the background is older.
+        if verb == "renew" && args.len() == 1 { return extra(.Version, true) }
+        if verb == "service" && args.len() == 4 { return serve(args[1], args[2], args[3]) }
+        if verb == "helper" && args.len() > 1 { return help(args) }
+        if verb == "selftest" { return selftest(args) }
+        if verb == "licenses" && args.len() == 1 { return tell("${bd.notices.OWN}\n${bd.notices.OTHERS}") }
+        if verb == "--version" { return tell("blooddesk ${bd.update.VERSION}\n") }
+        if verb == "--help" || verb == "-h" || verb == "help" { return tell(USAGE) }
+        let _ = say("I do not know “${std.text.join(args, " ")}”. Try `blooddesk --help`.")
+        2
+    }
+}
+
+priv fn tell(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { _ => return 1 }
+    0
+}
+
+priv fn say(problem: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blooddesk: $problem")
+    1
+}
+
+/// The saved settings, with an identity for this computer: a new one the first time.
+priv fn open_host_config(home: str) -> bd.config.HostConfig needs { std.sys.Fs, std.sys.Random, bd.native.Native } fails { std.sys.IoError, std.os.Errno } {
+    let c = bd.config.load_host(home)
+    let before = c.seed.clone()
+    let _ = c.identity()?
+    if c.seed != before { bd.config.save_host(home, c)? }
+    // Whoever knows the seed can pass for this computer, and for its owner. A folder with another name may
+    // hold more than our files.
+    if home.ends_with("BloodDesk") { bd.native.Native.keep_private(home) }
+    if bd.native.Native.service_on() == 0 { c.sharing = true }
+    c
+}
+
+priv fn window(move start: bd.app.Start) -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    let home = start.home.take() ?? bd.config.folder()
+    let config = open_host_config(home) catch { _ => return say("cannot write to $home") }
+    let desk = bd.host.Desk.new(move config, bd.host.computer_name())
+    defer desk.close()
+    start.home = .Some(home)
+    start.host.gives_way = true
+    if bd.app.run(desk, start).opened { 0 } else { say("cannot open a window here") }
+}
+
+/// Shares this computer without a window, for as long as the system wants that. Windows says who the owner
+/// is and where the settings are, because it also starts this before anyone has signed in.
+priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Env } {
+    bd.native.Native.stay_hidden(0)
+    let owner = if args.len() == 2 { args[0].clone() } else { "" }
+    let home = if args.len() == 2 { args[1].clone() } else { bd.config.folder() }
+    let config = bd.config.load_host(home)
+    // Without its identity this would be another computer to everyone who knows it. The window makes one.
+    if bd.config.bytes32(config.seed).is_none() { return 1 }
+    let desk = bd.host.Desk.new(move config, bd.host.computer_name())
+    defer desk.close()
+    let round: u64 = 0
+    scope {
+        let served = fork {
+            while !desk.stop.load(.Acquire) {
+                let _r: Option<()> = try bd.host.run(desk, bd.host.Options {})
+                // A window that shares by itself still has the port, and is about to give way.
+                std.tasks.sleep(std.time.millis(300)) catch { _ => break }
+            }
+        }
+        defer served.join_ok()
+        defer desk.stop.store(true, .Release)
+        defer { let _ = bd.native.Native.tray(bd.native.TRAY_NONE, "", "") }
+        loop {
+            bd.native.Native.stay_hidden(200)
+            round += 1
+            if desk.saved.swap(false, .AcqRel) { desk.read_again(home) }
+            let sign = desk.status.with { st => bd.tray.sign(st, desk.config.with { c => c.sharing }) }
+            if bd.native.Native.tray(sign.state, sign.words, home) != 0 { desk.flip_sharing(home) }
+            if desk.restart.load(.Acquire) { break }
+            let wish = if round % 5 == 0 { bd.native.Native.service_wish(owner) } else { bd.native.GO_ON }
+            let free = desk.status.with { st => st.viewers.is_empty() }
+            if wish == bd.native.END || wish == bd.native.END_SOON && free { break }
+        }
+    }
+    0
+}
+
+priv fn find() -> u8 needs { bd.native.System, std.sys.Stdio } {
+    let found = bd.app.find(1_500) catch { _ => return say("cannot search this network") }
+    if found.is_empty() { return say("no computers found on this network") }
+    let text = ""
+    for p in found { text.push("${p.addr.text()}  ${p.name}\n") }
+    tell(text)
+}
+
+priv fn update() -> u8 needs { bd.native.Native, std.sys.Stdio } {
+    if bd.native.Native.update_can() == 0 { return say("this copy of BloodDesk does not update itself") }
+    match bd.update.look() {
+        .Newer { release } => {
+            let _ = tell("Getting BloodDesk ${release.version}\n")
+            if bd.update.install(release) is .Some(why) { return say(why) }
+            let more = if bd.native.Native.service_state() == bd.native.SERVICE_OLD { " Its window then updates the part in the background too." } else { "" }
+            tell("BloodDesk ${release.version} is in place, and runs from the next start on.$more\n")
+        }
+        .Failed { why } => say(why)
+        _ => tell("BloodDesk ${bd.update.VERSION} is the latest version.\n")
+    }
+}
+
+priv fn host() -> u8 needs { bd.native.System, std.sys.Env, std.sys.Stdio } {
+    bd.native.Native.stay_hidden(0)
+    let config = open_host_config(bd.config.folder()) catch { _ => return say("cannot write to ${bd.config.folder()}") }
+    let desk = bd.host.Desk.new(move config, bd.host.computer_name())
+    defer desk.close()
+    let failed = false
+    scope {
+        let served = fork {
+            let r: Option<()> = try bd.host.run(desk, bd.host.Options {})
+            desk.stop.store(true, .Release)
+            r.is_some()
+        }
+        let shown = ""
+        while !desk.stop.load(.Acquire) {
+            let text = desk.status.with { st => describe(st) }
+            if text != shown && !text.is_empty() {
+                let _ = tell(text)
+                shown = text
+            }
+            bd.native.Native.stay_hidden(200)
+        }
+        failed = !served.join_ok()
+    }
+    if failed { return say("cannot share: is BloodDesk already running here?") }
+    0
+}
+
+/// What `Native.monitor_setup` and `helper_setup` start too, with an administrator's rights.
+priv fn extra(which: bd.app.Extra, on: bool) -> u8 needs { bd.native.Native, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if !(std.os.target() is .Windows) {
+        if which is .Monitor { return say("only Windows computers can have a virtual monitor") }
+        if which is .Helper { return say("only Windows hides administrator prompts from visitors") }
+    }
+    let flag: u32 = if on { 1 } else { 0 }
+    let failed = match which {
+        .Monitor => bd.native.Native.monitor_setup(flag)
+        .Helper => bd.native.Native.helper_setup(flag)
+        .Version => bd.native.Native.renew()
+        .Service => {
+            let home = bd.config.folder()
+            // The one in the background needs to know who this computer is.
+            let _ = open_host_config(home) catch { _ => return say("cannot write to $home") }
+            bd.native.Native.service_setup(flag, "", home)
+        }
+    }
+    finish(which, on, failed)
+}
+
+/// `service on` with an owner and a folder is what `service on` alone starts, with an administrator's rights.
+/// `service run` is what Windows starts.
+priv fn serve(what: str, owner: str, home: str) -> u8 needs { bd.native.Native, std.sys.Stdio } {
+    if what == "on" || what == "off" {
+        return finish(.Service, what == "on", bd.native.Native.service_setup(if what == "on" { 1 } else { 0 }, owner, home))
+    }
+    if what == "run" { bd.native.Native.leave(bd.native.Native.service_run(owner, home)) }
+    1
+}
+
+priv fn finish(which: bd.app.Extra, on: bool, failed: u32) -> u8 needs { bd.native.Native, std.sys.Stdio } {
+    if failed == 0 { return 0 }
+    let _ = say(bd.app.extra_trouble(which, on, failed))
+    // The window that started this wants to know why, and that takes more than a byte.
+    bd.native.Native.leave(failed)
+    1
+}
+
+/// Windows starts its service with `helper serve`, and that the helper with two numbers.
+priv fn help(args: [str]) -> u8 needs { bd.native.Native } {
+    let whom = std.num.parse_u64(args[1]) ?? 0
+    let number = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+    bd.native.Native.leave(bd.native.Native.helper_run((whom & 0xFFFF_FFFF).to_u32(), (number & 0xFFFF_FFFF).to_u32()))
+    1
+}
+
+priv fn describe(st: bd.host.Status) -> str {
+    if st.port == 0 { return "" }
+    "port ${st.port}   password ${st.password}   fingerprint ${st.fingerprint}   ${bd.host.who(st.viewers)}\n"
+}
+
+priv fn selftest(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    let o = bd.selftest.Options {}
+    let i: u64 = 1
+    while i < args.len() {
+        let flag: view str = args[i]
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if flag == "--window" || flag == "--hdr" {
+            if flag == "--hdr" { o.hdr = true } else { o.window = true }
+            i += 1
+            continue
+        }
+        if flag == "--seconds" {
+            o.seconds = std.num.parse_u64(value) ?? 0
+        } else if flag == "--port" {
+            o.port = (std.num.parse_u64(value) ?? 0).to_u16()
+        } else if flag == "--via" {
+            o.via = .Some(value.clone())
+        } else if flag == "--profile" {
+            o.profile = if value == "fast" { 1 } else if value == "quality" { 2 } else { 0 }
+        } else {
+            return say("selftest does not know “$flag”")
+        }
+        i += 2
+    }
+    if o.seconds < 2 || o.seconds > 600 { return say("--seconds takes 2 to 600") }
+    let r = bd.selftest.run(o) catch {
+        std.os.Errno { .. } => return say("selftest: the system refused")
+    }
+    match r {
+        .Ok(m) => {
+            let text = "${m.frames} frames, ${m.fps} fps, ${m.mbps} Mbit/s\ncapture to decoded: ${m.decoded.half} ms median, ${m.decoded.most} ms p95, ${m.decoded.worst} ms worst\n"
+            if o.window && m.shown.worst == 0.0 {
+                text.push("capture to screen:  nothing got there. Is the display asleep?\n")
+            } else if o.window {
+                text.push("capture to screen:  ${m.shown.half} ms median, ${m.shown.most} ms p95, ${m.shown.worst} ms worst\n")
+            }
+            tell(text)
+        }
+        .Err(why) => say("selftest: $why")
+    }
+}

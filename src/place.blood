@@ -1,0 +1,46 @@
+/// Where the window goes when the program starts: where it was, as long as there is a screen there.
+namespace bd.place
+
+/// How much of the window's top has to be on the screen to get hold of it.
+const GRIP: i64 = 120
+/// Windows counts borders that nobody sees, so a window may be this much larger than its screen.
+const SLACK: i64 = 16
+
+/// How much of `a` lies between `from` and `from + size`.
+priv fn shared(a: i64, a_size: i64, from: i64, size: i64) -> i64 {
+    std.num.max(std.num.min(a + a_size, from + size) - std.num.max(a, from), 0)
+}
+
+/// `at`, moved into `size` from `from` on, unless `seen` says that enough of it is there.
+priv fn pull_in(at: i64, length: i64, from: i64, size: i64, seen: bool) -> i64 {
+    if seen { at } else { std.num.clamp(at, from, std.num.max(from + size - length, from)) }
+}
+
+/// Fits the window that was at `was` to the parts of the screens that are free for windows, the main
+/// screen first. The screen it was on may be smaller now, somewhere else, or gone.
+pub fn fit(was: bd.native.Place, rooms: [bd.native.Place]) -> Option<bd.native.Place> {
+    if was.w < 1 || was.h < 1 || rooms.is_empty() { return .None }
+    let (x, y, w, h) = (was.x.to_i64(), was.y.to_i64(), was.w.to_i64(), was.h.to_i64())
+    let best: u64 = 0
+    let most: i64 = 0
+    for i in 0..rooms.len() {
+        let r = rooms[i]
+        let here = shared(x, w, r.x.to_i64(), r.w.to_i64()) * shared(y, h, r.y.to_i64(), r.h.to_i64())
+        if here > most {
+            best = i
+            most = here
+        }
+    }
+    let (rx, ry) = (rooms[best].x.to_i64(), rooms[best].y.to_i64())
+    let (rw, rh) = (rooms[best].w.to_i64(), rooms[best].h.to_i64())
+    if w > rw + SLACK { w = rw }
+    if h > rh + SLACK { h = rh }
+    if most == 0 {
+        x = rx + (rw - w) / 2
+        y = ry + (rh - h) / 2
+    } else {
+        x = pull_in(x, w, rx, rw, shared(x, w, rx, rw) >= std.num.min(GRIP, w))
+        y = pull_in(y, h, ry, rh, y >= ry - SLACK && y <= ry + rh - bd.face.BAND.to_i64())
+    }
+    .Some(bd.native.Place { x: x.to_i32(), y: y.to_i32(), w: w.to_i32(), h: h.to_i32() })
+}

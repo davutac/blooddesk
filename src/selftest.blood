@@ -1,0 +1,136 @@
+/// Runs a host and a viewer in this one process, over the loopback network, with a moving test
+/// picture: everything real except the screen, the keyboard and the mouse. Measures the delay from
+/// capture to decoded picture, which one shared clock makes possible.
+namespace bd.selftest
+
+pub struct Options {
+    pub seconds: u64 = 5
+    pub profile: u8 = 0
+    /// Shows the picture in a window, and measures until it is on screen.
+    pub window: bool = false
+    /// Connects through something else, such as a program that loses packets.
+    pub via: Option<str> = .None
+    pub port: u16 = 0
+    /// With the test picture in HDR.
+    pub hdr: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Result {
+    pub frames: u64
+    pub fps: f64
+    pub mbps: f64
+    pub decoded: Delay
+    pub shown: Delay
+}
+
+/// Milliseconds.
+@derive(Copy, Eq, Show)
+pub struct Delay {
+    pub half: f64 = 0.0
+    pub most: f64 = 0.0
+    pub worst: f64 = 0.0
+}
+
+/// The median, 95th percentile and maximum of some delays in microseconds.
+pub fn summarize(move us: Vec<u32>) -> Delay {
+    if us.is_empty() { return Delay {} }
+    us.sort()
+    let n = us.len()
+    Delay { half: ms(us[n / 2]), most: ms(us[n * 95 / 100]), worst: ms(us[n - 1]) }
+}
+
+priv fn ms(us: u32) -> f64 { (us.to_f64() / 10.0).round() / 100.0 }
+
+/// Answers what was measured, or why nothing was.
+pub fn run(o: Options) -> std.Result<Result, str> needs { bd.native.System, std.sys.Dns, std.sys.Process, ui.WindowHost } fails { std.os.Errno } {
+    let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }
+    let desk = bd.host.Desk.new(move config, "Self-test")
+    defer desk.close()
+    let host = bd.host.Options { port: o.port, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true }
+    let got = if o.window { in_window(desk, host, o)? } else { unseen(desk, host, o) }
+    match move got {
+        .Ok(m) => judge(m)
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Everything the program does, with its window. The host has to have a known port and password
+/// before the window opens, so the visit starts from a chosen one.
+priv fn in_window(desk: bd.host.Desk, host: bd.host.Options, o: Options) -> std.Result<bd.app.Outcome, str>
+    needs { bd.native.System, std.sys.Dns, std.sys.Process, ui.WindowHost } fails { std.os.Errno } {
+    let password = std.enc.hex_str(bd.crypt.random32()?)
+    let chosen = bd.host.choose(password)?
+    desk.config.with { mut c =>
+        c.chosen = .Some(chosen.clone())
+        c.use_chosen = true
+    }
+    let port: u16 = if host.port == 0 { 47_899 } else { host.port }
+    let order = bd.viewer.Order { to: o.via.clone() ?? "127.0.0.1:$port", password: .Some(password), measure: true, hdr: o.hdr }
+    let m = bd.app.run(desk, bd.app.Start { prefs: bd.config.ViewerConfig { profile: o.profile, hdr: o.hdr }, visit: .Some(order), host: bd.host.Options { port, ..host }, seconds: .Some(o.seconds) })
+    if m.opened { .Ok(move m) } else { .Err("no window could be opened") }
+}
+
+/// Only what lies between capture and decoded picture.
+priv fn unseen(desk: bd.host.Desk, host: bd.host.Options, o: Options) -> std.Result<bd.app.Outcome, str> needs { bd.native.System, std.sys.Dns } {
+    let book = bd.viewer.Book.new("Self-test", .None, bd.config.ViewerConfig { profile: o.profile, hdr: o.hdr }, .None)
+    defer book.close()
+    let seat = bd.viewer.Seat.new(1)
+    defer seat.close()
+    let trouble = ""
+    let spent: u64 = 0
+    scope {
+        let served = fork {
+            let r: Option<()> = try bd.host.run(desk, host)
+            r.is_some()
+        }
+        defer { let _ = served.join_ok() }
+        defer desk.stop.store(true, .Release)
+        let port: u16 = 0
+        for _i in 0..100u64 {
+            port = desk.status.with { st => st.port }
+            if port != 0 || desk.stop.load(.Acquire) { break }
+            std.tasks.sleep(std.time.millis(50)) catch { _ => break }
+        }
+        if port == 0 {
+            trouble = "the host did not start"
+        } else {
+            let password = desk.status.with { st => st.password.clone() }
+            let to = o.via.clone() ?? "127.0.0.1:$port"
+            let timer = fork { stop_after(seat, o.seconds) }
+            defer timer.join_ok()
+            seat.begin(bd.viewer.Order { to, password: .Some(password), hidden: true, measure: true, hdr: o.hdr })
+            let started = bd.link.now_us()
+            seat.serve(book)
+            spent = bd.link.now_us() - started
+        }
+    }
+    if trouble.is_empty() && !seat.stop.load(.Acquire) {
+        if seat.look().stage is .Ended { title, .. } { trouble = title.clone() }
+    }
+    if !trouble.is_empty() { return .Err(trouble) }
+    .Ok(bd.app.Outcome { shown: seat.shown.with { v => v.clone() }, received: seat.received.load(.Relaxed), live_us: spent })
+}
+
+priv fn judge(m: bd.app.Outcome) -> std.Result<Result, str> {
+    if m.shown.len() < 10 { return .Err("only ${m.shown.len()} frames arrived") }
+    // The first second includes starting both ends.
+    let first = m.shown[0].ts
+    let late = [s for s in m.shown if s.ts.wrapping_sub(first) > 1_000_000]
+    let seconds = if late.is_empty() { 1.0 } else { late[late.len() - 1].ts.wrapping_sub(late[0].ts).to_f64() / 1_000_000.0 }
+    .Ok(Result {
+        frames: m.shown.len()
+        fps: (late.len().to_f64() / seconds * 10.0).round() / 10.0
+        mbps: (m.received.to_f64() * 8.0 / m.live_us.to_f64() * 10.0).round() / 10.0
+        decoded: summarize([s.decoded_us.wrapping_sub(s.ts) for s in late])
+        shown: summarize([s.shown_us.wrapping_sub(s.ts) for s in late if s.shown_us != 0])
+    })
+}
+
+priv fn stop_after(seat: bd.viewer.Seat, seconds: u64) needs { bd.native.System } {
+    let until = bd.link.now_us() + seconds * 1_000_000
+    while bd.link.now_us() < until && !seat.stop.load(.Acquire) {
+        std.tasks.sleep(std.time.millis(50)) catch { _ => break }
+    }
+    seat.leave()
+}

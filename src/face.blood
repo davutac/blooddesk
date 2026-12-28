@@ -1,0 +1,1498 @@
+/// Draws the window. Everything here follows from `bd.app.App`.
+///
+/// One dark scheme, however the system is set. Home is the first tab and always there: this computer
+/// on a card, and under it all the others. Colour is rare, and says something each time: green is
+/// shared, blue is on, red is someone in this computer.
+namespace bd.face
+
+pub const WIDTH: f32 = 960.0
+pub const HEIGHT: f32 = 640.0
+pub const MIN_W: f32 = 720.0
+pub const MIN_H: f32 = 600.0
+
+/// The band of tabs, which is also the title bar. Its last point is the hairline under it.
+pub const BAND: f32 = 52.0
+/// Around the page, and the most it grows to: no wider than the eye takes in at once.
+const ROOM: f32 = 32.0
+const PAGE_MAX: f32 = 800.0
+/// Between the parts of a page, between a title and what it names, and inside a card.
+const APART: f32 = 32.0
+const UNDER: f32 = 16.0
+const INSIDE: f32 = 20.0
+/// How far the background of a row reaches past what is in it.
+const REACH: f32 = 8.0
+
+const GROUND: u32 = 0x0F0F11
+const LINE: u32 = 0x212123
+/// Fields and cards, and the line around them.
+const RAISED: u32 = 0x18181A
+const EDGE: u32 = 0x2A2A2D
+const HOVER: u32 = 0x1A1A1C
+/// The tab in front, the choice that is made.
+const PICKED: u32 = 0x202022
+
+const TEXT: u32 = 0xE3E4E6
+/// Rows and buttons that wait to be used.
+const SOFT: u32 = 0xBABABC
+const QUIET: u32 = 0x98999B
+/// Tabs in the back.
+const DIM: u32 = 0x808183
+const LINK: u32 = 0xB1B5E2
+
+const GREEN: u32 = 0x81C672
+const BLUE: u32 = 0x4165E8
+const RED: u32 = 0xEE857C
+
+/// Nine wheels in threes, and the two buttons behind them.
+const WHEEL_W: f32 = 14.0
+const WHEEL_H: f32 = 40.0
+const WHEEL_GAP: f32 = 10.0
+const WHEELS_W: f32 = 9.0 * WHEEL_W + 2.0 * WHEEL_GAP
+const LOCK_W: f32 = 14.0 + WHEELS_W + 10.0 + 2.0 * 32.0 + 4.0
+/// Glyphs that pass by while a wheel turns to its new one.
+const PASSING: f32 = 3.0
+/// Half a point of travel, too little to see. Without this, type goes soft while a wheel settles.
+const LAST_PIXEL: f32 = 0.01
+/// What a wheel shows on its way. Only the last glyph means anything.
+const BLUR: str = "7k4xn9pd3hw6tz8c5rm2vj"
+
+const HOME_W: f32 = 84.0
+const TAB_MAX: f32 = 230.0
+const TAB_MIN: f32 = 40.0
+/// Below this a tab has no room for its icon, and only the one in front has a cross.
+const TAB_SNUG: f32 = 96.0
+const TAB_H: f32 = 28.0
+const TAB_GAP: f32 = 4.0
+const OPTIONS_W: f32 = 104.0
+/// The panel under that button, and what is in it.
+const PANEL_W: f32 = 344.0
+const PANEL_PAD: f32 = 8.0
+const PANEL_ROW: f32 = 38.0
+/// Between the panel and the band, and at least that much under it.
+const PANEL_AIR: f32 = 6.0
+const LIMITS_W: f32 = 100.0
+const BUTTON_W: f32 = 46.0
+/// Left free so that there is always something to drag the window by.
+const GRIP_MIN: f32 = 48.0
+
+/// This computer's own small screen.
+const ME_W: f32 = 112.0
+const ME_H: f32 = 68.0
+const FIELD_W: f32 = 320.0
+/// One visitor, and as many as show without scrolling.
+const GUEST_H: f32 = 40.0
+const GUESTS_SEEN: u64 = 4
+
+const TILE_GAP: f32 = 20.0
+const TILE_MIN: f32 = 168.0
+
+priv fn rgb(x: u32) -> ui.Color { ui.Color.from_rgb(x, 1.0) }
+priv fn white(a: f32) -> ui.Color { ui.Color.srgb(255, 255, 255, a) }
+
+priv fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+priv fn centred(pt: f32, face: u8) -> ui.Font { ui.Font.aligned(pt, face, .Center) }
+priv fn pt(x: f32) -> ui.Sizing { .Fixed { pt: x } }
+priv fn inset(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }
+priv fn even(seconds: f32) -> motion.Token {
+    let s = motion.Spring { duration: seconds, bounce: 0.0 }
+    motion.Token { enter: s, exit: s }
+}
+/// Colours of controls that answer a click.
+priv fn quick() -> ui.Transition { .Curve(motion.Spring { duration: 0.16, bounce: 0.0 }) }
+
+priv fn words(size: f32, color: u32, mut v: ui.View<bd.app.Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font(size, ui.FACE_REGULAR), color: .Some(rgb(color)) })
+}
+
+/// One line of type in the middle of a row.
+priv fn label(size: f32, color: u32, mut v: ui.View<bd.app.Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font(size, ui.FACE_REGULAR), color: .Some(rgb(color)), text_trim: .Cap })
+}
+
+pub fn draw(_id: ui.app.Main, a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    // Asked for on every page, so that it moves on the way from one to the other.
+    let arrive = v.spring("arrive", if a.front == 0 { 0.0 } else { 1.0 }, even(0.28))
+    if a.wants_go() { v.key(.Enter, ui.Mods {}, .Go) }
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseFront)
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .NewTab)
+    let live = a.is_live()
+    // Where the remote screen lies under this drawing, nothing but the numbers and the options may cover it.
+    let open = live && a.under
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { style: v.style(ui.Style { bg: if open { .None } else { .Some(rgb(GROUND)) } }), w: .Fill, h: .Fill }) { mut v =>
+            if !(live && a.full) {
+                draw_band(a, mut v)
+                v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(LINE)) }), w: .Fill, h: pt(1.0) })
+            }
+            if open {
+                v.col("open", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 12.0) }) { mut v => draw_stats(a, mut v) }
+            } else if a.front_tab() is .Some(i) {
+                draw_tab_page(a.tabs[i], arrive, mut v)
+            } else {
+                draw_home(a, mut v)
+            }
+        }
+        if a.options is .Some(d) { draw_options(a, d, mut v) }
+    }
+}
+
+/// Everything but the options, which lie over it.
+priv fn root_id() -> ui.Id { ui.key("window").child("root") }
+
+/// The field for a name or an address, for whoever wants to put the cursor there.
+pub fn address_id() -> ui.Id {
+    root_id().child("home").child("connect").child("head").child("go").child("to")
+}
+
+// ---------------------------------------------------------------- icons
+
+const ICON: f32 = 16.0
+
+@derive(Copy)
+priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Clip, Sound, Sliders, Bar, Shrink, Back, On }
+
+/// Lines on a grid of 16, all as thin as the type beside them.
+priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
+    v.canvas_static(key, ui.Size { w: ICON, h: ICON }) { mut c =>
+        let s = ui.canvas.StrokeStyle { width: 1.1, ink: rgb(color) }
+        match which {
+            .Home => {
+                path([(2.0, 7.4), (8.0, 2.4), (14.0, 7.4)], s, mut c)
+                path([(3.8, 6.2), (3.8, 13.4), (12.2, 13.4), (12.2, 6.2)], s, mut c)
+            }
+            .Screen => {
+                frame(1.7, 2.7, 12.6, 8.6, 2.0, s, mut c)
+                path([(5.4, 13.7), (10.6, 13.7)], s, mut c)
+            }
+            .Plus => {
+                path([(8.0, 2.6), (8.0, 13.4)], s, mut c)
+                path([(2.6, 8.0), (13.4, 8.0)], s, mut c)
+            }
+            .Cross => {
+                path([(4.5, 4.5), (11.5, 11.5)], s, mut c)
+                path([(11.5, 4.5), (4.5, 11.5)], s, mut c)
+            }
+            .Back => path([(9.8, 3.8), (5.6, 8.0), (9.8, 12.2)], s, mut c)
+            .On => path([(6.2, 3.8), (10.4, 8.0), (6.2, 12.2)], s, mut c)
+            .Copy => {
+                frame(2.2, 5.3, 8.5, 8.5, 2.0, s, mut c)
+                // The sheet behind it, as far as it shows.
+                path([(5.3, 5.3), (5.3, 4.2)], s, mut c)
+                corner(7.3, 4.2, 2.0, 2, s, mut c)
+                path([(7.3, 2.2), (11.8, 2.2)], s, mut c)
+                corner(11.8, 4.2, 2.0, 3, s, mut c)
+                path([(13.8, 4.2), (13.8, 8.7)], s, mut c)
+                corner(11.8, 8.7, 2.0, 0, s, mut c)
+                path([(11.8, 10.7), (10.7, 10.7)], s, mut c)
+            }
+            .Check => path([(3.0, 8.6), (6.4, 12.0), (13.0, 4.6)], s, mut c)
+            .Renew => {
+                c.arc(ui.canvas.Pt.new(8.0, 8.0), 5.6, 0.25, 5.8, s)
+                path([(13.2, 2.4), (13.2, 5.6), (10.0, 5.6)], s, mut c)
+            }
+            .Pencil => path([(2.8, 13.2), (3.5, 10.0), (10.8, 2.7), (13.3, 5.2), (6.0, 12.5), (2.8, 13.2)], s, mut c)
+            .Pointer => path([(3.2, 2.9), (13.0, 6.6), (8.8, 8.6), (6.9, 13.0), (3.2, 2.9)], s, mut c)
+            .Keys => {
+                frame(1.4, 3.7, 13.2, 8.6, 2.0, s, mut c)
+                for i in 0..3u64 {
+                    let x = 4.6 + 3.1 * i.to_f32()
+                    path([(x, 6.7), (x + 0.6, 6.7)], s, mut c)
+                }
+                path([(5.4, 9.6), (10.6, 9.6)], s, mut c)
+            }
+            .Clip => {
+                frame(5.6, 1.7, 4.8, 2.9, 1.0, s, mut c)
+                path([(5.6, 3.0), (4.8, 3.0)], s, mut c)
+                corner(4.8, 5.0, 2.0, 2, s, mut c)
+                path([(2.8, 5.0), (2.8, 12.2)], s, mut c)
+                corner(4.8, 12.2, 2.0, 1, s, mut c)
+                path([(4.8, 14.2), (11.2, 14.2)], s, mut c)
+                corner(11.2, 12.2, 2.0, 0, s, mut c)
+                path([(13.2, 12.2), (13.2, 5.0)], s, mut c)
+                corner(11.2, 5.0, 2.0, 3, s, mut c)
+                path([(11.2, 3.0), (10.4, 3.0)], s, mut c)
+            }
+            .Sound => {
+                path([(1.8, 6.2), (4.4, 6.2), (7.8, 3.2), (7.8, 12.8), (4.4, 9.8), (1.8, 9.8), (1.8, 6.2)], s, mut c)
+                c.arc(ui.canvas.Pt.new(8.0, 8.0), 2.9, -0.75, 0.75, s)
+                c.arc(ui.canvas.Pt.new(8.0, 8.0), 5.9, -0.8, 0.8, s)
+            }
+            // Over another one: not this.
+            .Bar => path([(2.2, 2.2), (13.8, 13.8)], s, mut c)
+            // The same as in native/bd_corner.h.
+            .Shrink => {
+                path([(5.5, 2.0), (5.5, 5.5), (2.0, 5.5)], s, mut c)
+                path([(10.5, 2.0), (10.5, 5.5), (14.0, 5.5)], s, mut c)
+                path([(5.5, 14.0), (5.5, 10.5), (2.0, 10.5)], s, mut c)
+                path([(10.5, 14.0), (10.5, 10.5), (14.0, 10.5)], s, mut c)
+            }
+            .Sliders => {
+                path([(1.8, 5.0), (8.0, 5.0)], s, mut c)
+                c.arc(ui.canvas.Pt.new(10.0, 5.0), 2.0, 0.0, 6.2832, s)
+                path([(12.0, 5.0), (14.2, 5.0)], s, mut c)
+                path([(1.8, 11.0), (4.0, 11.0)], s, mut c)
+                c.arc(ui.canvas.Pt.new(6.0, 11.0), 2.0, 0.0, 6.2832, s)
+                path([(8.0, 11.0), (14.2, 11.0)], s, mut c)
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv fn path(at: [(f32, f32)], s: ui.canvas.StrokeStyle, mut c: ui.canvas.Ctx) {
+    for i in 1..at.len() { c.line(ui.canvas.Pt.new(at[i - 1].0, at[i - 1].1), ui.canvas.Pt.new(at[i].0, at[i].1), s) }
+}
+
+/// A quarter of a circle: 0 is the one at the bottom right, and on from there clockwise.
+priv fn corner(x: f32, y: f32, r: f32, quarter: u32, s: ui.canvas.StrokeStyle, mut c: ui.canvas.Ctx) {
+    let from = quarter.to_f32() * 1.5708
+    c.arc(ui.canvas.Pt.new(x, y), r, from, from + 1.5708, s)
+}
+
+priv fn frame(x: f32, y: f32, w: f32, h: f32, r: f32, s: ui.canvas.StrokeStyle, mut c: ui.canvas.Ctx) {
+    path([(x + r, y), (x + w - r, y)], s, mut c)
+    path([(x + w, y + r), (x + w, y + h - r)], s, mut c)
+    path([(x + w - r, y + h), (x + r, y + h)], s, mut c)
+    path([(x, y + h - r), (x, y + r)], s, mut c)
+    corner(x + w - r, y + h - r, r, 0, s, mut c)
+    corner(x + r, y + h - r, r, 1, s, mut c)
+    corner(x + r, y + r, r, 2, s, mut c)
+    corner(x + w - r, y + r, r, 3, s, mut c)
+}
+
+/// A control that is no more than its icon.
+priv fn icon_button(name: str, which: Icon, size: f32, color: u32, over: u32, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let style = v.style(ui.Style {
+        radius: if size < TAB_H { 6.0 } else { 8.0 }, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(over)), pressed_bg: .Some(rgb(EDGE))
+        focus_for: v.scope_id().child(name)
+    })
+    v.col(name, ui.Box { style, w: pt(size), h: pt(size), align: .Center, justify: .Center }) { mut v => icon("icon", which, color, mut v) }
+    v.on_click(move msg)
+    v.describe(0, name)
+}
+
+// ---------------------------------------------------------------- band
+
+/// Where the tabs start: clear of the window buttons macOS puts there.
+priv fn band_left(a: bd.app.App) -> f32 { if a.own_buttons { 14.0 } else { 92.0 } }
+
+/// What cannot be used over there, because its owner or the person here does not want that.
+priv fn limits(t: bd.app.Tab) -> str {
+    if is_taken(t) { return "Mouse in use" }
+    let can = t.face.allow & t.face.uses
+    let mouse = can & bd.wire.ALLOW_MOUSE != 0
+    let keys = can & bd.wire.ALLOW_KEYBOARD != 0
+    if mouse && keys { "" } else if mouse { "Mouse only" } else if keys { "Keyboard only" } else { "View only" }
+}
+
+/// Someone at the other computer is using its mouse, so ours waits.
+priv fn is_taken(t: bd.app.Tab) -> bool { t.face.allow & bd.wire.MOUSE_TAKEN != 0 && t.face.uses & bd.wire.ALLOW_MOUSE != 0 }
+
+/// The three buttons of a window that has none from the system. One that has them loses them in full
+/// screen, and gets the way out of it instead.
+priv fn buttons_w(a: bd.app.App) -> f32 {
+    if a.own_buttons { 3.0 * BUTTON_W } else if a.full { TAB_H + TAB_GAP } else { 0.0 }
+}
+
+/// The plus behind the tabs, as long as another one fits.
+priv fn plus_w(a: bd.app.App) -> f32 { if a.tabs.len() < bd.native.VIEWS.to_u64() { TAB_H + TAB_GAP } else { 0.0 } }
+
+priv fn right_w(a: bd.app.App) -> f32 {
+    let edge = buttons_w(a)
+    // At home the settings are here.
+    let .Some(i) = a.front_tab() else { return edge + OPTIONS_W }
+    if !(a.tabs[i].face.stage is .Live) { return edge + 12.0 }
+    if shown_limits(a, i).is_empty() { edge + OPTIONS_W } else { edge + OPTIONS_W + LIMITS_W }
+}
+
+/// The limits of tab `i`, as long as the tabs leave room for them.
+priv fn shown_limits(a: bd.app.App, i: u64) -> str {
+    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - OPTIONS_W - LIMITS_W - buttons_w(a)
+    // The tabs do not shrink for something that is over in a moment.
+    let least = if is_taken(a.tabs[i]) { TAB_MAX } else { TAB_SNUG }
+    if room < a.tabs.len().to_f32() * (least + TAB_GAP) { "" } else { limits(a.tabs[i]) }
+}
+
+priv fn tab_w(a: bd.app.App) -> f32 {
+    if a.tabs.is_empty() { return TAB_MAX }
+    let free = a.width - band_left(a) - HOME_W - plus_w(a) - right_w(a) - GRIP_MIN
+    std.f32.floor(std.f32.clamp(free / a.tabs.len().to_f32() - TAB_GAP, TAB_MIN, TAB_MAX))
+}
+
+/// The part of the band with nothing in it, as distances from the window's left and right edges.
+pub fn free_strip(a: bd.app.App) -> (f32, f32) {
+    (band_left(a) + HOME_W + a.tabs.len().to_f32() * (tab_w(a) + TAB_GAP) + plus_w(a) + 4.0, right_w(a))
+}
+
+priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let w = tab_w(a)
+    let edge: f32 = if a.own_buttons { 0.0 } else { 12.0 }
+    v.row("band", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)) }), h: pt(BAND - 1.0), align: .Center, gap: TAB_GAP, pad: inset(band_left(a), 1.0, edge, 0.0) }) { mut v =>
+        draw_home_tab(a, mut v)
+        for t in a.tabs { draw_tab(t, t.id == a.front, w, mut v) }
+        if plus_w(a) > 0.0 { icon_button("New tab", .Plus, TAB_H, SOFT, HOVER, .NewTab, mut v) }
+        v.spacer("free", .Fill, pt(1.0))
+        if a.front_tab() is .Some(i) {
+            if a.tabs[i].face.stage is .Live {
+                let less = shown_limits(a, i)
+                if !less.is_empty() { v.text_box("limits", less, .Hug, .Hug, label(13.0, QUIET, mut v)) }
+                band_button("Options", a.options.is_some(), .Options, mut v)
+            }
+        } else {
+            let open = a.page is .Settings
+            band_button("Settings", open, .Open { page: if open { .Connect } else { .Settings } }, mut v)
+        }
+        if a.own_buttons {
+            draw_buttons(mut v)
+        } else if a.full {
+            icon_button("Exit full screen", .Shrink, TAB_H, SOFT, HOVER, .Window { what: bd.native.ZOOM }, mut v)
+        }
+    }
+}
+
+/// What can be set for the page in front, at the same place for all of them.
+priv fn band_button(name: str, on: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let ink = if on { TEXT } else { SOFT }
+    v.row(name, ui.Box { style: tab_style(on, v.scope_id().child(name), mut v), w: pt(88.0), h: pt(TAB_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        icon("icon", .Sliders, ink, mut v)
+        v.text_box("label", name, .Fill, .Hug, label(13.0, ink, mut v))
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTED } else { 0 }, name)
+}
+
+/// Minimise, maximise and close, at the place and in the size Windows has them.
+priv fn draw_buttons(mut v: ui.View<bd.app.Msg>) {
+    v.row("buttons", ui.Box { w: pt(3.0 * BUTTON_W), h: .Fill }) { mut v =>
+        window_button("Minimise", PICKED, .Window { what: bd.native.MINIMIZE }, mut v) { mut c, s => path([(0.0, 5.0), (10.0, 5.0)], s, mut c) }
+        window_button("Maximise", PICKED, .Window { what: bd.native.ZOOM }, mut v) { mut c, s => path([(0.5, 0.5), (9.5, 0.5), (9.5, 9.5), (0.5, 9.5), (0.5, 0.5)], s, mut c) }
+        window_button("Close", 0xC42B1C, .Quit, mut v) { mut c, s =>
+            path([(0.0, 0.0), (10.0, 10.0)], s, mut c)
+            path([(10.0, 0.0), (0.0, 10.0)], s, mut c)
+        }
+    }
+}
+
+priv fn window_button(name: str, lit: u32, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>, mark: |mut ui.canvas.Ctx, ui.canvas.StrokeStyle| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(lit)), pressed_bg: .Some(rgb(lit).with_alpha(0.7)), focus_for: v.scope_id().child(name) })
+    v.col(name, ui.Box { style, w: pt(BUTTON_W), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.canvas("mark", ui.Size { w: 10.0, h: 10.0 }) { mut c, _t => mark(mut c, ui.canvas.StrokeStyle { width: 1.0, ink: rgb(TEXT) }) }
+    }
+    v.on_click(move msg)
+    v.describe(0, name)
+}
+
+priv fn tab_style(on: bool, id: ui.Id, mut v: ui.View<bd.app.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 8.0, focus_for: id, clip_children: true
+        bg: .Some(if on { rgb(PICKED) } else { ui.Color.clear() })
+        hover_bg: .Some(rgb(if on { PICKED } else { HOVER })), pressed_bg: .Some(rgb(PICKED))
+    })
+}
+
+/// The one tab that stays. Its icon carries a red dot while someone is in this computer, so that every tab shows it.
+priv fn draw_home_tab(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let on = a.front == 0
+    let ink = if on { TEXT } else { DIM }
+    let busy = a.sharing is .Busy
+    v.row("home", ui.Box { style: tab_style(on, v.scope_id().child("home"), mut v), w: pt(HOME_W - TAB_GAP), h: pt(TAB_H), align: .Center, gap: 6.0, pad: inset(11.0, 0.0, 8.0, 0.0) }) { mut v =>
+        v.stack("mark", ui.Box { w: pt(ICON), h: pt(ICON) }) { mut v =>
+            icon("icon", .Home, ink, mut v)
+            if busy { draw_badge(RED, on, mut v) }
+        }
+        v.text_box("title", "Home", .Fill, .Hug, label(13.0, ink, mut v))
+    }
+    v.on_click(.Show { tab: 0 })
+    v.describe(if on { ui.SELECTED } else { 0 }, if busy { "Home. ${bd.host.who(a.viewers)}." } else { "Home" })
+}
+
+/// A dot on the icon of a tab, with a little air around it.
+priv fn draw_badge(color: u32, on: bool, mut v: ui.View<bd.app.Msg>) {
+    v.stack("badge", ui.Box { style: enter_style(mut v), w: pt(ICON), h: pt(ICON) }) { mut v =>
+        mark("gap", 7.5, 0.0, 8.5, 8.5, 4.25, rgb(if on { PICKED } else { GROUND }), mut v)
+        mark("dot", 9.0, 1.0, 6.0, 6.0, 3.0, rgb(color), mut v)
+    }
+}
+
+/// A visit. The green dot says that it is connected; without room for the icon it stands before the name.
+priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
+    let key = "tab${t.id}"
+    let here = v.spring("in$key", 1.0, even(0.22))
+    let ink = if on { TEXT } else { DIM }
+    let snug = w < TAB_SNUG
+    let live = t.face.stage is .Live
+    let side: f32 = if snug { 8.0 } else { 11.0 }
+    v.row(key, ui.Box { style: tab_style(on, v.scope_id().child(key), mut v), w: pt(w), h: pt(TAB_H), align: .Center, gap: if snug { 0.0 } else { 6.0 }, pad: inset(side, 0.0, if snug && !on { side } else { 4.0 }, 0.0) }) { mut v =>
+        if !snug {
+            v.stack("mark", ui.Box { w: pt(ICON), h: pt(ICON) }) { mut v =>
+                icon("icon", .Screen, ink, mut v)
+                if live { draw_badge(GREEN, on, mut v) }
+            }
+        } else if live {
+            v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GREEN)), radius: 3.0 }), w: pt(6.0), h: pt(6.0) })
+            v.spacer("air", pt(6.0), pt(1.0))
+        }
+        v.text_box("title", t.title(), .Fill, .Hug, v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(rgb(ink)), text_trim: .Cap, opacity: here }))
+        if snug && !on { return }
+        // In the back, the cross waits for the pointer.
+        let shown = v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+        v.row("end", ui.Box { style: shown, w: pt(20.0), h: pt(20.0) }) { mut v => icon_button("Close ${t.title()}", .Cross, 20.0, DIM, EDGE, .Close { tab: t.id }, mut v) }
+    }
+    v.on_click(.Show { tab: t.id })
+    v.describe(if on { ui.SELECTED } else { 0 }, if live { "${t.title()}, Connected" } else { t.title() })
+}
+
+// ---------------------------------------------------------------- home
+
+/// The column everything at home stands in.
+priv fn page_w(a: bd.app.App) -> f32 { std.f32.floor(std.num.min(a.width - 2.0 * ROOM, PAGE_MAX)) }
+
+priv fn draw_home(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    // One page leaves before the other arrives, each on its own side.
+    let at = v.spring("page", if a.page is .Settings { 1.0 } else { 0.0 }, even(0.26))
+    let settings = at > 0.5
+    let shown = ui.clamp01(if settings { at * 2.0 - 1.0 } else { 1.0 - at * 2.0 })
+    let shift = (1.0 - shown) * (if settings { 10.0 } else { -10.0 })
+    let side = std.f32.floor((a.width - page_w(a)) / 2.0) - REACH
+    v.col("home", ui.Box { w: .Fill, h: .Fill, pad: inset(side + shift, APART, side - shift, 0.0) }) { mut v =>
+        v.col(if settings { "settings" } else { "connect" }, ui.Box { style: v.style(ui.Style { opacity: shown }), h: .Fill }) { mut v =>
+            if settings { draw_settings(a, mut v) } else { draw_connect(a, mut v) }
+            if !a.trouble.is_empty() {
+                v.text_box("trouble", a.trouble, .Fill, .Hug, v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(rgb(RED)), pad: ui.Insets.xy(REACH, 12.0) }))
+            }
+        }
+    }
+}
+
+/// This computer: whether others can get in, with what password, and who did.
+priv fn draw_me(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let busy = v.spring("busy", if a.sharing is .Busy { 1.0 } else { 0.0 }, even(0.3))
+    // The small screen is lit as long as others can get in.
+    let lit = v.spring("shared", if a.sharing is .On || a.sharing is .Busy { 1.0 } else { 0.0 }, even(0.4))
+    let card = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 16.0, border_w: 1.0, border: .Some(ui.Color.mix_srgb(rgb(EDGE), rgb(0x8A4F4B), busy)) })
+    v.col("me", ui.Box { style: card, pad: ui.Insets.all(INSIDE) }) { mut v =>
+        v.row("top", ui.Box { h: pt(ME_H), align: .Center, gap: 16.0 }) { mut v =>
+            // The narrowest window has no room for it.
+            if a.width >= 800.0 { draw_screen("screen", ME_W, ME_H, if a.own_buttons { bd.wire.OS_WINDOWS } else { bd.wire.OS_MAC }, lit, mut v) }
+            v.col("who", ui.Box { gap: 5.0 }) { mut v =>
+                v.text_box("name", a.name, .Fill, .Hug, v.style(ui.Style { font: font(20.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
+                v.describe_heading()
+                draw_state(a, mut v)
+            }
+            match a.sharing {
+                .Starting => draw_lock(a, mut v)
+                .On => draw_lock(a, mut v)
+                .Busy => draw_lock(a, mut v)
+                .Off => v.row("off", ui.Box { style: enter_style(mut v), w: .Hug }) { mut v => main_button("act", "Share this computer", 156.0, 32.0, true, .ToggleSharing, mut v) }
+                .Failed => {}
+            }
+        }
+        draw_guests(a, mut v)
+        if !draw_access(a, mut v) { draw_news(a, mut v) }
+    }
+}
+
+priv fn draw_state(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let (dot, text) = match a.sharing {
+        .Starting => (DIM, "Getting ready")
+        .On => (GREEN, if a.addrs.is_empty() { "This computer" } else { a.addrs.clone() })
+        .Busy => (GREEN, if a.addrs.is_empty() { "This computer" } else { a.addrs.clone() })
+        .Off => (DIM, "Sharing is off. Nobody can connect.")
+        .Failed => (RED, "Another BloodDesk is already open here. Quit it and open this one again.")
+    }
+    v.row("state", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(dot)), radius: 3.5, animate: true, transition: quick() }), w: pt(7.0), h: pt(7.0) })
+        v.text_box("text", text, .Fill, .Hug, words(13.0, QUIET, mut v))
+    }
+}
+
+/// Names what is under it.
+priv fn section(key: str, text: str, mut v: ui.View<bd.app.Msg>) {
+    v.text_box(key, text, .Fill, pt(18.0), v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(rgb(QUIET)), pad: ui.Insets.xy(REACH, 0.0) }))
+    v.describe_heading()
+}
+
+priv fn row_style(id: ui.Id, mut v: ui.View<bd.app.Msg>) -> ui.StyleId { row_style_on(HOVER, id, mut v) }
+
+/// `lit` is what it looks like under the mouse.
+priv fn row_style_on(lit: u32, id: ui.Id, mut v: ui.View<bd.app.Msg>) -> ui.StyleId {
+    v.style(ui.Style { radius: 8.0, focus_for: id, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(lit)) })
+}
+
+/// Each state fades in where the last one was.
+priv fn enter_style(mut v: ui.View<bd.app.Msg>) -> ui.StyleId {
+    v.style(ui.Style { fade_enter: true, transition: .Curve(motion.Spring { duration: 0.22, bounce: 0.0 }) })
+}
+
+/// The password and what to do with it, in one piece.
+priv fn draw_lock(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let own = a.choices.own
+    v.col("lock", ui.Box { style: enter_style(mut v), w: pt(LOCK_W), gap: 8.0 }) { mut v =>
+        let recess = v.style(ui.Style { bg: .Some(rgb(GROUND)), radius: 10.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+        v.row("code", ui.Box { style: recess, h: pt(WHEEL_H), align: .Center, pad: inset(14.0, 0.0, 4.0, 0.0) }) { mut v =>
+            v.row("wheels", ui.Box { w: pt(WHEELS_W), h: pt(WHEEL_H), gap: WHEEL_GAP }) { mut v =>
+                for g in 0..3u64 { draw_wheels(a, g, mut v) }
+            }
+            v.spacer("free", .Fill, pt(1.0))
+            if own {
+                icon_button("Change password", .Pencil, 32.0, SOFT, PICKED, .Open { page: .Settings }, mut v)
+            } else {
+                icon_button(if a.copied != 0 { "Copied" } else { "Copy password" }, if a.copied != 0 { .Check } else { .Copy }, 32.0, SOFT, PICKED, .Copy, mut v)
+                icon_button("New password", .Renew, 32.0, SOFT, PICKED, .NewPassword, mut v)
+            }
+        }
+        let hint = if a.choices.open_lan {
+            "Password for other networks only"
+        } else if own {
+            "Your own password"
+        } else {
+            "Password, new after every visit"
+        }
+        v.text_box("hint", hint, .Fill, pt(16.0), v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(rgb(QUIET)), pad: ui.Insets.xy(14.0, 0.0) }))
+    }
+}
+
+/// Three wheels side by side.
+priv fn draw_wheels(a: bd.app.App, group: u64, mut v: ui.View<bd.app.Msg>) {
+    v.row_at("group", group, ui.Box { style: v.style(ui.Style { clip_children: true }), w: pt(3.0 * WHEEL_W), h: pt(WHEEL_H) }) { mut v =>
+        for k in 0..3u64 { draw_wheel(a, group * 3 + k, WHEEL_W, mut v) }
+    }
+}
+
+priv fn draw_wheel(a: bd.app.App, i: u64, w: f32, mut v: ui.View<bd.app.Msg>) {
+    // Every new password turns each wheel on by `PASSING` glyphs. The later ones take a little
+    // longer, so they stop one after the other.
+    let to = a.turns.to_f32() * PASSING
+    let at = v.spring("turn$i", to, even(0.5 + 0.045 * i.to_f32()))
+    let from = std.f32.floor(at)
+    let part = at - from
+    if part > 1.0 - LAST_PIXEL {
+        from += 1.0
+        part = 0.0
+    }
+    let style = v.style(ui.Style { font: centred(19.0, ui.FACE_MONO), color: .Some(rgb(TEXT)), text_trim: .Cap })
+    v.stack_at("wheel", i, ui.Box { w: pt(w), h: pt(WHEEL_H) }) { mut v =>
+        let still = part < LAST_PIXEL
+        // Soft edges while turning, exact type at rest.
+        let soft: f32 = if still { 0.0 } else { 10.0 }
+        v.text_box("a", glyph(a, i, from), pt(w), pt(WHEEL_H), style)
+        let _ = v.slide_text(0.0, -part * WHEEL_H, soft)
+        // Always there, or it would leave a fading copy behind when the wheel stops.
+        v.text_box("b", if still { "" } else { glyph(a, i, from + 1.0) }, pt(w), pt(WHEEL_H), style)
+        let _ = v.slide_text(0.0, (1.0 - part) * WHEEL_H, soft)
+    }
+}
+
+/// What wheel `i` shows at `step`.
+pub fn glyph(a: bd.app.App, i: u64, step: f32) -> str {
+    if a.choices.own { return "•" }
+    let to = a.turns.to_f32() * PASSING
+    if step >= to { return at_or_blank(a.code, i) }
+    if step <= to - PASSING { return at_or_blank(a.code_before, i) }
+    let n = step.to_u64() * 7 + i * 5
+    let k = n % BLUR.len()
+    BLUR[k..k + 1].clone()
+}
+
+priv fn at_or_blank(code: str, i: u64) -> str {
+    if i < code.len() && code.is_char_boundary(i) && code.is_char_boundary(i + 1) { code[i..i + 1].clone() } else { "" }
+}
+
+/// What a visitor can be allowed to use.
+priv struct Right { name: str = "", icon: Icon, bit: u8 }
+
+priv fn rights() -> [Right; 4] {
+    [
+        Right { name: "Mouse", icon: .Pointer, bit: bd.wire.ALLOW_MOUSE }, Right { name: "Keyboard", icon: .Keys, bit: bd.wire.ALLOW_KEYBOARD }
+        Right { name: "Clipboard", icon: .Clip, bit: bd.wire.ALLOW_CLIPBOARD }, Right { name: "Sound", icon: .Sound, bit: bd.wire.ALLOW_AUDIO }
+    ]
+}
+
+/// What someone new may do. Whoever is here already keeps what they have.
+priv fn draw_new(allow: u8, mut v: ui.View<bd.app.Msg>) {
+    v.col("new", ui.Box { pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        draw_words("New visitors can use", "While someone is connected, you can change it just for them under Home.", mut v)
+        v.spacer("air", pt(1.0), pt(12.0))
+        v.row("one", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
+            for r in rights()[0..2] { draw_right(r, allow & r.bit != 0, true, .ToggleAllow { bit: r.bit }, mut v) }
+        }
+        v.spacer("air2", pt(1.0), pt(8.0))
+        v.row("two", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
+            for r in rights()[2..4] { draw_right(r, allow & r.bit != 0, true, .ToggleAllow { bit: r.bit }, mut v) }
+        }
+    }
+}
+
+/// All four are the same size, whatever they are called. One that `can` not be changed only says so.
+priv fn draw_right(r: Right, on: bool, can: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let ink = if on { TEXT } else { DIM }
+    let lit = if can { 0x262629 } else { PICKED }
+    let style = v.style(ui.Style {
+        radius: 10.0, focus_for: v.scope_id().child(r.name), bg: .Some(rgb(PICKED)), hover_bg: .Some(rgb(lit)), pressed_bg: .Some(rgb(if can { EDGE } else { PICKED }))
+        opacity: if can { 1.0 } else { 0.45 }
+    })
+    v.row(r.name, ui.Box { style, w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        icon("icon", r.icon, ink, mut v)
+        v.text_box("label", r.name, .Fill, .Hug, label(13.0, ink, mut v))
+        toggle(on, mut v)
+    }
+    if can {
+        v.on_click(move msg)
+        v.describe_switch(on)
+    } else {
+        v.describe(ui.DISABLED, "${r.name}, not allowed there")
+    }
+}
+
+/// The switch at the end of a row. The row is what one clicks.
+priv fn toggle(on: bool, mut v: ui.View<bd.app.Msg>) {
+    let at = v.spring("on", if on { 1.0 } else { 0.0 }, even(0.2))
+    let track = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(rgb(0x3A3A3D), rgb(BLUE), at)), radius: 9.0 })
+    v.stack("track", ui.Box { style: track, w: pt(32.0), h: pt(18.0), pad: inset(2.0 + 14.0 * at, 2.0, 0.0, 0.0) }) { mut v =>
+        v.rect("thumb", ui.Box { style: v.style(ui.Style { bg: .Some(white(1.0)), radius: 7.0 }), w: pt(14.0), h: pt(14.0) })
+    }
+}
+
+/// Who is in this computer. Others can still join, so the password stays above.
+priv fn draw_guests(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    if !(a.sharing is .Busy) { return }
+    v.spacer("air", pt(1.0), pt(INSIDE))
+    rule("rule", mut v)
+    v.spacer("air2", pt(1.0), pt(INSIDE - 4.0))
+    if a.viewers.len() > GUESTS_SEEN {
+        // Half a row says that there are more.
+        v.scroll("guests", ui.Box { style: enter_style(mut v), h: pt((GUESTS_SEEN.to_f32() + 0.5) * GUEST_H) }) { mut v =>
+            for g in a.viewers { draw_guest(g, mut v) }
+        }
+    } else {
+        v.col("guests", ui.Box { style: enter_style(mut v) }) { mut v =>
+            for g in a.viewers { draw_guest(g, mut v) }
+        }
+    }
+}
+
+/// One visitor, what they may do, and the way to end that.
+priv fn draw_guest(g: bd.wire.Visitor, mut v: ui.View<bd.app.Msg>) {
+    v.row_at("guest", g.session.to_u64(), ui.Box { style: enter_style(mut v), h: pt(GUEST_H), align: .Center, gap: 8.0 }) { mut v =>
+        v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(RED)), radius: 3.5 }), w: pt(7.0), h: pt(7.0) })
+        v.text_box("name", g.name, .Fill, .Hug, label(13.0, TEXT, mut v))
+        // The icons have no room for words. Whoever points at one gets them here.
+        let hint = ""
+        let place = v.scope_id().child("may")
+        for r in rights() {
+            if v.is_hovered(place.child(r.name).child("switch")) { hint = if g.allow & r.bit != 0 { "${r.name} is on" } else { "${r.name} is off" } }
+        }
+        v.text_box("hint", hint, pt(104.0), .Hug, v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(rgb(QUIET)), text_trim: .Cap }))
+        v.row("may", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            for r in rights() { draw_grant(g, r, mut v) }
+        }
+        v.spacer("air", pt(4.0), pt(1.0))
+        stop_button("act", "Disconnect", .Dismiss { session: g.session }, mut v)
+    }
+}
+
+/// The switch for one thing one visitor may do.
+priv fn draw_grant(g: bd.wire.Visitor, r: Right, mut v: ui.View<bd.app.Msg>) {
+    let on = g.allow & r.bit != 0
+    v.stack(r.name, ui.Box { w: pt(32.0), h: pt(32.0) }) { mut v =>
+        // The words are for screen readers.
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(0.0, ui.FACE_REGULAR), radius: 8.0, bg: .Some(if on { rgb(PICKED) } else { ui.Color.clear() }), pad: ui.Insets.zero()
+            hover_bg: .Some(rgb(0x262629)), pressed_bg: .Some(rgb(EDGE)), focus_for: v.scope_id().child("switch")
+        })
+        v.button_box("switch", "${r.name} for ${g.name}", .Fill, .Fill, style, .Grant { session: g.session, bit: r.bit })
+        v.describe_switch(on)
+        v.stack("over", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), h: .Fill }) { mut v =>
+            v.decorative()
+            icon("icon", r.icon, if on { TEXT } else { DIM }, mut v)
+            if !on { icon("bar", .Bar, DIM, mut v) }
+        }
+    }
+}
+
+/// macOS keeps the screen and the input from programs until the owner allows them, and the Windows firewall
+/// keeps other computers out. One step at a time. Answers whether there is one.
+priv fn draw_access(a: bd.app.App, mut v: ui.View<bd.app.Msg>) -> bool {
+    if a.sharing is .Off || a.sharing is .Failed { return false }
+    let step = bd.app.next_step(a.access, a.asked)
+    let text = match step {
+        .Done => return false
+        .Ask { what } if what == bd.native.CAN_CAPTURE => "Visitors cannot see this screen yet."
+        .Ask { what } if what == bd.native.WALLED => "The Windows firewall keeps other computers from finding this one."
+        .Ask { what } if what == bd.native.PUBLIC => "Windows treats this network as public and hides this computer."
+        .Ask { .. } => "Visitors cannot use this mouse and keyboard yet."
+        .Reopen => "Once BloodDesk is on in System Settings, reopen it here."
+    }
+    draw_line("access", text, mut v) { mut v =>
+        if step is .Ask { what } && what == bd.native.PUBLIC {
+            main_button("settings", "Settings", 80.0, 28.0, true, .Allow { what }, mut v)
+        } else if step is .Ask { what } {
+            main_button("allow", "Allow", 64.0, 28.0, true, .Allow { what }, mut v)
+        } else {
+            main_button("reopen", "Reopen", 76.0, 28.0, true, .Reopen, mut v)
+        }
+    }
+    true
+}
+
+/// The last line about this computer, with something to press at its end.
+priv fn draw_line(key: str, text: str, mut v: ui.View<bd.app.Msg>, end: |mut ui.View<bd.app.Msg>| -> ()) {
+    v.spacer("air3", pt(1.0), pt(INSIDE))
+    v.rect("over", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }), w: .Fill, h: pt(1.0) })
+    v.spacer("air4", pt(1.0), pt(INSIDE - 6.0))
+    v.row(key, ui.Box { h: pt(28.0), align: .Center, gap: 16.0 }) { mut v =>
+        v.text_box("text", text, .Fill, .Hug, label(13.0, TEXT, mut v))
+        end(mut v)
+    }
+}
+
+/// How far a newer version has come, or nothing when there is none.
+pub fn news(a: bd.app.App) -> str {
+    let .Newer { release } = a.update.news else { return "" }
+    match a.update.doing {
+        .Loading => "Getting BloodDesk ${release.version}: ${a.loaded * 100 / std.num.max(release.size, 1)} %"
+        .Placed => "Starting BloodDesk ${release.version}"
+        _ => "BloodDesk ${release.version} is available."
+    }
+}
+
+/// What pressing "Update" ends. On a Mac, visitors stay with the BloodDesk in the background.
+pub fn price(a: bd.app.App) -> str {
+    let guests = !a.viewers.is_empty() && (a.own_buttons || !a.background)
+    if !guests && !a.tabs.any({ t => !t.is_over() }) { return "" }
+    if guests && !a.choices.own && !a.choices.open_lan { return "Updating ends the open connections, and the password here changes." }
+    "Updating ends the open connections."
+}
+
+/// A newer version, or what is left to do for it.
+priv fn draw_news(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let ready = a.update.doing is .Nothing || a.update.doing is .Looking
+    let text = if a.fitting.is_some() { WAITING } else if ready { "${news(a)} ${price(a)}" } else { news(a) }
+    if a.fitting.is_none() && !(a.update.news is .Newer { .. }) { return }
+    draw_line("news", text.trim(), mut v) { mut v =>
+        if ready && a.fitting.is_none() { main_button("update", "Update", 72.0, 28.0, a.update.doing is .Nothing, .Update, mut v) }
+    }
+}
+
+// ---------------------------------------------------------------- the others
+
+priv fn quiet_button(key: str, text: str, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let style = v.style(ui.Style {
+        font: centred(13.5, ui.FACE_REGULAR), text_trim: .Cap, color: .Some(rgb(LINK)), radius: 8.0, bg: .Some(ui.Color.clear())
+        pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PICKED)), focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, text, .Hug, pt(34.0), style, move msg)
+}
+
+priv fn field_style(id: ui.Id, empty: bool, mut v: ui.View<bd.app.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: font(14.0, ui.FACE_REGULAR), color: .Some(rgb(if empty { DIM } else { TEXT })), caret_ink: .Some(rgb(TEXT))
+        bg: .Some(rgb(RAISED)), radius: 10.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(12.0, 8.0), focus_for: id
+    })
+}
+
+priv fn main_style(id: ui.Id, h: f32, ready: bool) -> ui.Style {
+    ui.Style {
+        font: centred(13.0, ui.FACE_MEDIUM), text_trim: .Cap, color: .Some(rgb(if ready { GROUND } else { DIM })), radius: if h < 36.0 { 8.0 } else { 10.0 }
+        bg: .Some(rgb(if ready { TEXT } else { LINE })), pad: ui.Insets.zero()
+        hover_bg: .Some(rgb(if ready { 0xFFFFFF } else { LINE }))
+        pressed_bg: .Some(rgb(if ready { 0xC6C7CA } else { LINE }))
+        animate: true, transition: quick(), focus_for: id
+    }
+}
+
+/// The one thing to do next, in the colour of type.
+priv fn main_button(key: str, text: str, w: f32, h: f32, ready: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    v.button_box(key, text, pt(w), pt(h), v.style(main_style(v.scope_id().child(key), h, ready)), move msg)
+    if !ready { v.describe(ui.DISABLED, "") }
+}
+
+priv fn stop_button(key: str, text: str, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let style = v.style(ui.Style {
+        font: centred(13.0, ui.FACE_MEDIUM), text_trim: .Cap, color: .Some(rgb(RED)), radius: 8.0, pad: ui.Insets.zero()
+        bg: .Some(rgb(0x382423)), hover_bg: .Some(rgb(0x452B29)), pressed_bg: .Some(rgb(0x553331))
+        focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, text, pt(112.0), pt(32.0), style, move msg)
+}
+
+priv fn draw_connect(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    v.col("this", ui.Box { pad: ui.Insets.xy(REACH, 0.0) }) { mut v => draw_me(a, mut v) }
+    v.spacer("air0", pt(1.0), pt(APART))
+    v.row("head", ui.Box { h: pt(36.0), align: .Center, pad: inset(0.0, 0.0, REACH, 0.0) }) { mut v =>
+        section("near", "On this network", mut v)
+        draw_go(a, mut v)
+    }
+    // What is in the list keeps a little distance by itself, for the background of the one under the mouse.
+    v.spacer("air", pt(1.0), pt(UNDER - REACH))
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        if a.spots.is_empty() { draw_nobody(mut v) } else { draw_tiles(a, mut v) }
+        if !a.recent.is_empty() {
+            v.spacer("air2", pt(1.0), pt(APART - REACH))
+            section("past", "Visited before", mut v)
+            v.spacer("air3", pt(1.0), pt(UNDER - REACH))
+            for s in a.recent { draw_row(s, visit_of(a, s), mut v) }
+        }
+        v.spacer("end", pt(1.0), pt(APART))
+    }
+}
+
+/// For a computer that is not in the list. The button comes with the first letter.
+priv fn draw_go(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let ready = !a.to.trim().is_empty()
+    let field = v.scope_id().child("go").child("to")
+    let shell = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 10.0, border_w: 1.0, border: .Some(rgb(EDGE)), focus_for: field })
+    v.row("go", ui.Box { style: shell, w: pt(FIELD_W), h: pt(36.0), align: .Center, pad: inset(1.0, 0.0, if ready { 4.0 } else { 1.0 }, 0.0) }) { mut v =>
+        let style = v.style(ui.Style {
+            font: font(13.0, ui.FACE_REGULAR), color: .Some(rgb(if a.to.is_empty() { DIM } else { TEXT })), caret_ink: .Some(rgb(TEXT))
+            bg: .Some(rgb(RAISED)), radius: 9.0, border: .Some(ui.Color.clear()), pad: ui.Insets.xy(12.0, 8.0)
+        })
+        v.field("to", "Connect to a name or address", a.to, ui.FieldSpec { h: pt(34.0), style }) { move text => bd.app.Msg.To { text } }
+        if ready { v.row("do", ui.Box { style: enter_style(mut v), w: .Hug }) { mut v => main_button("connect", "Connect", 76.0, 28.0, true, .Go, mut v) } }
+    }
+}
+
+/// Where the others will be, and how they get there.
+priv fn draw_nobody(mut v: ui.View<bd.app.Msg>) {
+    v.col("nobody", ui.Box { pad: ui.Insets.all(REACH) }) { mut v =>
+        let place = v.style(ui.Style { radius: 16.0, border_w: 1.0, border: .Some(rgb(LINE)) })
+        v.col("place", ui.Box { style: place, h: pt(228.0), align: .Center, justify: .Center }) { mut v =>
+            v.row("ghosts", ui.Box { w: .Hug, gap: 12.0 }) { mut v =>
+                draw_screen("mac", 100.0, 60.0, bd.wire.OS_MAC, 0.0, mut v)
+                draw_screen("windows", 100.0, 60.0, bd.wire.OS_WINDOWS, 0.0, mut v)
+            }
+            v.spacer("air", pt(1.0), pt(INSIDE))
+            v.text_box("title", "No other computers yet", .Fill, .Hug, v.style(ui.Style { font: centred(14.0, ui.FACE_MEDIUM), color: .Some(rgb(TEXT)) }))
+            v.spacer("air2", pt(1.0), pt(4.0))
+            v.text_box("text", "Open BloodDesk on another Mac or PC on this network, and it appears here.", .Fill, .Hug, v.style(ui.Style { font: centred(13.0, ui.FACE_REGULAR), color: .Some(rgb(QUIET)) }))
+        }
+    }
+}
+
+priv fn draw_tiles(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let room = page_w(a)
+    let cols = std.num.max(std.f32.floor((room + TILE_GAP) / (TILE_MIN + TILE_GAP)).to_u64(), 1)
+    let w = std.f32.floor((room - TILE_GAP * (cols - 1).to_f32()) / cols.to_f32())
+    let rows = (a.spots.len() + cols - 1) / cols
+    v.col("tiles", ui.Box { gap: 4.0 }) { mut v =>
+        for r in 0..rows {
+            v.row_at("line", r, ui.Box { gap: TILE_GAP - 2.0 * REACH, align: .Start }) { mut v =>
+                for i in r * cols..std.num.min(r * cols + cols, a.spots.len()) { draw_tile(a.spots[i], visit_of(a, a.spots[i]), w, mut v) }
+            }
+        }
+    }
+}
+
+priv fn os_name(os: u8) -> str { if os == bd.wire.OS_WINDOWS { "Windows" } else if os == bd.wire.OS_MAC { "macOS" } else { "" } }
+
+/// The visit to a computer in the list, if there is one.
+priv struct Open {
+    tab: u32
+    dot: u32
+    text: str
+}
+
+priv fn visit_of(a: bd.app.App, s: bd.app.Spot) -> Option<Open> {
+    let .Some(i) = a.visit_to(s) else { return .None }
+    let (dot, text) = match a.tabs[i].face.stage {
+        .Live => (GREEN, "Connected")
+        .Asking { .. } => (DIM, "Waiting for the password")
+        .Changed { .. } => (DIM, "Waiting for your answer")
+        _ => (DIM, "Connecting")
+    }
+    .Some(Open { tab: a.tabs[i].id, dot, text })
+}
+
+/// What a screen reader says of a computer in the list.
+priv fn spoken(s: bd.app.Spot, open: Option<Open>) -> str {
+    let more = if open is .Some(o) { ", ${o.text}" } else { "" }
+    "${s.name}, ${os_name(s.os)}$more"
+}
+
+/// Under the name: how the visit is going, and without one the address.
+priv fn draw_where(s: bd.app.Spot, open: Option<Open>, mut v: ui.View<bd.app.Msg>) {
+    let .Some(o) = open else {
+        v.text_box("addr", s.addr, .Fill, .Hug, words(12.0, QUIET, mut v))
+        return
+    }
+    v.row("visit", ui.Box { style: enter_style(mut v), align: .Center, gap: 7.0 }) { mut v =>
+        v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(o.dot)), radius: 3.5, animate: true, transition: quick() }), w: pt(7.0), h: pt(7.0) })
+        v.text_box("text", o.text, .Fill, .Hug, words(12.0, QUIET, mut v))
+    }
+}
+
+/// The way in, or back to where someone is already. It shows while the mouse is on the computer.
+priv fn draw_way(s: bd.app.Spot, on: bool, open: Option<Open>, mut v: ui.View<bd.app.Msg>) {
+    let (key, text, w): (str, str, f32) = if open.is_some() { ("show", "Show", 72.0) } else { ("connect", "Connect", 88.0) }
+    let style = v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), ..main_style(v.scope_id().child(key), 32.0, true) })
+    v.button_box(key, text, pt(w), pt(32.0), style, .Visit { spot: s.clone() })
+}
+
+/// Makes the computer that was just drawn a button itself, for the keyboard and for screen readers. The
+/// mouse has to click it twice.
+priv fn as_button(s: bd.app.Spot, open: Option<Open>, mut v: ui.View<bd.app.Msg>) {
+    v.on_click(.Visit { spot: s.clone() })
+    v.describe(0, spoken(s, open))
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => if clicks == 2 { .Send(bd.app.Msg.Visit { spot: s.clone() }) } else { .Take }
+            _ => .Pass
+        }
+    }
+}
+
+/// `w` is the width of the small screen; the tile reaches a little past it.
+priv fn draw_tile(s: bd.app.Spot, open: Option<Open>, w: f32, mut v: ui.View<bd.app.Msg>) {
+    let on = v.hover_within(v.scope_id().child(s.key))
+    let h = std.f32.floor(w * 0.6)
+    let lit = v.spring("lit${s.key}", if on || open.is_some() { 1.0 } else { 0.0 }, even(0.18))
+    let style = v.style(ui.Style {
+        fade_enter: true, animate: true, radius: 14.0, focus_for: v.scope_id().child(s.key)
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOVER))
+    })
+    v.col(s.key, ui.Box { style, w: pt(w + 2.0 * REACH), pad: inset(REACH, REACH, REACH, 10.0) }) { mut v =>
+        v.stack("top", ui.Box { w: pt(w), h: pt(h) }) { mut v =>
+            draw_screen("screen", w, h, s.os, lit, mut v)
+            v.col("enter", ui.Box { w: pt(w), h: pt(h), align: .Center, justify: .Center }) { mut v => draw_way(s, on, open, mut v) }
+        }
+        v.spacer("air", pt(1.0), pt(10.0))
+        v.text_box("name", s.name, .Fill, .Hug, words(13.5, TEXT, mut v))
+        v.spacer("air2", pt(1.0), pt(2.0))
+        draw_where(s, open, mut v)
+    }
+    as_button(s, open, mut v)
+}
+
+priv fn draw_row(s: bd.app.Spot, open: Option<Open>, mut v: ui.View<bd.app.Msg>) {
+    let on = v.hover_within(v.scope_id().child(s.key))
+    let lit = v.spring("lit${s.key}", if on || open.is_some() { 1.0 } else { 0.0 }, even(0.18))
+    v.row(s.key, ui.Box { style: row_style(v.scope_id().child(s.key), mut v), h: pt(50.0), align: .Center, gap: 14.0, pad: inset(REACH, 0.0, 10.0, 0.0) }) { mut v =>
+        draw_screen("screen", 56.0, 34.0, s.os, lit, mut v)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.text_box("name", s.name, .Fill, .Hug, words(13.5, TEXT, mut v))
+            draw_where(s, open, mut v)
+        }
+        draw_way(s, on, open, mut v)
+    }
+    as_button(s, open, mut v)
+}
+
+// ---------------------------------------------------------------- small screens
+
+/// Puts one shape at `x`, `y` of a stack.
+priv fn mark(key: str, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Color, mut v: ui.View<bd.app.Msg>) {
+    v.col(key, ui.Box { w: pt(x + w), h: pt(y + h), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
+        v.rect("m", ui.Box { style: v.style(ui.Style { bg: .Some(color), radius }), w: pt(w), h: pt(h) })
+    }
+}
+
+/// A desktop in miniature: a menu bar and a dock, or a taskbar, and one open window.
+priv fn draw_screen(key: str, w: f32, h: f32, os: u8, lit: f32, mut v: ui.View<bd.app.Msg>) {
+    let back = ui.Color.mix_srgb(rgb(0x1E1E21), rgb(0x2B3648), lit)
+    // A lit screen has something in front, so its window steps back.
+    let soft = ui.Color.mix_srgb(rgb(0x303034), rgb(0x3D4B62), lit)
+    let hard = ui.Color.mix_srgb(rgb(0x141416), rgb(0x344157), lit)
+    // Sizes follow the screen, so that the small ones read as the same thing.
+    let u = h / 100.0
+    let style = v.style(ui.Style { bg: .Some(back), radius: 9.0 * std.num.max(u, 0.45), clip_children: true })
+    v.stack(key, ui.Box { style, w: pt(w), h: pt(h) }) { mut v =>
+        v.col("window", ui.Box { w: pt(w * 0.64), h: pt(h * 0.66), pad: inset(w * 0.2, h * 0.24, 0.0, 0.0) }) { mut v =>
+            v.col("in", ui.Box { style: v.style(ui.Style { bg: .Some(hard), radius: 5.0 * u, clip_children: true }), w: pt(w * 0.44), h: pt(h * 0.42) }) { mut v =>
+                v.rect("title", ui.Box { style: v.style(ui.Style { bg: .Some(soft) }), w: .Fill, h: pt(h * 0.08) })
+            }
+        }
+        if os == bd.wire.OS_MAC {
+            mark("menu", 0.0, 0.0, w, 6.0 * u, 0.0, soft, mut v)
+            mark("dock", w * 0.32, h - 15.0 * u, w * 0.36, 10.0 * u, 3.5 * u, soft, mut v)
+        } else if os == bd.wire.OS_WINDOWS {
+            mark("bar", 0.0, h - 12.0 * u, w, 12.0 * u, 0.0, soft, mut v)
+            for i in 0..4u64 {
+                mark("app$i", w * 0.5 + (i.to_f32() * 10.0 - 18.0) * u, h - 9.0 * u, 6.0 * u, 6.0 * u, 1.5 * u, hard, mut v)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- a visit
+
+/// What is written over the picture, if anything. macOS has it in `view_mac.m`, looking the same.
+priv fn draw_stats(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let .Some(i) = a.front_tab() else { return }
+    if a.tabs[i].face.stats.is_empty() { return }
+    let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(GROUND, 0.82)), radius: 8.0 })
+    v.col("stats", ui.Box { style: panel, w: pt(276.0), pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+        for line in a.tabs[i].face.stats.lines() {
+            let parts = line.split("\t")
+            if parts.len() != 2 {
+                v.text_box(line, line, .Fill, pt(18.0), label(12.0, 0xECECEC, mut v))
+                continue
+            }
+            v.row(parts[0], ui.Box { w: .Fill, h: pt(18.0), align: .Center }) { mut v =>
+                v.text_box("name", parts[0], pt(104.0), .Hug, label(12.0, 0x9E9E9E, mut v))
+                v.text_box("value", parts[1], .Fill, .Hug, label(12.0, 0xECECEC, mut v))
+            }
+        }
+    }
+}
+
+const ZOOMS: [u32; 6] = [50, 75, 100, 125, 150, 200]
+
+/// How high the panel would like to be. It scrolls where the window is lower.
+priv fn panel_h(d: bd.app.Drawer) -> f32 {
+    let o = d.now
+    let lines = match d.sheet {
+        .All => {
+            // Quality, size, the swapped keys, the statistics and full screen are always there.
+            let n: u64 = 5
+            if o.scale >= 10 { n += 1 }
+            if o.displays > 1 { n += 1 }
+            if !o.sizes.is_empty() { n += 1 }
+            if o.hdr.is_some() { n += 1 }
+            let uses = 2.0 * 40.0 + 3.0 * PANEL_PAD
+            let about: f32 = if o.about.is_empty() { 0.0 } else { PANEL_PAD + 1.0 + 32.0 }
+            return 2.0 * PANEL_PAD + n.to_f32() * PANEL_ROW + uses + 1.0 + PANEL_PAD + about
+        }
+        .Displays => o.displays.to_u64()
+        .Sizes => o.sizes.len() + 1
+    }
+    2.0 * PANEL_PAD + PANEL_ROW + PANEL_PAD + 1.0 + PANEL_PAD + lines.to_f32() * PANEL_ROW
+}
+
+/// What can be changed about the visit in front, under the button that opened it. A click beside it closes it.
+priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, mut v: ui.View<bd.app.Msg>) {
+    let edge: f32 = if a.own_buttons { 3.0 * BUTTON_W + TAB_GAP } else { 12.0 }
+    let h = std.num.min(panel_h(d), a.height - BAND - 2.0 * PANEL_AIR)
+    v.stack("options", ui.Box { style: v.style(ui.Style { overlay: true }), w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Options)
+        v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(.Options)
+        v.decorative()
+        v.col("place", ui.Box { w: pt(a.width - edge), h: pt(BAND + PANEL_AIR + h), pad: inset(a.width - edge - PANEL_W, BAND + PANEL_AIR, 0.0, 0.0) }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true, bg: .Some(rgb(RAISED)), radius: 14.0, border_w: 1.0, border: .Some(rgb(EDGE)), clip_children: true
+                shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4
+                fade_enter: true, enter_dy: -6.0, transition: quick()
+            })
+            v.col("panel", ui.Box { style: panel, w: pt(PANEL_W), h: pt(h) }) { mut v =>
+                v.scroll("all", ui.Box { h: .Fill }) { mut v =>
+                    v.col("list", ui.Box { pad: ui.Insets.all(PANEL_PAD) }) { mut v =>
+                        match d.sheet {
+                            .All => draw_choices(a, d.now, mut v)
+                            .Displays => draw_displays(d.now, mut v)
+                            .Sizes => draw_sizes(d.now, mut v)
+                        }
+                    }
+                }
+            }
+            v.describe_dialog()
+        }
+    }
+}
+
+priv fn draw_choices(a: bd.app.App, o: bd.viewer.Options, mut v: ui.View<bd.app.Msg>) {
+    let third: f32 = 74.0
+    option_row("quality", "Quality", mut v) { mut v =>
+        choice("is", ["Auto", "Fast", "Best"], .Some(o.profile.to_u64()), third, mut v) { i => pick(bd.native.MENU_PROFILE, i.to_u32()) }
+    }
+    option_row("size", "Size", mut v) { mut v =>
+        // Zooming starts with a pixel here for each one there.
+        choice("is", ["Fit", "Stretch", "Zoom"], .Some(std.num.min(o.scale, 2).to_u64()), third, mut v) { i => pick(bd.native.MENU_SCALE, if i < 2 { i.to_u32() } else if o.scale >= 10 { o.scale } else { 100 }) }
+    }
+    if o.scale >= 10 {
+        v.row("zoom", ui.Box { h: pt(PANEL_ROW), align: .Center, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+            let names = ["$z%" for z in ZOOMS]
+            choice("is", names, ZOOMS.find_index({ z => z == o.scale }), (PANEL_W - 4.0 * PANEL_PAD - 6.0) / 6.0, mut v) { i => pick(bd.native.MENU_SCALE, ZOOMS[i]) }
+        }
+    }
+    v.spacer("air", pt(1.0), pt(PANEL_PAD))
+    for (key, some) in [("one", rights()[0..2]), ("two", rights()[2..4])] {
+        v.row(key, ui.Box { h: pt(40.0), gap: PANEL_PAD }) { mut v =>
+            for r in some {
+                let can = o.may & r.bit != 0
+                draw_right(r, can && o.uses & r.bit != 0, can, pick(bd.native.MENU_USES, (o.uses ^ r.bit).to_u32()), mut v)
+            }
+        }
+        v.spacer("air$key", pt(1.0), pt(PANEL_PAD))
+    }
+    rule("rule", mut v)
+    v.spacer("air2", pt(1.0), pt(PANEL_PAD))
+    if o.displays > 1 { option_more("displays", "Display", "${o.display + 1} of ${o.displays}", .Displays, mut v) }
+    if !o.sizes.is_empty() { option_more("sizes", "Resolution", size_name(o, o.size), .Sizes, mut v) }
+    option_switch("swap", if a.own_buttons { "Swap Control and Windows key" } else { "Swap ⌘ and Control" }, o.swap, bd.native.MENU_SWAP, mut v)
+    if o.hdr is .Some(on) { option_switch("hdr", "HDR", on, bd.native.MENU_HDR, mut v) }
+    option_switch("stats", "Statistics", o.stats, bd.native.MENU_STATS, mut v)
+    option_button("full", "Full screen", .Window { what: bd.native.FILL }, mut v) { mut v =>
+        v.text_box("keys", if a.own_buttons { "Ctrl+Alt+Enter" } else { "⌃⌘F" }, .Hug, .Hug, label(12.0, DIM, mut v))
+    }
+    if !o.about.is_empty() {
+        v.spacer("air3", pt(1.0), pt(PANEL_PAD))
+        rule("rule2", mut v)
+        v.row("about", ui.Box { h: pt(32.0), align: .End, pad: inset(PANEL_PAD, 0.0, PANEL_PAD, 6.0) }) { mut v => v.text_box("text", o.about, .Fill, .Hug, words(12.0, QUIET, mut v)) }
+    }
+}
+
+priv fn pick(what: u32, value: u32) -> bd.app.Msg { .Pick { what, value } }
+
+/// What the display over there can be set to. 0 is its own size.
+priv fn size_name(o: bd.viewer.Options, i: u32) -> str {
+    if i == 0 || i.to_u64() > o.sizes.len() { return "Default" }
+    let z = o.sizes[i.to_u64() - 1]
+    "${z.w} × ${z.h}"
+}
+
+priv fn draw_displays(o: bd.viewer.Options, mut v: ui.View<bd.app.Msg>) {
+    draw_way_back("Display", mut v)
+    for i in 0..o.displays { option_one(i, "Display ${i + 1}", i == o.display, bd.native.MENU_DISPLAY, mut v) }
+}
+
+priv fn draw_sizes(o: bd.viewer.Options, mut v: ui.View<bd.app.Msg>) {
+    draw_way_back("Resolution", mut v)
+    for i in 0..=o.sizes.len().to_u32() { option_one(i, size_name(o, i), i == o.size, bd.native.MENU_SIZE, mut v) }
+}
+
+/// The name of a list, which leads back to the other options.
+priv fn draw_way_back(name: str, mut v: ui.View<bd.app.Msg>) {
+    v.row("back", ui.Box { style: row_style_on(PICKED, v.scope_id().child("back"), mut v), h: pt(PANEL_ROW), align: .Center, gap: 6.0, pad: ui.Insets.xy(PANEL_PAD - 4.0, 0.0) }) { mut v =>
+        icon("icon", .Back, SOFT, mut v)
+        v.text_box("label", name, .Fill, .Hug, label(13.0, TEXT, mut v))
+    }
+    v.on_click(.Unfold { sheet: .All })
+    v.describe(0, "Back from $name")
+    v.spacer("air", pt(1.0), pt(PANEL_PAD))
+    rule("rule", mut v)
+    v.spacer("air2", pt(1.0), pt(PANEL_PAD))
+}
+
+/// A name, and at the other end what it is set to.
+priv fn option_row(key: str, name: str, mut v: ui.View<bd.app.Msg>, end: |mut ui.View<bd.app.Msg>| -> ()) {
+    v.row(key, ui.Box { h: pt(PANEL_ROW), align: .Center, gap: 12.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+        v.text_box("label", name, .Fill, .Hug, label(13.0, TEXT, mut v))
+        end(mut v)
+    }
+}
+
+/// The same, where all of the row is one button.
+priv fn option_button(key: str, name: str, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>, end: |mut ui.View<bd.app.Msg>| -> ()) {
+    v.row(key, ui.Box { style: row_style_on(PICKED, v.scope_id().child(key), mut v), h: pt(PANEL_ROW), align: .Center, gap: 8.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+        v.text_box("label", name, .Fill, .Hug, label(13.0, TEXT, mut v))
+        end(mut v)
+    }
+    v.on_click(move msg)
+    v.describe(0, name)
+}
+
+priv fn option_switch(key: str, name: str, on: bool, what: u32, mut v: ui.View<bd.app.Msg>) {
+    option_button(key, name, pick(what, if on { 0 } else { 1 }), mut v) { mut v => toggle(on, mut v) }
+    v.describe_switch(on)
+}
+
+/// Leads to a list, and says what is chosen in it.
+priv fn option_more(key: str, name: str, now: str, sheet: bd.app.Sheet, mut v: ui.View<bd.app.Msg>) {
+    option_button(key, name, .Unfold { sheet }, mut v) { mut v =>
+        v.text_box("now", now, .Hug, .Hug, label(13.0, QUIET, mut v))
+        icon("icon", .On, DIM, mut v)
+    }
+    v.describe(0, "$name, $now")
+}
+
+/// One line of such a list.
+priv fn option_one(i: u32, name: str, on: bool, what: u32, mut v: ui.View<bd.app.Msg>) {
+    option_button("one$i", name, pick(what, i), mut v) { mut v => if on { icon("icon", .Check, TEXT, mut v) } }
+    v.describe(if on { ui.SELECTED } else { 0 }, name)
+}
+
+const SCREEN_W: f32 = 260.0
+const SCREEN_H: f32 = 156.0
+
+/// What a tab shows until the remote screen covers it, and after that is gone.
+priv fn draw_tab_page(t: bd.app.Tab, arrive: f32, mut v: ui.View<bd.app.Msg>) {
+    if t.face.stage is .Live {
+        v.rect("live", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(0x000000)) }), w: .Fill, h: .Fill })
+        return
+    }
+    let page = v.style(ui.Style { bg: .Some(rgb(GROUND)) })
+    v.col("page${t.id}", ui.Box { style: page, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let working = t.face.stage is .Reaching || t.face.stage is .Checking
+        let lit = v.spring("lit", if t.face.stage is .Ended { .. } { 0.0 } else { 1.0 }, even(0.3))
+        let come = v.style(ui.Style { scale: 0.9 + 0.1 * arrive, opacity: arrive })
+        v.stack("top", ui.Box { style: come, w: pt(SCREEN_W), h: pt(SCREEN_H) }) { mut v =>
+            draw_screen("screen", SCREEN_W, SCREEN_H, t.os, lit, mut v)
+            if working { draw_spinner(mut v) }
+        }
+        v.spacer("air", pt(1.0), pt(22.0))
+        v.col("words", ui.Box { style: v.style(ui.Style { opacity: arrive }), w: pt(400.0), align: .Center, gap: 6.0 }) { mut v =>
+            let name = t.title()
+            match t.face.stage {
+                .Reaching => {
+                    say("Connecting to $name", if t.to == name { "" } else { t.to }, mut v)
+                    after("Cancel", t.id, mut v)
+                }
+                .Checking => {
+                    say("Connecting to $name", "Checking the password", mut v)
+                    after("Cancel", t.id, mut v)
+                }
+                .Asking { chosen, note, fingerprint } => {
+                    let where = if chosen { "Its owner chose it." } else { "BloodDesk shows it on that computer." }
+                    say("Password for $name", if note.is_empty() { where } else { note }, mut v)
+                    draw_password(t, chosen, mut v)
+                    if !fingerprint.is_empty() {
+                        v.spacer("air", pt(1.0), pt(14.0))
+                        note_line("first", "First visit. To be sure it is the right computer, compare this fingerprint with the one in its settings:", mut v)
+                        v.text_box("print", fingerprint, .Fill, .Hug, v.style(ui.Style { font: centred(14.0, ui.FACE_MEDIUM), color: .Some(rgb(TEXT)) }))
+                    }
+                }
+                .Changed { fingerprint } => {
+                    say("A different computer answers", "It calls itself $name, but it is not the computer that used to be at ${t.to}. Someone may be pretending. Its fingerprint is $fingerprint.", mut v)
+                    v.spacer("air", pt(1.0), pt(12.0))
+                    v.row("do", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                        main_button("leave", "Close tab", 110.0, 36.0, true, .Leave { tab: t.id }, mut v)
+                        quiet_button("anyway", "Connect anyway", .GoOn, mut v)
+                    }
+                }
+                .Ended { title, text } => {
+                    say(title, text, mut v)
+                    v.spacer("air", pt(1.0), pt(12.0))
+                    v.row("do", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                        main_button("again", "Connect again", 130.0, 36.0, true, .Go, mut v)
+                        quiet_button("leave", "Close tab", .Leave { tab: t.id }, mut v)
+                    }
+                }
+                .Live => {}
+            }
+        }
+        v.spacer("under", pt(1.0), pt(30.0))
+    }
+}
+
+priv fn say(title: str, text: str, mut v: ui.View<bd.app.Msg>) {
+    v.text_box("title", title, .Fill, .Hug, v.style(ui.Style { font: centred(20.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
+    v.describe_heading()
+    if !text.is_empty() { note_line("text", text, mut v) }
+}
+
+priv fn note_line(key: str, text: str, mut v: ui.View<bd.app.Msg>) {
+    v.text_box(key, text, .Fill, .Hug, v.style(ui.Style { font: centred(14.0, ui.FACE_REGULAR), color: .Some(rgb(QUIET)) }))
+}
+
+priv fn after(label: str, tab: u32, mut v: ui.View<bd.app.Msg>) {
+    v.spacer("air", pt(1.0), pt(8.0))
+    quiet_button("cancel", label, .Leave { tab }, mut v)
+}
+
+priv fn draw_password(t: bd.app.Tab, chosen: bool, mut v: ui.View<bd.app.Msg>) {
+    let empty = if chosen { t.hidden.text.is_empty() } else { t.typed.trim().is_empty() }
+    v.spacer("air0", pt(1.0), pt(10.0))
+    v.row("password", ui.Box { w: pt(320.0), h: pt(38.0), gap: 8.0 }) { mut v =>
+        let style = field_style(v.scope_id().child(if chosen { "hidden" } else { "typed" }), empty, mut v)
+        let spec = ui.FieldSpec { h: pt(38.0), style }
+        if chosen {
+            v.text_field("hidden", "Password", t.hidden.dots, spec) { move change => bd.app.Msg.TypedHidden { change } }
+        } else {
+            v.field("typed", "Password", t.typed, spec) { move text => bd.app.Msg.Typed { text } }
+        }
+        main_button("connect", "Connect", 92.0, 38.0, !empty, .Go, mut v)
+    }
+}
+
+/// Turns inside the small screen while its computer is being reached.
+priv fn draw_spinner(mut v: ui.View<bd.app.Msg>) {
+    v.col("wait", ui.Box { w: pt(SCREEN_W), h: pt(SCREEN_H), align: .Center, justify: .Center }) { mut v =>
+        v.canvas("ring", ui.Size { w: 34.0, h: 34.0 }) { mut c, _t =>
+            let at = ui.canvas.Pt.new(17.0, 17.0)
+            c.arc(at, 14.0, 0.0, 6.283, ui.canvas.StrokeStyle { width: 3.0, ink: white(0.3) })
+            c.arc(at, 14.0, 0.0, 1.7, ui.canvas.StrokeStyle { width: 3.0, ink: white(1.0), drift: .Spin { rad_per_s: 6.0 } })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+const LIST_W: f32 = 560.0
+const WAITING: str = "Waiting for Windows, which asks an administrator first."
+
+priv fn draw_settings(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let c = a.choices
+    let side = std.f32.floor((page_w(a) - LIST_W) / 2.0) + REACH
+    v.scroll("all", ui.Box { h: .Fill }) { mut v =>
+        v.col("list", ui.Box { pad: inset(side, 0.0, side, APART) }) { mut v =>
+            v.text_box("title", "Settings", .Fill, .Hug, v.style(ui.Style { font: font(20.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
+            v.describe_heading()
+            v.spacer("air", pt(1.0), pt(UNDER))
+            let card = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 16.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+            v.col("card", ui.Box { style: card, pad: ui.Insets.xy(INSIDE, 4.0) }) { mut v =>
+                let habit = if a.background { "Nobody can connect while this is off." } else { "BloodDesk always starts with this on." }
+                draw_switch("sharing", "Share this computer", habit, c.sharing, .ToggleSharing, mut v)
+                if a.service != bd.native.SERVICE_NONE {
+                    rule("rule6", mut v)
+                    draw_switch("service", "Share in the background", service_note(a), a.service == bd.native.SERVICE_READY, .ToggleExtra { which: .Service }, mut v)
+                }
+                rule("rule1", mut v)
+                draw_switch("open", "No password on this network", "Anyone on the same network can connect.", c.open_lan, .ToggleOpenLan, mut v)
+                rule("rule2", mut v)
+                draw_kind(a, mut v)
+                rule("rule7", mut v)
+                draw_new(c.allow, mut v)
+                if a.helper != bd.native.HELPER_NONE {
+                    let on = a.helper == bd.native.HELPER_READY
+                    let note = if a.fitting == .Some(.Helper) || a.fitting == .Some(.Version) && a.helper == bd.native.HELPER_OLD {
+                        WAITING
+                    } else if on {
+                        "Visitors can answer them, and use the lock screen."
+                    } else if a.helper == bd.native.HELPER_OLD {
+                        "BloodDesk was updated. Turn this on again to keep it working."
+                    } else {
+                        "Visitors cannot see them, nor the lock screen. Turn this on to change that."
+                    }
+                    rule("rule5", mut v)
+                    draw_switch("helper", "Administrator prompts", note, on, .ToggleExtra { which: .Helper }, mut v)
+                }
+                if a.monitor != bd.native.MONITOR_NONE || a.fitting == .Some(.Monitor) {
+                    let on = a.monitor == bd.native.MONITOR_READY
+                    let note = if a.fitting == .Some(.Monitor) {
+                        WAITING
+                    } else if on {
+                        "Visitors see this computer in the size of their screen."
+                    } else if a.monitor == bd.native.MONITOR_OLD {
+                        "It has to be set up again. Turn this on to do that."
+                    } else {
+                        "This computer has no monitor. A virtual one makes the picture smooth."
+                    }
+                    rule("rule4", mut v)
+                    draw_switch("monitor", "Virtual monitor", note, on, .ToggleExtra { which: .Monitor }, mut v)
+                }
+                if a.can_update {
+                    rule("rule8", mut v)
+                    draw_switch("looks", "Look for updates", "A few times a day, on GitHub. Nothing is installed without asking.", a.looks, .ToggleLooks, mut v)
+                    rule("rule9", mut v)
+                    draw_version(a, mut v)
+                }
+                if !a.fingerprint.is_empty() {
+                    rule("rule3", mut v)
+                    draw_fact("Fingerprint", "A first visitor can compare it, to be sure it is this computer.", a.fingerprint, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// What the settings say about newer versions.
+pub fn version_note(a: bd.app.App) -> str {
+    if a.update.doing is .Looking { return "Looking for a newer one." }
+    match a.update.news {
+        .Unknown => "Nobody has looked for a newer one yet."
+        .Latest => "This is the latest one."
+        .Newer { .. } => "${news(a)} ${if a.update.doing is .Nothing { price(a) } else { "" }}".trim().clone()
+        .Failed { why } => why.clone()
+    }
+}
+
+priv fn draw_version(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    v.row("version", ui.Box { h: pt(SETTING_H), align: .Center, gap: 16.0 }) { mut v =>
+        draw_words("BloodDesk ${bd.update.VERSION}", version_note(a), mut v)
+        if !(a.update.doing is .Nothing) { return }
+        if a.update.news is .Newer { .. } {
+            main_button("update", "Update", 76.0, 32.0, true, .Update, mut v)
+        } else {
+            soft_button("look", "Look now", .Look, mut v)
+        }
+    }
+}
+
+/// What sharing in the background means here, or what is in its way.
+pub fn service_note(a: bd.app.App) -> str {
+    let windows = a.own_buttons
+    if a.fitting == .Some(.Service) && windows { return WAITING }
+    if a.fitting == .Some(.Version) && a.service == bd.native.SERVICE_OLD { return WAITING }
+    if a.service == bd.native.SERVICE_BLOCKED { return "macOS wants you to allow BloodDesk under Login Items first." }
+    if a.service == bd.native.SERVICE_OLD { return "BloodDesk was updated. Turn this on again to update this part too." }
+    if a.service == bd.native.SERVICE_READY && windows && !a.choices.own && !a.choices.open_lan {
+        return "After a restart nobody can read a rotating password. Set your own."
+    }
+    if windows { "From when the computer starts, before anyone signs in." } else { "From when you sign in, with this window closed too." }
+}
+
+priv fn rule(key: str, mut v: ui.View<bd.app.Msg>) {
+    v.rect(key, ui.Box { style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }), w: .Fill, h: pt(1.0) })
+}
+
+/// What a setting is, with a word about it, at the left of its row.
+priv fn draw_words(title: str, note: str, mut v: ui.View<bd.app.Msg>) {
+    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+        v.text_box("title", title, .Fill, .Hug, words(14.0, TEXT, mut v))
+        v.text_box("note", note, .Fill, .Hug, words(12.5, QUIET, mut v))
+    }
+}
+
+priv fn draw_fact(title: str, note: str, value: str, mut v: ui.View<bd.app.Msg>) {
+    v.row(title, ui.Box { h: pt(SETTING_H), align: .Center, gap: 16.0 }) { mut v =>
+        draw_words(title, note, mut v)
+        v.text("value", value, v.style(ui.Style { font: font(13.0, ui.FACE_MONO), color: .Some(rgb(SOFT)) }))
+    }
+}
+
+const SETTING_H: f32 = 68.0
+
+priv fn draw_switch(key: str, title: str, note: str, on: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    v.row(key, ui.Box { style: v.style(ui.Style { radius: 8.0, focus_for: v.scope_id().child(key) }), h: pt(SETTING_H), align: .Center, gap: 16.0 }) { mut v =>
+        draw_words(title, note, mut v)
+        toggle(on, mut v)
+    }
+    v.on_click(move msg)
+    v.describe_switch(on)
+}
+
+/// Which password lets people in.
+priv fn draw_kind(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let own = a.choices.own || a.choosing
+    v.row("password", ui.Box { h: pt(SETTING_H), align: .Center, gap: 16.0 }) { mut v =>
+        draw_words("Password", if own { "The same one every time." } else { "A new one after every visit." }, mut v)
+        choice("kind", ["Rotating", "My own"], .Some(if own { 1 } else { 0 }), 84.0, mut v) { i => if i == 0 { bd.app.Msg.UseRotating } else { bd.app.Msg.UseOwn } }
+    }
+    if a.choosing {
+        let ready = a.draft.len() >= bd.password.MIN_LEN
+        v.row("choose", ui.Box { style: v.style(ui.Style { fade_enter: true }), h: pt(38.0), gap: 8.0 }) { mut v =>
+            let style = v.style(ui.Style {
+                font: font(14.0, ui.FACE_REGULAR), color: .Some(rgb(if a.draft.is_empty() { DIM } else { TEXT })), caret_ink: .Some(rgb(TEXT))
+                bg: .Some(rgb(GROUND)), radius: 10.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(12.0, 8.0), focus_for: v.scope_id().child("draft")
+            })
+            v.field("draft", "At least ${bd.password.MIN_LEN} characters", a.draft, ui.FieldSpec { h: pt(38.0), style }) { move text => bd.app.Msg.Draft { text } }
+            main_button("save", "Save", 76.0, 38.0, ready, .SaveOwn, mut v)
+        }
+        v.spacer("air", pt(1.0), pt(16.0))
+    } else if a.choices.own {
+        v.row("change", ui.Box { h: pt(32.0) }) { mut v => soft_button("change", "Change my password", .ChangeOwn, mut v) }
+        v.spacer("air", pt(1.0), pt(16.0))
+    }
+}
+
+/// Something one can do, but does not have to.
+priv fn soft_button(key: str, text: str, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let style = v.style(ui.Style {
+        font: centred(13.0, ui.FACE_REGULAR), text_trim: .Cap, color: .Some(rgb(TEXT)), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0)
+        bg: .Some(rgb(PICKED)), hover_bg: .Some(rgb(0x262629)), pressed_bg: .Some(rgb(EDGE)), focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, text, .Hug, pt(32.0), style, move msg)
+}
+
+/// One of a few, side by side, each `w` wide. The mark under the chosen one slides from one to the other.
+priv fn choice(key: str, names: [str], chosen: Option<u64>, w: f32, mut v: ui.View<bd.app.Msg>, pick: |u64| -> bd.app.Msg) {
+    v.stack(key, ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)), radius: 9.0 }), w: pt(names.len().to_f32() * w + 4.0), h: pt(32.0), pad: ui.Insets.all(2.0) }) { mut v =>
+        let at = if chosen is .Some(i) { v.spring("at", i.to_f32(), even(0.2)) } else { -1.0 }
+        if chosen.is_some() {
+            v.row("under", ui.Box { h: .Fill, pad: inset(w * at, 0.0, 0.0, 0.0) }) { mut v =>
+                v.rect("thumb", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(EDGE)), radius: 7.0 }), w: pt(w), h: .Fill })
+            }
+        }
+        v.row("over", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..names.len() {
+                let lit = ui.clamp01(1.0 - std.f32.abs(at - i.to_f32()))
+                let style = v.style(ui.Style {
+                    font: centred(13.0, ui.FACE_MEDIUM), text_trim: .Cap, radius: 6.0, bg: .Some(ui.Color.clear()), pad: ui.Insets.zero()
+                    color: .Some(ui.Color.mix_srgb(rgb(QUIET), rgb(TEXT), lit)), focus_for: v.scope_id().child(names[i])
+                })
+                v.button_box(names[i], names[i], .Fill, .Fill, style, pick(i))
+                v.describe(if chosen == .Some(i) { ui.SELECTED } else { 0 }, "")
+            }
+        }
+    }
+}

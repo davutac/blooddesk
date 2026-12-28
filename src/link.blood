@@ -1,0 +1,117 @@
+/// One side of an open session: where the peer is, and how to send to it. Shared between the thread
+/// that receives and the thread that waits for local events, behind a `Mutex`.
+namespace bd.link
+
+pub struct Link {
+    pub session: u32
+    pub peer: std.sys.SocketAddr
+    pub rtt_us: u64 = 20_000
+    pub sealer: bd.crypt.Sealer
+    pub outbox: bd.channel.Outbox = bd.channel.Outbox {}
+    /// What the viewer may do right now and wants to, as `bd.wire.ALLOW_*`.
+    pub gets: u8 = 0
+    /// The viewer wants to hear this computer.
+    pub sound: bool = true
+    /// Packets get lost on the way there, or did until this time. Sound goes out twice then: nobody can wait
+    /// for a block that has to be asked for again.
+    pub lossy_until_us: u64 = 0
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    packet: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn now_us() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000 }
+
+/// Sends one datagram. A full send buffer drains within a moment, so it waits for that rather than
+/// losing the packet; any other failure is the same as a lost packet, which every caller handles.
+pub fn transmit(sock: std.os.Fd, to: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net, std.tasks.Tasks, bd.native.Native } {
+    if to is .V4 { ip, .. } { aim(sock, ip.bits()) }
+    for _try in 0..20u64 {
+        let sent = try std.sys.Net.send_to(sock, to, packet)
+        if sent is .Err(e) && is_full(e.kind) {
+            std.tasks.sleep(std.time.nanos(200_000)) catch { _ => return }
+            continue
+        }
+        return
+    }
+}
+
+/// Has what follows take the direct way to `ipv4` if it is on this network. 0 is for a new socket.
+pub fn aim(sock: std.os.Fd, ipv4: u32) needs { bd.native.Native } {
+    bd.native.with_socket(sock) { s => bd.native.Native.aim(s, ipv4) }
+}
+
+priv fn is_full(k: std.sys.IoKind) -> bool {
+    match k {
+        .WouldBlock => true
+        .Other { code } => code == std.os.ENOBUFS
+        _ => false
+    }
+}
+
+/// Encrypts and sends one frame body.
+pub fn Link.send(mut l: Link, sock: std.os.Fd, body: [u8]) needs { std.sys.Net, std.tasks.Tasks, bd.native.Native } {
+    l.sealer.seal(l.session, body, mut l.packet)
+    transmit(sock, l.peer, l.packet)
+}
+
+/// Sends whatever the reliable channel has due.
+pub fn Link.flush(mut l: Link, sock: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
+    if l.outbox.is_idle() { return }
+    let due: Vec<Vec<u8>> = []
+    l.outbox.flush(now_us(), l.rtt_us, mut l.body) { p => due.push(p.to_vec()) }
+    for p in due { l.send(sock, p) }
+}
+
+/// Queues a message on the reliable channel and sends it at once.
+pub fn Link.tell(mut l: Link, sock: std.os.Fd, m: bd.wire.Msg) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
+    l.outbox.push(bd.wire.encode(m))
+    l.flush(sock)
+}
+
+/// Takes in the body of an `F_ACK` frame, after its type byte.
+pub fn Link.on_ack(mut l: Link, sock: std.os.Fd, body: [u8]) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
+    if body.len() != 12 { return }
+    l.outbox.on_ack(std.bytes.load_u32_le(body, 0), std.bytes.load_u64_le(body, 4), now_us(), l.rtt_us)
+    l.flush(sock)
+}
+
+/// Opens a UDP socket that never blocks, with buffers fit for video.
+pub fn open_socket(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, bd.native.Native } fails { std.sys.IoError } {
+    let sock = std.sys.bind_udp(at)?
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true)?
+    bd.native.with_socket(sock) { s => bd.native.Native.tune_socket(s) }
+    aim(sock, 0)
+    move sock
+}
+
+/// Waits for packets on one socket.
+pub struct Ears {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+}
+
+pub fn Ears.open(sock: std.os.Fd) -> Ears needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    Ears { poller: move poller }
+}
+
+/// Returns when a packet is there or `ms` have passed.
+pub fn Ears.wait(mut e: Ears, ms: u64) needs { std.sys.Poll, std.tasks.Tasks } {
+    let woke = try std.sys.Poll.wait(mut e.poller, mut e.events, .Some(ms * 1_000_000))
+    // Never spin, even if the system refuses to wait.
+    if woke.is_err() { std.tasks.sleep(std.time.millis(5)) catch { _ => {} } }
+}
+
+pub fn Ears.close(mut e: Ears) needs { std.sys.Poll } {
+    // The descriptor is gone either way.
+    let _ = try std.sys.Poll.close(mut e.poller)
+}
+
+/// The next packet, if one is there, and who sent it.
+pub fn receive(sock: std.os.Fd, mut into: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    into.clear()
+    let got = (try std.sys.Net.recv_from(sock, mut into, 2048)).ok()?
+    .Some(got.addr)
+}

@@ -1,0 +1,17 @@
+/// What the BloodDesk in the background shows of itself: in the menu bar, or next to the clock on Windows.
+namespace bd.tray
+
+@derive(Eq, Show)
+pub struct Sign {
+    /// `bd.native.TRAY_*`.
+    pub state: u32
+    pub words: str
+}
+
+/// How things are. `sharing`: the owner wants to let others in.
+pub fn sign(st: bd.host.Status, sharing: bool) -> Sign {
+    if !sharing { return Sign { state: bd.native.TRAY_OFF, words: "Sharing is off" } }
+    // Something else has the port, or it is about to.
+    if st.port == 0 { return Sign { state: bd.native.TRAY_WAITING, words: "Not ready for visitors yet" } }
+    Sign { state: if st.viewers.is_empty() { bd.native.TRAY_ON } else { bd.native.TRAY_BUSY }, words: bd.host.who(st.viewers) }
+}

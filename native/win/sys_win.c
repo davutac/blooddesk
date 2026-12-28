@@ -1,0 +1,301 @@
+// Windows: reduced motion, network interfaces, clipboard.
+#include "bd_helper.h"
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <mstcpip.h>
+#include <shellapi.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
+// A program with windows gets no console, but `blooddesk find` in a terminal has something to say
+// there. Runs before `main`. Does nothing when the output goes to a file or there is no terminal.
+__attribute__((constructor)) static void find_terminal(void) {
+    if (!GetStdHandle(STD_OUTPUT_HANDLE)) AttachConsole(ATTACH_PARENT_PROCESS);
+}
+
+// Windows lets any program see the screen and use the mouse.
+uint32_t bd_access(void) { return BD_CAN_CAPTURE | BD_CAN_CONTROL | bd_wall(); }
+void bd_leave(uint32_t status) { ExitProcess(status); }
+
+int bd_is_admin(void) {
+    HANDLE t = NULL;
+    TOKEN_ELEVATION up = {0};
+    DWORD n;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) GetTokenInformation(t, TokenElevation, &up, sizeof up, &n), CloseHandle(t);
+    return up.TokenIsElevated != 0;
+}
+
+// Windows asks the person at this computer, and runs this program once more with their consent.
+uint32_t bd_as_admin(const WCHAR *words) {
+    WCHAR me[MAX_PATH];
+    SHELLEXECUTEINFOW run = {.cbSize = sizeof run, .fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC, .lpVerb = L"runas", .lpFile = me, .lpParameters = words, .nShow = SW_HIDE};
+    DWORD n = GetModuleFileNameW(NULL, me, MAX_PATH), code = ERROR_GEN_FAILURE;
+    if (!n || n == MAX_PATH) return ERROR_BAD_PATHNAME;
+    // The question comes up in front only on behalf of the window in front.
+    DWORD whose = 0;
+    HWND front = GetForegroundWindow();
+    if (front && GetWindowThreadProcessId(front, &whose) && whose == GetCurrentProcessId()) run.hwnd = front;
+    if (!ShellExecuteExW(&run)) {
+        code = GetLastError();
+        return code ? code : ERROR_GEN_FAILURE;
+    }
+    if (!run.hProcess) return ERROR_GEN_FAILURE;
+    WaitForSingleObject(run.hProcess, INFINITE);
+    GetExitCodeProcess(run.hProcess, &code);
+    CloseHandle(run.hProcess);
+    return code;
+}
+
+// The network's name for it is the only one Windows has.
+uint32_t bd_name(uint8_t *buf, size_t len) {
+    (void)buf, (void)len;
+    return 0;
+}
+
+int32_t bd_is_calm(void) {
+    BOOL moves = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &moves, 0);
+    return !moves;
+}
+
+// The adapter on whose own network an address is, `prefer` if that is one of several.
+typedef struct { ULONG index; BOOL own; } Near;
+
+static Near near_by(uint32_t ip, ULONG prefer) {
+    Near found = {0};
+    ULONG size = 32 << 10;
+    IP_ADAPTER_ADDRESSES *all = NULL;
+    ULONG r = ERROR_BUFFER_OVERFLOW;
+    for (int i = 0; i < 4 && r == ERROR_BUFFER_OVERFLOW; i++) {
+        free(all);
+        all = malloc(size);
+        if (!all) return found;
+        r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, all, &size);
+    }
+    for (IP_ADAPTER_ADDRESSES *a = r ? NULL : all; a; a = a->Next) {
+        // Tunnels reach far beyond this network, so they do not count as local. Many of them, like
+        // WireGuard's, call themselves IF_TYPE_PROP_VIRTUAL.
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL || a->IfType == IF_TYPE_PROP_VIRTUAL) continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (u->Address.lpSockaddr->sa_family != AF_INET || !u->OnLinkPrefixLength || u->OnLinkPrefixLength > 32) continue;
+            uint32_t mine = ntohl(((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr);
+            uint32_t mask = ~0u << (32 - u->OnLinkPrefixLength);
+            if ((mine & mask) != (ip & mask)) continue;
+            if (mine == ip) found.own = TRUE;
+            if (!found.index || a->IfIndex == prefer) found.index = a->IfIndex;
+        }
+    }
+    free(all);
+    return found;
+}
+
+int32_t bd_is_on_link(uint32_t ip) { return ip >> 24 == 127 || near_by(ip, 0).index != 0; }
+
+static volatile LONG moves; // counts every address this computer gets or loses
+
+static void WINAPI on_move(void *unused, MIB_UNICASTIPADDRESS_ROW *row, MIB_NOTIFICATION_TYPE type) {
+    (void)unused, (void)row, (void)type;
+    InterlockedIncrement(&moves);
+}
+
+static BOOL CALLBACK watch_moves(INIT_ONCE *once, void *param, void **result) {
+    (void)once, (void)param, (void)result;
+    static HANDLE watch;
+    NotifyUnicastIpAddressChange(AF_INET, on_move, NULL, FALSE, &watch);
+    return TRUE;
+}
+
+// A VPN can offer a way to the very network this computer is on, and Windows then prefers it. Our
+// answers would take that detour, and arrive from an address that nobody asked.
+void bd_aim(uint64_t socket, uint32_t ip) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static struct { uint64_t socket; uint32_t ip; LONG moves; } aimed[32]; // called for every packet, so it remembers
+    static uint32_t next;
+    InitOnceExecuteOnce(&once, watch_moves, NULL, NULL);
+    LONG now = moves;
+    AcquireSRWLockExclusive(&lock);
+    uint32_t i = 0;
+    while (i < 32 && aimed[i].socket != socket) i++;
+    BOOL known = i < 32;
+    if (!known) i = next++ % 32;
+    if (!known || !ip || aimed[i].ip != ip || aimed[i].moves != now) {
+        DWORD best = 0;
+        Near to = {0};
+        if (ip && ip >> 24 != 127 && !GetBestInterface(htonl(ip), &best)) to = near_by(ip, best);
+        // 0 leaves the choice to Windows.
+        DWORD through = to.own || to.index == best ? 0 : htonl(to.index);
+        setsockopt((SOCKET)socket, IPPROTO_IP, IP_UNICAST_IF, (const char *)&through, sizeof through);
+        aimed[i].socket = socket, aimed[i].ip = ip, aimed[i].moves = now;
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void bd_tune_socket(uint64_t socket) {
+    SOCKET s = (SOCKET)socket;
+    int in = 8 << 20, out = 4 << 20;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&in, sizeof in);
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&out, sizeof out);
+    // Otherwise one computer that went away makes every receive fail.
+    BOOL report = FALSE;
+    DWORD n = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &report, sizeof report, NULL, 0, &n, NULL, NULL);
+    // Visitors come while our window is hidden, which is when Windows 11 slows a program down and
+    // stops counting in single milliseconds.
+    PROCESS_POWER_THROTTLING_STATE quick = {
+        .Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        .ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
+    if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &quick, sizeof quick)) return;
+    // Windows 10 only knows the first of the two.
+    quick.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &quick, sizeof quick);
+}
+
+void bd_multicast_from(uint64_t socket, uint32_t ip) {
+    struct in_addr a;
+    a.s_addr = htonl(ip);
+    setsockopt((SOCKET)socket, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&a, sizeof a);
+}
+
+// ---------------------------------------------------------------- clipboard
+
+BOOL bd_view_in_front(uint32_t view); // view_win.c
+
+#define CLIP_MAX (4u << 20)
+static SRWLOCK clip_lock = SRWLOCK_INIT;
+static BOOL watching[BD_VIEWS + 1];
+static DWORD seen[BD_VIEWS + 1]; // 0: nothing yet. Windows never counts to 0
+static HANDLE watcher;
+
+// Another program may have it open for a moment.
+static BOOL open_clipboard(HWND w) {
+    for (int i = 0; i < 10; i++) {
+        if (OpenClipboard(w)) return TRUE;
+        Sleep(5);
+    }
+    return FALSE;
+}
+
+// Password managers mark what they copy. That never leaves this computer. The clipboard is open.
+static BOOL is_private(void) {
+    static UINT never, ignore, history;
+    if (!history) {
+        never = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+        ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+        history = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    }
+    if (IsClipboardFormatAvailable(never) || IsClipboardFormatAvailable(ignore)) return TRUE;
+    HANDLE h = GetClipboardData(history);
+    const DWORD *may = h && GlobalSize(h) >= sizeof(DWORD) ? GlobalLock(h) : NULL;
+    BOOL secret = may && !*may;
+    if (may) GlobalUnlock(h);
+    return secret;
+}
+
+// The clipboard is open. Lines end in one character on the way, as everywhere but on Windows.
+static char *read_text(size_t *len) {
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    const WCHAR *w = h ? GlobalLock(h) : NULL;
+    if (!w) return NULL;
+    size_t most = GlobalSize(h) / sizeof(WCHAR), n = 0;
+    while (n < most && w[n]) n++;
+    char *text = NULL;
+    int size = n && n <= CLIP_MAX ? WideCharToMultiByte(CP_UTF8, 0, w, (int)n, NULL, 0, NULL, NULL) : 0;
+    if (size > 0 && (text = malloc((size_t)size))) {
+        WideCharToMultiByte(CP_UTF8, 0, w, (int)n, text, size, NULL, NULL);
+        size_t at = 0;
+        for (int i = 0; i < size; i++)
+            if (text[i] != '\r' || i + 1 == size || text[i + 1] != '\n') text[at++] = text[i];
+        *len = at;
+    }
+    GlobalUnlock(h);
+    return text;
+}
+
+static void look(uint32_t side) {
+    if (side != BD_HOST && !bd_view_in_front(side)) return;
+    AcquireSRWLockExclusive(&clip_lock);
+    DWORD now = GetClipboardSequenceNumber();
+    char *text = NULL;
+    size_t len = 0;
+    if (now != seen[side] && open_clipboard(NULL)) {
+        if (!is_private()) text = read_text(&len);
+        CloseClipboard();
+        seen[side] = now;
+    }
+    ReleaseSRWLockExclusive(&clip_lock);
+    if (text && len && len <= CLIP_MAX) bd_push(&bd_queues[side], (BdEvent){.kind = BD_CLIPBOARD}, text, len);
+    free(text);
+}
+
+static DWORD WINAPI watch(void *unused) {
+    (void)unused;
+    for (;; Sleep(250))
+        for (uint32_t i = 0; i <= BD_VIEWS; i++) {
+            AcquireSRWLockShared(&clip_lock);
+            BOOL on = watching[i];
+            ReleaseSRWLockShared(&clip_lock);
+            if (on) look(i);
+        }
+    return 0;
+}
+
+void bd_clipboard_watch(uint32_t side, uint32_t on) {
+    if (side > BD_VIEWS) return;
+    AcquireSRWLockExclusive(&clip_lock);
+    // A viewer offers what is already there, so that copying first and connecting second works.
+    if (on && !watching[side]) seen[side] = side != BD_HOST ? 0 : GetClipboardSequenceNumber();
+    watching[side] = on != 0;
+    if (on && !watcher) watcher = CreateThread(NULL, 0, watch, NULL, 0, NULL);
+    ReleaseSRWLockExclusive(&clip_lock);
+}
+
+void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len) {
+    if (side > BD_VIEWS || !len || len > CLIP_MAX) return;
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, NULL, 0);
+    WCHAR *plain = n > 0 ? malloc((size_t)n * sizeof(WCHAR)) : NULL;
+    if (!plain) return;
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, plain, n);
+    size_t more = 0;
+    for (int i = 0; i < n; i++) more += plain[i] == '\n' && (!i || plain[i - 1] != '\r');
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + more + 1) * sizeof(WCHAR));
+    WCHAR *to = mem ? GlobalLock(mem) : NULL;
+    if (to) {
+        size_t at = 0;
+        for (int i = 0; i < n; i++) {
+            if (plain[i] == '\n' && (!i || plain[i - 1] != '\r')) to[at++] = '\r';
+            to[at++] = plain[i];
+        }
+        to[at] = 0;
+        GlobalUnlock(mem);
+    }
+    free(plain);
+    if (!to) {
+        GlobalFree(mem);
+        return;
+    }
+    AcquireSRWLockExclusive(&clip_lock);
+    // Whoever puts something on the clipboard has to be a window, even one that is never seen.
+    HWND w = CreateWindowExW(0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    if (w && open_clipboard(w)) {
+        // The same text again is not a change. Without this, two computers that visit each other
+        // would pass it back and forth forever.
+        size_t have = 0;
+        char *old = read_text(&have);
+        BOOL same = old && have == len && !memcmp(old, text, len);
+        free(old);
+        if (!same) {
+            EmptyClipboard();
+            if (SetClipboardData(CF_UNICODETEXT, mem)) mem = NULL;
+        }
+        CloseClipboard();
+        // What came from this side is not news to it. To the others it is.
+        seen[side] = GetClipboardSequenceNumber();
+    }
+    if (w) DestroyWindow(w);
+    ReleaseSRWLockExclusive(&clip_lock);
+    if (mem) GlobalFree(mem);
+}

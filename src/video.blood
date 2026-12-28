@@ -1,0 +1,302 @@
+/// Cutting encoded frames into packets, putting them back together, and recovering from loss. A lost
+/// packet is asked for again at once; a frame that still will not complete costs one key frame.
+namespace bd.video
+
+/// About 9.7 MB, far above any real frame.
+pub const MAX_CHUNKS: u64 = 8192
+/// Frames held while waiting for an earlier one.
+const MAX_WAITING: u64 = 64
+const MAX_WAITING_BYTES: u64 = 67_108_864
+
+@derive(Copy, Eq, Show)
+pub struct Head {
+    pub key: bool
+    /// One of `bd.wire.CODEC_*`. Every frame says, so a change of codec needs no coordination.
+    pub codec: u32
+    pub frame: u32
+    pub index: u16
+    pub count: u16
+    /// Capture time on the host's clock, in microseconds.
+    pub ts: u32
+}
+
+pub fn chunk_count(len: u64) -> u64 { (len + bd.wire.CHUNK - 1) / bd.wire.CHUNK }
+
+/// Writes chunk `index` of `data` as a frame body.
+pub fn write_chunk(mut out: std.bytes.Bytes, h: Head, data: [u8]) {
+    let from = h.index.to_u64() * bd.wire.CHUNK
+    let to = std.num.min(from + bd.wire.CHUNK, data.len())
+    out.clear()
+    out.push_byte(bd.wire.F_VIDEO)
+    out.push_byte((h.codec << 1 | if h.key { 1 } else { 0 }).to_u8())
+    out.push_u32_le(h.frame)
+    out.push_u16_le(h.index)
+    out.push_u16_le(h.count)
+    out.push_u32_le(h.ts)
+    out.push_bytes(data[from..to])
+}
+
+priv struct Sent {
+    head: Head
+    data: Vec<u8>
+}
+
+/// Recent frames, kept so that lost packets can be sent again.
+pub struct History {
+    frames: Vec<Sent> = []
+    at: u64 = 0
+}
+
+const HISTORY: u64 = 48
+
+pub fn History.keep(mut h: History, head: Head, move data: Vec<u8>) {
+    let s = Sent { head, data: move data }
+    if h.frames.len() < HISTORY {
+        h.frames.push(move s)
+    } else {
+        h.frames[h.at] = move s
+        h.at = (h.at + 1) % HISTORY
+    }
+}
+
+/// Writes a batch of packets to send, newest frame first in the search. An empty request means
+/// the whole frame. Returns how many buffers were filled and whether another batch follows.
+pub fn History.batch(h: History, frame: u32, wanted: [u16], from: u64, mut bodies: Vec<std.bytes.Bytes>) -> (u64, bool) requires !bodies.is_empty() {
+    let at = h.at
+    for _i in 0..h.frames.len() {
+        at = if at == 0 { h.frames.len() - 1 } else { at - 1 }
+        let s: view Sent = h.frames[at]
+        if s.head.frame != frame { continue }
+        let count = if wanted.is_empty() { s.head.count.to_u64() } else { wanted.len() }
+        let to = std.num.min(from + bodies.len(), count)
+        let n: u64 = 0
+        for i in from..to {
+            let index = if wanted.is_empty() { i.to_u16() } else { wanted[i] }
+            if index >= s.head.count { continue }
+            write_chunk(mut bodies[n], Head { index, ..s.head }, s.data)
+            n += 1
+        }
+        return (n, to < count)
+    }
+    (0, false)
+}
+
+priv struct Slot {
+    head: Head
+    data: Vec<u8>
+    len: u64
+    have: Vec<bool>
+    got: u64 = 0
+    highest: u64 = 0
+    progress_us: u64 = 0
+    asked_us: u64 = 0
+    /// Missing chunks below this index have already been requested.
+    asked_to: u64 = 0
+}
+
+/// A complete frame, ready to decode.
+pub struct Frame {
+    pub key: bool
+    pub codec: u32
+    pub frame: u32
+    pub ts: u32
+    pub data: Vec<u8>
+}
+
+pub struct Assembler {
+    /// Ordered by frame number.
+    slots: Vec<Slot> = []
+    held_bytes: u64 = 0
+    next: u32 = 0
+    /// Nothing can be shown until a key frame completes.
+    pub need_key: bool = true
+    /// When the frame we need next started holding others up.
+    stuck_us: u64 = 0
+    asked_whole_us: u64 = 0
+    pub received: u64 = 0
+    pub repaired: u64 = 0
+}
+
+/// Takes in the body of an `F_VIDEO` frame, after its type byte.
+pub fn Assembler.on_chunk(mut a: Assembler, body: [u8], now_us: u64) {
+    let r = std.bytes.Reader.new(body)
+    let .Some(h) = read_head(mut r) else { return }
+    let data: [u8] = body[r.pos()..]
+    let count = h.count.to_u64()
+    let index = h.index.to_u64()
+    if count == 0 || count > MAX_CHUNKS || index >= count || data.is_empty() { return }
+    if data.len() > bd.wire.CHUNK || (index + 1 < count && data.len() != bd.wire.CHUNK) { return }
+    if !a.need_key && h.frame != a.next && !bd.wire.after(h.frame, a.next) { return }
+    a.received += 1
+    let at = a.slot_for(h) ?? return
+    if a.slots[at].fill(h, data, now_us) { a.repaired += 1 }
+    if a.stuck_us == 0 { a.stuck_us = now_us }
+}
+
+/// Puts one chunk in its place. Answers whether it was one we had to ask for.
+priv fn Slot.fill(mut s: Slot, h: Head, data: [u8], now_us: u64) -> bool {
+    let index = h.index.to_u64()
+    if s.head.count != h.count || s.have[index] { return false }
+    let from = index * bd.wire.CHUNK
+    s.data.copy_from_slice(from, data, 0, data.len())
+    s.have[index] = true
+    s.got += 1
+    if index + 1 == h.count.to_u64() { s.len = from + data.len() }
+    s.progress_us = now_us
+    s.highest = std.num.max(s.highest, index)
+    index < s.asked_to
+}
+
+priv fn read_head(mut r: std.bytes.Reader) -> Option<Head> {
+    let flags = r.u8()?.to_u32()
+    let frame = r.u32_le()?
+    let index = r.u16_le()?
+    let count = r.u16_le()?
+    let ts = r.u32_le()?
+    .Some(Head { key: flags & 1 == 1, codec: flags >> 1, frame, index, count, ts })
+}
+
+/// Where frame `h.frame` lives, making room for it if it is new.
+priv fn Assembler.slot_for(mut a: Assembler, h: Head) -> Option<u64> {
+    let at = a.slots.len()
+    while at > 0 && a.slots[at - 1].head.frame != h.frame && bd.wire.after(a.slots[at - 1].head.frame, h.frame) { at -= 1 }
+    if at > 0 && a.slots[at - 1].head.frame == h.frame { return .Some(at - 1) }
+    let size = h.count.to_u64() * bd.wire.CHUNK
+    if a.slots.len() >= MAX_WAITING || a.held_bytes + size > MAX_WAITING_BYTES {
+        a.restart()
+        at = 0
+    }
+    a.held_bytes += size
+    let slot = Slot { head: h, data: Vec.filled(size, 0), len: 0, have: Vec.filled(h.count.to_u64(), false) }
+    if (try a.slots.insert(at, move slot)).is_err() { return .None }
+    .Some(at)
+}
+
+priv fn Assembler.restart(mut a: Assembler) {
+    a.slots.clear()
+    a.held_bytes = 0
+    a.need_key = true
+    a.stuck_us = 0
+}
+
+priv fn Slot.complete(s: Slot) -> bool { s.got == s.head.count.to_u64() }
+
+/// The next frame to decode, if it is all here.
+pub fn Assembler.pop(mut a: Assembler, now_us: u64) -> Option<Frame> {
+    let pick: Option<u64> = .None
+    for i in 0..a.slots.len() {
+        let s: view Slot = a.slots[i]
+        if !s.complete() { continue }
+        // The one we need, or a key frame that makes everything before it unnecessary.
+        if s.head.key || (!a.need_key && s.head.frame == a.next) {
+            pick = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = pick else { return .None }
+    for _i in 0..at {
+        if a.slots.try_remove(0) is .Some(old) { a.held_bytes -= old.data.len() }
+    }
+    let .Some(s) = a.slots.try_remove(0) else { return .None }
+    a.held_bytes -= s.data.len()
+    a.next = s.head.frame.wrapping_add(1)
+    a.asked_whole_us = 0
+    a.need_key = false
+    a.stuck_us = if a.slots.is_empty() { 0 } else { now_us }
+    let data = move s.data
+    data.truncate(s.len)
+    .Some(Frame { key: s.head.key, codec: s.head.codec, frame: s.head.frame, ts: s.head.ts, data: move data })
+}
+
+/// A lost last packet has no successor to give it away if the screen stays still. Only guess
+/// about the last two packets. A pause in a big frame must not cause another burst of traffic.
+priv fn Slot.tail_due(s: Slot, rtt_us: u64) -> Option<u64> {
+    let left = s.head.count.to_u64() - s.highest - 1
+    if left == 0 || left > 2 { return .None }
+    .Some(s.progress_us + std.num.clamp(rtt_us / 2, 2_000, 8_000))
+}
+
+/// Wake in time to ask for a missing tail, even when there is no other traffic.
+pub fn Assembler.wait_ms(a: Assembler, now_us: u64, rtt_us: u64) -> u64 {
+    if a.slots.is_empty() { return 20 }
+    let s: view Slot = a.slots[a.slots.len() - 1]
+    if s.asked_to == s.head.count.to_u64() { return 4 }
+    let .Some(due) = s.tail_due(rtt_us) else { return 4 }
+    std.num.clamp((due.saturating_sub(now_us) + 999) / 1_000, 1, 4)
+}
+
+/// Asks for whatever is missing, and gives up on repair once it has taken too long. `ask` gets a
+/// frame number and the missing chunks, none meaning all of them.
+pub fn Assembler.repair(mut a: Assembler, now_us: u64, rtt_us: u64, ask: (u32, [u16]) -> ()) {
+    if a.slots.is_empty() { return }
+    let give_up = std.num.max(rtt_us * 4 + 30_000, 80_000)
+    if !a.need_key && a.stuck_us > 0 && now_us > a.stuck_us + give_up {
+        a.restart()
+        return
+    }
+    let again = rtt_us + 6_000
+    // Every packet of the frame we need went missing.
+    if !a.need_key && a.slots[0].head.frame != a.next && (a.asked_whole_us == 0 || now_us >= a.asked_whole_us + again) {
+        a.asked_whole_us = now_us
+        ask(a.next, [])
+    }
+    let missing: Vec<u16> = []
+    let last = a.slots.len() - 1
+    for i in 0..a.slots.len() {
+        let s: view Slot = a.slots[i]
+        if s.complete() { continue }
+        let tail = i < last || now_us >= (s.tail_due(rtt_us) ?? std.u64.MAX)
+        if !tail && s.got == s.highest + 1 { continue }
+        let end = if tail { s.head.count.to_u64() } else { s.highest }
+        // A new hole need not wait for the round trip of an earlier request.
+        let from = if now_us < s.asked_us + again { s.asked_to } else { 0 }
+        if from >= end { continue }
+        missing.clear()
+        for c in from..end {
+            if !s.have[c] { missing.push(c.to_u16()) }
+            if missing.len() == 500 { break }
+        }
+        if missing.is_empty() { continue }
+        let frame = s.head.frame
+        let asked_to = std.num.max(s.asked_to, missing[missing.len() - 1].to_u64() + 1)
+        a.slots[i].asked_us = now_us
+        a.slots[i].asked_to = asked_to
+        ask(frame, missing)
+    }
+}
+
+/// Whether `data` is well formed for its codec: length-prefixed HEVC units, or AV1 OBUs that each
+/// carry their size. It came over the network, so it is checked here before native code walks it.
+pub fn units_ok(data: [u8], codec: u32) -> bool {
+    if bd.wire.is_av1(codec) { return obus_ok(data) }
+    let at: u64 = 0
+    while at + 4 <= data.len() {
+        let n = std.bytes.load_u32_be(data, at).to_u64()
+        if n < 2 || n > data.len() - at - 4 { return false }
+        at += 4 + n
+    }
+    at == data.len() && at > 0
+}
+
+priv fn obus_ok(data: [u8]) -> bool {
+    let at: u64 = 0
+    while at < data.len() {
+        let head = data[at]
+        // The forbidden bit is clear, and the size field is present.
+        if head & 0x80 != 0 || head & 2 == 0 { return false }
+        at += if head & 4 != 0 { 2 } else { 1 }
+        let size: u64 = 0
+        let done = for i in 0..5u64 {
+            if at >= data.len() { return false }
+            let b = data[at].to_u64()
+            at += 1
+            size |= (b & 127) << (7 * i)
+            if b & 128 == 0 { break true }
+        } else {
+            false
+        }
+        if !done || size > data.len() - at { return false }
+        at += size
+    }
+    at > 0
+}

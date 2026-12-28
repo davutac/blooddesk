@@ -1,0 +1,7 @@
+namespace bd.selftest
+
+test "delays are summed up in milliseconds" {
+    assert summarize([]) == Delay {}
+    let d = summarize([(100 - i) * 1_000 for i in 0..100u32])
+    assert d.half == 51.0 && d.most == 96.0 && d.worst == 100.0
+}

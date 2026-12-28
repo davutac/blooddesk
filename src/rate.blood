@@ -1,0 +1,296 @@
+/// Decides resolution, frame rate and bitrate from the chosen profile and what the network does.
+namespace bd.rate
+
+const SETTLE_US: u64 = 400_000
+
+/// Up to this size Auto sends as many frames as both screens show, and not only 60: the sooner the screen is
+/// looked at again, the sooner a change is seen. Encoders take too long for larger pictures.
+const SMOOTH_PIXELS: u64 = 5_000_000
+/// Twice the frames look as sharp as before with half as many bits again. With less than this they would not.
+const SMOOTH_KBPS: u32 = 24_000
+
+/// How the encoder should run right now.
+@derive(Copy, Eq, Show)
+pub struct Plan {
+    pub codec: u32
+    pub w: u32
+    pub h: u32
+    pub fps: u32
+    pub kbps: u32
+}
+
+@derive(Copy)
+priv struct Limits { min: u32, start: u32, max: u32 }
+
+priv fn limits(p: bd.wire.Profile) -> Limits {
+    match p {
+        .Fast => Limits { min: 1_500, start: 12_000, max: 30_000 }
+        .Auto => Limits { min: 1_500, start: 20_000, max: 60_000 }
+        .Quality => Limits { min: 8_000, start: 50_000, max: 150_000 }
+    }
+}
+
+@derive(Copy)
+pub struct Governor {
+    pub want: bd.wire.Want
+    /// The shared display in pixels, and its refresh rate.
+    display_w: u32
+    display_h: u32
+    display_hz: u32
+    pub codec: u32
+    kbps: u32
+    /// Resolution steps given up to keep text legible at a low bitrate: 0, 1 or 2.
+    shrink: u32 = 0
+    changed_us: u64 = 0
+    calm_us: u64 = 0
+}
+
+/// The best codec both ends have in hardware, or nothing. HDR comes first: whoever offers it has something
+/// to show, or to show it on. AV1 is the most efficient. Quality prefers HEVC 4:2:2, which keeps the edges of
+/// coloured text sharp.
+pub fn choose_codec(encodes: u32, decodes: u32, p: bd.wire.Profile) -> Option<u32> {
+    let both = encodes & decodes
+    if both & bd.wire.CODEC_AV1_HDR != 0 { return .Some(bd.wire.CODEC_AV1_HDR) }
+    if both & bd.wire.CODEC_HEVC_HDR != 0 { return .Some(bd.wire.CODEC_HEVC_HDR) }
+    if p is .Quality && both & bd.wire.CODEC_HEVC_422 != 0 { return .Some(bd.wire.CODEC_HEVC_422) }
+    if both & bd.wire.CODEC_AV1 != 0 { return .Some(bd.wire.CODEC_AV1) }
+    if both & bd.wire.CODEC_HEVC != 0 { return .Some(bd.wire.CODEC_HEVC) }
+    .None
+}
+
+pub fn Governor.new(want: bd.wire.Want, codec: u32, w: u32, h: u32, hz: u32) -> Governor {
+    let g = Governor { want, display_w: w, display_h: h, display_hz: hz, codec, kbps: 0 }
+    g.kbps = g.limits().start
+    g
+}
+
+priv fn Governor.limits(g: Governor) -> Limits {
+    let l = limits(g.want.profile)
+    if g.may_be_smooth() { Limits { start: l.start * 3 / 2, max: l.max * 3 / 2, ..l } } else { l }
+}
+
+/// Whether Auto may send more than 60 frames per second, if the connection is good enough.
+priv fn Governor.may_be_smooth(g: Governor) -> bool {
+    let (w, h) = g.size()
+    // Someone who is looking elsewhere will be back.
+    let hz = if g.want.hz < 10 { g.display_hz } else { std.num.min(g.want.hz, g.display_hz) }
+    g.want.profile is .Auto && hz > 60 && w.to_u64() * h.to_u64() <= SMOOTH_PIXELS
+}
+
+/// The size of the picture on a good connection.
+priv fn Governor.size(g: Governor) -> (u32, u32) {
+    let (max_w, max_h): (u32, u32) = match g.want.profile {
+        .Fast => (std.num.min(g.want.screen_w, 1920), std.num.min(g.want.screen_h, 1200))
+        .Auto => (g.want.screen_w, g.want.screen_h)
+        // Every pixel, whatever the viewer's screen.
+        .Quality => (8192, 8192)
+    }
+    fit(g.display_w, g.display_h, max_w, max_h)
+}
+
+/// Another screen, or another wish, may allow for more. Until the connection has shown what it carries, that
+/// counts from the start.
+priv fn Governor.start_over(mut g: Governor) {
+    if g.changed_us == 0 { g.kbps = g.limits().start }
+}
+
+// Without a monitor Windows does not enlarge its text, so beyond this it would be too small to read.
+const LEGIBLE_W: u32 = 2560
+const LEGIBLE_H: u32 = 1600
+
+/// The size a display should have that is made for this visitor's screen alone.
+pub fn ideal_size(screen_w: u32, screen_h: u32) -> bd.wire.Size {
+    let (w, h) = fit(screen_w, screen_h, LEGIBLE_W, LEGIBLE_H)
+    bd.wire.Size { w, h }
+}
+
+/// The size that suits a visitor's screen best on a display nobody else looks at: large, of about the
+/// same shape, and no larger than the screen. Nothing when none is that small.
+pub fn best_size(all: [bd.wire.Size], screen_w: u32, screen_h: u32) -> Option<bd.wire.Size> {
+    let (w, h) = (std.num.min(screen_w, LEGIBLE_W), std.num.min(screen_h, LEGIBLE_H))
+    let shape = screen_w.to_f64() / std.num.max(screen_h, 1).to_f64()
+    let best: Option<bd.wire.Size> = .None
+    let most = 0.0
+    for s in all {
+        if s.w == 0 || s.h == 0 || s.w > w || s.h > h { continue }
+        let turn = s.w.to_f64() / s.h.to_f64() / shape
+        let alike = if turn > 1.0 { 1.0 / turn } else { turn }
+        let worth = s.w.to_f64() * s.h.to_f64() * alike * alike * alike * alike
+        if worth > most {
+            most = worth
+            best = .Some(s)
+        }
+    }
+    best
+}
+
+/// Fits `w` x `h` inside `max_w` x `max_h` without enlarging it, in even numbers.
+priv fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let w64 = std.num.max(w, 2).to_u64()
+    let h64 = std.num.max(h, 2).to_u64()
+    let mw = std.num.clamp(max_w, 320, 8192).to_u64()
+    let mh = std.num.clamp(max_h, 200, 8192).to_u64()
+    if w64 <= mw && h64 <= mh { return ((w64 & ~1u64).to_u32(), (h64 & ~1u64).to_u32()) }
+    let (nw, nh) = if w64 * mh > h64 * mw { (mw, h64 * mw / w64) } else { (w64 * mh / h64, mh) }
+    (std.num.max(nw & ~1u64, 2).to_u32(), std.num.max(nh & ~1u64, 2).to_u32())
+}
+
+pub fn Governor.plan(g: Governor) -> Plan {
+    let (w, h) = g.size()
+    let quarters: u32 = 4 - g.shrink
+    // A viewer that is looking elsewhere asks for next to nothing.
+    let least: u32 = if g.want.hz < 10 { 1 } else { 30 }
+    let hz = std.num.clamp(std.num.min(g.want.hz, g.display_hz), least, 120)
+    let fps = match g.want.profile {
+        .Fast => hz
+        .Auto => if g.kbps < 3_000 { std.num.min(hz, 30) } else if g.kbps >= SMOOTH_KBPS && g.may_be_smooth() { hz } else { std.num.min(hz, 60) }
+        .Quality => std.num.min(hz, 60)
+    }
+    Plan { codec: g.codec, w: w * quarters / 4 & ~1u32, h: h * quarters / 4 & ~1u32, fps, kbps: g.kbps }
+}
+
+/// One plan for several viewers of the same picture. It is as large as the one with the largest screen can
+/// use, and no more than the slowest connection carries. `common` are the codecs all of them have.
+pub fn together(all: [Governor], encodes: u32, common: u32) -> Plan requires !all.is_empty() {
+    let first = all[0].plan()
+    if all.len() == 1 { return first }
+    let out = first
+    let (w, h, shrink, fps): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    let sharp = false
+    let fast = true
+    for g in all {
+        let p = Governor { shrink: 0, ..g }.plan()
+        if p.w.to_u64() * p.h.to_u64() > w.to_u64() * h.to_u64() {
+            w = p.w
+            h = p.h
+        }
+        shrink = std.num.max(shrink, g.shrink)
+        out.kbps = std.num.min(out.kbps, p.kbps)
+        sharp = sharp || g.want.profile is .Quality
+        fast = fast && g.want.profile is .Fast
+        // Someone who is looking elsewhere does not slow down the others.
+        if g.want.hz >= 10 { fps = if fps == 0 { p.fps } else { std.num.min(fps, p.fps) } }
+    }
+    out.w = w * (4 - shrink) / 4 & ~1u32
+    out.h = h * (4 - shrink) / 4 & ~1u32
+    if !fast && out.kbps < SMOOTH_KBPS { fps = std.num.min(fps, 60) }
+    if fps != 0 { out.fps = fps }
+    // Nobody gets in who has none in common with the others.
+    out.codec = choose_codec(encodes, common, if sharp { .Quality } else { .Auto }) ?? out.codec
+    out
+}
+
+/// Bitrate below which full resolution turns to mush, for the size it is now.
+priv fn Governor.needs_kbps(g: Governor) -> u32 {
+    let g0 = Governor { shrink: 0, ..g }
+    let p = g0.plan()
+    (p.w.to_u64() * p.h.to_u64() / 1_000).to_u32()
+}
+
+/// Learns from one viewer report. Answers whether the plan may have changed.
+pub fn Governor.on_report(mut g: Governor, r: bd.wire.Report, now_us: u64) -> bool {
+    let lim = g.limits()
+    let before = g.kbps
+    let congested = r.queue_us > 30_000 || r.loss > 60
+    if congested {
+        g.calm_us = now_us
+        // One cut per congestion event: give the last one time to show.
+        if now_us < g.changed_us + SETTLE_US { return false }
+        let keep: u64 = if r.queue_us > 100_000 || r.loss > 200 { 60 } else { 80 }
+        // What actually arrived is the best estimate of what fits.
+        let fits = std.num.min(g.kbps.to_u64(), std.num.max(r.kbps.to_u64(), g.kbps.to_u64() / 2))
+        g.kbps = std.num.max((fits * keep / 100).to_u32(), lim.min)
+    } else {
+        if r.queue_us > 10_000 || r.loss > 10 { g.calm_us = now_us }
+        let calm = now_us > g.calm_us + SETTLE_US && now_us > g.changed_us + SETTLE_US
+        // A still screen says nothing about how much would fit.
+        let used = r.kbps.to_u64() * 2 > g.kbps.to_u64()
+        if calm && used && g.kbps < lim.max {
+            g.kbps = std.num.min(g.kbps + std.num.max(g.kbps / 12, 500), lim.max)
+        }
+    }
+    if g.kbps == before { return false }
+    g.changed_us = now_us
+    if g.want.profile is .Auto {
+        let need = g.needs_kbps()
+        let steps: u32 = if g.kbps >= need { 0 } else if g.kbps >= need / 2 { 1 } else { 2 }
+        // Shrink at once, grow back only with room to spare, so that the size does not flap.
+        if steps > g.shrink || g.kbps > need / (g.shrink + 1) * 3 / 2 { g.shrink = steps }
+    }
+    true
+}
+
+/// Takes new wishes from the viewer.
+pub fn Governor.set_want(mut g: Governor, want: bd.wire.Want, codec: u32) {
+    if want.profile != g.want.profile {
+        g.shrink = 0
+        g.changed_us = 0
+    }
+    g.want = want
+    g.codec = codec
+    g.start_over()
+}
+
+pub fn Governor.set_display(mut g: Governor, w: u32, h: u32, hz: u32) {
+    g.display_w = w
+    g.display_h = h
+    g.display_hz = hz
+    g.start_over()
+}
+
+/// A report can cover just the last few packets of a frame. Count losses over four reports
+/// (about 200 ms) so that one late packet on a quiet screen does not look like congestion.
+pub struct Loss {
+    received: [u64; 4] = [0; 4]
+    repaired: [u64; 4] = [0; 4]
+    at: u64 = 0
+}
+
+/// Per thousand packets. With only a handful of packets, wait for more evidence before cutting the rate.
+pub fn Loss.sample(mut l: Loss, received: u64, repaired: u64) -> u16 {
+    l.received[l.at] = received
+    l.repaired[l.at] = repaired
+    l.at = (l.at + 1) % l.received.len()
+    let (got, lost): (u64, u64) = (0, 0)
+    for i in 0..l.received.len() {
+        got += l.received[i]
+        lost += l.repaired[i]
+    }
+    // Two packets requested on a pause alone must stay under the governor's 6% threshold.
+    std.num.min(lost * 1_000 / std.num.max(got, 50), 1_000).to_u16()
+}
+
+/// The viewer's sense of the round trip: what it is now, and how much of it is packets queueing.
+@derive(Copy)
+pub struct Pulse {
+    /// Smoothed.
+    pub rtt_us: u32 = 20_000
+    last: [u32; 3] = [0; 3]
+    count: u64 = 0
+    /// The best of this period and of the one before.
+    best: u32 = 0xFFFF_FFFF
+    best_before: u32 = 0xFFFF_FFFF
+    period_us: u64 = 0
+}
+
+const PERIOD_US: u64 = 10_000_000
+
+pub fn Pulse.on_pong(mut p: Pulse, rtt_us: u32, now_us: u64) {
+    if now_us > p.period_us + PERIOD_US {
+        p.best_before = p.best
+        p.best = 0xFFFF_FFFF
+        p.period_us = now_us
+    }
+    p.best = std.num.min(p.best, rtt_us)
+    p.rtt_us = if p.count == 0 { rtt_us } else { ((p.rtt_us.to_u64() * 7 + rtt_us.to_u64()) / 8).to_u32() }
+    p.last[p.count % 3] = rtt_us
+    p.count += 1
+}
+
+/// How long packets wait on the way. One slow round trip is only radio noise, so all of the last three
+/// must agree.
+pub fn Pulse.queue_us(p: Pulse) -> u32 {
+    if p.count < 3 { return 0 }
+    let now = std.num.min(std.num.min(p.last[0], p.last[1]), p.last[2])
+    now.saturating_sub(std.num.min(p.best, p.best_before))
+}

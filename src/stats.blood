@@ -1,0 +1,150 @@
+/// The numbers over a remote picture: how the visit is doing right now.
+namespace bd.stats
+
+/// How long each set of numbers counts.
+pub const WINDOW_US: u64 = 1_000_000
+/// The clocks of two computers drift apart, so an old comparison makes way for a new one.
+const COMPARED_US: u64 = 10_000_000
+/// More frames than this are never on their way through a decoder.
+const HANDED_MAX: u64 = 64
+const NOTHING: str = "–"
+
+/// When one frame was captured on the host's clock, decoded, and shown, on this one's.
+@derive(Copy)
+pub struct Shown {
+    pub ts: u32
+    pub decoded_us: u32
+    /// 0 when the system did not say.
+    pub shown_us: u32
+}
+
+@derive(Copy)
+priv struct Handed { ts: u32, at_us: u32 }
+
+@derive(Copy)
+pub enum Sound {
+    /// Not wanted here.
+    Off
+    /// Not allowed there.
+    Refused
+    /// How much of it waits to be played, and how often it ran out since the program started.
+    On { held_us: u32, gaps: u32 }
+}
+
+/// What the other parts of a visit already know.
+pub struct Known {
+    pub picture: str = ""
+    /// What the host aims at.
+    pub fps: u32 = 0
+    pub rtt_us: u32 = 0
+    pub queue_us: u32 = 0
+    /// Packets that came, and those of them that had to be sent again, since the visit began.
+    pub received: u64 = 0
+    pub repaired: u64 = 0
+    pub sound: Sound = .Off
+}
+
+pub struct Meter {
+    pub from_us: u64 = 0
+    pub bytes: u64 = 0
+    frames: u64 = 0
+    /// Totals when the counting began.
+    received: u64 = 0
+    repaired: u64 = 0
+    gaps: u32 = 0
+    handed: Vec<Handed> = []
+    /// The host's clock minus this one's, the round trip it took to find out, and when that was.
+    ahead: Option<u32> = .None
+    trip_us: u32 = 0
+    compared_us: u64 = 0
+}
+
+/// Takes note of a frame that goes to the decoder at `at_us`.
+pub fn Meter.hand(mut m: Meter, ts: u32, at_us: u32) {
+    m.frames += 1
+    if m.handed.len() == HANDED_MAX { let _ = m.handed.try_remove(0) }
+    m.handed.push(Handed { ts, at_us })
+}
+
+/// Compares clocks: the question left at `sent`, the host's clock said `there`, and the answer was here
+/// at `back`. The quickest round trip leaves the least doubt.
+pub fn Meter.compare(mut m: Meter, sent: u32, there: u32, back: u32, now_us: u64) {
+    let trip = back.wrapping_sub(sent)
+    if m.ahead.is_some() && trip >= m.trip_us && now_us < m.compared_us + COMPARED_US { return }
+    m.ahead = .Some(there.wrapping_sub(sent.wrapping_add(trip / 2)))
+    m.trip_us = trip
+    m.compared_us = now_us
+}
+
+/// The numbers since the last call, a line for each with its name, a tab and its value. Then it starts
+/// counting anew.
+pub fn Meter.tell(mut m: Meter, now_us: u64, k: Known, shown: [Shown]) -> str {
+    let spent = now_us - m.from_us
+    let begun = m.from_us != 0 && spent > 0
+    let decoding: Vec<u32> = []
+    let ready: Vec<u32> = []
+    let seen: Vec<u32> = []
+    for s in shown {
+        // A picture drawn again, for a new size say, is no new frame.
+        let .Some(i) = m.handed.find_index({ h => h.ts == s.ts }) else { continue }
+        decoding.push(since(m.handed[i].at_us, s.decoded_us))
+        let _ = m.handed.try_remove(i)
+        if m.ahead is .Some(ahead) {
+            ready.push(since(s.ts, s.decoded_us.wrapping_add(ahead)))
+            if s.shown_us != 0 { seen.push(since(s.ts, s.shown_us.wrapping_add(ahead))) }
+        }
+    }
+    let got = k.received - m.received
+    let lost = k.repaired - m.repaired
+    let delay = if !seen.is_empty() || ready.is_empty() { middle(move seen) } else { "${middle(move ready)} until decoded" }
+    let lines: Vec<(str, str)> = [
+        ("Picture", if k.picture.is_empty() { NOTHING } else { k.picture.clone() })
+        ("Frame rate", if begun { "${(m.frames * 1_000_000 + spent / 2) / spent} of ${k.fps} fps" } else { NOTHING })
+        ("Bitrate", if begun { "${tenths(m.bytes * 8_000 / spent)} Mbit/s" } else { NOTHING })
+        ("Delay", delay)
+        ("Decoding", middle(move decoding))
+        ("Round trip", ms(k.rtt_us))
+        ("Network queue", ms(k.queue_us))
+        ("Packet loss", if got == 0 { NOTHING } else { "${tenths(lost * 100_000 / got)}%" })
+        ("Sound", m.sound(k.sound, begun))
+    ]
+    m.from_us = now_us
+    m.bytes = 0
+    m.frames = 0
+    m.received = k.received
+    m.repaired = k.repaired
+    std.text.join(lines.map({ l => "${l.0}\t${l.1}" }), "\n")
+}
+
+/// Counts gaps from when the numbers were first wanted.
+priv fn Meter.sound(mut m: Meter, now: Sound, begun: bool) -> str {
+    match now {
+        .Off => "off"
+        .Refused => "not allowed"
+        .On { held_us, gaps } => {
+            if !begun { m.gaps = gaps }
+            let n = gaps.wrapping_sub(m.gaps)
+            "${ms(held_us)} buffered, ${if n == 0 { "no gaps" } else if n == 1 { "1 gap" } else { "$n gaps" }}"
+        }
+    }
+}
+
+/// From one moment to a later one. Two clocks never agree entirely, so it may come out just below zero.
+priv fn since(from: u32, to: u32) -> u32 {
+    let d = to.wrapping_sub(from)
+    if d.cast_signed() < 0 { 0 } else { d }
+}
+
+priv fn middle(move us: Vec<u32>) -> str {
+    if us.is_empty() { return NOTHING }
+    us.sort()
+    ms(us[us.len() / 2])
+}
+
+priv fn ms(us: u32) -> str { "${tenths(us.to_u64())} ms" }
+
+/// Thousandths, with one digit after the point.
+priv fn tenths(n: u64) -> str {
+    let t = (n + 50) / 100
+    "${t / 10}.${t % 10}"
+}

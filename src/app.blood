@@ -1,0 +1,1053 @@
+/// The window: what it knows, and what each click does. `bd.face` draws it.
+///
+/// One window with a home page and a tab for every computer being visited. This computer is shared
+/// from the moment the program starts until it ends, or by a BloodDesk in the background, which goes on
+/// without the window.
+namespace bd.app
+
+/// Between looks at what changed: while something is on its way, and otherwise.
+const SOON_MS: i64 = 100
+const TICK_MS: i64 = 500
+const COPIED_MS: i64 = 1_600
+/// Until one page at home has made way for the other.
+const SETTLE_MS: i64 = 300
+/// In this time a second click still belongs to the one before.
+const TWICE_US: u64 = 450_000
+const ASK_EVERY_US: u64 = 3_000_000
+const ACCESS_EVERY_US: u64 = 2_000_000
+const EXTRAS_EVERY_US: u64 = 1_000_000
+/// Between looks for a newer version.
+const NEWS_EVERY_US: u64 = 21_600_000_000
+/// How long the window is open before an older version in the background is brought up to date.
+const FINISH_US: u64 = 1_500_000
+/// How long the program in the background may take to say its version.
+const ANSWER_NS: u64 = 10_000_000_000
+const RECENT_MAX: u64 = 12
+/// What Windows answers when its question was declined.
+const DECLINED: u32 = 1223
+const LOST: str = "This change will be lost when BloodDesk closes: the settings file cannot be written."
+
+/// What the window says about sharing.
+@derive(Copy, Eq, Show)
+pub enum Sharing {
+    /// Getting ready: there is no password yet.
+    Starting
+    On
+    Off
+    /// Someone is connected.
+    Busy
+    /// The network port is taken, most likely by another BloodDesk.
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum Page { Connect, Settings }
+
+/// The settings the window shows. The rest of `HostConfig` is secret and stays out of here.
+@derive(Copy, Eq, Show)
+pub struct Choices {
+    pub sharing: bool = true
+    pub open_lan: bool = false
+    pub allow: u8 = 15
+    pub own: bool = false
+    /// The owner chose a password at some point.
+    pub has_own: bool = false
+}
+
+pub fn Choices.of(c: bd.config.HostConfig) -> Choices {
+    Choices {
+        sharing: c.sharing, open_lan: c.open_lan, allow: c.allow
+        own: c.use_chosen && c.chosen.is_some(), has_own: c.chosen.is_some()
+    }
+}
+
+/// A computer one can visit.
+@derive(Eq, Show)
+pub struct Spot {
+    /// Its identity, as hex.
+    pub key: str
+    pub name: str
+    /// `bd.wire.OS_*`, or 0.
+    pub os: u8
+    pub addr: str
+}
+
+/// A visit, as the window sees it.
+pub struct Tab {
+    pub id: u32
+    /// Which of the seats it has.
+    pub seat: u64
+    pub to: str
+    /// What to call it until the other computer says its name.
+    pub name: str
+    pub os: u8 = 0
+    pub face: bd.viewer.Face = bd.viewer.Face {}
+    /// The password being typed: a rotating one in the open, a chosen one as dots.
+    pub typed: str = ""
+    pub hidden: bd.hidden.Hidden = bd.hidden.Hidden {}
+}
+
+/// The next step towards a program that may do all it needs. macOS answers a running program the same
+/// way until it ends, so the last step is to start it again.
+@derive(Copy)
+pub enum Step {
+    Done
+    Ask { what: u32 }
+    Reopen
+}
+
+pub fn next_step(access: u32, asked: u32) -> Step {
+    for what in [bd.native.CAN_CAPTURE, bd.native.CAN_CONTROL] {
+        if (access | asked) & what == 0 { return .Ask { what } }
+    }
+    let both = bd.native.CAN_CAPTURE | bd.native.CAN_CONTROL
+    if access & both != both { return .Reopen }
+    // These may change at any time, so having asked before does not count.
+    for what in [bd.native.WALLED, bd.native.PUBLIC] {
+        if access & what != 0 { return .Ask { what } }
+    }
+    .Done
+}
+
+pub fn Tab.title(t: Tab) -> str { if t.face.host.is_empty() { t.name.clone() } else { t.face.host.clone() } }
+
+pub fn Tab.is_over(t: Tab) -> bool { t.face.stage is .Ended { .. } }
+
+/// Whether this is a visit to `s`, over or not. A computer can have several addresses, so its identity
+/// decides once both are known.
+pub fn Tab.is_to(t: Tab, s: Spot) -> bool {
+    if !t.face.whom.is_empty() && !s.key.is_empty() { return t.face.whom == s.key }
+    plain(t.to) == plain(s.addr) || s.key.is_empty() && !t.face.host.is_empty() && std.text.eq_ignore_ascii_case(t.face.host, s.addr)
+}
+
+/// Which part of the options shows: all of them, or what one of them can be.
+@derive(Copy, Eq, Show)
+pub enum Sheet { All, Displays, Sizes }
+
+/// The options of the visit in front, while they are open.
+pub struct Drawer {
+    pub tab: u32
+    pub sheet: Sheet = .All
+    pub now: bd.viewer.Options = bd.viewer.Options {}
+}
+
+pub struct App {
+    pub name: str
+    /// The window's inside in points.
+    pub width: f32 = bd.face.WIDTH
+    pub height: f32 = bd.face.HEIGHT
+    /// How large the window opens.
+    pub size: ui.Size = ui.Size.new(bd.face.WIDTH, bd.face.HEIGHT)
+    /// Where the window was at the last look, and what is written down about that.
+    pub seen: bd.config.WindowConfig = bd.config.WindowConfig {}
+    pub kept: bd.config.WindowConfig = bd.config.WindowConfig {}
+    /// The system asks for less motion.
+    pub calm: bool = false
+    /// The window has no buttons but those drawn here. macOS brings its own.
+    pub own_buttons: bool = false
+    /// The remote screen lies under this window's own drawing, which has to stay clear there.
+    pub under: bool = false
+    /// The window fills the screen.
+    pub full: bool = false
+    /// What the system lets this program do.
+    pub access: u32 = 3
+    pub access_us: u64 = 0
+    /// What the owner was sent to System Settings for since the program started.
+    pub asked: u32 = 0
+    pub sharing: Sharing = .Starting
+    pub choices: Choices = Choices {}
+    /// The nine characters of the rotating password, those before them, and how often they changed.
+    pub code: str = ""
+    pub code_before: str = ""
+    pub turns: u32 = 0
+    /// Who is connected to this computer.
+    pub viewers: Vec<bd.wire.Visitor> = []
+    pub fingerprint: str = ""
+    /// Someone else than this window shares this computer.
+    pub background: bool = false
+    pub addrs: str = ""
+    /// Here now, and visited before but not here now.
+    pub spots: Vec<Spot> = []
+    pub recent: Vec<Spot> = []
+    pub page: Page = .Connect
+    pub to: str = ""
+    pub tabs: Vec<Tab> = []
+    /// The tab in front, or 0 for the home page.
+    pub front: u32 = 0
+    pub options: Option<Drawer> = .None
+    /// When a computer in the list was clicked and its tab came to the front.
+    pub gone_us: u64 = 0
+    /// `bd.native.MONITOR_*`, `HELPER_*` and `SERVICE_*`, and when the system was last asked for them.
+    pub monitor: u32 = bd.native.MONITOR_NONE
+    pub helper: u32 = bd.native.HELPER_NONE
+    pub service: u32 = bd.native.SERVICE_NONE
+    pub extras_us: u64 = 0
+    /// What is being set up or removed.
+    pub fitting: Option<Extra> = .None
+    /// This copy of the program may replace itself with a newer version, and looks for one by itself.
+    pub can_update: bool = false
+    pub looks: bool = true
+    pub looked_us: u64 = 0
+    pub update: bd.update.State = bd.update.State {}
+    /// How many bytes of a newer version are here.
+    pub loaded: u64 = 0
+    /// When to see whether what runs in the background is from an older version.
+    pub finish_us: Option<u64> = .None
+    /// The new version has been told to start.
+    pub handed_over: bool = false
+    /// The owner is typing a password of their own.
+    pub choosing: bool = false
+    pub draft: str = ""
+    /// Which copy is still being shown as done. 0 is none.
+    pub copied: u32 = 0
+    pub serial: u32 = 0
+    pub trouble: str = ""
+}
+
+/// What goes beyond this program, and only the system can add.
+@derive(Copy, Eq, Show)
+pub enum Extra {
+    Monitor
+    Helper
+    Service
+    /// The version of the last two, which are one program. Not a thing of its own in the settings.
+    Version
+}
+
+pub enum Msg {
+    Tick
+    Resized { w: f32, h: f32 }
+    Copy
+    CopyShown { of: u32 }
+    NewPassword
+    /// What someone new may do, or what one of those who are here may.
+    ToggleAllow { bit: u8 }
+    Grant { session: u32, bit: u8 }
+    Dismiss { session: u32 }
+    ToggleSharing
+    ToggleOpenLan
+    ToggleExtra { which: Extra }
+    ToggleLooks
+    Look
+    Update
+    UseRotating
+    UseOwn
+    ChangeOwn
+    Draft { text: str }
+    SaveOwn
+    To { text: str }
+    Visit { spot: Spot }
+    /// The Return key: whatever the page is waiting for.
+    Go
+    Open { page: Page }
+    Allow { what: u32 }
+    Reopen
+    /// Brings a tab to the front. 0 is home.
+    Show { tab: u32 }
+    /// Home, with the cursor where the next address goes.
+    NewTab
+    Address
+    Close { tab: u32 }
+    /// A button on the page of a tab, which may have come up under the mouse a moment ago.
+    Leave { tab: u32 }
+    CloseFront
+    Typed { text: str }
+    TypedHidden { change: ui.FieldChange }
+    GoOn
+    /// Opens the options of the visit in front, or closes them.
+    Options
+    Unfold { sheet: Sheet }
+    /// One of `bd.native.MENU_*`, and its value.
+    Pick { what: u32, value: u32 }
+    /// `bd.native.MINIMIZE`, `ZOOM` or `FILL`.
+    Window { what: u32 }
+    Quit
+}
+
+/// How the program was started.
+pub struct Start {
+    /// Where settings are kept. Without it nothing is remembered, and visits begin with `prefs`.
+    pub home: Option<str> = .None
+    pub prefs: bd.config.ViewerConfig = bd.config.ViewerConfig {}
+    /// A computer to visit right away.
+    pub visit: Option<bd.viewer.Order> = .None
+    pub host: bd.host.Options = bd.host.Options {}
+    /// Measures the visit for this long and then ends the program.
+    pub seconds: Option<u64> = .None
+}
+
+/// What came of it.
+pub struct Outcome {
+    pub opened: bool = false
+    pub shown: Vec<bd.stats.Shown> = []
+    pub received: u64 = 0
+    pub live_us: u64 = 0
+}
+
+/// Where the window meets the tasks that look for other computers and visit them.
+pub struct Around {
+    peers: std.sync.Mutex<bd.discover.Peers>
+    addrs: std.sync.Mutex<str>
+    failed: Atomic<bool>
+    book: bd.viewer.Book
+    seats: Vec<bd.viewer.Seat>
+    /// Seats whose visit should start.
+    jobs: std.sync.Channel<u64>
+    /// What to set up or to remove, and what came of that.
+    fits: std.sync.Channel<Fit>
+    fitted: std.sync.Mutex<Option<Fitted>>
+    /// A release to install, or nothing to look for one.
+    chores: std.sync.Channel<Option<bd.update.Release>>
+    update: std.sync.Mutex<bd.update.State>
+}
+
+@derive(Copy)
+struct Fit {
+    which: Extra
+    on: bool
+}
+
+@derive(Copy)
+struct Fitted {
+    fit: Fit
+    /// 0, or the system's error.
+    failed: u32
+}
+
+pub fn Around.new(name: str, me: Option<bd.crypt.Identity>, start: Start) -> Around needs { std.sys.Fs } {
+    let prefs = if start.home is .Some(dir) { bd.config.load_viewer(dir) } else { start.prefs.clone() }
+    let seats: Vec<bd.viewer.Seat> = Vec.new_linear()
+    for i in 0..bd.native.VIEWS { seats.push_linear(bd.viewer.Seat.new(i + 1)) }
+    Around {
+        peers: std.sync.Mutex.new(bd.discover.Peers {})
+        addrs: std.sync.Mutex.new("")
+        failed: Atomic.new(false)
+        book: bd.viewer.Book.new(name, me, move prefs, start.home)
+        seats: move seats
+        jobs: std.sync.Channel.new(bd.native.VIEWS.to_u64())
+        fits: std.sync.Channel.new(1)
+        fitted: std.sync.Mutex.new(.None)
+        chores: std.sync.Channel.new(1)
+        update: std.sync.Mutex.new(bd.update.State {})
+    }
+}
+
+pub fn Around.close(move a: Around) {
+    let Around { peers, addrs, book, seats, jobs, fits, fitted, chores, update, .. } = move a
+    let _ = std.sync.Mutex.into_inner(move peers)
+    let _ = std.sync.Mutex.into_inner(move addrs)
+    book.close()
+    seats.drain_with { move s => s.close() }
+    jobs.release()
+    fits.release()
+    let _ = std.sync.Mutex.into_inner(move fitted)
+    chores.release()
+    let _ = std.sync.Mutex.into_inner(move update)
+}
+
+/// Opens the window and shares this computer until it closes.
+pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System, std.sys.Dns, std.sys.Process, ui.WindowHost } {
+    let me = desk.config.with { mut c => (try c.identity()).ok() }
+    let around = Around.new(desk.name, me, start)
+    defer around.close()
+    let out = Outcome {}
+    scope {
+        let served = fork {
+            share(desk, around, start.host)
+        }
+        defer served.join_ok()
+        let finder = fork {
+            if !start.host.quiet { look_around(desk, around, if me is .Some(i) { i.public } else { [0; 32] }) }
+        }
+        defer finder.join_ok()
+        let visits = fork {
+            let n = around.seats.len()
+            let _ = std.tasks.for_n_bounded(n, n) { _i => work(around) }
+        }
+        defer visits.join_ok()
+        let fitter = fork { fit_extras(around, start.home) }
+        defer fitter.join_ok()
+        let updater = fork { keep_current(around) }
+        defer updater.join_ok()
+        defer around.end()
+        defer desk.stop.store(true, .Release)
+
+        let a = App { name: desk.name.clone(), own_buttons: std.os.target() is .Windows }
+        if start.home is .Some(dir) {
+            a.place_window(dir)
+            a.can_update = bd.native.Native.update_can() != 0
+            a.looks = bd.config.load_update(dir).looks
+            a.finish_us = .Some(bd.link.now_us() + FINISH_US)
+        }
+        a.tick(desk, around)
+        if start.visit is .Some(o) { a.open(around, o, o.to, 0) }
+        let live_from: u64 = 0
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        while r.next(mut a, shell, bd.face.draw, { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) }) {
+            if r.is_open(ui.app.MAIN) { out.opened = true } else if !out.opened { break }
+            if start.seconds is .Some(n) && a.is_live() {
+                let now = bd.link.now_us()
+                if live_from == 0 { live_from = now }
+                out.live_us = now - live_from
+                if out.live_us > n * 1_000_000 { r.request_quit() }
+            }
+        }
+        if start.home is .Some(dir) { a.keep_window(dir, true) }
+        if start.seconds.is_some() {
+            let (shown, received) = around.seats[0].tally()
+            out.shown = shown
+            out.received = received
+        }
+    }
+    out
+}
+
+/// Shares this computer, unless something in the background does. Then it keeps an eye on that.
+priv fn share(desk: bd.host.Desk, around: Around, o: bd.host.Options) needs { bd.native.System } {
+    while !desk.stop.load(.Acquire) {
+        if o.gives_way && bd.native.Native.service_on() != 0 {
+            around.failed.store(false, .Release)
+            bd.keeper.run(desk)
+            continue
+        }
+        let r: Option<()> = try bd.host.run(desk, o)
+        around.failed.store(r.is_none(), .Release)
+        if !o.gives_way { return }
+        // The one in the background may still be holding on to the port.
+        std.tasks.sleep(std.time.millis(500)) catch { _ => return }
+    }
+}
+
+/// Asks every visit to end, and the workers to go home after that.
+priv fn Around.end(around: Around) needs { bd.native.Native } {
+    for i in 0..around.seats.len() { around.seats[i].leave() }
+    around.jobs.close()
+    around.fits.close()
+    around.chores.close()
+    bd.native.Native.fetch_stop()
+}
+
+/// Sets things up or removes them, which waits for the owner to answer Windows.
+priv fn fit_extras(around: Around, home: Option<str>) needs { bd.native.Native, std.sys.Process } {
+    let dir = home ?? ""
+    loop {
+        let fit = around.fits.recv() catch { _ => break }
+        let on: u32 = if fit.on { 1 } else { 0 }
+        let failed = match fit.which {
+            .Monitor => bd.native.Native.monitor_setup(on)
+            .Helper => bd.native.Native.helper_setup(on)
+            .Service => bd.native.Native.service_setup(on, "", dir)
+            .Version => if bd.update.is_older(background_says()) { bd.native.Native.renew() } else { 0 }
+        }
+        around.fitted.with { mut f => f = .Some(Fitted { fit, failed }) }
+    }
+}
+
+/// What the program that runs in the background answers to `--version`, or nothing if it does not even start.
+priv fn background_says() -> Option<str> needs { bd.native.Native, std.sys.Process } {
+    let room: Vec<u8> = Vec.filled(1_024, 0)
+    let n = bd.native.Native.program(mut room).to_u64()
+    if n == 0 { return .None }
+    let ask = std.sys.command(std.text.from_utf8_slice(room[0..n]) catch { _ => return .None })
+    ask.args = ["--version"]
+    ask.timeout_ns = ANSWER_NS
+    let said = std.sys.Process.run(ask) catch { _ => return .None }
+    .Some(said.stdout.clone())
+}
+
+/// Looks for newer versions and installs them, one thing at a time.
+priv fn keep_current(around: Around) needs { bd.native.Native } {
+    loop {
+        let chore = around.chores.recv() catch { _ => break }
+        match move chore {
+            .None => {
+                around.update.with { mut u => u.doing = .Looking }
+                let news = bd.update.look()
+                around.update.with { mut u =>
+                    u.news = news.clone()
+                    u.doing = .Nothing
+                }
+            }
+            .Some(release) => {
+                around.update.with { mut u => u.doing = .Loading }
+                let trouble = bd.update.install(release)
+                around.update.with { mut u =>
+                    u.doing = if trouble.is_none() { .Placed } else { .Nothing }
+                    u.trouble = trouble ?? ""
+                }
+            }
+        }
+    }
+}
+
+/// Why something is not what the owner wanted it to be.
+pub fn extra_trouble(which: Extra, on: bool, failed: u32) -> str {
+    if failed == DECLINED { return "Nothing changed: Windows did not get an administrator's permission." }
+    let code = std.enc.hex_str([(failed >> 24).to_u8(), (failed >> 16 & 255).to_u8(), (failed >> 8 & 255).to_u8(), (failed & 255).to_u8()])
+    let what = match which {
+        .Monitor => "the virtual monitor"
+        .Helper => "the helper for administrator prompts"
+        .Service => "sharing in the background"
+        .Version => "the new version of its part in the background"
+    }
+    let system = if std.os.target() is .Windows { "Windows" } else { "macOS" }
+    if on { "$system could not set up $what (error $code)." } else { "$system could not remove $what (error $code)." }
+}
+
+/// One of the workers. Each seat has one visit at a time, so there are as many workers as seats.
+priv fn work(around: Around) -> u64 needs { bd.native.System, std.sys.Dns } {
+    let done: u64 = 0
+    loop {
+        let i = around.jobs.recv() catch { _ => break }
+        around.seats[i].serve(around.book)
+        done += 1
+    }
+    done
+}
+
+pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "BloodDesk", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: a.size
+            min: .Some(ui.Size.new(bd.face.MIN_W, bd.face.MIN_H))
+            toolbar: .Unified {}
+            tabbed: true
+        }
+        theme: .Dark
+        motion: if a.calm { .Reduced } else { .Full }
+    })
+    sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
+    let soon = a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking }) || a.own_buttons && !a.under && a.is_live()
+    sh.every(if soon { "soon" } else { "tick" }, std.time.millis(if soon { SOON_MS } else { TICK_MS }), .Tick)
+}
+
+/// Has the window open where it was the last time.
+priv fn App.place_window(mut a: App, home: str) needs { bd.native.Native, std.sys.Fs } {
+    a.kept = bd.config.load_window(home)
+    a.seen = a.kept
+    let rooms: [bd.native.Place; 16] = [bd.native.Place {}; 16]
+    let n = std.num.min(bd.native.Native.rooms(mut rooms).to_u64(), 16)
+    let at = bd.place.fit(a.kept.at, rooms[0..n]) ?? bd.native.Place {}
+    bd.native.Native.window_put(at, if a.kept.zoomed { 1 } else { 0 })
+    // Windows counts pixels, and the borders too. There the window gets its size when it is put.
+    if at.w > 0 && !a.own_buttons {
+        a.size = ui.Size.new(std.num.max(at.w.to_f32(), bd.face.MIN_W), std.num.max(at.h.to_f32(), bd.face.MIN_H))
+        a.width = a.size.w
+        a.height = a.size.h
+    }
+}
+
+/// Writes down where the window is, once it has come to rest or when it is the `last` look.
+priv fn App.keep_window(mut a: App, home: str, last: bool) needs { bd.native.Native, std.sys.Fs } {
+    let at = bd.native.Place {}
+    let zoomed = bd.native.Native.window_where(mut at) == 2
+    let now = bd.config.WindowConfig { at: if at.w > 0 { at } else { a.kept.at }, zoomed }
+    let rests = now == a.seen
+    a.seen = now
+    if now == a.kept || !rests && !last { return }
+    a.kept = now
+    bd.config.save_window(home, now) catch { _ => {} }
+}
+
+/// Takes in what changed since the last look.
+priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.native.System } {
+    let now = bd.link.now_us()
+    a.calm = bd.native.Native.is_calm() != 0
+    let st = desk.status.with { s => s.clone() }
+    a.background = st.background
+    if st.background {
+        a.access = st.access
+        a.access_us = 0
+    } else if a.access_us == 0 || now > a.access_us + ACCESS_EVERY_US {
+        a.access = bd.native.Native.access()
+        a.access_us = now
+    }
+    if around.fitted.with({ mut f => std.mem.take(mut f) }) is .Some(done) {
+        a.fitting = .None
+        a.extras_us = 0
+        if done.failed == DECLINED && done.fit.which is .Version {
+            a.trouble = "BloodDesk is up to date, but its part in the background is not: Windows did not get an administrator's permission. It asks again at the next start."
+        } else if done.failed != 0 {
+            a.trouble = extra_trouble(done.fit.which, done.fit.on, done.failed)
+        }
+    }
+    if a.page is .Settings && (a.extras_us == 0 || now > a.extras_us + EXTRAS_EVERY_US) {
+        a.monitor = bd.native.Native.monitor_state()
+        a.helper = bd.native.Native.helper_state()
+        a.service = bd.native.Native.service_state()
+        a.extras_us = now
+    }
+    a.tick_update(around, now)
+    a.choices = desk.config.with { c => Choices.of(c) }
+    a.take_code(st.password)
+    a.viewers = st.viewers.clone()
+    a.fingerprint = st.fingerprint.clone()
+    a.sharing = if st.port == 0 && around.failed.load(.Acquire) {
+        .Failed
+    } else if !a.choices.sharing {
+        .Off
+    } else if st.port == 0 {
+        .Starting
+    } else if st.viewers.is_empty() {
+        .On
+    } else {
+        .Busy
+    }
+    a.addrs = around.addrs.with { x => x.clone() }
+    a.spots = around.peers.with { mut p =>
+        p.forget(now)
+        p.list.map { q => Spot { key: std.enc.hex_str(q.identity), name: q.name.clone(), os: q.os, addr: short(q.addr) } }
+    }
+    let known = around.book.prefs.with { p => p.known.clone() }
+    a.recent = recent(known, a.spots)
+    for t in mut a.tabs { t.face = around.seats[t.seat].look() }
+    if a.twins() is .Some((first, second)) {
+        let front = a.front == second
+        a.close_tab(around, second)
+        if front { a.front = first }
+    }
+    a.arrange(around)
+}
+
+priv fn App.tick_update(mut a: App, around: Around, now: u64) needs { bd.native.Native } {
+    let trouble = around.update.with { mut u => std.mem.take(mut u.trouble) }
+    if !trouble.is_empty() { a.trouble = trouble }
+    a.update = around.update.with { u => u.clone() }
+    if a.update.doing is .Loading { a.loaded = bd.native.Native.fetched() }
+    if a.can_update && a.looks && (a.looked_us == 0 || now > a.looked_us + NEWS_EVERY_US) { a.look(around, now) }
+    // On Windows an administrator has to allow the rest. macOS does it by itself.
+    if a.finish_us is .Some(t) && now > t && a.fitting.is_none() {
+        a.finish_us = .None
+        // Another version, but only one that is older gets replaced.
+        a.service = bd.native.Native.service_state()
+        a.helper = bd.native.Native.helper_state()
+        if a.service == bd.native.SERVICE_OLD || a.helper == bd.native.HELPER_OLD { a.fit(around, .Version, true) }
+    }
+}
+
+priv fn App.look(mut a: App, around: Around, now: u64) {
+    a.looked_us = now
+    if a.update.doing is .Nothing { let _ = around.chores.try_send(.None) }
+}
+
+/// Has something set up or removed, unless that is going on already.
+priv fn App.fit(mut a: App, around: Around, which: Extra, on: bool) {
+    if a.fitting.is_none() && around.fits.try_send(Fit { which, on }).is_ok() {
+        a.fitting = .Some(which)
+        a.trouble = ""
+    }
+}
+
+/// Tells the native side which screen is in front, and which part of the band is free. It answers what
+/// that means for the drawing.
+priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native } {
+    let side: u32 = 0
+    for t in a.tabs {
+        around.seats[t.seat].set_front(t.id == a.front)
+        if t.id == a.front && t.face.stage is .Live { side = around.seats[t.seat].side }
+    }
+    // They belong to the button in the band, and to one visit.
+    if a.options is .Some(d) && (a.full || side == 0 || d.tab != a.front) { a.options = .None }
+    a.under = bd.native.Native.view_show(side, if a.options.is_some() { 1 } else { 0 }) != 0
+    let (from, to) = bd.face.free_strip(a)
+    a.full = bd.native.Native.band(bd.face.BAND.to_u32(), from.to_u32(), to.to_u32()) != 0
+}
+
+/// Opens the options of the visit in front, or closes them.
+priv fn App.toggle_options(mut a: App, around: Around) {
+    if a.options.is_some() || !a.is_live() {
+        a.options = .None
+    } else if a.front_tab() is .Some(i) {
+        a.options = .Some(Drawer { tab: a.front, now: around.seats[a.tabs[i].seat].options() })
+    }
+}
+
+/// Shows in the open options what has changed since.
+priv fn App.renew_options(mut a: App, around: Around) {
+    let .Some(i) = a.front_tab() else { return }
+    let .Some(d) = a.options.take() else { return }
+    a.options = .Some(Drawer { tab: d.tab, sheet: d.sheet, now: around.seats[a.tabs[i].seat].options() })
+}
+
+/// Tells the visit about a choice.
+priv fn App.pick(mut a: App, around: Around, what: u32, value: u32) needs { bd.native.Native } {
+    let .Some(i) = a.front_tab() else { return }
+    let .Some(d) = a.options.take() else { return }
+    let now = d.now.clone()
+    now.pick(what, value)
+    // From a list it leads back to the others.
+    a.options = .Some(Drawer { tab: d.tab, now: move now })
+    bd.native.Native.view_pick(around.seats[a.tabs[i].seat].side, what, value)
+}
+
+/// An address for people: the usual port goes without saying.
+priv fn short(addr: std.sys.SocketAddr) -> str { if addr.port() == bd.wire.PORT { addr.ip().text() } else { addr.text() } }
+
+/// An address as the person may have typed it, without the usual port.
+priv fn plain(addr: str) -> str {
+    let port = ":${bd.wire.PORT}"
+    if addr.ends_with(port) { addr[0..addr.len() - port.len()].clone() } else { addr.clone() }
+}
+
+/// Computers visited before that are not in `here`, the latest first.
+pub fn recent(known: [bd.config.Known], here: [Spot]) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for k in known {
+        if out.len() == RECENT_MAX { break }
+        if here.any({ s => s.key == k.identity }) { continue }
+        out.push(Spot { key: k.identity.clone(), name: k.name.clone(), os: k.os, addr: plain(k.addr) })
+    }
+    out
+}
+
+/// Shows a new rotating password, without its dashes.
+pub fn App.take_code(mut a: App, password: str) {
+    let code = password.replace("-", "")
+    if code == a.code { return }
+    a.code_before = std.mem.replace(mut a.code, code)
+    a.turns += 1
+}
+
+pub fn App.front_tab(a: App) -> Option<u64> { a.tabs.find_index { t => t.id == a.front } }
+
+/// The tab in which `s` is being visited right now.
+pub fn App.visit_to(a: App, s: Spot) -> Option<u64> { a.tabs.find_index { t => !t.is_over() && t.is_to(s) } }
+
+/// Two tabs that turned out to be visits to one computer, the older first. That shows only once the
+/// computer has answered, because it can be reached by several names and addresses.
+pub fn App.twins(a: App) -> Option<(u32, u32)> {
+    for i in 0..a.tabs.len() {
+        let t = a.tabs[i]
+        if t.is_over() || t.face.whom.is_empty() { continue }
+        for j in i + 1..a.tabs.len() {
+            if !a.tabs[j].is_over() && a.tabs[j].face.whom == t.face.whom { return .Some((t.id, a.tabs[j].id)) }
+        }
+    }
+    .None
+}
+
+pub fn App.is_live(a: App) -> bool {
+    let .Some(i) = a.front_tab() else { return false }
+    a.tabs[i].face.stage is .Live
+}
+
+pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { bd.native.System } {
+    match move m {
+        .Tick => {
+            if home is .Some(dir) {
+                a.keep_window(dir, false)
+                if desk.renewed.swap(false, .AcqRel) { desk.read_again(dir) }
+            }
+            a.renew_options(around)
+        }
+        .Resized { w, h } => {
+            a.width = w
+            a.height = h
+        }
+        .Copy => {
+            let password = desk.status.with { s => s.password.clone() }
+            bd.native.Native.clipboard_set(bd.native.HOST, password)
+            a.serial += 1
+            a.copied = a.serial
+            cmds.after(std.time.millis(COPIED_MS), .CopyShown { of: a.serial })
+        }
+        .CopyShown { of } => { if a.copied == of { a.copied = 0 } }
+        .NewPassword => desk.rotate.store(true, .Release)
+        .ToggleAllow { bit } => a.change(desk, home) { mut c => c.allow ^= bit }
+        .Grant { session, bit } => {
+            if a.viewers.find_index({ g => g.session == session }) is .Some(i) {
+                let (id, name, allow) = (a.viewers[i].id.clone(), a.viewers[i].name.clone(), a.viewers[i].allow ^ bit)
+                desk.grant(session, allow)
+                a.change(desk, home) { mut c => c.decide(id, name, allow) }
+            }
+        }
+        .Dismiss { session } => desk.dismiss(session)
+        .ToggleSharing => a.change(desk, home) { mut c => c.sharing = !c.sharing }
+        .ToggleOpenLan => a.change(desk, home) { mut c => c.open_lan = !c.open_lan }
+        .ToggleExtra { which } => {
+            let on = match which {
+                .Monitor => a.monitor == bd.native.MONITOR_READY
+                .Helper => a.helper == bd.native.HELPER_READY
+                .Service => a.service == bd.native.SERVICE_READY
+                .Version => return
+            }
+            // The one in the background goes by what is written down.
+            if which is .Service { a.change(desk, home) { mut _c => {} } }
+            a.fit(around, which, !on)
+        }
+        .ToggleLooks => {
+            a.looks = !a.looks
+            if home is .Some(dir) { bd.config.save_update(dir, bd.config.UpdateConfig { looks: a.looks }) catch { _ => a.trouble = LOST } }
+        }
+        .Look => a.look(around, bd.link.now_us())
+        .Update => {
+            a.trouble = ""
+            a.loaded = 0
+            if a.update.news is .Newer { release } && a.update.doing is .Nothing { let _ = around.chores.try_send(.Some(release.clone())) }
+        }
+        .UseRotating => {
+            a.choosing = false
+            a.draft = ""
+            a.change(desk, home) { mut c => c.use_chosen = false }
+        }
+        .UseOwn => {
+            if a.choices.has_own {
+                a.change(desk, home) { mut c => c.use_chosen = true }
+            } else {
+                a.choosing = true
+            }
+        }
+        .ChangeOwn => a.choosing = true
+        .Draft { text } => a.draft = move text
+        .SaveOwn => a.save_own(desk, home)
+        .To { text } => a.to = move text
+        .Visit { spot } => {
+            a.gone_us = bd.link.now_us()
+            a.visit(around, spot)
+        }
+        .Go => a.go(desk, around, home)
+        .Open { page } => {
+            a.page = page
+            a.choosing = false
+            a.draft = ""
+        }
+        .Allow { what } => {
+            bd.native.Native.ask_access(what)
+            a.asked |= what
+        }
+        .Reopen => {
+            if a.background {
+                // That one needs the permission, not this window.
+                desk.restart.store(true, .Release)
+                a.asked = 0
+            } else if bd.native.Native.reopen() != 0 {
+                cmds.quit()
+            }
+        }
+        .Show { tab } => { if tab == 0 { let _ = a.go_home() } else { a.front = tab } }
+        .NewTab => cmds.after(std.time.millis(a.go_home()), .Address)
+        .Address => cmds.focus(bd.face.address_id())
+        .Close { tab } => a.close_tab(around, tab)
+        .Leave { tab } => { if !a.is_stray(bd.link.now_us()) { a.close_tab(around, tab) } }
+        // Home is there to stay. One press too many must not end the sharing.
+        .CloseFront => { if a.front != 0 { a.close_tab(around, a.front) } }
+        .Typed { text } => { if a.front_tab() is .Some(i) { a.tabs[i].typed = move text } }
+        .TypedHidden { change } => { if a.front_tab() is .Some(i) { a.tabs[i].hidden.edit(move change) } }
+        .GoOn => { if !a.is_stray(bd.link.now_us()) && a.front_tab() is .Some(i) { around.seats[a.tabs[i].seat].reply("") } }
+        .Window { what } => {
+            a.options = .None
+            bd.native.Native.window(what)
+        }
+        .Quit => cmds.quit()
+        .Options => a.toggle_options(around)
+        .Unfold { sheet } => { if a.options.take() is .Some(d) { a.options = .Some(Drawer { tab: d.tab, sheet, now: d.now.clone() }) } }
+        .Pick { what, value } => a.pick(around, what, value)
+    }
+    a.tick(desk, around)
+    if a.update.doing is .Placed && !a.handed_over {
+        a.handed_over = true
+        if bd.native.Native.reopen() != 0 { cmds.quit() } else { a.trouble = "The new version is in place. Quit BloodDesk and open it again." }
+    }
+}
+
+/// Brings up the page with the other computers. Answers after how many milliseconds all of it is
+/// there: the settings take a moment to leave.
+pub fn App.go_home(mut a: App) -> i64 {
+    let wait: i64 = if a.page is .Settings { SETTLE_MS } else { 0 }
+    a.front = 0
+    a.page = .Connect
+    wait
+}
+
+/// Whether a click now is the rest of a double click in the list. The first half has brought up the
+/// tab, and whatever button is there now was not meant.
+pub fn App.is_stray(a: App, now_us: u64) -> bool { now_us < a.gone_us + TWICE_US }
+
+/// Whether the page has a use for the Return key. Without one the key belongs to the button that has
+/// the keyboard.
+pub fn App.wants_go(a: App) -> bool {
+    if a.front != 0 { true } else if a.page is .Settings { a.choosing } else { !a.to.trim().is_empty() }
+}
+
+/// The Return key.
+priv fn App.go(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>) needs { bd.native.System } {
+    if a.front_tab() is .Some(i) {
+        a.answer(around, i)
+    } else if a.page is .Settings {
+        if a.choosing { a.save_own(desk, home) }
+    } else if !a.to.trim().is_empty() {
+        let to = a.to.trim().clone()
+        a.to = ""
+        a.visit(around, Spot { key: "", name: to.clone(), os: 0, addr: to })
+    }
+}
+
+/// What Return, and the main button, do in tab `i`.
+priv fn App.answer(mut a: App, around: Around, i: u64) needs { bd.native.Native } {
+    let at = a.tabs[i].seat
+    match a.tabs[i].face.stage {
+        .Asking { chosen, .. } => {
+            let text = if chosen { a.tabs[i].hidden.text.clone() } else { a.tabs[i].typed.trim().clone() }
+            if text.is_empty() { return }
+            around.seats[at].reply(text)
+            a.tabs[i].typed = ""
+            a.tabs[i].hidden.clear()
+        }
+        .Ended { .. } => a.again(around, i)
+        // Going on with a changed computer takes a deliberate click.
+        _ => {}
+    }
+}
+
+/// Starts over in tab `i`, whose visit has ended, unless that computer is being visited in another tab by now.
+priv fn App.again(mut a: App, around: Around, i: u64) {
+    let to = a.tabs[i].to.clone()
+    if a.visit_to(Spot { key: a.tabs[i].face.whom.clone(), name: "", os: 0, addr: to.clone() }) is .Some(k) {
+        a.front = a.tabs[k].id
+        return
+    }
+    let at = a.tabs[i].seat
+    if around.seats[at].taken() { return }
+    around.seats[at].begin(bd.viewer.Order { to })
+    let _ = around.jobs.try_send(at)
+}
+
+/// Goes to the visit to `s`. One computer never has two of them.
+pub fn App.visit(mut a: App, around: Around, s: Spot) {
+    a.trouble = ""
+    if a.visit_to(s) is .Some(i) {
+        a.front = a.tabs[i].id
+    } else if a.tabs.find_index({ t => t.is_to(s) }) is .Some(i) {
+        a.front = a.tabs[i].id
+        a.tabs[i].to = s.addr.clone()
+        a.again(around, i)
+    } else {
+        a.open(around, bd.viewer.Order { to: s.addr.clone() }, s.name, s.os)
+    }
+}
+
+/// Starts a visit in a new tab.
+priv fn App.open(mut a: App, around: Around, o: bd.viewer.Order, name: str, os: u8) {
+    a.trouble = ""
+    // A seat whose visit has ended is free, but its tab may still be there to say so. Those go last.
+    let at: Option<u64> = .None
+    for k in 0..around.seats.len() {
+        if around.seats[k].taken() { continue }
+        let bare = !a.tabs.any { t => t.seat == k }
+        if bare || at.is_none() { at = .Some(k) }
+        if bare { break }
+    }
+    let .Some(free) = at else {
+        a.trouble = "That is as many computers as fit at once. Close a tab first."
+        return
+    }
+    a.tabs.retain { t => t.seat != free }
+    around.seats[free].begin(o)
+    let _ = around.jobs.try_send(free)
+    a.serial += 1
+    a.front = a.serial
+    a.tabs.push(Tab { id: a.serial, seat: free, to: o.to.clone(), name: name.clone(), os })
+}
+
+priv fn App.close_tab(mut a: App, around: Around, id: u32) needs { bd.native.Native } {
+    let .Some(i) = a.tabs.find_index({ t => t.id == id }) else { return }
+    around.seats[a.tabs[i].seat].leave()
+    if a.front == id { a.front = next_front(a.tabs.map({ t => t.id }), i) }
+    let _ = a.tabs.try_remove(i)
+}
+
+/// Who comes to the front when tab `i` of `ids` closes: its right neighbour, else its left, else home.
+pub fn next_front(ids: [u32], i: u64) -> u32 {
+    if i + 1 < ids.len() { ids[i + 1] } else if i > 0 { ids[i - 1] } else { 0 }
+}
+
+priv fn App.save_own(mut a: App, desk: bd.host.Desk, home: Option<str>) needs { std.sys.Fs, std.sys.Random } {
+    if a.draft.len() < bd.password.MIN_LEN { return }
+    let chosen = bd.host.choose(a.draft) catch { _ => { a.trouble = "The password was not saved."; return } }
+    a.draft = ""
+    a.choosing = false
+    a.change(desk, home) { mut c =>
+        c.chosen = .Some(chosen.clone())
+        c.use_chosen = true
+    }
+}
+
+priv fn App.change(mut a: App, desk: bd.host.Desk, home: Option<str>, edit: |mut bd.config.HostConfig| -> ()) needs { std.sys.Fs } {
+    let c = desk.config.with { mut c =>
+        edit(mut c)
+        c.clone()
+    }
+    let .Some(dir) = home else { return }
+    let saved = try bd.config.save_host(dir, c)
+    desk.saved.store(true, .Release)
+    a.trouble = if saved.is_ok() { "" } else { LOST }
+}
+
+/// Keeps asking this network who else is here.
+priv fn look_around(desk: bd.host.Desk, around: Around, me: [u8; 32]) needs { bd.native.System } {
+    let sock = bd.link.open_socket(std.sys.SocketAddr.unspecified(0)) catch { _ => return }
+    defer std.sys.Net.close_quiet(move sock)
+    let ears = bd.link.Ears.open(sock) catch { _ => return }
+    defer ears.close()
+    let packet = std.bytes.Bytes.with_capacity(256)
+    let nonce: u32 = 0
+    let asked_us: u64 = 0
+    while !desk.stop.load(.Acquire) {
+        let now = bd.link.now_us()
+        if asked_us == 0 || now >= asked_us + ASK_EVERY_US {
+            asked_us = now
+            nonce = new_nonce() ?? nonce.wrapping_add(1)
+            let known = desk.askers.with { mut a => a.recent(now) }
+            bd.discover.ask(sock, nonce, known)
+            around.addrs.with { mut x => x = own_addrs() }
+        }
+        ears.wait(200)
+        while bd.link.receive(sock, mut packet) is .Some(from) {
+            let .Some(peer) = bd.discover.read_answer(packet, nonce, from, bd.link.now_us()) else { continue }
+            if peer.identity != me { around.peers.with { mut p => p.heard(peer) } }
+        }
+    }
+}
+
+priv fn new_nonce() -> u32 needs { std.sys.Random } fails { std.os.Errno } {
+    std.bytes.load_u32_le(std.sys.Random.bytes(4)?, 0)
+}
+
+/// How this computer can be reached from this network.
+priv fn own_addrs() -> str needs { std.sys.Net } {
+    let all = std.sys.Net.local_addrs() catch { _ => return "" }
+    let out: Vec<str> = []
+    for ip in all {
+        let text = ip.text()
+        if !text.starts_with("127.") && !text.starts_with("169.254.") && out.len() < 2 { out.push(text) }
+    }
+    std.text.join(out, " or ")
+}
+
+/// Asks this network for `ms` milliseconds and answers who is there.
+pub fn find(ms: u64) -> Vec<bd.discover.Peer> needs { bd.native.System } fails { std.sys.IoError, std.os.Errno } {
+    let sock = bd.link.open_socket(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move sock)
+    let ears = bd.link.Ears.open(sock)?
+    defer ears.close()
+    let nonce = new_nonce()?
+    let found = bd.discover.Peers {}
+    let packet = std.bytes.Bytes.with_capacity(256)
+    let start = bd.link.now_us()
+    let asked: u64 = 0
+    loop {
+        let now = bd.link.now_us()
+        if now >= start + ms * 1_000 { break }
+        // A lost packet should not hide a computer.
+        if asked < 3 && now >= start + asked * 300_000 {
+            bd.discover.ask(sock, nonce, [])
+            asked += 1
+        }
+        ears.wait(50)
+        while bd.link.receive(sock, mut packet) is .Some(from) {
+            if bd.discover.read_answer(packet, nonce, from, bd.link.now_us()) is .Some(peer) { found.heard(peer) }
+        }
+    }
+    std.mem.take(mut found.list)
+}

@@ -1,0 +1,8 @@
+namespace bd.notices
+
+test "the licenses in the program are the ones next to it" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("LICENSE")? == OWN
+        assert std.sys.Fs.read_text("THIRD-PARTY-NOTICES.txt")? == OTHERS
+    }
+}

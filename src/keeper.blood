@@ -1,0 +1,83 @@
+/// The owner's window while BloodDesk shares this computer in the background: it shows what that one says
+/// and passes on what the owner wants. Both read the same settings, and with them the secret seed of this
+/// computer, which is how they know each other.
+namespace bd.keeper
+
+/// The background speaks up every two seconds. After this long without a word it is gone.
+const SILENCE_US: u64 = 6_000_000
+
+/// Stands in for `bd.host.run` for as long as something else shares this computer.
+pub fn run(desk: bd.host.Desk) needs { bd.native.System } {
+    while !desk.stop.load(.Acquire) && bd.native.Native.service_on() != 0 {
+        attend(desk, bd.wire.PORT)
+        std.tasks.sleep(std.time.millis(200)) catch { _ => return }
+    }
+}
+
+/// One conversation with the BloodDesk that shares this computer at `port`, until either of them ends.
+pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
+    let known = desk.config.with { mut c => (try c.identity()).ok() }
+    let .Some(me) = known else { return }
+    let here = std.sys.Ipv4Addr.LOCALHOST
+    let sock = bd.link.open_socket(std.sys.SocketAddr.v4(here, 0)) catch { _ => return }
+    defer std.sys.Net.close_quiet(move sock)
+    let ears = bd.link.Ears.open(sock) catch { _ => return }
+    defer ears.close()
+    let to = std.sys.SocketAddr.v4(here, port)
+    let .Some((answer, keys)) = bd.viewer.greet(desk.stop, sock, mut ears, to) else { return }
+    // Whoever else has that port learns nothing from us.
+    if answer.identity != me.public { return }
+    let bd.crypt.Keys { sealer, opener, binding } = move keys
+    let link = bd.link.Link { session: answer.session, peer: to, rtt_us: 1_000, sealer: move sealer }
+    link.tell(sock, .Keep(me.vouch(binding).to_vec()))
+    defer desk.status.with { mut st => st = bd.host.Status {} }
+    let inbox = bd.channel.Inbox {}
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    let plain = std.bytes.Bytes.new()
+    let heard_us = bd.link.now_us()
+    while !desk.stop.load(.Acquire) && !inbox.broken && bd.link.now_us() < heard_us + SILENCE_US {
+        ears.wait(if link.outbox.is_idle() { 50 } else { 5 })
+        while bd.link.receive(sock, mut packet) is .Some(from) {
+            if from != to || opener.open(packet, mut plain).is_none() || plain.is_empty() { continue }
+            heard_us = bd.link.now_us()
+            let kind = plain.view_of()[0]
+            if kind == bd.wire.F_ACK { link.on_ack(sock, plain.view_of()[1..]) }
+            if kind != bd.wire.F_SEGMENT { continue }
+            let ready: Vec<Vec<u8>> = []
+            inbox.on_segment(plain.view_of()[1..], mut ready)
+            inbox.write_ack(mut plain)
+            link.send(sock, plain)
+            for raw in ready {
+                let m = bd.wire.decode(raw) catch { _ => continue }
+                if m is .Bye(_) { return }
+                if m is .Order(what) {
+                    if what & bd.wire.ORDER_SAVED != 0 { desk.renewed.store(true, .Release) }
+                }
+                if m is .State { password, viewers, access, askers } {
+                    desk.status.with { mut st =>
+                        st = bd.host.Status {
+                            port, password: password.clone(), viewers: viewers.map { v => bd.wire.Visitor { session: v.session, name: bd.wire.printable(v.name), allow: v.allow, id: v.id.clone() } }
+                            fingerprint: bd.crypt.fingerprint(me.public), background: true, access
+                        }
+                    }
+                    desk.askers.with { mut a =>
+                        for ip in askers { a.heard(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), 0), heard_us) }
+                    }
+                }
+            }
+        }
+        let orders = take_orders(desk)
+        if orders != 0 { link.tell(sock, .Order(orders)) }
+        for m in desk.take_orders() { link.tell(sock, m) }
+        link.flush(sock)
+    }
+}
+
+/// What the owner asked for since the last look.
+priv fn take_orders(desk: bd.host.Desk) -> u8 {
+    let out: u8 = 0
+    if desk.rotate.swap(false, .AcqRel) { out |= bd.wire.ORDER_ROTATE }
+    if desk.saved.swap(false, .AcqRel) { out |= bd.wire.ORDER_SAVED }
+    if desk.restart.swap(false, .AcqRel) { out |= bd.wire.ORDER_RESTART }
+    out
+}

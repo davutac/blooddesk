@@ -1,0 +1,302 @@
+/// The operating system half, declared once: `native/bd.h` as Blood sees it.
+namespace bd.native
+
+/// Events belong to a side: the host, or one of the views, which are 1 to `VIEWS`. What the host hears has
+/// its own.
+pub const HOST: u32 = 0
+pub const VIEWS: u32 = 8
+pub const SOUND: u32 = 9
+
+// Events the host side raises.
+pub const VIDEO: u32 = 1
+pub const AUDIO: u32 = 2
+pub const CLIPBOARD: u32 = 3
+pub const CURSOR: u32 = 4
+pub const DISPLAYS: u32 = 5
+pub const CAPTURE_LOST: u32 = 6
+pub const AWAY: u32 = 7
+// Events the viewer side raises.
+pub const KEY: u32 = 20
+pub const BUTTON: u32 = 21
+pub const MOVE: u32 = 22
+pub const WHEEL: u32 = 23
+pub const BLUR: u32 = 24
+/// A choice from the options: one of `MENU_*`, and its value.
+pub const MENU: u32 = 25
+pub const DECODE_FAILED: u32 = 26
+pub const SHOWN: u32 = 27
+
+pub const MENU_PROFILE: u32 = 1
+pub const MENU_SCALE: u32 = 2
+/// The whole new set of `bd.wire.ALLOW_*`.
+pub const MENU_USES: u32 = 3
+pub const MENU_DISPLAY: u32 = 4
+pub const MENU_SWAP: u32 = 5
+pub const MENU_STATS: u32 = 6
+pub const MENU_SIZE: u32 = 7
+pub const MENU_HDR: u32 = 8
+
+/// What becomes of the pointer that shows what a visitor means.
+pub const POINT_GONE: u32 = 0
+pub const POINT_DOWN: u32 = 1
+pub const POINT_MOVE: u32 = 2
+pub const POINT_UP: u32 = 3
+
+pub const CAN_CAPTURE: u32 = 1
+pub const CAN_CONTROL: u32 = 2
+/// Not a permission: the firewall keeps other computers out, or does so because this network counts as public.
+pub const WALLED: u32 = 4
+pub const PUBLIC: u32 = 8
+
+// Whether this computer has a virtual monitor of ours. NONE: and it has no use for one either. OLD: it has
+// to be set up again.
+pub const MONITOR_NONE: u32 = 0
+pub const MONITOR_OFFERED: u32 = 1
+pub const MONITOR_READY: u32 = 2
+pub const MONITOR_OLD: u32 = 3
+
+// Whether visitors can see and answer administrator prompts here. NONE: not a question on this system.
+// OLD: they could, but the helper is from another version.
+pub const HELPER_NONE: u32 = 0
+pub const HELPER_OFFERED: u32 = 1
+pub const HELPER_READY: u32 = 2
+pub const HELPER_OLD: u32 = 3
+
+// Whether BloodDesk shares this computer in the background, without a window. NONE: it cannot. OLD: it does,
+// but it is another version. BLOCKED: the system waits for the owner to allow it.
+pub const SERVICE_NONE: u32 = 0
+pub const SERVICE_OFFERED: u32 = 1
+pub const SERVICE_READY: u32 = 2
+pub const SERVICE_OLD: u32 = 3
+pub const SERVICE_BLOCKED: u32 = 4
+
+// How this computer is shared in the background, for `Native.tray`. OFF: its owner does not want that now.
+// WAITING: it cannot yet.
+pub const TRAY_NONE: u32 = 0
+pub const TRAY_OFF: u32 = 1
+pub const TRAY_WAITING: u32 = 2
+pub const TRAY_ON: u32 = 3
+pub const TRAY_BUSY: u32 = 4
+
+// What `Native.service_wish` answers.
+pub const GO_ON: u32 = 0
+pub const END: u32 = 1
+/// Once nobody is visiting. The system starts it again right away.
+pub const END_SOON: u32 = 2
+
+/// What `Native.window` does.
+pub const MINIMIZE: u32 = 1
+pub const ZOOM: u32 = 2
+/// Goes into full screen.
+pub const FILL: u32 = 3
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub kind: u32 = 0
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    pub d: u32 = 0
+    pub ts: u32 = 0
+    pub len: u32 = 0
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Display {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub hz: u32 = 0
+    /// 1: it shows HDR now, or for `screen` could.
+    pub hdr: u32 = 0
+}
+
+/// A part of the desktop: in points on macOS, in pixels on Windows. `y` grows downwards on both.
+@repr(C) @derive(Copy, Eq, Show, std.Json)
+pub struct Place {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Capture {
+    pub display: u32
+    pub codec: u32
+    pub w: u32
+    pub h: u32
+    pub fps: u32
+    pub kbps: u32
+    pub audio: u32
+    pub cursor: u32
+    pub synthetic: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct View {
+    pub scale: u32
+    pub hidden: u32
+    pub measure: u32
+}
+
+/// How much sound from the other side waits to be played, and how often it has run out so far.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Heard {
+    pub held_us: u32 = 0
+    pub gaps: u32 = 0
+}
+
+pub shareable extern service Native {
+    fn wait(side: u32, mut ev: Event, timeout_ms: u32) -> i32 = "bd_wait";
+    fn take(side: u32, mut buf: [u8]) = "bd_take";
+    fn poke(side: u32) = "bd_poke";
+    fn clock_us() -> u32 = "bd_clock_us";
+    fn encoders() -> u32 = "bd_encoders";
+    fn decoders() -> u32 = "bd_decoders";
+    fn access() -> u32 = "bd_access";
+    fn ask_access(what: u32) = "bd_ask_access";
+    /// Lets other computers through the firewall. Like `monitor_setup`.
+    fn wall_open() -> u32 = "bd_wall_open";
+    /// Starts this program again once it has ended.
+    fn reopen() -> i32 = "bd_reopen";
+    /// This copy of the program may replace itself. Others belong to one that does, or were built by hand.
+    fn update_can() -> i32 = "bd_update_can";
+    /// Gets what is at `url`, and waits for it. Answers how long it is, minus the status with which the server
+    /// refused, or -1 for anything else that went wrong.
+    fn fetch(url: [u8], mut out: [u8]) -> i64 = "bd_fetch";
+    /// How much of it has arrived so far.
+    fn fetched() -> u64 = "bd_fetched";
+    /// Ends that, and lets nothing new begin.
+    fn fetch_stop() = "bd_fetch_stop";
+    /// Puts `file`, a released one, where this program is. Answers 0 or the system's error.
+    fn update_put(file: [u8]) -> u32 = "bd_update_put";
+    /// Waits for the program `old`, which this one replaces, to end, and removes what is left of it.
+    fn update_done(old: u32) = "bd_update_done";
+    /// Ends this program with `status`, which Windows keeps in full.
+    fn leave(status: u32) = "bd_leave";
+    fn name(mut buf: [u8]) -> u32 = "bd_name";
+    /// The system asks for less motion.
+    fn is_calm() -> i32 = "bd_is_calm";
+    fn displays(mut out: [Display]) -> u32 = "bd_displays";
+    fn screen(mut out: Display) = "bd_screen";
+    fn is_on_link(ipv4: u32) -> i32 = "bd_is_on_link";
+    fn tune_socket(socket: u64) = "bd_tune_socket";
+    fn multicast_from(socket: u64, ipv4: u32) = "bd_multicast_from";
+    fn aim(socket: u64, ipv4: u32) = "bd_aim";
+    fn clipboard_watch(side: u32, on: u32) = "bd_clipboard_watch";
+    fn clipboard_set(side: u32, text: [u8]) = "bd_clipboard_set";
+    fn capture_start(c: Capture) -> i32 = "bd_capture_start";
+    fn capture_stop() = "bd_capture_stop";
+    fn key_frame() = "bd_key_frame";
+    fn input(kind: u32, a: i32, b: i32, c: i32, d: i32) = "bd_input";
+    /// Lets go of the mouse buttons and the keys that `what`, as `bd.wire.ALLOW_*`, names.
+    fn input_release(what: u32) = "bd_input_release";
+    /// How long ago someone at this computer used its mouse, in ms.
+    fn mouse_idle() -> u32 = "bd_mouse_idle";
+    /// Shows what the visitor `who` means, as `POINT_*`. Once they let go it disappears by itself, or before
+    /// that when someone here clicks on it. `color` is 0xRRGGBB, and only POINT_DOWN needs that and the name.
+    fn point(who: u32, what: u32, x: u32, y: u32, color: u32, name: [u8]) = "bd_point";
+    /// Says at the bottom of the screen that the visitor `who` came, or left: their `name`, then `words`. Waits
+    /// for nothing, but shows it only once the desktop is there to see.
+    fn notice(who: u32, came: u32, name: [u8], words: [u8]) = "bd_notice";
+    fn sizes(display: u32, mut out: [Display]) -> u32 = "bd_sizes";
+    fn resize(display: u32, w: u32, h: u32) -> i32 = "bd_resize";
+    fn resize_undo() = "bd_resize_undo";
+    /// 1: no monitor is attached. -1: the system cannot tell right now.
+    fn is_bare() -> i32 = "bd_is_bare";
+    fn monitor_state() -> u32 = "bd_monitor_state";
+    /// Sets the virtual monitor up or removes it. Waits for an administrator to allow it, and answers 0
+    /// or the system's error.
+    fn monitor_setup(on: u32) -> u32 = "bd_monitor_setup";
+    fn monitor_show(w: u32, h: u32, hz: u32) -> i32 = "bd_monitor_show";
+    /// Switches the virtual monitor to HDR or back. Real ones are the owner's business.
+    fn monitor_hdr(on: u32) = "bd_monitor_hdr";
+    fn monitor_hide() = "bd_monitor_hide";
+    fn helper_state() -> u32 = "bd_helper_state";
+    /// Like `monitor_setup`.
+    fn helper_setup(on: u32) -> u32 = "bd_helper_setup";
+    /// What the helper itself does, until its visit is over.
+    fn helper_run(whom: u32, number: u32) -> u32 = "bd_helper_run";
+    /// Lets only the owner of this computer into the folder.
+    fn keep_private(folder: [u8]) = "bd_keep_private";
+    fn service_state() -> u32 = "bd_service_state";
+    /// The one in the background is running, or about to.
+    fn service_on() -> i32 = "bd_service_on";
+    /// Like `monitor_setup`. `owner` is whom Windows knows by that text, or nobody for whoever asks, and
+    /// `home` is where the settings are.
+    fn service_setup(on: u32, owner: [u8], home: [u8]) -> u32 = "bd_service_setup";
+    /// Where the copy of this program is that runs in the background. 0: this system has none.
+    fn program(mut out: [u8]) -> u32 = "bd_program_path";
+    /// Puts this version in its place, and starts the service again if it was running. Whose it is and what is
+    /// set up stays as it was. Like `monitor_setup`.
+    fn renew() -> u32 = "bd_renew";
+    /// What Windows starts: keeps a BloodDesk running in the background until it is told to stop.
+    fn service_run(owner: [u8], home: [u8]) -> u32 = "bd_service_run";
+    /// Asked by the one in the background, about once a second.
+    fn service_wish(owner: [u8]) -> u32 = "bd_service_wish";
+    /// For a program without a window, from its main thread: first of all with 0, and then again and again.
+    /// Takes `ms` milliseconds.
+    fn stay_hidden(ms: u32) = "bd_stay_hidden";
+    /// For the one in the background, from its main thread: shows one of `TRAY_*` and `words` in the menu bar, or
+    /// next to the clock on Windows. The menu there opens a window with the settings in `home`. Answers 1 when
+    /// the owner has used it to turn sharing on or off.
+    fn tray(state: u32, words: [u8], home: [u8]) -> i32 = "bd_tray";
+    fn view_open(view: u32, o: View) -> i32 = "bd_view_open";
+    fn view_close(view: u32) = "bd_view_close";
+    fn view_scale(view: u32, scale: u32) = "bd_view_scale";
+    fn view_allow(view: u32, bits: u32) = "bd_view_allow";
+    fn view_video(view: u32, data: [u8], codec: u32, key: u32, ts: u32) = "bd_view_video";
+    /// Plays a block that came after `lost` ones that did not. An empty one says that silence follows.
+    fn view_audio(view: u32, lost: u32, pcm: [u8]) = "bd_view_audio";
+    fn sound_told(mut out: Heard) = "bd_sound_told";
+    fn view_cursor(view: u32, size: u32, hot: u32, scale: u32, rgba: [u8]) = "bd_view_cursor";
+    fn view_stats(view: u32, text: [u8]) = "bd_view_stats";
+    // These only from the main thread.
+    fn view_show(view: u32, covered: u32) -> i32 = "bd_view_show";
+    fn view_pick(view: u32, what: u32, value: u32) = "bd_view_pick";
+    fn band(height: u32, from: u32, to: u32) -> i32 = "bd_band";
+    fn rooms(mut out: [Place]) -> u32 = "bd_rooms";
+    fn window_put(at: Place, zoomed: u32) = "bd_window_put";
+    fn window_where(mut out: Place) -> i32 = "bd_window_where";
+    fn window(what: u32) = "bd_window";
+}
+
+/// Everything a session needs from this computer.
+pub bundle System = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native
+}
+
+/// The payload of the event the last `Native.wait` returned.
+pub fn payload(side: u32, ev: Event) -> Vec<u8> needs { Native } {
+    let data: Vec<u8> = Vec.filled(ev.len.to_u64(), 0)
+    if ev.len > 0 { Native.take(side, mut data) }
+    data
+}
+
+pub fn displays() -> Vec<Display> needs { Native } {
+    let all: [Display; 16] = [Display {}; 16]
+    let n = std.num.min(Native.displays(mut all), 16).to_u64()
+    all[0..n].to_vec()
+}
+
+/// The sizes a display can take, the largest first. Empty where the system does not let one choose.
+pub fn sizes(display: u32) -> Vec<bd.wire.Size> needs { Native } {
+    let all: [Display; 64] = [Display {}; 64]
+    let n = std.num.min(Native.sizes(display, mut all), 64).to_u64()
+    [bd.wire.Size { w: d.w, h: d.h } for d in all[0..n]]
+}
+
+pub fn screen() -> Display needs { Native } {
+    let d = Display {}
+    Native.screen(mut d)
+    d
+}
+
+/// Hands a socket to `use_it` as the operating system knows it.
+pub fn with_socket(fd: std.os.Fd, use_it: u64 -> ()) {
+    if std.os.target() is .Windows {
+        let _ = std.os.with_win32_socket(fd.borrow(), use_it)
+    } else {
+        use_it(fd.borrow().raw_fd().to_u64())
+    }
+}

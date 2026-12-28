@@ -1,0 +1,109 @@
+namespace bd.config
+
+test "a computer that changed its address is still known, one that took an address is not" {
+    let c = ViewerConfig {}
+    c.pin("10.0.0.2", "aa", "Attic", 1)
+    assert c.trust("10.0.0.2", "aa") == .Known
+    assert c.trust("10.0.0.9", "aa") == .Known
+    assert c.trust("10.0.0.2", "bb") == .Changed
+    assert c.trust("10.0.0.3", "bb") == .New
+}
+
+test "the latest visit comes first and nothing is remembered twice" {
+    let c = ViewerConfig {}
+    c.pin("10.0.0.2", "aa", "Attic", 1)
+    c.pin("10.0.0.3", "bb", "Barn", 2)
+    c.pin("10.0.0.4", "aa", "Attic", 1)
+    assert c.known.map({ k => k.addr.clone() }) == ["10.0.0.4", "10.0.0.3"]
+    // Someone else at an address replaces whoever was there.
+    c.pin("10.0.0.3", "cc", "Cellar", 2)
+    assert c.known.map({ k => k.identity.clone() }) == ["cc", "aa"]
+    for i in 0..300u64 { c.pin("host$i", "id$i", "", 0) }
+    assert c.known.len() == KNOWN_MAX
+    assert c.known[0].addr == "host299"
+}
+
+test "what was chosen for a computer stays with it" {
+    let c = ViewerConfig {}
+    let size = bd.wire.Size { w: 1920, h: 1080 }
+    c.pin("10.0.0.2", "aa", "Attic", 2)
+    for id in ["aa", "bb"] {
+        c.note(id) { mut k =>
+            k.size = size
+            k.display = 1
+        }
+        c.use_only(id, bd.wire.ALLOW_MOUSE | bd.wire.ALLOW_AUDIO)
+    }
+    c.pin("10.0.0.3", "bb", "Barn", 2)
+    c.pin("10.0.0.4", "aa", "Attic", 2)
+    assert c.about("aa") == Known { addr: "10.0.0.4", identity: "aa", name: "Attic", os: 2, size, display: 1, uses: .Some(bd.wire.ALLOW_MOUSE | bd.wire.ALLOW_AUDIO) }
+    // The other one was not visited yet when that was chosen.
+    assert c.about("bb") == Known { addr: "10.0.0.3", identity: "bb", name: "Barn", os: 2 }
+    assert c.uses_of("bb") == bd.wire.ALLOW_ALL
+}
+
+test "only the choice about sound is one for new computers too" {
+    let c = ViewerConfig {}
+    c.pin("10.0.0.2", "aa", "Attic", 2)
+    c.use_only("aa", bd.wire.ALLOW_AUDIO)
+    assert c.uses_of("aa") == bd.wire.ALLOW_AUDIO && c.uses_of("bb") == bd.wire.ALLOW_ALL
+    c.use_only("aa", 0)
+    assert c.uses_of("aa") == 0 && c.uses_of("bb") == bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO
+    // Something else about a silent computer says nothing about sound.
+    c.sound = true
+    c.use_only("aa", bd.wire.ALLOW_MOUSE)
+    assert c.sound
+}
+
+test "what the owner decided for one visitor stays theirs" {
+    let c = HostConfig { allow: 15 }
+    c.decide("aa", "Ann", 3)
+    assert c.allow_for("aa") == 3 && c.allow_for("bb") == 15 && c.allow_for("") == 15
+    // What new visitors may do has nothing to do with her.
+    c.allow = 1
+    assert c.allow_for("aa") == 3 && c.allow_for("bb") == 1
+    c.decide("bb", "Bob", 4)
+    c.decide("aa", "Ann", 2)
+    assert c.visitors == [Rule { id: "aa", name: "Ann", allow: 2 }, Rule { id: "bb", name: "Bob", allow: 4 }]
+    // Nothing special is left to remember.
+    c.decide("aa", "Ann", 1)
+    assert c.visitors.len() == 1 && c.allow_for("aa") == 1
+    // Nobody can tell who that was.
+    c.decide("", "Someone", 0)
+    assert c.visitors.len() == 1
+    for i in 0..300u64 { c.decide("id$i", "x", 0) }
+    assert c.visitors.len() == RULES_MAX && c.visitors[0].id == "id299"
+}
+
+test "settings stay as they were left, and survive a damaged file" {
+    provide { std.sys.MemFs } {
+        save_host("/home", HostConfig { sharing: false, open_lan: true, allow: 5, visitors: [Rule { id: "aa", name: "Ann", allow: 1 }] })?
+        let c = load_host("/home")
+        assert !c.sharing && c.open_lan && c.allow == 5 && c.allow_for("aa") == 1
+        std.sys.write_text("/home/host.json", "{ \"open_lan\": tr")?
+        assert load_host("/home") == HostConfig {}
+        assert load_viewer("/nowhere") == ViewerConfig {}
+        let w = WindowConfig { at: bd.native.Place { x: -1_900, y: 40, w: 960, h: 640 }, zoomed: true }
+        save_window("/home", w)?
+        assert load_window("/home") == w && load_window("/nowhere") == WindowConfig {}
+    }
+}
+
+test "settings from before the numbers over the picture are kept" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/viewer.json", "{\"known\":[{\"addr\":\"10.0.0.2:47800\",\"identity\":\"aa\",\"name\":\"Attic\",\"os\":2}],\"profile\":1,\"scale\":0,\"sound\":true,\"swap\":null}")?
+        let c = load_viewer("/")
+        assert c.known.len() == 1 && c.profile == 1 && !c.stats && c.known[0].size == bd.wire.Size {}
+    }
+}
+
+test "settings of another version are kept" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/host.json", "{\"seed\":\"ab\",\"sharing\":true,\"open_lan\":true,\"allow\":3,\"chosen\":null,\"use_chosen\":false}")?
+        let c = load_host("/")
+        assert c.seed == "ab" && c.open_lan && c.allow == 3 && c.visitors.is_empty()
+        // From one that is newer than this.
+        std.sys.write_text("/host.json", "{\"seed\":\"ab\",\"allow\":3,\"wine\":{\"red\":[1,2]}}")?
+        assert load_host("/").seed == "ab"
+    }
+}

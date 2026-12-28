@@ -1,0 +1,18 @@
+namespace bd.tray
+
+test "the sign says whether others can come in, and who has" {
+    let st = bd.host.Status {}
+    assert sign(st, true).state == bd.native.TRAY_WAITING
+    st.port = 47_800
+    assert sign(st, true) == Sign { state: bd.native.TRAY_ON, words: "Nobody is connected" }
+    st.viewers.push(bd.wire.Visitor { session: 1, name: "Attic", allow: 0 })
+    assert sign(st, true) == Sign { state: bd.native.TRAY_BUSY, words: "Attic is connected" }
+}
+
+test "sharing that is off looks the same, ready or not" {
+    let st = bd.host.Status {}
+    let off = sign(st, false)
+    assert off.state == bd.native.TRAY_OFF
+    st.port = 47_800
+    assert sign(st, false) == off
+}

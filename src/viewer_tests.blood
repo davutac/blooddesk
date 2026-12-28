@@ -1,0 +1,136 @@
+namespace bd.viewer
+
+test "control and command trade places only when asked" {
+    for (from, to) in [(0xE0u32, 0xE3u32), (0xE3, 0xE0), (0xE4, 0xE7), (0xE7, 0xE4), (0x04, 0x04), (0xE1, 0xE1)] {
+        assert swapped(from, true) == to
+        assert swapped(from, false) == from
+    }
+}
+
+test "input events become messages" {
+    let click = bd.native.Event { kind: bd.native.BUTTON, a: 1, b: 1, c: 65_535, d: 7 }
+    assert input_message(click, 9, false) == .Some(.Button { button: 1, down: true, x: 65_535, y: 7, seq: 9 })
+    let wheel = bd.native.Event { kind: bd.native.WHEEL, a: (-30i32).cast_unsigned(), b: 40 }
+    assert input_message(wheel, 0, false) == .Some(.Wheel { dx: -30, dy: 40 })
+    let key = bd.native.Event { kind: bd.native.KEY, a: 0xE3, b: 1 }
+    assert input_message(key, 0, true) == .Some(.Key { hid: 0xE0, down: true })
+    assert input_message(bd.native.Event { kind: bd.native.BLUR }, 0, false) == .Some(.ReleaseAll)
+    assert input_message(bd.native.Event { kind: bd.native.DISPLAYS }, 0, false).is_none()
+}
+
+test "whoever has no mouse there can point" {
+    let f = Face { can_point: true, allow: bd.wire.ALLOW_KEYBOARD }
+    assert points(f)
+    // Theirs, but they left it off.
+    f.allow = bd.wire.ALLOW_ALL
+    f.uses = bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_MOUSE
+    assert points(f)
+    f.allow = bd.wire.MOUSE_TAKEN
+    assert points(f)
+    f.uses = bd.wire.ALLOW_ALL
+    // It comes back in a moment, and a click should not mean something else until then.
+    assert !points(f)
+    f.allow = bd.wire.ALLOW_ALL
+    assert !points(f)
+}
+
+test "nobody points at a computer that would not show it" {
+    assert !points(Face { allow: bd.wire.ALLOW_KEYBOARD })
+    assert !points(Face {})
+}
+
+test "round trips in words" {
+    assert trip(400) == "under 1 ms away"
+    assert trip(1_600) == "2 ms away"
+}
+
+test "a choice shows at once, without waiting for the visit" {
+    let o = Options {}
+    for (what, value) in [(bd.native.MENU_PROFILE, 2u32), (bd.native.MENU_SCALE, 150), (bd.native.MENU_USES, 5), (bd.native.MENU_DISPLAY, 1), (bd.native.MENU_SIZE, 3), (bd.native.MENU_SWAP, 1), (bd.native.MENU_STATS, 1), (bd.native.MENU_HDR, 0)] {
+        o.pick(what, value)
+    }
+    assert o == Options { profile: 2, scale: 150, uses: 5, display: 1, size: 3, swap: true, stats: true, hdr: .Some(false) }
+}
+
+test "why nothing happens over there" {
+    assert away_words(bd.wire.AWAY_NOT) == ""
+    // From a newer version, which may know more reasons.
+    assert away_words(200) == ""
+    let (screen, input) = (away_words(bd.wire.AWAY_SCREEN), away_words(bd.wire.AWAY_INPUT))
+    assert screen != input
+    for words in [screen, input] {
+        assert words.contains("“Administrator prompts”")
+        // A tab would make it a number with a name.
+        assert !words.contains("\t")
+    }
+}
+
+/// Whether something becomes true within `ms` milliseconds.
+priv fn within(ms: u64, is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _i in 0..ms / 20 {
+        if is_so() { return true }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => return false }
+    }
+    false
+}
+
+priv fn frames(seat: Seat) -> u64 { seat.shown.with { v => v.len() } }
+
+priv fn display(seat: Seat) -> (u8, u8) { seat.want.with { w => (w.now.display, w.asked.display) } }
+
+priv fn names(desk: bd.host.Desk) -> Vec<str> { desk.status.with { st => st.viewers.map { v => v.name.clone() } } }
+
+@tag("video")
+test "two people see the same computer at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+        // A test must leave this computer's clipboard alone. Without the mouse they could not choose a display.
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE }
+        let desk = bd.host.Desk.new(move config, "Attic")
+        defer desk.close()
+        let (ann, bob) = (Book.new("Ann", .None, bd.config.ViewerConfig {}, .None), Book.new("Bob", .None, bd.config.ViewerConfig {}, .None))
+        defer ann.close()
+        defer bob.close()
+        let (one, two) = (Seat.new(1), Seat.new(2))
+        defer one.close()
+        defer two.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert within(8_000) { desk.status.with { st => st.port != 0 } }
+            let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+            let order = Order { to: "127.0.0.1:$port", password: .Some(password.clone()), hidden: true, measure: true }
+            one.begin(order)
+            let first = fork { one.serve(ann) }
+            defer first.join_ok()
+            defer one.leave()
+            assert within(8_000) { frames(one) > 10 }
+            two.begin(order)
+            let second = fork { two.serve(bob) }
+            defer second.join_ok()
+            defer two.leave()
+            assert within(8_000) { frames(two) > 10 }
+            assert names(desk) == ["Ann", "Bob"]
+            // The first one is still in, and still sees it move.
+            let before = frames(one)
+            assert within(8_000) { frames(one) > before + 10 }
+            assert one.look().stage is .Live && one.look().stream == two.look().stream
+            // Both choose another display in the same moment. They end up with the same one, and stay there.
+            one.want.with { mut w => w.now.display = 1 }
+            two.want.with { mut w => w.now.display = 2 }
+            assert within(8_000) { display(one) == display(two) && display(one).0 == display(one).1 && display(one).0 != 0 }
+            assert !within(600) { display(one) != display(two) || display(one).0 != display(one).1 }
+            one.leave()
+            assert within(8_000) { names(desk) == ["Bob"] }
+            let after = frames(two)
+            assert within(8_000) { frames(two) > after + 10 }
+            // Ann saw the old password, so it is no longer good.
+            assert within(8_000) { desk.status.with { st => st.password != password } }
+            two.leave()
+            assert within(8_000) { desk.status.with { st => st.viewers.is_empty() } }
+        }
+    }
+}

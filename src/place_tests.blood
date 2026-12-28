@@ -1,0 +1,32 @@
+namespace bd.place
+
+priv fn at(x: i32, y: i32, w: i32, h: i32) -> bd.native.Place { bd.native.Place { x, y, w, h } }
+
+test "a window comes back exactly where it was, also half off the screen or on the second one" {
+    let rooms = [at(0, 38, 1_728, 1_000), at(1_728, -200, 2_560, 1_415), at(-1_920, 0, 1_920, 1_080)]
+    for p in [at(300, 120, 960, 640), at(1_500, 500, 1_100, 700), at(2_000, -200, 2_560, 1_415), at(-1_900, 40, 960, 640), at(0, 38, 1_728, 1_000)] {
+        assert fit(p, rooms) == .Some(p)
+    }
+    // Snapped to an edge on Windows, with its borders outside.
+    assert fit(at(-7, 0, 974, 1_047), [at(0, 0, 1_920, 1_040)]) == .Some(at(-7, 0, 974, 1_047))
+}
+
+test "a window whose screen is gone or smaller can still be reached" {
+    let main = [at(0, 38, 1_512, 900)]
+    // The second screen was unplugged: to the middle of the one that is left, and no larger than it.
+    assert fit(at(2_000, 100, 960, 640), main) == .Some(at(276, 168, 960, 640))
+    assert fit(at(2_000, 100, 2_400, 1_300), main) == .Some(at(0, 38, 1_512, 900))
+    // The screen shrank: the band has to stay in reach.
+    assert fit(at(1_450, 100, 960, 640), main) == .Some(at(552, 100, 960, 640))
+    assert fit(at(100, 920, 960, 640), main) == .Some(at(100, 298, 960, 640))
+    assert fit(at(100, -300, 960, 640), main) == .Some(at(100, 38, 960, 640))
+}
+
+test "a damaged place does no harm" {
+    let main = [at(0, 38, 1_512, 900)]
+    assert fit(at(5, 5, 0, 640), main) is .None && fit(at(5, 5, 960, -1), main) is .None
+    assert fit(at(5, 5, 960, 640), []) is .None
+    let (low, high) = (std.i32.MIN, std.i32.MAX)
+    assert fit(at(high, high, high, high), main) == .Some(at(0, 38, 1_512, 900))
+    assert fit(at(low, low, high, high), main) == .Some(at(0, 38, 1_512, 900))
+}

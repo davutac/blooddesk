@@ -1,0 +1,156 @@
+namespace bd.app
+
+priv fn known(addr: str, identity: str) -> bd.config.Known { bd.config.Known { addr: addr.clone(), identity: identity.clone(), name: "", os: 0 } }
+
+test "the rest of a double click in the list presses nothing in the tab" {
+    let a = App { name: "x", gone_us: 1_000_000 }
+    assert a.is_stray(1_000_000) && a.is_stray(1_300_000)
+    assert !a.is_stray(1_000_000 + TWICE_US)
+}
+
+test "the Return key belongs to the page only where the page waits for it" {
+    let a = App { name: "x" }
+    assert !a.wants_go()
+    a.to = " "
+    assert !a.wants_go()
+    a.to = "attic"
+    assert a.wants_go()
+    a.page = .Settings
+    assert !a.wants_go()
+    a.choosing = true
+    assert a.wants_go()
+    a.choosing = false
+    a.front = 1
+    assert a.wants_go()
+}
+
+test "closing a tab brings up its neighbour, and home after the last" {
+    assert next_front([5, 6, 7], 1) == 7
+    assert next_front([5, 6, 7], 2) == 6
+    assert next_front([5, 6], 0) == 6
+    assert next_front([5], 0) == 0
+}
+
+test "computers that are here are not also listed as visited before" {
+    let here = [Spot { key: "aa", name: "Attic", os: 1, addr: "10.0.0.2" }]
+    let list = recent([known("10.0.0.2:47800", "aa"), known("10.0.0.3:47800", "bb"), known("10.0.0.4:5000", "cc")], here)
+    // The usual port goes without saying.
+    assert list.map({ s => s.addr.clone() }) == ["10.0.0.3", "10.0.0.4:5000"]
+    let many = [known("h$i", "i$i") for i in 0..40u64]
+    assert recent(many, here).len() == RECENT_MAX
+}
+
+test "the wheels turn once per new password" {
+    let a = App { name: "x" }
+    a.take_code("abc-def-ghj")
+    a.take_code("abc-def-ghj")
+    assert a.turns == 1 && a.code == "abcdefghj"
+    a.take_code("222-333-444")
+    assert a.turns == 2 && a.code_before == "abcdefghj"
+}
+
+test "home leads back to the other computers, from a tab and from the settings" {
+    let a = App { name: "x", front: 3 }
+    assert a.go_home() == 0
+    assert a.front == 0
+    // Leaving the settings takes until the page has changed.
+    a.page = .Settings
+    assert a.go_home() == SETTLE_MS && a.page is .Connect
+}
+
+test "a missing permission is asked for once, and then the program has to start again" {
+    let (see, touch) = (bd.native.CAN_CAPTURE, bd.native.CAN_CONTROL)
+    let .Ask { what: first } = next_step(0, 0) else { assert false }
+    assert first == see
+    let .Ask { what: second } = next_step(0, see) else { assert false }
+    assert second == touch
+    assert next_step(0, see | touch) is .Reopen
+    // The second start: the screen works, the mouse and keyboard are still to come.
+    let .Ask { what: rest } = next_step(see, 0) else { assert false }
+    assert rest == touch
+    assert next_step(see, touch) is .Reopen && next_step(see | touch, 0) is .Done
+    // A firewall can shut again, so that is asked for every time.
+    let .Ask { what: wall } = next_step(see | touch | bd.native.WALLED, bd.native.WALLED) else { assert false }
+    assert wall == bd.native.WALLED
+    let .Ask { what: network } = next_step(see | touch | bd.native.PUBLIC, 0) else { assert false }
+    assert network == bd.native.PUBLIC
+    let .Ask { what: before } = next_step(touch | bd.native.WALLED, 0) else { assert false }
+    assert before == see
+}
+
+test "a computer is called by its own name, not by its network's" {
+    assert bd.host.short_name("Mac.fritz.box") == "Mac" && bd.host.short_name("Attic.local") == "Attic"
+    assert bd.host.short_name("DESKTOP-7QX") == "DESKTOP-7QX" && bd.host.short_name("") == "Computer"
+}
+
+test "trouble with what Windows has to allow says what happened" {
+    assert extra_trouble(.Monitor, true, 1223) == extra_trouble(.Helper, false, 1223)
+    assert extra_trouble(.Monitor, true, 0x800B_0109).ends_with("(error 800b0109).")
+    assert extra_trouble(.Monitor, false, 5).ends_with("remove the virtual monitor (error 00000005).")
+    assert extra_trouble(.Helper, true, 5).ends_with("set up the helper for administrator prompts (error 00000005).")
+    assert extra_trouble(.Version, true, 5).ends_with("set up the new version of its part in the background (error 00000005).")
+}
+
+priv fn visit(id: u32, to: str, whom: str, move stage: bd.viewer.Stage) -> Tab {
+    Tab { id, seat: 0, to: to.clone(), name: "", face: bd.viewer.Face { stage: move stage, whom: whom.clone(), host: if whom.is_empty() { "" } else { "Attic" } } }
+}
+
+priv fn over() -> bd.viewer.Stage { .Ended { title: "Disconnected", text: "" } }
+
+test "a computer that is being visited is known by its identity, and by its address until it answers" {
+    let attic = Spot { key: "aa", name: "Attic", os: 1, addr: "10.0.0.2" }
+    let a = App { name: "x", tabs: [visit(1, "10.0.0.2", "", .Reaching)] }
+    assert a.visit_to(attic) == .Some(0)
+    // Reached by another address.
+    a.tabs = [visit(1, "100.64.0.2", "aa", .Live)]
+    assert a.visit_to(attic) == .Some(0)
+    // Another computer has the address now.
+    a.tabs = [visit(1, "10.0.0.2", "bb", .Live)]
+    assert a.visit_to(attic).is_none()
+    // It may be visited again after that visit is over.
+    a.tabs = [visit(1, "10.0.0.2", "aa", over())]
+    assert a.visit_to(attic).is_none() && a.tabs[0].is_to(attic)
+}
+
+test "what is typed leads to the visit that is there" {
+    let a = App { name: "x", tabs: [visit(1, "10.0.0.2", "aa", .Live)] }
+    for (to, there) in [("10.0.0.2", true), ("10.0.0.2:47800", true), ("attic", true), ("10.0.0.2:5000", false), ("10.0.0.3", false), ("barn", false)] {
+        assert a.visit_to(Spot { key: "", name: "", os: 0, addr: to.clone() }).is_some() == there
+    }
+}
+
+test "a second visit to one computer makes way for the first" {
+    let a = App { name: "x", tabs: [visit(1, "10.0.0.2", "aa", .Live), visit(2, "10.0.0.3", "bb", .Live), visit(3, "attic.local", "", .Reaching)] }
+    assert a.twins().is_none()
+    a.tabs[2] = visit(3, "attic.local", "aa", .Asking { chosen: false, note: "", fingerprint: "" })
+    assert a.twins() == .Some((1, 3))
+    // Not for one that is over.
+    a.tabs[0] = visit(1, "10.0.0.2", "aa", over())
+    assert a.twins().is_none()
+}
+
+priv fn free(s: bd.viewer.Seat) { s.busy.store(false, .Release) }
+
+test "opening a computer twice stays with one tab, and starts over once the visit has ended" {
+    provide { std.sys.MemFs } {
+        let around = Around.new("x", .None, Start {})
+        defer around.close()
+        let a = App { name: "x" }
+        let attic = Spot { key: "aa", name: "Attic", os: 1, addr: "10.0.0.2" }
+        a.visit(around, attic)
+        a.front = 0
+        a.visit(around, attic)
+        assert a.tabs.len() == 1 && a.front == a.tabs[0].id
+        let seat = a.tabs[0].seat
+        assert around.seats[seat].taken()
+        // Over, and found at another address since.
+        free(around.seats[seat])
+        a.tabs[0].face = bd.viewer.Face { stage: over(), whom: "aa", host: "Attic" }
+        a.front = 0
+        a.visit(around, Spot { addr: "100.64.0.2", ..attic.clone() })
+        assert a.tabs.len() == 1 && a.front == a.tabs[0].id && a.tabs[0].to == "100.64.0.2"
+        assert around.seats[seat].taken()
+        a.visit(around, Spot { key: "bb", name: "Barn", os: 1, addr: "10.0.0.3" })
+        assert a.tabs.len() == 2 && a.tabs[1].seat != seat
+    }
+}

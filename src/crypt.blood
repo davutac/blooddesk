@@ -1,0 +1,298 @@
+/// The encrypted session. One round trip agrees on fresh keys (X25519), proves which computer
+/// answered (Ed25519), and leaves both sides with an AES-256-GCM key for each direction. The password
+/// is then proved inside that session and bound to it, so a proof is useless anywhere else.
+namespace bd.crypt
+
+const MAGIC: [u8; 4] = b"BDSK"
+pub const HELLO_LEN: u64 = 42
+/// Hellos are padded past the largest reply, so a host never sends more than it was sent.
+pub const HELLO_PADDED: u64 = 1200
+const REPLY_FIXED: u64 = 95
+const NAME_MAX: u64 = 64
+const SIG_LEN: u64 = 64
+
+/// Argon2id cost. One guess at a stolen proof takes this much work.
+pub const KDF_MEM_KIB: u32 = 65_536
+pub const KDF_ITERATIONS: u32 = 2
+
+@derive(Copy)
+pub struct Identity {
+    seed: [u8; 32]
+    pub public: [u8; 32]
+}
+
+pub fn Identity.from_seed(seed: [u8; 32]) -> Identity {
+    Identity { seed, public: std.crypto.ed25519_public(seed) }
+}
+
+/// Proves to another process with the same seed, in one session, that this one has it too.
+pub fn Identity.vouch(me: Identity, binding: [u8; 32]) -> [u8; 32] {
+    prove(expand(std.crypto.hkdf_sha256_extract("blooddesk owner", me.seed), "owner's window"), binding)
+}
+
+/// What the computer with the public key `host` may know this one by. Every other computer gets something
+/// else, so that they cannot tell among themselves who visits them.
+pub fn Identity.known_to(me: Identity, host: [u8; 32]) -> [u8; 32] {
+    expand(std.crypto.hkdf_sha256_extract(host, me.seed), "blooddesk visitor")
+}
+
+/// Short text for people to compare, such as `K7QF-2MPA-9XTR`.
+pub fn fingerprint(public: [u8; 32]) -> str {
+    let alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    let sum = std.crypto.sha256(public)
+    let out = std.bytes.Bytes.new()
+    for i in 0..12u64 {
+        if i > 0 && i % 4 == 0 { out.push_byte('-') }
+        out.push_byte(alphabet.byte((sum[i] & 31).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+pub fn array32(xs: [u8]) -> [u8; 32] requires xs.len() >= 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = xs[i] }
+    out
+}
+
+pub fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    array32(std.sys.Random.bytes(32)?)
+}
+
+pub fn random_u32() -> u32 needs { std.sys.Random } fails { std.os.Errno } {
+    std.bytes.load_u32_le(std.sys.Random.bytes(4)?, 0)
+}
+
+/// Encrypts one direction. Every packet takes its own number, so no nonce is ever used twice.
+pub struct Sealer {
+    key: std.crypto.AesGcmKey
+    next: u64 = 1
+}
+
+/// Decrypts one direction and refuses packets it has seen before.
+pub struct Opener {
+    key: std.crypto.AesGcmKey
+    highest: u64 = 0
+    seen: [u64; 16] = [0; 16]
+}
+
+pub struct Keys {
+    pub sealer: Sealer
+    pub opener: Opener
+    /// Ties a password proof to this session.
+    pub binding: [u8; 32]
+}
+
+pub struct Offer {
+    pub client: u32
+    pub secret: [u8; 32]
+    /// The hello, padded and ready to send.
+    pub packet: std.bytes.Bytes
+}
+
+/// What a host says about itself when it answers.
+@derive(Eq, Show)
+pub struct Answer {
+    pub session: u32
+    pub identity: [u8; 32]
+    pub salt: [u8; 16]
+    pub mem_kib: u32
+    pub iterations: u32
+    pub lock: bd.password.Lock
+    pub name: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandshakeError {
+    Malformed
+    WrongVersion
+    BadSignature
+}
+
+priv fn nonce(pn: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    for i in 0..8u64 { n[4 + i] = (pn >> (8 * i)).to_u8() }
+    n
+}
+
+priv fn aes(key: [u8; 32]) -> std.crypto.AesGcmKey fails { HandshakeError } {
+    std.crypto.AesGcmKey.new(key) catch { _ => fail HandshakeError.Malformed }
+}
+
+priv fn transcript(hello: [u8], reply: [u8]) -> [u8; 32] {
+    let t = std.bytes.Bytes.with_capacity(256)
+    t.push_str("blooddesk handshake 1")
+    t.push_bytes(hello)
+    t.push_bytes(reply)
+    std.crypto.sha256(t)
+}
+
+priv fn expand(prk: [u8; 32], info: str) -> [u8; 32] {
+    let okm: [u8; 32] = [0; 32]
+    std.crypto.hkdf_sha256_expand_into(prk, info, mut okm) catch {
+        // 32 bytes is far below the HKDF limit.
+        _ => { assert false }
+    }
+    okm
+}
+
+priv fn derive(secret: [u8; 32], peer: [u8; 32], hash: [u8; 32], host: bool) -> Keys fails { HandshakeError } {
+    let shared = std.crypto.x25519_shared(secret, peer) catch { _ => fail HandshakeError.Malformed }
+    let prk = std.crypto.hkdf_sha256_extract(hash, shared)
+    let down = expand(prk, "host to viewer")
+    let up = expand(prk, "viewer to host")
+    let (tx, rx) = if host { (down, up) } else { (up, down) }
+    Keys {
+        sealer: Sealer { key: aes(tx)? }
+        opener: Opener { key: aes(rx)? }
+        binding: expand(prk, "password proof")
+    }
+}
+
+/// The viewer's opening packet.
+pub fn offer() -> Offer needs { std.sys.Random } fails { std.os.Errno } {
+    let client = random_u32()?
+    let secret = random32()?
+    let packet = std.bytes.Bytes.with_capacity(HELLO_PADDED)
+    packet.push_byte(bd.wire.P_HELLO)
+    packet.push_bytes(MAGIC)
+    packet.push_byte(bd.wire.VERSION)
+    packet.push_u32_le(client)
+    packet.push_bytes(std.crypto.x25519_public(secret))
+    packet.resize(HELLO_PADDED, 0)
+    Offer { client, secret, packet: move packet }
+}
+
+/// The client number of a well-formed hello.
+pub fn hello_client(packet: [u8]) -> u32 fails { HandshakeError } {
+    if packet.len() != HELLO_PADDED || packet[0] != bd.wire.P_HELLO { fail .Malformed }
+    if packet[1..5] != MAGIC { fail .Malformed }
+    if packet[5] != bd.wire.VERSION { fail .WrongVersion }
+    std.bytes.load_u32_le(packet, 6)
+}
+
+/// The host's reply to `hello`, and the session it opens.
+pub fn accept(hello: [u8], me: Identity, a: Answer) -> (std.bytes.Bytes, Keys)
+    needs { std.sys.Random } fails { HandshakeError, std.os.Errno } {
+    let client = hello_client(hello)?
+    let secret = random32()?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(bd.wire.P_REPLY)
+    out.push_u32_le(client)
+    out.push_u32_le(a.session)
+    out.push_bytes(std.crypto.x25519_public(secret))
+    out.push_bytes(me.public)
+    out.push_bytes(a.salt)
+    out.push_byte(a.lock.byte())
+    out.push_u32_le(a.mem_kib)
+    let name: view str = clip_text(a.name, NAME_MAX)
+    out.push_byte(name.len().to_u8())
+    out.push_str(name)
+    let hash = transcript(hello[0..HELLO_LEN], out)
+    let sig = std.crypto.ed25519_sign_bytes(me.seed, hash)
+    out.push_bytes(sig)
+    let keys = derive(secret, array32(hello[10..HELLO_LEN]), hash, true)?
+    (move out, move keys)
+}
+
+/// Checks the host's reply and opens the viewer's side of the session. The caller still has to decide
+/// whether it trusts `Answer.identity`.
+pub fn finish(o: Offer, reply: [u8]) -> (Answer, Keys) fails { HandshakeError } {
+    if reply.len() < REPLY_FIXED + SIG_LEN || reply[0] != bd.wire.P_REPLY { fail .Malformed }
+    let r = std.bytes.Reader.new(reply[1..])
+    if r.u32_le() != .Some(o.client) { fail .Malformed }
+    let session = r.u32_le() ?? 0
+    let peer = array32(r.take(32) ?? fail .Malformed)
+    let identity = array32(r.take(32) ?? fail .Malformed)
+    let salt: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut salt, r.take(16) ?? fail .Malformed)
+    let lock = bd.password.Lock.from_byte(r.u8() ?? 1)
+    let mem_kib = r.u32_le() ?? 0
+    let name_len = (r.u8() ?? 0).to_u64()
+    if reply.len() != REPLY_FIXED + name_len + SIG_LEN { fail .Malformed }
+    // The host names the cost; a hostile one must not be able to ask for all our memory.
+    if mem_kib < 1024 || mem_kib > 262_144 { fail .Malformed }
+    let name = std.text.from_utf8_lossy(reply[REPLY_FIXED..REPLY_FIXED + name_len])
+    let body = reply.len() - SIG_LEN
+    let hash = transcript(o.packet.view_range(0, HELLO_LEN), reply[0..body])
+    if !(std.crypto.ed25519_verify_bytes(identity, hash, reply[body..]) is .Valid) { fail .BadSignature }
+    let keys = derive(o.secret, peer, hash, false)?
+    let a = Answer { session, identity, salt, mem_kib, iterations: KDF_ITERATIONS, lock, name }
+    (move a, move keys)
+}
+
+/// At most `max` bytes of `s`, cut between characters.
+pub fn clip_text(s: str, max: u64) -> view str {
+    if s.len() <= max { return s }
+    let end = s.floor_char_boundary(max)
+    let cut: view str = s[0..end]
+    cut
+}
+
+/// The slow half of a password check: the same for every session with one salt.
+pub fn stretch(password: str, salt: [u8; 16], mem_kib: u32, iterations: u32) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    std.crypto.argon2id_into(password, salt, mem_kib, iterations, 1, mut out) catch {
+        // Both the salt and the cost are checked before they get here.
+        _ => { assert false }
+    }
+    out
+}
+
+/// Proves knowledge of a password in one session without sending it.
+pub fn prove(stretched: [u8; 32], binding: [u8; 32]) -> [u8; 32] {
+    std.crypto.hmac_sha256(stretched, binding)
+}
+
+/// Encrypts `body` into `out` as one packet.
+pub fn Sealer.seal(mut s: Sealer, session: u32, body: [u8], mut out: std.bytes.Bytes) {
+    let pn = s.next
+    s.next += 1
+    let head: [u8; 13] = [0; 13]
+    head[0] = bd.wire.P_DATA
+    for i in 0..4u64 { head[1 + i] = (session >> (8 * i.to_u32())).to_u8() }
+    for i in 0..8u64 { head[5 + i] = (pn >> (8 * i)).to_u8() }
+    out.clear()
+    out.push_bytes(head)
+    s.key.seal(nonce(pn), head, body, mut out) catch {
+        // Packets are far below the AES-GCM limit.
+        _ => { assert false }
+    }
+}
+
+/// The session a data packet names.
+pub fn session_of(packet: [u8]) -> Option<u32> {
+    if packet.len() < bd.wire.HEADER + bd.wire.TAG || packet[0] != bd.wire.P_DATA { return .None }
+    .Some(std.bytes.load_u32_le(packet, 1))
+}
+
+priv fn Opener.is_fresh(o: Opener, pn: u64) -> bool {
+    if pn > o.highest { return true }
+    let age = o.highest - pn
+    if age >= 1024 { return false }
+    (o.seen[(pn / 64) % 16] >> (pn % 64)) & 1 == 0
+}
+
+priv fn Opener.mark(mut o: Opener, pn: u64) {
+    if pn > o.highest {
+        // Clear the words the window moves over.
+        let from = o.highest / 64
+        let to = pn / 64
+        let steps = std.num.min(to - from, 16)
+        for i in 0..steps { o.seen[(from + 1 + i) % 16] = 0 }
+        o.highest = pn
+    }
+    o.seen[(pn / 64) % 16] |= 1u64 << (pn % 64)
+}
+
+/// Decrypts `packet` into `out`. Answers the packet number, or nothing when the packet is forged,
+/// damaged or repeated.
+pub fn Opener.open(mut o: Opener, packet: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
+    if packet.len() < bd.wire.HEADER + bd.wire.TAG { return .None }
+    let pn = std.bytes.load_u64_le(packet, 5)
+    if !o.is_fresh(pn) { return .None }
+    out.clear()
+    let opened = try o.key.open(nonce(pn), packet[0..bd.wire.HEADER], packet[bd.wire.HEADER..], mut out)
+    if opened.is_err() { return .None }
+    o.mark(pn)
+    .Some(pn)
+}

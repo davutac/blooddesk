@@ -1,0 +1,65 @@
+namespace bd.discover
+
+priv fn ip(last: u8) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(0x0A00_0000 + last.to_u32()) }
+
+priv fn peer(id: u8, name: str, last: u8, seen: u64) -> Peer {
+    Peer { name: name.clone(), addr: std.sys.SocketAddr.v4(ip(last), 47_800), os: 1, identity: [id; 32], seen_us: seen }
+}
+
+test "an answer reads back as it was sent" {
+    let from = std.sys.SocketAddr.v4(ip(7), 5353)
+    let packet = answer(99, 47_800, bd.wire.OS_WINDOWS, [3; 32], "Büro")
+    let got = read_answer(packet, 99, from, 12)
+    assert got.is_some()
+    let p = got ?? peer(0, "", 0, 0)
+    assert p.name == "Büro" && p.os == bd.wire.OS_WINDOWS && p.identity == [3; 32] && p.seen_us == 12
+    // The address is the sender's, the port is what it says.
+    assert p.addr == from.with_port(47_800)
+    assert read_query(query(77)) == .Some(77)
+}
+
+test "answers to other questions and broken ones are ignored" {
+    let from = std.sys.SocketAddr.v4(ip(7), 5353)
+    let packet = answer(99, 47_800, 1, [3; 32], "Attic").into_vec()
+    assert read_answer(packet, 98, from, 0).is_none()
+    for n in 0..packet.len() { assert read_answer(packet[0..n], 99, from, 0).is_none() }
+    packet.push(0)
+    assert read_answer(packet, 99, from, 0).is_none()
+    assert read_query(packet).is_none()
+}
+
+test "long names are cut between characters" {
+    let long = ""
+    for _i in 0..50u64 { long.push("ö") }
+    let from = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 1)
+    let got = read_answer(answer(1, 2, 1, [0; 32], long), 1, from, 0)
+    assert got.is_some()
+    let p = got ?? peer(0, "", 0, 0)
+    assert p.name.len() <= NAME_MAX && long.starts_with(p.name)
+}
+
+test "the list keeps one address per computer and forgets the silent" {
+    let all = Peers {}
+    all.heard(peer(1, "Barn", 2, 0))
+    all.heard(peer(2, "Attic", 3, 0))
+    // The same computer over a second network.
+    all.heard(peer(1, "Barn", 9, 1_000))
+    assert all.list.map({ p => p.name.clone() }) == ["Attic", "Barn"]
+    assert all.list[1].addr.ip().text() == "10.0.0.2"
+    // Its first address stopped answering.
+    all.heard(peer(1, "Barn", 9, FORGET_US - 1))
+    assert all.list[1].addr.ip().text() == "10.0.0.9"
+    all.forget(FORGET_US + 5)
+    assert all.list.map({ p => p.name.clone() }) == ["Barn"]
+}
+
+test "whoever asks is asked back until they go quiet" {
+    let a = Askers {}
+    a.heard(std.sys.SocketAddr.v4(ip(2), 5_000), 0)
+    a.heard(std.sys.SocketAddr.v4(ip(3), 5_001), 1_000)
+    // Asks again, from another port.
+    a.heard(std.sys.SocketAddr.v4(ip(2), 6_000), FORGET_US - 1)
+    assert a.recent(FORGET_US - 1) == [ip(2), ip(3)]
+    assert a.recent(FORGET_US + 1_000) == [ip(2)]
+    assert a.recent(FORGET_US * 3).is_empty()
+}
