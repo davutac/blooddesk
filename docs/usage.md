@@ -63,8 +63,9 @@ a name that reads like a code, the name wins. To reach one that isn’t listed, 
 the visit starts, someone cancels or the code runs out. It writes nothing to a disk or a log. The keys
 come from the code, which is never sent there, so the service can’t read the messages, change them or
 let anyone in. While you use it, it does see the IP address of both computers and that they have the
-same code. It runs on Cloudflare, which keeps traffic statistics of its own. BloodDesk only contacts
-it once you get or enter a code. The [source](../exchange) is part of this repository.
+same code. It runs on Cloudflare, which keeps records of its own: for up to 31 days, a sample of the
+requests with the IP address and the time, but not the code or the messages. BloodDesk only contacts
+the service once you get or enter a code. The [source](../exchange) is part of this repository.
 
 Screen, sound and input never pass through it. They travel directly between the two computers, which
 means that each can see the other’s address.
