@@ -139,7 +139,8 @@ change and Escape discards it. Once you have set a password, the pencil on Home 
 **Several visitors.** Up to eight people can be in the same computer at once. They see the same picture,
 which is as large as the largest of their screens can use and as heavy as the slowest of their
 connections carries. They share one mouse and one keyboard, and choosing a display or a size changes it
-for everyone. Home shows who is there, each with a "Disconnect" of their own.
+for everyone. Home shows who is there, each with a "Disconnect" of their own. So does the menu of the drop in the
+menu bar, or next to the clock on Windows, while BloodDesk shares in the background.
 
 **Who comes and goes.** When someone connects or disconnects, a drop of blood at the bottom of the screen
 spreads into a pill that says so for a few seconds, whatever program is in front and whether BloodDesk has a
@@ -221,8 +222,9 @@ restart.
   where it can be turned off too.
 
 While it is on, a drop of blood in the menu bar, or next to the clock on Windows, shows it. The drop is grey
-while nobody can connect, and has a green dot while someone is connected. Its menu says who that is, opens
-BloodDesk and turns "Share this computer" on and off. On Windows a click on the drop opens BloodDesk too. Windows
+while nobody can connect, and has a green dot while someone is connected. Its menu says who that is, has a
+"Disconnect" for each of them, opens BloodDesk and turns "Share this computer" on and off. On Windows a click on
+the drop opens BloodDesk, and a right click the menu. Windows
 puts new icons under the small arrow there; drag it out to always see it. It shows up once the owner has
 signed in, and if someone was visiting at that moment, once they have left.
 

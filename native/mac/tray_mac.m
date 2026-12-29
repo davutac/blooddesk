@@ -10,8 +10,11 @@
 @interface BdTray : NSObject
 @property NSStatusItem *item;
 @property NSMenuItem *words, *share;
+@property NSArray<NSMenuItem *> *guests; // right below the words
+@property NSData *visits;
+@property NSString *names;
 @property uint32_t state;
-@property BOOL flipped;
+@property int64_t picked;
 @end
 
 @implementation BdTray
@@ -37,7 +40,27 @@
 
 - (void)flip:(id)sender {
     (void)sender;
-    self.flipped = YES;
+    self.picked = BD_TRAY_FLIPPED;
+}
+
+- (void)dismiss:(NSMenuItem *)sender { self.picked = sender.tag; }
+
+- (void)list:(NSData *)visits names:(NSString *)names {
+    if ([visits isEqualToData:self.visits] && [names isEqualToString:self.names]) return;
+    self.visits = visits;
+    self.names = names;
+    for (NSMenuItem *old in self.guests) [self.item.menu removeItem:old];
+    NSArray<NSString *> *each = [names componentsSeparatedByString:@"\n"];
+    NSMutableArray<NSMenuItem *> *guests = [NSMutableArray new];
+    const uint32_t *visit = visits.bytes;
+    for (NSUInteger i = 0; i < visits.length / sizeof *visit && i < each.count; i++) {
+        NSMenuItem *one = [[NSMenuItem alloc] initWithTitle:[@"Disconnect " stringByAppendingString:each[i]] action:@selector(dismiss:) keyEquivalent:@""];
+        one.target = self;
+        one.tag = visit[i];
+        [self.item.menu insertItem:one atIndex:(NSInteger)i + 1];
+        [guests addObject:one];
+    }
+    self.guests = guests;
 }
 @end
 
@@ -63,7 +86,7 @@ static NSImage *picture_of(uint32_t state) {
     return all;
 }
 
-int32_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint8_t *home, size_t home_len) {
+int64_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint32_t *visits, size_t count, const uint8_t *names, size_t names_len, const uint8_t *home, size_t home_len) {
     (void)home, (void)home_len; // macOS starts this program with the usual one
     static BdTray *it;
     if (!pthread_main_np()) return 0;
@@ -88,8 +111,10 @@ int32_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint8_t 
             button.toolTip = [@"BloodDesk: " stringByAppendingString:text];
             button.accessibilityLabel = button.toolTip;
         }
-        BOOL flipped = it.flipped;
-        it.flipped = NO;
-        return flipped;
+        [it list:[NSData dataWithBytes:visits length:count * sizeof *visits]
+            names:[[NSString alloc] initWithBytes:names length:names_len encoding:NSUTF8StringEncoding] ?: @""];
+        int64_t picked = it.picked;
+        it.picked = 0;
+        return picked;
     }
 }

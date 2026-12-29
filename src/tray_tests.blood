@@ -6,7 +6,18 @@ test "the sign says whether others can come in, and who has" {
     st.port = 47_800
     assert sign(st, true) == Sign { state: bd.native.TRAY_ON, words: "Nobody is connected" }
     st.viewers.push(bd.wire.Visitor { session: 1, name: "Attic", allow: 0 })
-    assert sign(st, true) == Sign { state: bd.native.TRAY_BUSY, words: "Attic is connected" }
+    assert sign(st, true) == Sign { state: bd.native.TRAY_BUSY, words: "Attic is connected", visits: [1], names: "Attic" }
+}
+
+test "the sign has every visit to end, also of someone without a name" {
+    let st = bd.host.Status { port: 47_800 }
+    for name in ["Attic", "", "Barn", "Attic"] {
+        st.viewers.push(bd.wire.Visitor { session: 7 + st.viewers.len().to_u32(), name: name.clone(), allow: 0 })
+    }
+    let busy = sign(st, true)
+    assert busy.visits == [7, 8, 9, 10]
+    assert busy.names == "Attic\nVisitor\nBarn\nAttic"
+    assert sign(st, false).visits.is_empty()
 }
 
 test "sharing that is off looks the same, ready or not" {

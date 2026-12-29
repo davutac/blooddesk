@@ -1011,7 +1011,7 @@ pub fn news(came: bool, os: u8) -> str {
 }
 
 /// What to call a visitor, who may not have said.
-priv fn name_of(name: str) -> str { if name.is_empty() { "Visitor" } else { name.clone() } }
+pub fn name_of(name: str) -> str { if name.is_empty() { "Visitor" } else { name.clone() } }
 
 priv fn Server.tell_who(s: Server, desk: Desk) {
     let who = s.guests.map { g => bd.wire.Visitor { session: g.visit, name: g.name.clone(), allow: g.allow, id: g.id.clone() } }
