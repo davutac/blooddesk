@@ -3,8 +3,10 @@
  * which only they can work out, and from then on each gets what the other one sends. All of that is
  * encrypted from one computer to the other.
  *
- * Either sends JOIN, the secret and a cookie. A cookie that is not right is answered with one that is, so
- * nobody can have packets sent to an address that is not theirs. No answer is longer than its question.
+ * Either sends JOIN, the secret, a cookie and a proof that it knows the owner's key. A cookie that is not
+ * right is answered with one that is, so nobody can have packets sent to an address that is not theirs. The
+ * proof covers the cookie, so whoever sees it cannot use it from anywhere else. No answer is longer than its
+ * question.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
@@ -13,10 +15,25 @@ import { originOf } from "../src/address.ts";
 export const JOIN = Buffer.from("bd relay");
 const SECRET = 32;
 const COOKIE = 16;
+const PROOF = 32;
+const QUESTION = JOIN.length + SECRET + COOKIE + PROOF;
 const MINUTE_MS = 60_000;
 /** What `bd.relay` knows as the last byte of an answer. */
 export const REFUSED = 0;
 export const JOINED = 1;
+export const WRONG_KEY = 2;
+
+/** Anyone who sees a proof can try keys on it, so a short one is no use. The app takes the same ones. */
+const KEY = /^[!-~]{16,128}$/u;
+
+export function isKey(text: string): boolean {
+	return KEY.test(text);
+}
+
+/** What shows that whoever sent `question`, which is all that comes before it, knows `key`. */
+export function prove(key: string, question: Buffer): Buffer {
+	return createHmac("sha256", key).update(question).digest();
+}
 
 /** Both computers say something every few seconds, before a visit and during it. */
 const SILENCE_MS = 30_000;
@@ -53,15 +70,17 @@ export class Relay {
 	private readonly ends = new Map<string, End>();
 	/** The one or two that have named a secret. */
 	private readonly visits = new Map<string, Array<End>>();
-	private readonly key = randomBytes(32);
+	private readonly key: string;
+	private readonly cookies = randomBytes(32);
 	/** In bytes per millisecond. */
 	private readonly cap: number;
 	private readonly burst: number;
 	private budget: number;
 	private filled = Date.now();
 
-	/** Everyone together gets `mbit` megabits a second, or as much as there is. */
-	constructor(mbit = Infinity) {
+	/** Only for those who know `key`. Together they get `mbit` megabits a second, or as much as there is. */
+	constructor(key: string, mbit = Infinity) {
+		this.key = key;
 		this.cap = mbit * MBIT;
 		this.burst = Math.max(this.cap * BURST_MS, PACKET);
 		this.budget = this.burst;
@@ -70,10 +89,7 @@ export class Relay {
 	/** What to send because of `data`, if anything. */
 	take(data: Buffer, address: string, port: number): Packet | undefined {
 		const now = Date.now();
-		if (
-			data.length === JOIN.length + SECRET + COOKIE &&
-			data.subarray(0, JOIN.length).equals(JOIN)
-		) {
+		if (data.length === QUESTION && data.subarray(0, JOIN.length).equals(JOIN)) {
 			return { data: this.join(data, address, port, now), address, port };
 		}
 		const end = this.ends.get(`${address}:${port}`);
@@ -98,11 +114,15 @@ export class Relay {
 	}
 
 	private join(data: Buffer, address: string, port: number, now: number): Buffer {
-		const cookie = data.subarray(JOIN.length + SECRET);
+		const cookie = data.subarray(JOIN.length + SECRET, -PROOF);
 		const minute = Math.floor(now / MINUTE_MS);
 		const cookies = [minute, minute - 1].map((m) => this.cookieFor(m, address, port));
 		if (!cookies.some((right) => timingSafeEqual(right, cookie))) {
 			return Buffer.concat([JOIN, ...cookies.slice(0, 1)]);
+		}
+		const proof = prove(this.key, data.subarray(0, -PROOF));
+		if (!timingSafeEqual(proof, data.subarray(-PROOF))) {
+			return Buffer.concat([JOIN, Buffer.of(WRONG_KEY)]);
 		}
 		const secret = data.toString("hex", JOIN.length, JOIN.length + SECRET);
 		const isIn = this.admit(secret, address, port, now);
@@ -110,7 +130,7 @@ export class Relay {
 	}
 
 	private cookieFor(minute: number, address: string, port: number): Buffer {
-		const mac = createHmac("sha256", this.key).update(`${minute} ${address}:${port}`);
+		const mac = createHmac("sha256", this.cookies).update(`${minute} ${address}:${port}`);
 		return mac.digest().subarray(0, COOKIE);
 	}
 

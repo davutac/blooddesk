@@ -7,6 +7,7 @@ namespace bd.p2p
 pub const LIFETIME_S: u64 = 300
 pub const VERSION: u8 = 4
 pub const UNREACHABLE: str = "These networks may block direct UDP. Try another network or a VPN."
+pub const WRONG_KEY: str = "These networks block a direct connection, and your server did not accept the relay key in Settings."
 pub const NO_ADDRESS: str = "Neither side has a direct route. Try another network or a VPN."
 pub const MOVED: str = "The network changed. Start again with a new code."
 const DETAILS: u64 = 72
@@ -261,6 +262,8 @@ pub struct Host {
     expires: u64 = 0
     give_up_us: u64 = 0
     relay_us: u64 = 0
+    /// The relay does not accept the owner's key.
+    pub refused: bool = false
     next_us: u64 = 0
     /// For IPv4 and IPv6, so that checks on one do not go unanswered because of the other.
     echo_us: [u64; 2] = [0; 2]
@@ -340,7 +343,7 @@ pub fn Host.tick(mut h: Host, now: u64, wall: u64, send: |std.sys.SocketAddr, [u
         if now >= h.until_us { h.stop(if h.invite.is_empty() { NO_ADDRESS } else { bd.host.NO_EXCHANGE }) }
         return
     }
-    if h.status is .Connecting && now >= h.give_up_us { h.stop(UNREACHABLE); return }
+    if h.status is .Connecting && now >= h.give_up_us { h.stop(if h.refused { WRONG_KEY } else { UNREACHABLE }); return }
     if !h.fresh(now, wall) { h.stop(EXPIRED); return }
     if h.status is .Connecting && now >= h.next_us && h.path is .Some(p) {
         h.next_us = now + 300_000

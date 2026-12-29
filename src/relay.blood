@@ -1,26 +1,42 @@
 /// Has a server of someone's own carry a visit, if the two computers cannot reach each other directly.
 /// `exchange/server/relay.ts` is the other end. Both computers tell it the same secret, and from then on
 /// each gets what the other one sends there. It cannot read any of that.
+///
+/// It only does so for those who know its owner's key. That key never goes there: what does is a proof that
+/// is only good for this address and the next two minutes.
 namespace bd.relay
 
 const JOIN: str = "bd relay"
 const COOKIE: u64 = 16
+pub const KEY_MIN: u64 = 16
+const KEY_MAX: u64 = 128
 /// Until the server answers, and then to keep the place, also in front of a NAT.
 const RETRY_US: u64 = 500_000
 const RENEW_US: u64 = 5_000_000
 
+/// The owner's key in what someone typed or pasted. `exchange/server/relay.ts` takes the same ones.
+pub fn read_key(typed: str) -> Option<str> {
+    let key = typed.trim()
+    if key.len() < KEY_MIN || key.len() > KEY_MAX { return .None }
+    for i in 0..key.len() { if key.byte(i) <= ' ' || key.byte(i) > '~' { return .None } }
+    .Some(key.clone())
+}
+
 pub struct Client {
     server: Option<std.sys.SocketAddr> = .None
+    key: str = ""
     secret: [u8; 32] = [0; 32]
     /// Shows the server that this address is really ours.
     cookie: [u8; 16] = [0; 16]
     due_us: u64 = 0
+    /// The server has another key.
+    pub refused: bool = false
 }
 
 pub fn Client.is_idle(c: Client) -> bool { c.server.is_none() }
 
-pub fn Client.start(mut c: Client, server: std.sys.SocketAddr, secret: [u8; 32], now: u64) {
-    c = Client { server: .Some(server), secret, due_us: now }
+pub fn Client.start(mut c: Client, server: std.sys.SocketAddr, key: str, secret: [u8; 32], now: u64) {
+    c = Client { server: .Some(server), key: key.clone(), secret, due_us: now }
 }
 
 pub fn Client.stop(mut c: Client) { c = Client {} }
@@ -29,10 +45,11 @@ pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> 
     let .Some(server) = c.server else { return }
     if now < c.due_us { return }
     c.due_us = now + RETRY_US
-    let b = std.bytes.Bytes.with_capacity(JOIN.len() + 32 + COOKIE)
+    let b = std.bytes.Bytes.with_capacity(JOIN.len() + 32 + COOKIE + 32)
     b.push_str(JOIN)
     b.push_bytes(c.secret)
     b.push_bytes(c.cookie)
+    b.push_bytes(std.crypto.hmac_sha256(std.bytes.of_str(c.key), b.view_range(0, b.len()).to_vec()))
     send(server, b)
 }
 
@@ -41,7 +58,8 @@ pub fn Client.hear(mut c: Client, from: std.sys.SocketAddr, packet: [u8], now: u
     let at = JOIN.len()
     if c.server != .Some(from) || packet.len() <= at || packet[0..at] != std.bytes.of_str(JOIN) { return }
     if packet.len() == at + 1 {
-        if packet[at] == 1 { c.due_us = now + RENEW_US }
+        c.refused = packet[at] == 2
+        if packet[at] != 0 { c.due_us = now + RENEW_US }
     } else if packet.len() == at + COOKIE && packet[at..] != c.cookie {
         let _ = std.slice.copy_bytes(mut c.cookie, packet[at..])
         c.due_us = now

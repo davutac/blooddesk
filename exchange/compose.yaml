@@ -10,7 +10,9 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      # Megabits a second for all relayed visits together. Empty for no cap, 0 for no relay.
+      # What the apps need to have visits relayed. Without one, no visit is.
+      RELAY_KEY: ${RELAY_KEY:-}
+      # Megabits a second for all relayed visits together. Empty for no cap.
       RELAY_MBIT: ${RELAY_MBIT:-}
     ports:
       # Tells computers which address and port their router shows (STUN), and carries visits that find no

@@ -284,6 +284,10 @@ test "a relay comes last, and only if both sides know the same one" {
         let hello = bd.crypt.offer()?
         p.stamp(mut hello)
         assert !h.hello(server.with_port(3479), bd.crypt.offer()?.packet, 4_000_000, 100) && h.hello(server, hello.packet, 4_000_000, 100)
+        // If the relay was of no use because of the key, the owner can do something about that.
+        h.refused = true
+        h.tick(20_000_020, 100) { _to, _b => assert false }
+        assert h.status == .Failed(WRONG_KEY)
     }
 }
 
