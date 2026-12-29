@@ -15,6 +15,8 @@
 #define BD_TAB_TEXT_END 30.0 // from the end of the name to the right edge
 #define BD_TAB_CROSS 14.0    // and from the middle of the cross
 #define BD_TAB_SIZE 13.0
+#define BD_TAB_TIME_SIZE 12.0
+#define BD_TAB_TIME_GAP 6.0  // between the name and the time
 #define BD_TAB_LINE 1.3      // how thick the icon and the cross are
 
 #define BD_TAB_BACK 0x252021
@@ -22,6 +24,7 @@
 #define BD_TAB_INK 0xEAE5E4
 #define BD_TAB_QUIET 0x867E7D
 #define BD_TAB_LIVE 0x81C672
+#define BD_TAB_TIME 0xE5232B
 
 #define BD_TAB_LATE 0.5   // from when the button came up until nobody can have missed it
 #define BD_TAB_CATCH 0.28 // to catch up with where it belongs,
@@ -29,13 +32,16 @@
 #define BD_TAB_LIFT 0.14  // to rise, or to lie flat again
 #define BD_TAB_OUT 0.2    // to make way for the real one
 
-// The name is a picture as high as the tab: how white it is says how much of a pixel it covers.
+// The name is a picture as high as the tab: how white it is says how much of a pixel it covers. For how long the
+// visit has been connected is at its right end.
 typedef struct {
     double wide;
     double lift; // 0: flat, 1: above everything
     int live;
+    int minutes; // -1: it is not connected
     const uint32_t *name;
     int name_w, name_h;
+    int time_x; // the column in there from which on it is the time
 } BdTab;
 
 static inline double bd_tab_wide(double band) { return fmax(band, BD_TAB_MIN); }
@@ -69,7 +75,7 @@ static inline void bd_tab_paint(uint32_t *bits, int w, int h, double k, const Bd
             double cx = x - t->wide + BD_TAB_CROSS, cy = y - middle;
             if (fabs(cx) < 6 && fabs(cy) < 6) lay(rgba, BD_TAB_QUIET, clamp(0.5 - fmin(from_drop(cx, cy, -3.5, -3.5, half, 3.5, 3.5, half), from_drop(cx, cy, 3.5, -3.5, half, -3.5, 3.5, half)) * k));
             int nx = i - name_x, ny = j - name_y;
-            if (t->name && nx >= 0 && ny >= 0 && nx < t->name_w && ny < t->name_h) lay(rgba, BD_TAB_INK, (t->name[ny * t->name_w + nx] >> 8 & 255) / 255.0);
+            if (t->name && nx >= 0 && ny >= 0 && nx < t->name_w && ny < t->name_h) lay(rgba, nx < t->time_x ? BD_TAB_INK : BD_TAB_TIME, (t->name[ny * t->name_w + nx] >> 8 & 255) / 255.0);
             bits[j * w + i] = join(rgba);
         }
 }

@@ -65,6 +65,7 @@ typedef struct {
     int32_t x, y, w;        // its place in the band, from the top left corner of the window with the tabs. No width: it has none
     int32_t hold_x, hold_y; // where the mouse has it, from its own top left corner
     uint32_t live;          // its visit is connected
+    int32_t minutes;        // and for how long. -1: it is not
 } BdTabAt;
 
 // How much sound from the other side waits to be played, and how often it has run out so far.

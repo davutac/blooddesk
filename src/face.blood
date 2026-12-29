@@ -63,7 +63,7 @@ const GREEN: u32 = 0x81C672
 const BLOOD: u32 = 0xC4121F
 const BLOOD_LIT: u32 = 0xD91C29
 const BLOOD_DEEP: u32 = 0x9C0D18
-/// For what is small: a dot, the cursor in a field. The same as `BD_TRAY_RED`.
+/// For what is small: a dot, the cursor in a field, the time in a tab. The same as `BD_TRAY_RED`.
 const FRESH: u32 = 0xE5232B
 /// Something did not work, or needs a look.
 const AMBER: u32 = 0xE8A33D
@@ -85,7 +85,10 @@ const TAB_MAX: f32 = 184.0
 const TAB_MIN: f32 = 38.0
 /// Below this a tab has no room for its icon, and only the one in front has a cross.
 const TAB_SNUG: f32 = 96.0
+/// And below this none for how long it has been connected. The same as `BD_TAB_MIN`.
+const TAB_TIMED: f32 = 140.0
 const TAB_H: f32 = 32.0
+const TIME_SIZE: f32 = 12.0
 /// From the top of the window to the tabs.
 pub const TAB_TOP: f32 = 10.0
 pub const TAB_GAP: f32 = 4.0
@@ -707,6 +710,12 @@ priv fn tab_caption(name: str, room: f32, mut v: ui.View<bd.app.Msg>) -> str {
     best
 }
 
+/// Hours and minutes.
+priv fn clock(minutes: u64) -> str {
+    let (h, m) = (minutes / 60, minutes % 60)
+    "${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m"
+}
+
 /// The icon of a visit.
 priv fn draw_mark(live: bool, on: bool, ink: u32, mut v: ui.View<bd.app.Msg>) {
     v.stack("mark", ui.Box { w: pt(ICON), h: pt(ICON) }) { mut v =>
@@ -715,7 +724,8 @@ priv fn draw_mark(live: bool, on: bool, ink: u32, mut v: ui.View<bd.app.Msg>) {
     }
 }
 
-/// A visit. The green dot says that it is connected; without room for the icon it stands before the name.
+/// A visit. The green dot says that it is connected; without room for the icon it stands before the name. For how
+/// long is at the right, before the cross.
 priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
     let key = "tab${t.id}"
     let ink = if on { TEXT } else { DIM }
@@ -726,6 +736,8 @@ priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
     let gap: f32 = if snug { 0.0 } else { 6.0 }
     let tail: f32 = if snug && !on { side } else { 4.0 }
     let close: f32 = 20.0
+    let time = if t.minutes is .Some(n) { clock(n) } else { "" }
+    let timed = !time.is_empty() && w >= TAB_TIMED
     v.row(key, ui.Box { style: tab_style(on, v.scope_id().child(key), mut v), w: pt(w), h: pt(TAB_H), align: .Center, gap, pad: inset(side, 0.0, tail, 0.0) }) { mut v =>
         if !snug {
             draw_mark(live, on, ink, mut v)
@@ -734,9 +746,11 @@ priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
             v.spacer("air", pt(if tiny { 2.0 } else { 6.0 }), pt(1.0))
         }
         let title = if !snug {
-            tab_caption(t.title(), w - side - tail - ICON - close - 2.0 * gap, mut v)
+            let taken = if timed { v.measure_text(time, font(TIME_SIZE, ui.FACE_REGULAR)) + gap } else { 0.0 }
+            tab_caption(t.title(), w - side - tail - ICON - close - 2.0 * gap - taken, mut v)
         } else if !tiny { t.title() } else if on { "" } else { initials(t.title()) }
         v.text_box("title", title, .Fill, pt(20.0), v.style(ui.Style { font: font(if tiny { 11.0 } else { 13.0 }, ui.FACE_REGULAR), color: .Some(rgb(ink)), text_trim: .Cap }))
+        if timed { v.text_box("time", time, .Hug, .Hug, label(TIME_SIZE, FRESH, mut v)) }
         if snug && !on { return }
         // In the back, the cross waits for the pointer.
         let shown = v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
@@ -744,7 +758,7 @@ priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
     }
     v.on_click(.Show { tab: t.id })
     v.on_drag { ev => .Some(bd.app.Msg.Pull { tab: t.id, ev }) }
-    v.describe(if on { ui.SELECTED } else { 0 }, if live { "${t.title()}, Connected" } else { t.title() })
+    v.describe(if on { ui.SELECTED } else { 0 }, if !live { t.title() } else if time.is_empty() { "${t.title()}, Connected" } else { "${t.title()}, Connected $time" })
 }
 
 // ---------------------------------------------------------------- home

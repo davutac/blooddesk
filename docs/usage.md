@@ -31,7 +31,8 @@ in `%APPDATA%\BloodDesk`.
 **Tabs.** Home is always the first one. It shows this computer with its password at the left,
 and all the others beside it.
 A computer with an open tab says so there, and leads back to its tab instead of connecting a second time.
-A green dot marks the tabs that are connected.
+A green dot marks the tabs that are connected, and red numbers say for how long, in hours and minutes, as
+long as the tabs are wide enough.
 The plus, or Command-T, goes there for the next address. Command-W closes a tab, but never Home. On
 Windows both work with Ctrl. Drag a tab along the band to put it somewhere else.
 
