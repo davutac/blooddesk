@@ -439,6 +439,8 @@ priv struct Session {
     takes_back: bool = false
     heard_us: u64
     reported_us: u64 = 0
+    /// Every report asks for a whole picture until one comes. A single report can get lost, or be too soon.
+    wants_whole: bool = false
     bytes: u64 = 0
     /// Totals at the last report.
     received: u64 = 0
@@ -939,7 +941,11 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             seat.hold(restarts)
             cut = true
             until = .Some(bd.link.now_us() + if restarts { RESTART_US } else { RETURN_US })
-            if !s.is_lost() { farewell = s.leave(seat, book, sock, mut ears) }
+            if !s.is_lost() {
+                farewell = s.leave(seat, book, sock, mut ears)
+                // It ended the visit itself, so trying to go on would only count as a wrong password.
+                way = .None
+            }
             continue
         }
         return s.leave(seat, book, sock, mut ears)
@@ -1121,12 +1127,13 @@ priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: bd.link.S
 priv fn clock32(us: u64) -> u32 { (us & 0xFFFF_FFFF).to_u32() }
 
 /// Hands every frame that is complete to the decoder.
-priv fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
+pub fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
     while s.frames.pop(s.heard_us) is .Some(f) {
         if !bd.video.units_ok(f.data, f.codec) {
             seat.bad_picture.store(true, .Release)
             continue
         }
+        if f.key { s.wants_whole = false }
         let _ = seat.received.fetch_add(f.data.len(), .Relaxed)
         if s.counting { s.meter.hand(f.ts, bd.native.Native.clock_us()) }
         bd.native.Native.view_video(seat.side, f.data, f.codec, flag(f.key), f.ts)
@@ -1156,7 +1163,11 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
             }
             seat.settle()
         }
-        .Can(bits) => seat.face.with { mut f => f.can = bits }
+        .Can(bits) => {
+            // Its owner refused the restart. With nothing left at all it may be on its way.
+            if bits != 0 && bits & bd.wire.ACT_RESTART == 0 { seat.restart_us.store(0, .Release) }
+            seat.face.with { mut f => f.can = bits }
+        }
         .Stream { codec, w, h, fps } => {
             let name = bd.wire.codec_name(codec)
             s.picture = "$w × $h, $name"
@@ -1280,16 +1291,15 @@ priv fn Session.heard(s: Session, seat: Seat) -> bd.stats.Sound needs { bd.nativ
     .On { held_us: h.held_us, gaps: h.gaps }
 }
 
-priv fn Session.report(mut s: Session, seat: Seat, now: u64) -> Vec<u8> {
+pub fn Session.report(mut s: Session, seat: Seat, now: u64) -> Vec<u8> {
     let spent = std.num.max(now - s.reported_us, 1)
     let got = s.frames.received - s.received
     let lost = s.frames.repaired - s.repaired
-    let need_key = s.frames.need_key || seat.bad_picture.load(.Acquire)
-    seat.bad_picture.store(false, .Release)
+    if seat.bad_picture.swap(false, .AcqRel) { s.wants_whole = true }
     let r = bd.wire.Report {
         kbps: if s.reported_us == 0 { 0 } else { (s.bytes * 8_000 / spent).to_u32() }
         loss: s.loss.sample(got, lost)
-        queue_us: s.pulse.queue_us(), rtt_us: s.pulse.rtt_us, need_key
+        queue_us: s.pulse.queue_us(), rtt_us: s.pulse.rtt_us, need_key: s.frames.need_key || s.wants_whole
     }
     s.reported_us = now
     s.bytes = 0
@@ -1388,11 +1398,11 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
             } else if ev.a == bd.native.MENU_USES {
                 seat.use_only(book, ev.b.to_u8())
             } else if ev.a == bd.native.MENU_REFRESH {
-                // The next report asks for it.
+                // The next reports ask for it.
                 seat.bad_picture.store(true, .Release)
             } else if ev.a == bd.native.MENU_ACT {
                 let what = (ev.b & 0xFF).to_u8()
-                if what == bd.wire.ACT_RESTART { seat.restart_us.store(bd.link.now_us(), .Release) }
+                if what == bd.wire.ACT_RESTART && seat.look().can & what != 0 { seat.restart_us.store(bd.link.now_us(), .Release) }
                 seat.on_link { mut l => l.tell(sock, .Act { what, on: ev.b & bd.native.ACT_OFF == 0 }) }
             } else {
                 seat.on_menu(book, ev.a, ev.b)

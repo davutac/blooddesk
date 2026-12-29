@@ -367,8 +367,9 @@ priv struct Server {
     /// What this computer would do for a visitor, as `bd.wire.ACT_*`, and when that is worth another look.
     acts: u8 = 0
     acts_us: u64 = 0
-    /// The guest who last blocked the input of the people here.
+    /// The guest who last blocked the input of the people here, and the one who last wanted a restart.
     blocker: Option<u32> = .None
+    restarter: Option<u32> = .None
     keepers: Vec<Keeper> = []
     /// What the system lets this program do, and when that was last asked for the owner's window.
     access: u32 = 0
@@ -576,6 +577,8 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
         name: desk.name.clone()
         rotating: new_password(desk)?
     }
+    // An error must not leave the people here without their mouse, or someone watching.
+    errdefer s.end_all(desk, sock)
     desk.status.with { mut st =>
         st.port = port
         st.fingerprint = bd.crypt.fingerprint(me.public)
@@ -1260,14 +1263,22 @@ priv fn Server.act(mut s: Server, i: u64, what: u8, on: bool) needs { bd.native.
     if !one || s.acts_of(i) & what == 0 || !on && what != bd.wire.ACT_BLOCK { return }
     // Whatever they hold down now would be let go somewhere else, or never.
     s.let_go(i, bd.wire.ALLOW_CONTROL)
+    s.stop_typing()
     if what == bd.wire.ACT_BLOCK { s.blocker = if on { .Some(s.guests[i].session) } else { .None } }
+    if what == bd.wire.ACT_RESTART { s.restarter = .Some(s.guests[i].session) }
     bd.native.Hands.act(what.to_u32(), flag(on))
     s.acts_us = 0
 }
 
-/// Gives the people here their mouse and keyboard back, if viewer `i` was the one who took them.
-priv fn Server.unblock(mut s: Server, i: u64) needs { bd.native.Hands } {
-    if s.blocker != .Some(s.guests[i].session) { return }
+/// Ends what viewer `i` began, once they are gone or may not do it any more: the people here get their mouse and
+/// keyboard back, and a restart that the owner has yet to allow is off.
+priv fn Server.take_back(mut s: Server, i: u64) needs { bd.native.Hands } {
+    let session = s.guests[i].session
+    if s.restarter == .Some(session) {
+        s.restarter = .None
+        bd.native.Hands.act(bd.wire.ACT_RESTART.to_u32(), 0)
+    }
+    if s.blocker != .Some(session) { return }
     s.blocker = .None
     bd.native.Hands.act(bd.wire.ACT_BLOCK.to_u32(), 0)
     s.acts_us = 0
@@ -1281,7 +1292,7 @@ priv fn Server.tell_acts(mut s: Server, desk: Desk, sock: bd.link.Sockets, now: 
     }
     for i in 0..s.guests.len() {
         let can = s.acts_of(i)
-        if can == 0 { s.unblock(i) }
+        if can == 0 { s.take_back(i) }
         if can == s.guests[i].can { continue }
         s.guests[i].can = can
         desk.on_link(s.guests[i].session) { mut l => l.tell(sock, .Can(can)) }
@@ -1303,6 +1314,11 @@ priv fn Server.type_on(mut s: Server, i: u64, now: u64) needs { bd.native.Hands 
     }
 }
 
+/// Whoever presses something may move on to another place, where the rest of a text does not belong.
+priv fn Server.stop_typing(mut s: Server) {
+    for g in mut s.guests { g.typing.clear() }
+}
+
 /// Whether Control and Alt are among the keys someone holds down, whichever of the two of each.
 priv fn has_both(keys: [u16]) -> bool { keys.any({ k => k == 0xE0 || k == 0xE4 }) && keys.any({ k => k == 0xE2 || k == 0xE6 }) }
 
@@ -1321,7 +1337,10 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
             }
             if s.guests[i].gets & bd.wire.ALLOW_KEYBOARD != 0 && hid < 256 {
                 s.guests[i].keys.retain { k => k != hid }
-                if down { s.guests[i].keys.push(hid) }
+                if down {
+                    s.guests[i].keys.push(hid)
+                    s.stop_typing()
+                }
                 bd.native.Hands.input(bd.native.KEY, hid.to_i32(), if down { 1 } else { 0 }, 0, 0)
             }
         }
@@ -1332,7 +1351,10 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
                 s.guests[i].x = x
                 s.guests[i].y = y
                 s.guests[i].buttons.retain { b => b != button }
-                if down { s.guests[i].buttons.push(button) }
+                if down {
+                    s.guests[i].buttons.push(button)
+                    s.stop_typing()
+                }
                 bd.native.Hands.input(bd.native.BUTTON, button.to_i32(), if down { 1 } else { 0 }, x.to_i32(), y.to_i32())
             }
         }
@@ -1735,7 +1757,7 @@ priv fn Server.end_all(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs {
 /// Ends the visit of viewer `i`. `why` is told to them unless they left by themselves.
 priv fn Server.end(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, why: Option<bd.wire.Ending>) needs { bd.native.System } {
     s.let_go(i, bd.wire.ALLOW_ALL)
-    s.unblock(i)
+    s.take_back(i)
     s.point(i, bd.native.POINT_GONE)
     let .Some(g) = s.guests.try_remove(i) else { return }
     let absent = g.absent()

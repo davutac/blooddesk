@@ -29,16 +29,31 @@ static BOOL is_on_screen(void) {
     return ProcessIdToSessionId(GetCurrentProcessId(), &mine) && mine == WTSGetActiveConsoleSessionId();
 }
 
+// What whoever manages this computer decided about programs that press Ctrl+Alt+Del. ERROR_FILE_NOT_FOUND: nothing.
+#define POLICY L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+#define ALLOWED L"SoftwareSASGeneration" // 1: to services
+
+static LSTATUS decided(DWORD *what) {
+    DWORD size = sizeof *what;
+    return RegGetValueW(HKEY_LOCAL_MACHINE, POLICY, ALLOWED, RRF_RT_REG_DWORD, NULL, what, &size);
+}
+
+static BOOL may_press(void) {
+    DWORD what = 0;
+    LSTATUS e = decided(&what);
+    return e == ERROR_FILE_NOT_FOUND || (!e && what & 1);
+}
+
 uint32_t bd_acts(void) {
     static ULONGLONG asked;
-    static BOOL returns;
+    static BOOL returns, presses;
     if (!bd_is_shared()) return 0;
-    // This one is asked several times a second, and the answer hardly ever changes.
+    // This one is asked several times a second, and these answers hardly ever change.
     ULONGLONG now = GetTickCount64();
-    if (!asked || now - asked > 5000) returns = bd_service_on(), asked = now;
+    if (!asked || now - asked > 5000) returns = bd_service_on(), presses = may_press(), asked = now;
     uint32_t can = BD_ACT_LOCK | BD_ACT_RESTART | BD_ACT_TYPE | (returns ? BD_ACT_RETURNS : 0);
     if (!bd_helper_here()) return can;
-    return can | BD_ACT_BLOCK | (blocked ? BD_ACT_BLOCKED : 0) | (is_on_screen() ? BD_ACT_SECURE : 0);
+    return can | BD_ACT_BLOCK | (blocked ? BD_ACT_BLOCKED : 0) | (presses && is_on_screen() ? BD_ACT_SECURE : 0);
 }
 
 void bd_do(uint32_t what, uint32_t on) {
@@ -83,26 +98,17 @@ void bd_help_do(const BdEvent *e) {
 
 // ---------------------------------------------------------------- the service
 
-#define POLICY L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
-#define ALLOWED L"SoftwareSASGeneration" // 1: to services
-
 uint32_t bd_press_secure(void) {
     HMODULE sas = LoadLibraryExW(L"sas.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     void(WINAPI * press)(BOOL) = sas ? (void(WINAPI *)(BOOL))(void *)GetProcAddress(sas, "SendSAS") : NULL;
     if (!press) return ERROR_PROC_NOT_FOUND;
-    // Unless its owner decided otherwise, Windows ignores even its own services here. So this allows it for just
-    // that moment.
-    HKEY key = NULL;
-    DWORD was = 0, now, size = sizeof was;
-    LSTATUS e = RegCreateKeyExW(HKEY_LOCAL_MACHINE, POLICY, 0, NULL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, NULL);
-    LSTATUS had = e ? e : RegGetValueW(key, NULL, ALLOWED, RRF_RT_REG_DWORD, NULL, &was, &size);
-    BOOL change = !had ? !(was & 1) : had == ERROR_FILE_NOT_FOUND;
-    now = was | 1;
-    if (change) RegSetValueExW(key, ALLOWED, 0, REG_DWORD, (const BYTE *)&now, sizeof now);
-    press(FALSE);
-    if (change && had) RegDeleteValueW(key, ALLOWED);
-    else if (change) RegSetValueExW(key, ALLOWED, 0, REG_DWORD, (const BYTE *)&was, sizeof was);
-    if (key) RegCloseKey(key);
+    DWORD what = 0, services = 1;
+    LSTATUS e = may_press() ? 0 : ERROR_ACCESS_DISABLED_BY_POLICY;
+    // Where nobody decided anything, Windows ignores even its own services. So this allows it for just that moment.
+    BOOL open = !e && decided(&what) == ERROR_FILE_NOT_FOUND;
+    if (open) e = RegSetKeyValueW(HKEY_LOCAL_MACHINE, POLICY, ALLOWED, REG_DWORD, &services, sizeof services);
+    if (!e) press(FALSE);
+    if (open && !e) e = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, POLICY, ALLOWED);
     FreeLibrary(sas);
     return (uint32_t)e;
 }

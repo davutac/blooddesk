@@ -379,6 +379,15 @@ priv fn with_options(move now: bd.viewer.Options, height: f32) -> bd.app.App {
     a
 }
 
+/// What a screen reader says about `id`.
+priv fn said(a: bd.app.App, id: ui.Id) -> str {
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    w.a11y.speak(id)
+}
+
 /// Presses the middle of `id`, or another place, and answers what that asked for.
 priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.KeyIn>) -> str {
     let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
@@ -467,6 +476,14 @@ test "what the other computer does not allow cannot be switched on" {
     assert press(a, list_id().child("two").child("Sound"), .None, .None) != ""
 }
 
+test "an older computer that allows only the mouse or only the keyboard does not promise more" {
+    for (lacks, text) in [(0u8, "Mouse, keyboard, actions"), (bd.wire.ALLOW_KEYBOARD, "Mouse only"), (bd.wire.ALLOW_MOUSE, "Keyboard only")] {
+        let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~lacks }, HEIGHT)
+        assert said(a, list_id().child("one").child("Control")).contains(text)
+        assert press(a, list_id().child("one").child("Control"), .None, .None) != ""
+    }
+}
+
 const WINDOWS_ACTS: u8 = bd.wire.ACT_SECURE | bd.wire.ACT_LOCK | bd.wire.ACT_RESTART | bd.wire.ACT_BLOCK | bd.wire.ACT_TYPE
 
 /// A visit with one part of its options open.
@@ -541,7 +558,7 @@ test "one click leads from either menu of a visit to the other, and one on its o
 
 test "an eye says that one can only watch, in the tab or else in the window of the visit" {
     let watching = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_CLIPBOARD }
-    for (n, front) in [(2u32, 1u32), (2, 2), (8, 1)] {
+    for (n, front) in [(2u32, 1u32), (2, 2), (4, 1), (4, 2), (8, 1)] {
         let a = with_tabs(n, MIN_W)
         a.front = front
         for t in mut a.tabs { t.name = "Attic" }
@@ -551,7 +568,8 @@ test "an eye says that one can only watch, in the tab or else in the window of t
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-        assert w.slab.v.decl.find(tab_id(1).child("eye")).is_some() == (tab_w(a) >= TAB_SNUG)
+        // Only the narrowest have no room for it.
+        assert w.slab.v.decl.find(tab_id(1).child("eye")).is_some() == (tab_w(a) >= 56.0)
         assert w.slab.v.decl.find(tab_id(2).child("eye")).is_none() && w.rect_of(root_id().child("band").child("limits")).is_none()
         assert w.a11y.speak(tab_id(1)).contains(VIEW_ONLY) && !w.a11y.speak(tab_id(2)).contains(VIEW_ONLY)
     }
@@ -584,6 +602,9 @@ test "each action asks for what it says, and a restart only after a second look"
     assert press(sure, last.child("cancel"), .None, .None) == "${bd.app.Sheet.Actions}"
     assert press(sure, last.child("restart"), .None, .None) == "act ${bd.wire.ACT_RESTART}"
     assert press(sure, list.child("back"), .None, .None) == "${bd.app.Sheet.Actions}"
+    // The other computer can take that back while one still thinks about it.
+    let late = on_sheet(bd.viewer.Options { can: WINDOWS_ACTS & ~bd.wire.ACT_RESTART }, .Restart)
+    assert press(late, last.child("restart"), .None, .None) == ""
 }
 
 test "whoever restarts a computer hears what that costs, and it fits" {

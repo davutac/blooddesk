@@ -142,11 +142,18 @@ static HANDLE summon(void) {
     return NULL;
 }
 
-// Until the helper is gone, or nobody has been visiting for a while.
+static BOOL is_there(void);
+
+// Until the helper is gone, its owner does not want it any more, or nobody has been visiting for a while.
 static void hear(HANDLE from) {
+    ULONGLONG look_at = GetTickCount64() + 2000;
     for (;;) {
         BdEvent e;
         int got = pass(from, &e, sizeof e, FALSE, 500);
+        if (GetTickCount64() >= look_at) {
+            if (!is_there()) return;
+            look_at = GetTickCount64() + 2000;
+        }
         AcquireSRWLockExclusive(&line);
         BOOL on = got >= 0 && !stuck && is_wanted(), watches = looking.a != 0;
         if (on && got && e.kind == HELP_CANVAS) {

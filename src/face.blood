@@ -767,7 +767,8 @@ priv fn draw_mark(live: bool, on: bool, ink: u32, mut v: ui.View<bd.app.Msg>) {
 }
 
 /// A visit. The green dot says that it is connected; without room for the icon it stands before the name. For how
-/// long is at the right, and before that an eye if one can only watch. The cross slides in from there while the mouse is on the tab, and pushes that along.
+/// long is at the right, and before that an eye if one can only watch, which takes the place of the dot where that
+/// stands alone. The cross slides in from the right while the mouse is on the tab, and pushes that along.
 priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
     let key = "tab${t.id}"
     let ink = if on { TEXT } else { DIM }
@@ -790,6 +791,9 @@ priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
     v.row(key, ui.Box { style: tab_style(on, v.scope_id().child(key), mut v), w: pt(w), h: pt(TAB_H), align: .Center, gap, pad: inset(side, 0.0, if closes { 0.0 } else { end }, 0.0) }) { mut v =>
         if !snug {
             draw_mark(live, on, ink, mut v)
+        } else if eye && !tiny {
+            icon("eye", .Eye, if on { QUIET } else { DIM }, mut v)
+            v.spacer("air", pt(4.0), pt(1.0))
         } else if live {
             v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GREEN)), radius: 3.0 }), w: pt(6.0), h: pt(6.0) })
             v.spacer("air", pt(if tiny { 2.0 } else { 6.0 }), pt(1.0))
@@ -1631,7 +1635,12 @@ priv fn draw_choices(a: bd.app.App, tab: u32, o: bd.viewer.Options, mut v: ui.Vi
         }
     }
     v.spacer("air", pt(1.0), pt(PANEL_PAD))
-    for (key, some) in [("one", rights()[0..1]), ("two", rights()[1..3])] {
+    let all = rights()
+    // Versions up to 0.6.2 can allow only one of the two, and know no actions.
+    let control = o.may & bd.wire.ALLOW_CONTROL
+    if control == bd.wire.ALLOW_MOUSE { all[0].about = "Mouse only" }
+    if control == bd.wire.ALLOW_KEYBOARD { all[0].about = "Keyboard only" }
+    for (key, some) in [("one", all[0..1]), ("two", all[1..3])] {
         v.row(key, ui.Box { h: pt(40.0), gap: PANEL_PAD }) { mut v =>
             for r in some {
                 let can = o.may & r.bit != 0
@@ -1773,7 +1782,7 @@ priv fn draw_restart(a: bd.app.App, d: bd.app.Drawer, mut v: ui.View<bd.app.Msg>
         v.spacer("free", pt(1.0), .Fill)
         v.row("do", ui.Box { gap: PANEL_PAD }) { mut v =>
             soft_button("cancel", "Cancel", .Unfold { sheet: .Actions }, mut v, true)
-            main_button("restart", "Restart", 0.0, 32.0, true, .Act { what: bd.wire.ACT_RESTART }, mut v, true)
+            main_button("restart", "Restart", 0.0, 32.0, d.now.can & bd.wire.ACT_RESTART != 0, .Act { what: bd.wire.ACT_RESTART }, mut v, true)
         }
     }
     v.spacer("air3", pt(1.0), pt(PANEL_PAD))

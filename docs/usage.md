@@ -156,7 +156,8 @@ the tab of a visit means that you can only watch. Whoever sits at that computer 
 their mouse, and for a second after, the visitor's mouse does nothing there.
 
 Versions up to 0.6.2 had one switch for the mouse and one for the keyboard. Where only one of them was on,
-Control is off after the update, so that nobody may do more than before.
+Control is off after the update. Where both were on, Control is on, also for visitors you decided about before,
+and they can now use the actions too, such as a restart. Switch Control off for whoever should not.
 
 While another program is in front, the click that brings BloodDesk back only does that. The remote computer
 gets the ones after it.
@@ -246,7 +247,7 @@ after a moment, and comes back when you move the mouse into that corner.
 
 The lightning bolt next to Options has the other computer do something that the mouse and the keyboard cannot
 do, or not from afar. It lists only what that computer can do right now, and takes the Control permission. Both
-computers need a version that knows about actions.
+computers need a version that knows about actions, except for Refresh picture, which works with older ones too.
 
 | | Windows | Mac |
 |---|---|---|
@@ -258,20 +259,24 @@ computers need a version that knows about actions.
 | Restart | yes | once its owner has allowed it |
 
 - **Ctrl+Alt+Del.** The keys themselves work too where your own computer lets BloodDesk have them, which
-  Windows does not.
+  Windows does not. It is missing where a policy of that computer (Software Secure Attention Sequence) keeps
+  services from it.
 - **Type clipboard** types the text you copied, up to 4 KB, for places where pasting does not work, such
-  as a sign-in screen. The clipboard over there stays as it was, so this does not need its permission.
+  as a sign-in screen. A click, a key or another action from a visitor stops it, so that the rest does not end
+  up somewhere else. The clipboard over there stays as it was, so this does not need its permission.
 - **Block input** keeps the mouse and the keyboard of that computer from doing anything, so that nobody there
-  gets in the way. It stays red while it is on, and ends with the visit or when they press Ctrl+Alt+Del.
+  gets in the way. It stays red while it is on. It ends with the visit, when its owner takes back Control or
+  switches "Administrator prompts" off, and when someone there presses Ctrl+Alt+Del.
 - **Refresh picture** has the whole picture sent again, in case something in it looks wrong. It changes nothing
   on the other computer and needs no permission.
 - **Restart** asks you once more. On Windows, work that was not saved over there is lost. On a Mac, a program
   with unsaved work can stop the restart. The first time, macOS asks at the Mac whether BloodDesk may control
-  "loginwindow", and someone has to allow that there within a minute.
+  "loginwindow", and someone has to allow that there within a minute, while the visit goes on.
 
 After a restart BloodDesk tries for five minutes to connect again, and may ask for the password. That takes a
-Windows computer with "Share in the background" on, and either a password its owner chose or none at all.
-Otherwise someone has to be there before you can connect again.
+Windows computer with "Share in the background" on, visited by name or address, and either a password its owner
+chose or none at all. Otherwise someone has to be there before you can connect again. A visit with a code always
+takes a new one.
 
 `blooddesk --help` lists what it can do in a terminal, such as sharing without a window.
 `blooddesk connect CODE` visits over the internet, like typing the code on Home.

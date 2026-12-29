@@ -25,15 +25,20 @@ static OSStatus may_restart(BOOL ask, AEAddressDesc *to) {
     return e ? e : AEDeterminePermissionToAutomateTarget(to, kCoreEventClass, kAERestart, ask);
 }
 
-static uint64_t now_s(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_SEC; }
+// This one also counts while the Mac is asleep.
+static uint64_t now_s(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / NSEC_PER_SEC; }
+
+static _Atomic uint32_t wanted; // goes up with every restart that someone wants, and when they no longer do
 
 static void restart(void) {
+    uint32_t mine = ++wanted;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         AEAddressDesc to = {typeNull, NULL};
         AppleEvent e = {typeNull, NULL}, reply = {typeNull, NULL};
         uint64_t from = now_s();
-        // Whoever answers much later is not thinking of a restart any more. The next one then needs no answer.
-        if (!may_restart(YES, &to) && now_s() - from < 60 && !AECreateAppleEvent(kCoreEventClass, kAERestart, &to, kAutoGenerateReturnID, kAnyTransactionID, &e))
+        // Whoever answers much later is not thinking of a restart any more, and the visitor may be gone. The next one
+        // then needs no answer.
+        if (!may_restart(YES, &to) && now_s() - from < 60 && wanted == mine && !AECreateAppleEvent(kCoreEventClass, kAERestart, &to, kAutoGenerateReturnID, kAnyTransactionID, &e))
             AESendMessage(&e, &reply, kAENoReply, kAEDefaultTimeout);
         AEDisposeDesc(&reply);
         AEDisposeDesc(&e);
@@ -49,7 +54,8 @@ static BOOL is_refused(void) {
     if (now >= due && atomic_compare_exchange_strong(&next, &due, now + 5))
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             AEAddressDesc to = {typeNull, NULL};
-            refused = may_restart(NO, &to) == errAEEventNotPermitted;
+            OSStatus e = may_restart(NO, &to);
+            refused = e && e != errAEEventWouldRequireUserConsent;
             AEDisposeDesc(&to);
         });
     return refused;
@@ -61,6 +67,7 @@ uint32_t bd_acts(void) {
 }
 
 void bd_do(uint32_t what, uint32_t on) {
+    if (what == BD_ACT_RESTART && !on) wanted++;
     if (!on || !bd_is_shared()) return;
     if (what == BD_ACT_LOCK && find_lock()) find_lock()();
     if (what == BD_ACT_RESTART) restart();

@@ -140,7 +140,7 @@ void bd_key_frame(void);
 void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d);
 void bd_input_release(uint32_t what);                 // lets go of the mouse buttons (1), the keys (2) or both (3)
 uint32_t bd_acts(void);                               // what bd_do would do right now, as BD_ACT_*. Never waits. 0: it is only a test picture
-void bd_do(uint32_t what, uint32_t on);               // Ctrl+Alt+Del, lock the screen, restart, or block the input of the people here until `on` is 0
+void bd_do(uint32_t what, uint32_t on);               // Ctrl+Alt+Del, lock the screen, restart, or block the input of the people here until `on` is 0. For a restart 0 means: not any more, if the owner has yet to allow it
 uint32_t bd_mouse_idle(void);                         // how long ago someone at this computer used its mouse, in ms. UINT32_MAX: not during this visit
 // Shows where a visitor means, with their name next to it: from DOWN to UP it follows them, then it goes by
 // itself, or at once with GONE. A click here takes it away, and still reaches what is under it. Positions
