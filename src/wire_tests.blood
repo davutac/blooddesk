@@ -32,10 +32,18 @@ test "messages survive a round trip" {
         .Invitation(.Ready { code: "K7QF-2MPA", server: "", expires: 5_000_000_000 }), .Invitation(.Asking { name: "Ann", expires: 5_000_000_000 }),
         .Invitation(.Failed("Try again")), .Invitation(.Idle),
         .Point { down: true, x: 65535, y: 7, seq: 9 },
+        .Can(ACT_LOCK | ACT_RETURNS), .Act { what: ACT_BLOCK, on: true }, .Type("pässword\n"),
     ]
     for m in all {
         assert decode(encode(m))? == m
     }
+}
+
+test "a switch for several things is on only with all of them" {
+    assert flip(ALLOW_ALL, ALLOW_CONTROL) == ALLOW_CLIPBOARD | ALLOW_AUDIO
+    assert flip(ALLOW_AUDIO, ALLOW_CONTROL) == ALLOW_CONTROL | ALLOW_AUDIO
+    assert flip(ALLOW_KEYBOARD, ALLOW_CONTROL) == ALLOW_CONTROL
+    assert flip(ALLOW_CONTROL, ALLOW_CLIPBOARD) == ALLOW_CONTROL | ALLOW_CLIPBOARD
 }
 
 test "garbage is refused, not trusted" {

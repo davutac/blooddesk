@@ -1,0 +1,188 @@
+/// What a visitor can have the other computer do, with one that only writes down what it was told.
+namespace bd.viewer
+
+/// All that a computer with Windows offers when everything is set up there.
+const EVERYTHING: u8 = bd.wire.ACT_SECURE | bd.wire.ACT_LOCK | bd.wire.ACT_RESTART | bd.wire.ACT_BLOCK | bd.wire.ACT_TYPE | bd.wire.ACT_RETURNS
+
+priv struct Deeds {
+    acts: u8 = EVERYTHING
+    /// How long ago someone there used the mouse.
+    idle: u32 = std.u32.MAX
+    done: Vec<str> = []
+}
+
+/// A computer that does nothing, and says what it would have done.
+priv layer Pretend(move deeds: std.sync.Shared<std.sync.Mutex<Deeds>>): bd.native.Hands {
+    fn acts() -> u32 { std.sync.Shared.with_mutex<Deeds, u32>(deeds, |mut d: Deeds| -> u32 { d.acts.to_u32() }) }
+    fn act(what: u32, on: u32) {
+        std.sync.Shared.with_mutex<Deeds, ()>(deeds, |mut d: Deeds| {
+            d.done.push("act $what $on")
+            if what == bd.wire.ACT_BLOCK.to_u32() { d.acts = if on != 0 { d.acts | bd.wire.ACT_BLOCKED } else { d.acts & ~bd.wire.ACT_BLOCKED } }
+        })
+    }
+    fn input(kind: u32, a: i32, b: i32, c: i32, d: i32) {
+        std.sync.Shared.with_mutex<Deeds, ()>(deeds, |mut all: Deeds| {
+            if kind == bd.native.KEY { all.done.push("key $a $b") }
+            if kind == bd.native.TYPED { all.done.push("typed $a") }
+        })
+    }
+    fn mouse_idle() -> u32 { std.sync.Shared.with_mutex<Deeds, u32>(deeds, |mut d: Deeds| -> u32 { d.idle }) }
+}
+
+priv fn done(deeds: std.sync.Shared<std.sync.Mutex<Deeds>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Deeds, Vec<str>>(deeds, |mut d: Deeds| -> Vec<str> { d.done.clone() })
+}
+
+priv fn change(deeds: std.sync.Shared<std.sync.Mutex<Deeds>>, how: |mut Deeds| -> ()) {
+    std.sync.Shared.with_mutex<Deeds, ()>(deeds, |mut d: Deeds| { how(mut d) })
+}
+
+/// Whether that computer has done exactly this since `from`, a moment from now.
+priv fn does(deeds: std.sync.Shared<std.sync.Mutex<Deeds>>, from: u64, what: [str]) -> bool needs { std.tasks.Tasks } {
+    within(4_000) { done(deeds).len() >= from + what.len() } && !(within(200) { done(deeds)[from..] != what })
+}
+
+@tag("video")
+test "a visitor has the other computer do what its owner allows, and nothing after that" {
+    let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
+    defer std.sync.Shared.release_mutex<Deeds>(move deeds)
+    let handle = deeds.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+        provide { Pretend(move handle), std.sys.MemFs } {
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..settings()? }, .None, 0) { desk, seat =>
+                // Its password changes with a restart, so it does not say that one can come back.
+                if !(within(3_000) { seat.look().can == EVERYTHING & ~bd.wire.ACT_RETURNS }) { return "it offers something else" }
+                bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, bd.wire.ACT_LOCK.to_u32())
+                if !does(deeds, 0, ["act ${bd.wire.ACT_LOCK} 1"]) { return "it did not lock" }
+
+                let from = done(deeds).len()
+                seat.type("é\r\n\u{7}!")
+                if !does(deeds, from, ["typed 233", "key 40 1", "key 40 0", "typed 33"]) { return "it typed ${done(deeds)}" }
+
+                bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, bd.wire.ACT_BLOCK.to_u32())
+                if !(within(3_000) { seat.look().can & bd.wire.ACT_BLOCKED != 0 }) { return "it did not block" }
+                // Somebody there moves the mouse, which does nothing.
+                change(deeds) { mut d => d.idle = 0 }
+                if (within(600) { seat.look().allow != bd.wire.ALLOW_CONTROL }) { return "a blocked mouse took over" }
+                bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, bd.wire.ACT_BLOCK.to_u32() | bd.native.ACT_OFF)
+                if !(within(3_000) { seat.look().allow & bd.wire.MOUSE_TAKEN != 0 }) { return "the mouse there is still blocked" }
+                change(deeds) { mut d => d.idle = std.u32.MAX }
+
+                bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, bd.wire.ACT_BLOCK.to_u32())
+                if !(within(3_000) { seat.look().can & bd.wire.ACT_BLOCKED != 0 }) { return "it did not block again" }
+                let blocked = done(deeds).len()
+                desk.grant(first(desk), 0)
+                if !does(deeds, blocked, ["act ${bd.wire.ACT_BLOCK} 0"]) { return "the owner did not get the mouse back" }
+                if !(within(3_000) { seat.look().can == 0 }) { return "it still offers something" }
+                for what in [bd.wire.ACT_SECURE, bd.wire.ACT_LOCK, bd.wire.ACT_RESTART, bd.wire.ACT_BLOCK] { bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, what.to_u32()) }
+                seat.type("no")
+                if does(deeds, blocked + 1, []) { "" } else { "it did ${done(deeds)}" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "whoever leaves gives the people there their mouse back" {
+    let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
+    defer std.sync.Shared.release_mutex<Deeds>(move deeds)
+    let handle = deeds.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+        provide { Pretend(move handle), std.sys.MemFs } {
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..settings()? }, .None, 0) { desk, seat =>
+                if !(within(3_000) { seat.look().can != 0 }) { return "it offers nothing" }
+                bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, bd.wire.ACT_BLOCK.to_u32())
+                if !(within(3_000) { seat.look().can & bd.wire.ACT_BLOCKED != 0 }) { return "it did not block" }
+                seat.leave()
+                if (within(3_000) { names(desk).is_empty() && done(deeds).contains("act ${bd.wire.ACT_BLOCK} 0") }) { "" } else { "the mouse there is still blocked" }
+            }
+        }
+    }
+}
+
+/// A visit to a computer that the visitor has restart, and that is there again a moment later, without any memory
+/// of the visit.
+priv fn restarted(move config: bd.config.HostConfig, given: Option<str>, deeds: std.sync.Shared<std.sync.Mutex<Deeds>>) needs { bd.native.System, std.sys.Dns } {
+    let again = bd.host.Desk.new(config.clone(), "Attic")
+    defer again.close()
+    scope {
+        let port = Atomic.new(0u32)
+        let served = fork { take_over(again, port) }
+        defer served.join_ok()
+        defer port.store(1, .Release)
+        defer again.stop.store(true, .Release)
+        visiting(move config, given, 0) { desk, seat =>
+            let at = desk.status.with { st => st.port }
+            if !(within(3_000) { seat.look().can & bd.wire.ACT_RETURNS != 0 }) { return "it would not come back" }
+            bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, bd.wire.ACT_RESTART.to_u32())
+            if !(within(3_000) { done(deeds).contains("act ${bd.wire.ACT_RESTART} 1") }) { return "it did not restart" }
+            desk.stop.store(true, .Release)
+            if !(within(8_000) { seat.look().stage is .Reconnecting && seat.look().restarting }) { return "she does not wait for it" }
+            if seat.look().can != 0 { return "it still offers something" }
+            // One that answers sooner was never gone.
+            if (within(5_500) { !(seat.look().stage is .Reconnecting) }) { return "she gave up" }
+            port.store(at.to_u32(), .Release)
+            // Her password is asked for again, and in a test there is nobody to ask.
+            if given.is_some() { return if kept_out(again, seat, "Wrong password") { "" } else { "her password was not asked for" } }
+            if !(within(20_000) { seat.look().stage is .Live && names(again) == ["Ann"] }) { return "she did not come back" }
+            if seat.look().restarting { "it is still restarting" } else { "" }
+        }
+    }
+}
+
+@tag("video")
+test "whoever restarts a computer with a password of its own is asked for that once it is back" {
+    let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
+    defer std.sync.Shared.release_mutex<Deeds>(move deeds)
+    let handle = deeds.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+        provide { Pretend(move handle), std.sys.MemFs } {
+            restarted(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..choosing()? }, .Some("correct horse"), deeds)
+        }
+    }
+}
+
+@tag("video")
+test "whoever restarts a computer where nobody needs a password is back in it when it is" {
+    let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
+    defer std.sync.Shared.release_mutex<Deeds>(move deeds)
+    let handle = deeds.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+        provide { Pretend(move handle), std.sys.MemFs } {
+            restarted(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, open_lan: true, ..settings()? }, .None, deeds)
+        }
+    }
+}
+
+@tag("video")
+test "an owner who ends the visit instead of a restart is not asked again" {
+    let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
+    defer std.sync.Shared.release_mutex<Deeds>(move deeds)
+    let handle = deeds.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+        provide { Pretend(move handle), std.sys.MemFs } {
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..settings()? }, .None, 0) { desk, seat =>
+                if !(within(3_000) { seat.look().can != 0 }) { return "it offers nothing" }
+                bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, bd.wire.ACT_RESTART.to_u32())
+                if !(within(3_000) { done(deeds).contains("act ${bd.wire.ACT_RESTART} 1") }) { return "it did not restart" }
+                desk.dismiss(first(desk))
+                if kept_out(desk, seat, "Attic ended the session") { "" } else { "she waits for a restart" }
+            }
+        }
+    }
+}
+
+test "what is said when a computer does not come back" {
+    assert gave_up(Face { host: "Attic" }).title == "The connection to Attic was lost"
+    assert gave_up(Face { host: "Attic", restarting: true }).title == "Attic has not come back yet"
+}
+
+test "blocking shows at once, and only that" {
+    let o = Options { can: bd.wire.ACT_LOCK | bd.wire.ACT_BLOCK }
+    o.pick(bd.native.MENU_ACT, bd.wire.ACT_LOCK.to_u32())
+    assert o.can == bd.wire.ACT_LOCK | bd.wire.ACT_BLOCK
+    o.pick(bd.native.MENU_ACT, bd.wire.ACT_BLOCK.to_u32())
+    assert o.can == bd.wire.ACT_LOCK | bd.wire.ACT_BLOCK | bd.wire.ACT_BLOCKED
+    o.pick(bd.native.MENU_ACT, bd.wire.ACT_BLOCK.to_u32() | bd.native.ACT_OFF)
+    assert o.can == bd.wire.ACT_LOCK | bd.wire.ACT_BLOCK
+}

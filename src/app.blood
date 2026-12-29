@@ -175,15 +175,24 @@ pub fn Tab.is_to(t: Tab, s: Spot) -> bool {
     plain(t.to) == plain(s.addr) || s.key.is_empty() && !t.face.host.is_empty() && std.text.eq_ignore_ascii_case(t.face.host, s.addr)
 }
 
-/// Which part of the options shows: all of them, or what one of them can be.
+/// Which part of a menu shows. The options of a visit have all of them, or what one of them can be. What the other
+/// computer can be told to do is a menu of its own, where a restart takes a second look.
 @derive(Copy, Eq, Show)
-pub enum Sheet { All, Displays, Sizes }
+pub enum Sheet { All, Displays, Sizes, Actions, Restart }
 
-/// The options of a visit, while they are open.
+/// What the menu that `s` is a part of opens with, `.All` or `.Actions`.
+pub fn Sheet.menu(s: Sheet) -> Sheet { if s is .Actions || s is .Restart { .Actions } else { .All } }
+
+/// Why there was nothing to type.
+@derive(Copy, Eq, Show)
+pub enum Untyped { Empty, Long }
+
+/// One of the two menus of a visit, while it is open.
 pub struct Drawer {
     pub tab: u32
     pub sheet: Sheet = .All
     pub now: bd.viewer.Options = bd.viewer.Options {}
+    pub untyped: Option<Untyped> = .None
 }
 
 pub struct App {
@@ -346,11 +355,15 @@ pub enum Msg {
     Typed { tab: u32, text: str }
     TypedHidden { tab: u32, change: ui.FieldChange }
     GoOn { tab: u32 }
-    /// Opens the options of a visit, or closes them.
-    Options { tab: u32 }
+    /// Opens a menu of a visit, `.All` or `.Actions`, or closes it.
+    Options { tab: u32, sheet: Sheet }
     Unfold { sheet: Sheet }
     /// One of `bd.native.MENU_*`, and its value.
     Pick { what: u32, value: u32 }
+    /// Has the other computer do one of `bd.wire.ACT_*`, or a new picture come with 0.
+    Act { what: u8 }
+    /// Has it type what is on the clipboard here.
+    TypeThere
     /// `bd.native.MINIMIZE`, `ZOOM` or `FILL`, for the window of a tab, or with 0 for the one with the tabs.
     Window { tab: u32, what: u32 }
     Quit
@@ -947,19 +960,19 @@ pub fn App.leave_band(mut a: App, tab: u32) {
     if ids.find_index({ id => id == tab }) is .Some(k) { a.front = next_front(ids, k) }
 }
 
-/// Opens the options of a visit, or closes them.
-priv fn App.toggle_options(mut a: App, around: Around, tab: u32) {
-    let open = a.options is .Some(d) && d.tab == tab
+/// Opens a menu of a visit in place of the other one, or closes it.
+priv fn App.toggle_options(mut a: App, around: Around, tab: u32, menu: Sheet) {
+    let open = a.options is .Some(d) && d.tab == tab && d.sheet.menu() == menu
     a.options = .None
     if open || !a.may_choose(tab) { return }
-    if a.index_of(tab) is .Some(i) { a.options = .Some(Drawer { tab, now: around.seats[a.tabs[i].seat].options() }) }
+    if a.index_of(tab) is .Some(i) { a.options = .Some(Drawer { tab, sheet: menu, now: around.seats[a.tabs[i].seat].options() }) }
 }
 
 /// Shows in the open options what has changed since.
 priv fn App.renew_options(mut a: App, around: Around) {
     let .Some(d) = a.options.take() else { return }
     let .Some(i) = a.index_of(d.tab) else { return }
-    a.options = .Some(Drawer { tab: d.tab, sheet: d.sheet, now: around.seats[a.tabs[i].seat].options() })
+    a.options = .Some(Drawer { tab: d.tab, sheet: d.sheet, now: around.seats[a.tabs[i].seat].options(), untyped: d.untyped })
 }
 
 /// Tells the visit about a choice.
@@ -969,8 +982,28 @@ priv fn App.pick(mut a: App, around: Around, what: u32, value: u32) needs { bd.n
     let now = d.now.clone()
     now.pick(what, value)
     // From a list it leads back to the others.
-    a.options = .Some(Drawer { tab: d.tab, now: move now })
+    a.options = .Some(Drawer { tab: d.tab, sheet: d.sheet.menu(), now: move now })
     bd.native.Native.view_pick(around.seats[a.tabs[i].seat].side, what, value)
+}
+
+/// Has the computer of the visit whose actions are open do something. They close, so that it can be seen.
+priv fn App.act(mut a: App, around: Around, what: u8) needs { bd.native.Native } {
+    let .Some(d) = a.options.take() else { return }
+    let .Some(i) = a.index_of(d.tab) else { return }
+    let side = around.seats[a.tabs[i].seat].side
+    if what == 0 { bd.native.Native.view_pick(side, bd.native.MENU_REFRESH, 1) } else { bd.native.Native.view_pick(side, bd.native.MENU_ACT, what.to_u32()) }
+}
+
+/// The same for typing. They stay open if there is nothing to type, and say so.
+priv fn App.type_there(mut a: App, around: Around) needs { bd.native.Native } {
+    let .Some(d) = a.options.take() else { return }
+    let .Some(i) = a.index_of(d.tab) else { return }
+    let text = bd.native.clipboard_text(bd.wire.TYPE_MAX)
+    if text is .Some(words) && !words.is_empty() {
+        around.seats[a.tabs[i].seat].type(words)
+        return
+    }
+    a.options = .Some(Drawer { tab: d.tab, sheet: d.sheet, now: d.now.clone(), untyped: .Some(if text.is_none() { .Long } else { .Empty }) })
 }
 
 /// An address for people: the usual port goes without saying.
@@ -1124,10 +1157,10 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             desk.invite(.Cancel)
         }
         .NewPassword => desk.rotate.store(true, .Release)
-        .ToggleAllow { bit } => a.change(desk, home) { mut c => c.allow ^= bit }
+        .ToggleAllow { bit } => a.change(desk, home) { mut c => c.allow = bd.wire.flip(c.allow, bit) }
         .Grant { session, bit } => {
             if a.viewers.find_index({ g => g.session == session }) is .Some(i) {
-                let (id, name, allow) = (a.viewers[i].id.clone(), a.viewers[i].name.clone(), a.viewers[i].allow ^ bit)
+                let (id, name, allow) = (a.viewers[i].id.clone(), a.viewers[i].name.clone(), bd.wire.flip(a.viewers[i].allow, bit))
                 desk.grant(session, allow)
                 a.change(desk, home) { mut c => c.decide(id, name, allow) }
             }
@@ -1256,9 +1289,11 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             bd.native.Native.window(a.number(around, tab), what)
         }
         .Quit => cmds.quit()
-        .Options { tab } => a.toggle_options(around, tab)
+        .Options { tab, sheet } => a.toggle_options(around, tab, sheet)
         .Unfold { sheet } => { if a.options.take() is .Some(d) { a.options = .Some(Drawer { tab: d.tab, sheet, now: d.now.clone() }) } }
         .Pick { what, value } => a.pick(around, what, value)
+        .Act { what } => a.act(around, what)
+        .TypeThere => a.type_there(around)
     }
     a.tick(desk, around)
     // Focus each new prompt once. A tick must never steal the cursor back.

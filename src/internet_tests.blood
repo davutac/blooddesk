@@ -239,7 +239,7 @@ test "a code leads through two routers to a background host, whose owner only ha
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
@@ -317,7 +317,7 @@ test "either side can end it before the visit, and hears when the other one does
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
@@ -483,7 +483,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
 
 @tag("video")
 test "a visitor's temporary mapping lets an outbound-only host connect" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(bd.native.Network { ipv4: 0x0A00_0002 }, WIFI, true, .Connected)?
     }
 }
@@ -492,14 +492,14 @@ test "a visitor's temporary mapping lets an outbound-only host connect" {
 test "two IPv6 peers punch both firewalls without a mapping" {
     let a = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
     let b = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2a01:321::87")?.octets() }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(a, b, false, .Connected)?
     }
 }
 
 @tag("video")
 test "a server of one's own is the only one that both computers ask" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected, Routers {}, true, "desk.example.com:8443")?
         // One that relays has nothing to do where the two find each other.
         try_route(HOME, AWAY, false, .Connected, Routers { relay: true }, true, "http://desk.example.com:8787")?
@@ -508,14 +508,14 @@ test "a server of one's own is the only one that both computers ask" {
 
 @tag("video")
 test "a server of one's own carries the visit where no NAT opens" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true }, true, "desk.example.com")?
     }
 }
 
 @tag("video")
 test "a server of one's own does nothing for a host or a visitor without its key, and they hear why" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for wrong in ["another-key-than-that", ""] {
             try_route(HOME, AWAY, false, .NoRoute, Routers { host_key: wrong.clone() }, true, "desk.example.com")?
             try_route(HOME, AWAY, false, .NoRoute, Routers { guest_key: wrong.clone() }, true, "desk.example.com")?
@@ -525,7 +525,7 @@ test "a server of one's own does nothing for a host or a visitor without its key
 
 @tag("video")
 test "a direct route for small packets alone does not keep the visit from the server" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected, Routers { narrow: true, relay: true }, true, "desk.example.com")?
     }
 }
@@ -540,7 +540,7 @@ process.stdin.on("end", () => process.exit()).resume()
 
 @tag("video", "node")
 test "the real server of one's own passes on codes and visits, but only with its key, and learns nothing about the host" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         let node = std.sys.command("node")
         node.args = ["--input-type=module", "--eval", NODE.clone(), KEY.clone()]
         let child = std.sys.spawn_io(node, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: false })?
@@ -576,7 +576,7 @@ priv const AWAY: bd.native.Network = bd.native.Network { ipv4: 0xAC10_0102 }
 
 @tag("video")
 test "two NATs open for each other once both sides know what the other one shows" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected)?
         // One side may take another port for each destination, if the other is not strict about that.
         for odd in [HOME, AWAY] { try_route(HOME, AWAY, false, .Connected, Routers { symmetric: [odd.ipv4], lenient: true })? }
@@ -585,7 +585,7 @@ test "two NATs open for each other once both sides know what the other one shows
 
 @tag("video")
 test "NATs that take another port for each destination and are strict end in a clear refusal" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Stuck, Routers { symmetric: [HOME.ipv4, AWAY.ipv4] })?
         // Only a server of one's own carries anything, whatever another one says.
         try_route(HOME, AWAY, false, .Stuck, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true })?
@@ -594,7 +594,7 @@ test "NATs that take another port for each destination and are strict end in a c
 
 @tag("video")
 test "without the server that tells what a NAT shows, two closed networks cannot meet" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .NoRoute, Routers {}, false)?
         // A mapped port does not need it.
         try_route(HOME, WIFI, true, .Connected, Routers {}, false)?
@@ -603,7 +603,7 @@ test "without the server that tells what a NAT shows, two closed networks cannot
 
 @tag("video")
 test "a public IPv4 listener lets a private visitor dial out with no mapping" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(bd.native.Network { ipv4: 0x0D01_0102 }, WIFI, false, .Connected)?
         // A firewall there opens once the host knows where the visitor is.
         try_route(bd.native.Network { ipv4: 0x0D01_0102 }, WIFI, false, .Connected, Routers { walled: true })?
@@ -613,7 +613,7 @@ test "a public IPv4 listener lets a private visitor dial out with no mapping" {
 @tag("video")
 test "a visitor without IPv6 can supply an IPv4 mapping in reply to an IPv6 invite" {
     let host = bd.native.Network { ipv4: 0x0A00_0002, ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(host, WIFI, true, .Connected)?
     }
 }
@@ -625,7 +625,7 @@ test "with IPv4 and IPv6 on both sides, the one that works carries the visit" {
     // Either side may be the one whose router maps a port.
     let near = bd.native.Network { ipv4: WIFI.ipv4, gateway: WIFI.gateway, ipv6: six }
     let far = bd.native.Network { ipv4: 0x0A00_0002, ipv6: six_away }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for broken in [Family.Four, Family.Six] {
             try_route(near, far, true, .Connected, Routers { broken: .Some(broken) })?
             try_route(far, near, true, .Connected, Routers { broken: .Some(broken) })?
@@ -634,7 +634,7 @@ test "with IPv4 and IPv6 on both sides, the one that works carries the visit" {
 }
 
 test "active leases renew, closing releases them, and long leases are removed immediately" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for (pmp, excessive) in [(false, false), (true, false), (false, true)] {
             let router = std.sync.Shared.new_mutex<Routers>(Routers { pmp, excessive })
             defer std.sync.Shared.release_mutex<Routers>(move router)

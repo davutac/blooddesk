@@ -56,6 +56,14 @@ int bd_is_system(void) {
     return known == 2;
 }
 
+int bd_has_system(HANDLE process) {
+    WCHAR who[SID_MAX];
+    HANDLE token = NULL;
+    BOOL ok = OpenProcessToken(process, TOKEN_QUERY, &token) && sid_of(token, who) && !wcscmp(who, L"S-1-5-18");
+    if (token) CloseHandle(token);
+    return ok;
+}
+
 // The owner, if they are signed in to that session. Only Windows itself may ask.
 static HANDLE owner_in(DWORD session, const WCHAR *owner) {
     HANDLE token = NULL;

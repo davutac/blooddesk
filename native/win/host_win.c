@@ -1554,6 +1554,13 @@ void bd_capture_stop(void) {
     bd_queue_clear(&bd_queues[BD_SOUND]);
 }
 
+int bd_is_shared(void) {
+    AcquireSRWLockShared(&starting);
+    BOOL on = worker && !synthetic;
+    ReleaseSRWLockShared(&starting);
+    return on;
+}
+
 void bd_key_frame(void) {
     AcquireSRWLockExclusive(&orders);
     key_wanted = TRUE;
@@ -1587,6 +1594,16 @@ static void press_key(uint32_t hid, BOOL down) {
         if (!down) in.ki.dwFlags |= KEYEVENTF_KEYUP;
         SendInput(1, &in, sizeof in);
         return;
+    }
+}
+
+// Programs get the character itself, whatever keyboard there is.
+static void type(uint32_t c) {
+    WCHAR units[2] = {(WCHAR)c};
+    if (c > 0xFFFF) units[0] = (WCHAR)(0xD7C0 + (c >> 10)), units[1] = (WCHAR)(0xDC00 | (c & 0x3FF));
+    for (int i = 0; i < (c > 0xFFFF ? 2 : 1); i++) {
+        INPUT in[2] = {{.type = INPUT_KEYBOARD, .ki = {.wScan = units[i], .dwFlags = KEYEVENTF_UNICODE}}, {.type = INPUT_KEYBOARD, .ki = {.wScan = units[i], .dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP}}};
+        SendInput(2, in, sizeof in[0]);
     }
 }
 
@@ -1633,6 +1650,7 @@ static void let_go(uint32_t what) {
 static void act(const BdEvent *e) {
     DPI_AWARENESS_CONTEXT was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (e->kind == BD_KEY) press_key(e->a & 0xFF, e->b != 0);
+    if (e->kind == BD_TYPED) type(e->a);
     if (e->kind == BD_MOVE || e->kind == BD_BUTTON) move_to((int)e->c, (int)e->d);
     if (e->kind == BD_BUTTON) press_button(e->a, e->b != 0);
     if (e->kind == HELP_RELEASE) let_go(e->a);

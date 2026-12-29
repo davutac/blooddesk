@@ -77,9 +77,9 @@ test "what the owner decided for one visitor stays theirs" {
 
 test "settings stay as they were left, and survive a damaged file" {
     provide { std.sys.MemFs } {
-        save_host("/home", HostConfig { sharing: false, open_lan: true, allow: 5, visitors: [Rule { id: "aa", name: "Ann", allow: 1 }] })?
+        save_host("/home", HostConfig { sharing: false, open_lan: true, allow: 7, visitors: [Rule { id: "aa", name: "Ann", allow: 4 }] })?
         let c = load_host("/home")
-        assert !c.sharing && c.open_lan && c.allow == 5 && c.allow_for("aa") == 1
+        assert !c.sharing && c.open_lan && c.allow == 7 && c.allow_for("aa") == 4
         std.sys.write_text("/home/host.json", "{ \"open_lan\": tr")?
         assert load_host("/home") == HostConfig {}
         assert load_viewer("/nowhere") == ViewerConfig {}
@@ -105,6 +105,25 @@ test "settings of another version are kept" {
         // From one that is newer than this.
         std.sys.write_text("/host.json", "{\"seed\":\"ab\",\"allow\":3,\"wine\":{\"red\":[1,2]}}")?
         assert load_host("/").seed == "ab"
+    }
+}
+
+test "whoever had only the mouse or only the keyboard does not get both" {
+    provide { std.sys.MemFs } {
+        let list: Vec<Rule> = [Rule { id: "aa", name: "Ann", allow: 15 }, Rule { id: "bb", name: "Bob", allow: 14 }, Rule { id: "cc", name: "Cid", allow: 0 }]
+        save_host("/home", HostConfig { allow: bd.wire.ALLOW_MOUSE | bd.wire.ALLOW_AUDIO, visitors: list })?
+        let c = load_host("/home")
+        assert c.allow == bd.wire.ALLOW_AUDIO
+        assert c.allow_for("aa") == 15 && c.allow_for("bb") == 12 && c.allow_for("cc") == 0
+        let v = ViewerConfig {}
+        for (id, uses) in [("aa", bd.wire.ALLOW_ALL), ("bb", bd.wire.ALLOW_KEYBOARD)] {
+            v.pin(id, id, id, 1)
+            v.use_only(id, uses)
+        }
+        v.pin("cc", "cc", "Cellar", 1)
+        save_viewer("/home", v)?
+        let w = load_viewer("/home")
+        assert w.about("aa").uses == .Some(bd.wire.ALLOW_ALL) && w.about("bb").uses == .Some(0) && w.about("cc").uses.is_none()
     }
 }
 

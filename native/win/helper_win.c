@@ -158,6 +158,7 @@ static void hear(HANDLE from) {
         if (!on) return;
         if (got && e.kind == HELP_PICTURE) bd_wake();
         if (got && e.kind == HELP_HAND) bd_hand_felt();
+        if (got && e.kind == HELP_BLOCK) bd_blocked(e.a != 0);
         if (!got || !e.len) continue;
         uint8_t *data = e.len <= CURSOR_MAX ? malloc(e.len) : NULL;
         if (!data || pass(from, data, e.len, FALSE, 2000) != 1) {
@@ -188,6 +189,8 @@ static DWORD WINAPI mind(void *unused) {
         if (over) CloseHandle(minder), minder = NULL;
         ReleaseSRWLockExclusive(&line);
         if (helper) CloseHandle(helper);
+        // Windows ends that along with the helper.
+        bd_blocked(FALSE);
         if (over) return 0;
         // The owner may set it up in the middle of a visit.
         Sleep(helper ? 250 : 2000);
@@ -263,16 +266,44 @@ static DWORD WINAPI obey(void *unused) {
     (void)unused;
     HDESK desk = NULL;
     BdEvent e;
-    while (pass(master, &e, sizeof e, FALSE, INFINITE) == 1 && !e.len) {
+    for (;;) {
+        int got = pass(master, &e, sizeof e, FALSE, bd_help_wait());
+        if (got < 0 || (got && e.len)) break;
+        if (!got) continue;
         if (e.kind == HELP_LOOK) {
             bd_look(&e);
             continue;
         }
         bd_follow(&desk);
-        bd_act(&e);
+        if (e.kind == HELP_DO) bd_help_do(&e);
+        else bd_act(&e);
     }
     bd_act(&(BdEvent){.kind = HELP_RELEASE, .a = 3});
     return 0;
+}
+
+// Windows takes Ctrl+Alt+Del only from a service, and the helper is none. The service hears of it through an event
+// that only the helper sets, because anyone who is signed in may start that service.
+void bd_helper_secure(void) {
+    static HANDLE wanted;
+    if (!wanted) wanted = CreateEventW(NULL, FALSE, FALSE, NULL);
+    SC_HANDLE all = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), service = all ? OpenServiceW(all, SERVICE, SERVICE_START) : NULL;
+    WCHAR who[16], what[16];
+    swprintf(who, 16, L"%lu", GetCurrentProcessId());
+    swprintf(what, 16, L"%lu", (DWORD)(uintptr_t)wanted); // handles fit in 32 bits
+    if (wanted && service) {
+        BOOL started = FALSE;
+        SetEvent(wanted);
+        // It may still be busy with what it did last.
+        for (int i = 0; !started && i < 20; i++) {
+            started = StartServiceW(service, 4, (const WCHAR *[]){SERVICE, L"secure", who, what});
+            if (!started && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) break;
+            if (!started) Sleep(50);
+        }
+        if (!started) ResetEvent(wanted);
+    }
+    if (service) CloseServiceHandle(service);
+    if (all) CloseServiceHandle(all);
 }
 
 static DWORD help(DWORD whom, DWORD number) {
@@ -328,6 +359,17 @@ static DWORD start_helper(DWORD whom, DWORD number) {
     return e;
 }
 
+// Presses Ctrl+Alt+Del if the helper `who` wants that, which its event `what` says.
+static DWORD press_secure(DWORD who, DWORD what) {
+    HANDLE helper = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, who), wanted = NULL;
+    if (!helper) return last_error();
+    BOOL ok = bd_has_system(helper) && is_twin(helper) && DuplicateHandle(helper, (HANDLE)(uintptr_t)what, GetCurrentProcess(), &wanted, SYNCHRONIZE, FALSE, 0)
+        && WaitForSingleObject(wanted, 0) == WAIT_OBJECT_0;
+    if (wanted) CloseHandle(wanted);
+    CloseHandle(helper);
+    return ok ? bd_press_secure() : ERROR_ACCESS_DENIED;
+}
+
 static DWORD WINAPI on_control(DWORD what, DWORD type, void *data, void *context) {
     (void)type, (void)data, (void)context;
     return what == SERVICE_CONTROL_INTERROGATE ? NO_ERROR : ERROR_CALL_NOT_IMPLEMENTED;
@@ -338,8 +380,10 @@ static void WINAPI serve(DWORD count, WCHAR **words) {
     SERVICE_STATUS_HANDLE h = RegisterServiceCtrlHandlerExW(SERVICE, on_control, NULL);
     if (!h) return;
     SetServiceStatus(h, &now);
-    // Behind the service's name come the words of whoever started it. Only the numbers in them are used.
-    now.dwWin32ExitCode = count >= 3 ? start_helper(wcstoul(words[count - 2], NULL, 10), wcstoul(words[count - 1], NULL, 10)) : ERROR_INVALID_PARAMETER;
+    // Behind the service's name, which may be there twice, come the words of whoever started it. Two numbers are
+    // always the last of them.
+    DWORD a = count >= 3 ? wcstoul(words[count - 2], NULL, 10) : 0, b = count >= 3 ? wcstoul(words[count - 1], NULL, 10) : 0;
+    now.dwWin32ExitCode = count < 3 ? ERROR_INVALID_PARAMETER : wcscmp(words[count - 3], L"secure") ? start_helper(a, b) : press_secure(a, b);
     now.dwCurrentState = SERVICE_STOPPED;
     SetServiceStatus(h, &now);
 }

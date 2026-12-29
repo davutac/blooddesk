@@ -228,7 +228,7 @@ test "going home discards an unfinished password" {
 
 test "a server of one's own is kept with its key, and codes typed here lead there" {
     let key = "0123456789abcdef"
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { std.sys.MemFs } {
             let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
             defer desk.close()

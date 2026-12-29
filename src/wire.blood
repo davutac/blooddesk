@@ -44,6 +44,9 @@ pub const ALLOW_KEYBOARD: u8 = 2
 pub const ALLOW_CLIPBOARD: u8 = 4
 pub const ALLOW_AUDIO: u8 = 8
 pub const ALLOW_ALL: u8 = 15
+/// People switch these two as one, and what `Msg.Act` and `Msg.Type` ask for comes along. They stay two bits,
+/// because older versions know them as such, and because the mouse alone can be taken.
+pub const ALLOW_CONTROL: u8 = 3
 /// Only in `Msg.Allowed`, in place of `ALLOW_MOUSE`: someone over there is using the mouse. It comes back.
 pub const MOUSE_TAKEN: u8 = 16
 /// Only there too: this host shows where someone without the mouse points. One from before that exists does not.
@@ -51,6 +54,22 @@ pub const CAN_POINT: u8 = 32
 /// Only there too: whoever loses the connection to this host can go on with what the two agreed on. Without it
 /// nobody tries, because an older host could not tell them from someone its owner has just sent away.
 pub const CAN_RETURN: u8 = 64
+
+// What a visitor can have the other computer do, as a bit set in `Msg.Can`, and one at a time in `Msg.Act`.
+/// Ctrl+Alt+Del, which Windows takes from nobody but a keyboard and itself.
+pub const ACT_SECURE: u8 = 1
+pub const ACT_LOCK: u8 = 2
+pub const ACT_RESTART: u8 = 4
+/// Keeps the mouse and the keyboard over there from doing anything, until it is switched off again.
+pub const ACT_BLOCK: u8 = 8
+/// Only in `Msg.Can`: it takes `Msg.Type`.
+pub const ACT_TYPE: u8 = 16
+/// Only there too: `ACT_BLOCK` is on.
+pub const ACT_BLOCKED: u8 = 32
+/// Only there too: after a restart this visitor can connect again without anyone doing something there.
+pub const ACT_RETURNS: u8 = 64
+/// Longest text for `Msg.Type`.
+pub const TYPE_MAX: u64 = 4_096
 
 // What the owner's window asks of the BloodDesk in the background, as a bit set in `Msg.Order`: a new
 // rotating password, the settings file is new, start over. The background says the second one too.
@@ -191,7 +210,16 @@ pub enum Msg {
     Invitation(bd.p2p.Status)
     // Both ways: a part of a copied picture, as `bd.picture` cuts it.
     Picture { part: Vec<u8>, last: bool }
+    // Host to viewer: what it would do for this one right now, as `ACT_*`. An older host never says so.
+    Can(u8)
+    // Viewer to host: do this, one of `ACT_*`, or with `on` false no longer.
+    Act { what: u8, on: bool }
+    // Viewer to host: type this there, for where nothing can be pasted.
+    Type(str)
 }
+
+/// Switches `bit`, which may be several that belong together. It counts as on when all of them are.
+pub fn flip(bits: u8, bit: u8) -> u8 { if bits & bit == bit { bits & ~bit } else { bits | bit } }
 
 pub fn is_av1(codec: u32) -> bool { codec & (CODEC_AV1 | CODEC_AV1_HDR) != 0 }
 

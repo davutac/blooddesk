@@ -94,7 +94,7 @@ test "a visit goes on after the connection was lost, as often as that happens, t
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(settings()?, .None, 0) { desk, seat =>
                 let visit = first(desk)
@@ -128,7 +128,7 @@ test "a new password from the owner also keeps out whoever lost the connection" 
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(settings()?, .None, 0) { desk, seat =>
                 if !lose(cut, desk, seat) { return "nobody noticed" }
@@ -146,7 +146,7 @@ test "a new password counts even before the computer notices that someone lost t
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(settings()?, .None, 0) { desk, seat =>
                 pull(cut, .All)
@@ -166,7 +166,7 @@ test "whoever is sent away while the connection is lost stays away, though the p
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(choosing()?, .Some("correct horse"), 0) { desk, seat =>
                 pull(cut, .All)
@@ -184,7 +184,7 @@ test "whoever is sent away just after the connection was lost stays away, though
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { open_lan: true, ..settings()? }, .None, 0) { desk, seat =>
                 let visit = first(desk)
@@ -203,7 +203,7 @@ test "where nobody needs a password a visit goes on by itself too" {
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { open_lan: true, ..settings()? }, .None, 0) { desk, seat =>
                 if !lose(cut, desk, seat) { return "nobody noticed" }
@@ -220,7 +220,7 @@ test "whoever loses only one direction never visits twice, and leaves at once" {
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(choosing()?, .Some("correct horse"), HOST_PORT) { desk, seat =>
                 let visit = first(desk)
@@ -262,7 +262,7 @@ test "another computer at that address is a question, and hears nothing of what 
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             let barn = bd.host.Desk.new(bd.config.HostConfig { open_lan: true, ..settings()? }, "Barn")
             defer barn.close()

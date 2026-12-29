@@ -11,13 +11,13 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["bd_*"]
         macos: Link {
-            c_sources: ["native/mac/host_mac.m", "native/mac/view_mac.m", "native/mac/sys_mac.m", "native/mac/hand_mac.m", "native/mac/point_mac.m", "native/mac/notice_mac.m", "native/mac/tab_mac.m", "native/mac/update_mac.m", "native/mac/tray_mac.m"]
+            c_sources: ["native/mac/host_mac.m", "native/mac/view_mac.m", "native/mac/sys_mac.m", "native/mac/hand_mac.m", "native/mac/point_mac.m", "native/mac/notice_mac.m", "native/mac/tab_mac.m", "native/mac/update_mac.m", "native/mac/tray_mac.m", "native/mac/act_mac.m"]
             include_dirs: ["native"]
             c_flags: ["-std=c23", "-fobjc-arc"]
             frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "CoreMedia", "CoreVideo", "IOKit", "Metal", "QuartzCore", "ScreenCaptureKit", "Security", "ServiceManagement", "SystemConfiguration", "VideoToolbox"]
         }
         windows: Link {
-            c_sources: ["native/win/host_win.c", "native/win/view_win.c", "native/win/paint_win.c", "native/win/sys_win.c", "native/win/monitor_win.c", "native/win/helper_win.c", "native/win/hand_win.c", "native/win/point_win.c", "native/win/notice_win.c", "native/win/tab_win.c", "native/win/service_win.c", "native/win/wall_win.c", "native/win/update_win.c", "native/win/tray_win.c"]
+            c_sources: ["native/win/host_win.c", "native/win/view_win.c", "native/win/paint_win.c", "native/win/sys_win.c", "native/win/monitor_win.c", "native/win/helper_win.c", "native/win/hand_win.c", "native/win/point_win.c", "native/win/notice_win.c", "native/win/tab_win.c", "native/win/service_win.c", "native/win/wall_win.c", "native/win/update_win.c", "native/win/tray_win.c", "native/win/act_win.c"]
             include_dirs: ["native"]
             c_flags: ["-std=c23", "-D_WIN32_WINNT=0x0A00", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
             libs: ["advapi32", "avrt", "cfgmgr32", "crypt32", "d3d11", "dcomp", "dwmapi", "dxgi", "dxguid", "gdi32", "imm32", "iphlpapi", "mfplat", "mfuuid", "ncrypt", "newdev", "ole32", "oleaut32", "runtimeobject", "setupapi", "shcore", "shell32", "strmiids", "user32", "userenv", "uuid", "windowscodecs", "winhttp", "winmm", "wintrust", "ws2_32", "wtsapi32"]

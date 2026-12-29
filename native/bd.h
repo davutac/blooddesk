@@ -27,7 +27,8 @@ enum {
     BD_SHOWN = 27,      // while something is measured. ts: capture time, a: decoded at, b: presented at
     BD_POKE = 28        // nothing happened: whoever waits should look around
 };
-enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8 };
+enum { BD_TYPED = 29 }; // only for bd_input. a: a character, whatever keys there are for it
+enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8, BD_MENU_ACT = 9, BD_MENU_REFRESH = 10 };
 // Events belong to a side: the host, or one of the views, which are 1 to BD_VIEWS. What the host hears has
 // its own, so that it never waits for a picture to go out.
 enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };
@@ -37,6 +38,9 @@ enum { BD_HEVC = 1, BD_HEVC_422 = 2, BD_AV1 = 4, BD_HEVC_HDR = 8, BD_AV1_HDR = 1
 #define BD_WHITE 203
 enum { BD_CAN_CAPTURE = 1, BD_CAN_CONTROL = 2, BD_WALLED = 4, BD_PUBLIC = 8 }; // the last two: the firewall keeps others out, or does so because this network counts as public
 enum { BD_TAB_HOME = 0, BD_TAB_HANGS = 1, BD_TAB_OPENS = 2 }; // it goes to its place in the band, hangs from the mouse, or becomes the next window to open
+// What a visitor can have this computer do. The last three only say something: BD_TYPED works, input is blocked, and
+// after a restart someone can connect again without anyone here. As in src/wire.blood.
+enum { BD_ACT_SECURE = 1, BD_ACT_LOCK = 2, BD_ACT_RESTART = 4, BD_ACT_BLOCK = 8, BD_ACT_TYPE = 16, BD_ACT_BLOCKED = 32, BD_ACT_RETURNS = 64 };
 enum { BD_MINIMIZE = 1, BD_ZOOM = 2, BD_FILL = 3, BD_RAISE = 4 };
 enum { BD_MONITOR_NONE = 0, BD_MONITOR_OFFERED = 1, BD_MONITOR_READY = 2, BD_MONITOR_OLD = 3 }; // OLD: it has to be set up again
 enum { BD_HELPER_NONE = 0, BD_HELPER_OFFERED = 1, BD_HELPER_READY = 2, BD_HELPER_OLD = 3 }; // OLD: of another version
@@ -125,6 +129,7 @@ void bd_aim(uint64_t socket, uint32_t ipv4);         // what follows goes there.
 void bd_clipboard_watch(uint32_t side, uint32_t on);  // a view hears of changes only while it is in front
 void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len);
 void bd_clipboard_picture(uint32_t side, const uint8_t *png, size_t len, const uint8_t *rgba, size_t size, uint32_t w, uint32_t h); // Windows needs the pixels too, macOS gets none
+uint32_t bd_clipboard_text(uint8_t *out, size_t room); // what is on it now, private or not. How long that is. More than there is room for: nothing is written
 uint64_t bd_clipboard_revision(void);
 uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len);
 
@@ -134,6 +139,8 @@ void bd_capture_stop(void);
 void bd_key_frame(void);
 void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d);
 void bd_input_release(uint32_t what);                 // lets go of the mouse buttons (1), the keys (2) or both (3)
+uint32_t bd_acts(void);                               // what bd_do would do right now, as BD_ACT_*. Never waits. 0: it is only a test picture
+void bd_do(uint32_t what, uint32_t on);               // Ctrl+Alt+Del, lock the screen, restart, or block the input of the people here until `on` is 0
 uint32_t bd_mouse_idle(void);                         // how long ago someone at this computer used its mouse, in ms. UINT32_MAX: not during this visit
 // Shows where a visitor means, with their name next to it: from DOWN to UP it follows them, then it goes by
 // itself, or at once with GONE. A click here takes it away, and still reaches what is under it. Positions

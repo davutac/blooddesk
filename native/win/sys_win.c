@@ -504,6 +504,26 @@ void bd_clipboard_picture(uint32_t side, const uint8_t *png, size_t len, const u
     if (pixels) GlobalFree(pixels);
 }
 
+// Whoever has it typed somewhere means what they copied, also out of a password manager.
+uint32_t bd_clipboard_text(uint8_t *out, size_t room) {
+    char *text = NULL;
+    size_t len = 0;
+    AcquireSRWLockExclusive(&clip_lock);
+    if (open_clipboard(NULL)) {
+        text = read_text(&len);
+        // It only reads what the clipboard sync would carry.
+        if (!text && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
+            if (h && GlobalSize(h) > CLIP_MAX) len = CLIP_MAX;
+        }
+        CloseClipboard();
+    }
+    ReleaseSRWLockExclusive(&clip_lock);
+    if (text && len <= room) memcpy(out, text, len);
+    free(text);
+    return (uint32_t)len;
+}
+
 uint64_t bd_clipboard_revision(void) { return GetClipboardSequenceNumber(); }
 
 // Only short codes and the rotating password. Exclude them from history and roaming, and do

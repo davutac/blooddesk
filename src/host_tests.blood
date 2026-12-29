@@ -22,6 +22,24 @@ test "what was granted stays the same when asked again" {
     assert granted(held, std.u32.MAX) & bd.wire.ALLOW_MOUSE == 0
 }
 
+test "only whoever has both the mouse and the keyboard has this computer do things" {
+    let acts = bd.wire.ACT_LOCK | bd.wire.ACT_RESTART | bd.wire.ACT_RETURNS
+    assert acts_for(acts, bd.wire.ALLOW_ALL, true) == acts
+    assert acts_for(acts, bd.wire.ALLOW_CONTROL, false) == bd.wire.ACT_LOCK | bd.wire.ACT_RESTART
+    for rights in [0u8, bd.wire.ALLOW_MOUSE, bd.wire.ALLOW_KEYBOARD, bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL] { assert acts_for(acts, rights, true) == 0 }
+}
+
+test "either of the two Control and Alt keys goes with Delete" {
+    assert has_both([0xE0u16, 0xE2]) && has_both([0xE6u16, 0x04, 0xE4])
+    assert !has_both([0xE0u16, 0xE4]) && !has_both([0xE2u16, 0xE3]) && !has_both([])
+}
+
+test "what is typed for a visitor has no keys in it but Enter and Tab" {
+    assert to_type("a\tb\n") == [0x0A, 0x62, 0x09, 0x61]
+    assert to_type("\u{1b}[31m\u{7f}é😀") == [0x1F600, 0xE9, 0x6D, 0x31, 0x33, 0x5B]
+    assert to_type("").is_empty()
+}
+
 test "no two visitors point in the same colour" {
     for dice in [0u32, 1, 7, 12_345, std.u32.MAX] {
         let taken: Vec<u32> = []
@@ -85,7 +103,7 @@ const HERE: Options = Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthet
 
 @tag("video")
 test "what one visitor may do is nothing to the others" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         let (home, ann) = (bd.crypt.random32()?, bd.crypt.Identity.from_seed(bd.crypt.random32()?))
         let known = std.enc.hex_str(ann.known_to(bd.crypt.Identity.from_seed(home).public))
         let config = bd.config.HostConfig { seed: std.enc.hex_str(home), allow: bd.wire.ALLOW_KEYBOARD }
@@ -141,7 +159,7 @@ test "what one visitor may do is nothing to the others" {
 
 @tag("video")
 test "what a visitor does not want stays off, also the next time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         let home = std.test.TempDir.with_prefix("blooddesk")?
         defer home.close_quiet()
         let me = bd.crypt.Identity.from_seed(bd.crypt.random32()?)
@@ -158,7 +176,7 @@ test "what a visitor does not want stays off, also the next time" {
             defer { let _ = served.join_ok() }
             defer desk.stop.store(true, .Release)
             assert soon() { desk.status.with { st => st.port != 0 } }
-            let without = bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_KEYBOARD
+            let without = bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL
             for again in [false, true] {
                 let book = bd.viewer.Book.new("Ann", .Some(me), bd.config.load_viewer(home.path()), .Some(home.path()))
                 defer book.close()
@@ -247,7 +265,7 @@ priv fn come_late(desk: Desk, port: u16, password: str, meanwhile: () -> bool) -
 }
 
 test "a password is good for nothing once there is a new one, also for someone who has said hello" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
         defer desk.close()
         scope {

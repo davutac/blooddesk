@@ -14,6 +14,8 @@ const AWAY_HZ: u32 = 1
 const LOOK_EVERY_US: u64 = 3_000_000
 /// How long to try to reach a host again after the connection to it was lost.
 const RETURN_US: u64 = 60_000_000
+/// The same after the person here had it restart. For so long after that, a lost connection counts as the restart.
+const RESTART_US: u64 = 300_000_000
 /// Said with the question for a password that a visit needs to go on.
 const ASK_AGAIN: str = "The connection was lost, and going on takes the password there is now."
 
@@ -72,6 +74,8 @@ pub struct Face {
     pub host: str = ""
     /// Its identity as hex, known from then on.
     pub whom: str = ""
+    /// `bd.wire.OS_*`, once it has let the person here in.
+    pub os: u8 = 0
     /// It was visited before, so that this is no surprise.
     pub known: bool = false
     /// What the host lets the person here do, and what they want to.
@@ -79,6 +83,10 @@ pub struct Face {
     pub uses: u8 = bd.wire.ALLOW_ALL
     /// The host shows where someone without the mouse points.
     pub can_point: bool = false
+    /// What the host would do for the person here, as `bd.wire.ACT_*`.
+    pub can: u8 = 0
+    /// The connection is gone because the person here had that computer restart.
+    pub restarting: bool = false
     pub stream: str = ""
     pub displays: u8 = 1
     /// The numbers over the picture, as `bd.stats` tells them. Empty when nobody wants them.
@@ -160,6 +168,10 @@ pub struct Seat {
     fresh: std.sync.Mutex<Vec<bd.stats.Shown>>
     /// The decoder lost its place and needs a key frame.
     bad_picture: Atomic<bool>
+    /// When the person last had that computer restart. 0: not since it was last there.
+    restart_us: Atomic<u64>
+    /// What they want typed there: empty, or one text.
+    typing: std.sync.Mutex<Vec<str>>
 }
 
 pub fn Seat.new(side: u32) -> Seat {
@@ -187,11 +199,14 @@ pub fn Seat.new(side: u32) -> Seat {
         stats: Atomic.new(false)
         fresh: std.sync.Mutex.new([])
         bad_picture: Atomic.new(false)
+        restart_us: Atomic.new(0)
+        typing: std.sync.Mutex.new([])
     }
 }
 
 pub fn Seat.close(move s: Seat) {
-    let Seat { shown, fresh, order, face, answer, link, whom, want, sizes, .. } = move s
+    let Seat { shown, fresh, order, face, answer, link, whom, want, sizes, typing, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move typing)
     let _ = std.sync.Mutex.into_inner(move whom)
     let _ = std.sync.Mutex.into_inner(move sizes)
     let _ = std.sync.Mutex.into_inner(move shown)
@@ -210,6 +225,8 @@ pub fn Seat.begin(seat: Seat, order: Order) {
     seat.front.store(true, .Release)
     seat.received.store(0, .Relaxed)
     seat.rtt_us.store(0, .Relaxed)
+    seat.restart_us.store(0, .Release)
+    seat.typing.with { mut t => t.clear() }
     seat.shown.with { mut v => v.clear() }
     seat.answer.with { mut a => a.clear() }
     seat.order.with { mut o => o = order.clone() }
@@ -266,6 +283,11 @@ pub struct Options {
     pub size: u32 = 0
     /// Empty where they cannot be chosen.
     pub sizes: Vec<bd.wire.Size> = []
+    /// As in `Face`, and whether the visit is by a code, which is only good for one connection.
+    pub can: u8 = 0
+    pub invited: bool = false
+    /// `bd.wire.OS_*` of the computer over there, or 0.
+    pub os: u8 = 0
     /// What arrives, and from how far away.
     pub about: str = ""
 }
@@ -284,7 +306,7 @@ pub fn Seat.options(seat: Seat) -> Options {
         hdr: if seat.can_hdr.load(.Relaxed) { .Some(seat.hdr.load(.Relaxed)) } else { .None }
         display: w.display.to_u32(), displays: f.displays.to_u32()
         size: if sizes.all.find_index({ z => z == sizes.chosen }) is .Some(i) { i.to_u32() + 1 } else { 0 }
-        sizes: sizes.all.clone()
+        sizes: sizes.all.clone(), can: f.can, invited: f.invited, os: f.os
         about: if f.stream.is_empty() || rtt == 0 { f.stream.clone() } else { "${f.stream}, ${trip(rtt)}" }
     }
 }
@@ -299,11 +321,28 @@ pub fn Options.pick(mut o: Options, what: u32, value: u32) {
     if what == bd.native.MENU_SWAP { o.swap = value != 0 }
     if what == bd.native.MENU_STATS { o.stats = value != 0 }
     if what == bd.native.MENU_HDR { o.hdr = .Some(value != 0) }
+    if what == bd.native.MENU_ACT && value & bd.wire.ACT_BLOCK.to_u32() != 0 {
+        o.can = if value & bd.native.ACT_OFF == 0 { o.can | bd.wire.ACT_BLOCKED } else { o.can & ~bd.wire.ACT_BLOCKED }
+    }
 }
 
 /// A round trip in words.
 pub fn trip(us: u32) -> str {
     if us < 1_000 { "under 1 ms away" } else { "${(us + 500) / 1_000} ms away" }
+}
+
+/// Has the host type `text`, which must not be longer than `bd.wire.TYPE_MAX`.
+pub fn Seat.type(seat: Seat, text: str) needs { bd.native.Native } {
+    // There is one kind of line there, whatever this one has.
+    let plain = text.replace("\r\n", "\n").replace("\r", "\n")
+    seat.typing.with { mut t => t = [plain.clone()] }
+    bd.native.Native.poke(seat.side)
+}
+
+/// Whether the host may be gone because the person here had it restart.
+priv fn Seat.restarts(seat: Seat) -> bool needs { std.sys.Clock } {
+    let since = seat.restart_us.load(.Acquire)
+    since != 0 && bd.link.now_us() < since + RESTART_US
 }
 
 /// What the person wants to do there.
@@ -712,13 +751,16 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     let tries: u64 = 0
     // That has happened, so there may be something from back then to forget.
     let cut = false
+    // What to say if the host only ended the visit and did not restart.
+    let farewell: Option<Parting> = .None
     while !seat.stop.load(.Acquire) {
         seat.at(if until.is_some() { .Reconnecting } else { .Reaching })
         let .Some((answer, keys)) = (if meeting.is_some() { greeting.take() } else { greet(seat.stop, sock, mut ears, to, until ?? std.u64.MAX) }) else {
             if seat.stop.load(.Acquire) { return .None }
             if meeting.is_some() { return .Some(Parting { title: "No answer from the host", text: bd.p2p.UNREACHABLE }) }
             if until is .Some(end) {
-                if !seat.rest(tries, end) { return if seat.stop.load(.Acquire) { .None } else { .Some(gave_up(seat.look().host)) } }
+                if !seat.rest(tries, end) { return if seat.stop.load(.Acquire) { .None } else { .Some(gave_up(seat.look())) } }
+                farewell = .None
                 tries += 1
                 // It may have another address by now, or this computer another network.
                 to = resolve(o.to) ?? to
@@ -729,6 +771,8 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
                 text: "Check that BloodDesk is open there, and that no firewall blocks UDP port ${to.port()}."
             })
         }
+        // It answers right away, so it was never gone.
+        if farewell.is_some() { return farewell }
         if meeting is .Some(m) {
             if m.expired() { return .Some(expired()) }
             if !matches_invite(m.identity, answer) {
@@ -761,8 +805,8 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             // Also where nobody needs a password: its owner may have sent this visitor away in the meantime.
             proof.push_bytes(bd.crypt.prove(w.key, keys.binding))
         } else if answer.lock is .Open {
-            // Starting over is for the person here to decide.
-            if until.is_some() { return .Some(not_back(host)) }
+            // Starting over is for the person here to decide, and by restarting it they did.
+            if until.is_some() && !seat.look().restarting { return .Some(not_back(host)) }
         } else {
             if until.is_some() {
                 note = ASK_AGAIN
@@ -828,7 +872,12 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
                     continue
                 }
                 // Nobody asks for a password there.
-                if why is .WrongPassword && answer.lock is .Open && until.is_some() { return .Some(not_back(host)) }
+                if why is .WrongPassword && answer.lock is .Open && until.is_some() {
+                    if !seat.look().restarting || way.is_none() { return .Some(not_back(host)) }
+                    // A computer that restarted remembers nothing of this visit.
+                    way = .None
+                    continue
+                }
                 if !(why is .WrongPassword) || o.hidden { return .Some(refusal(why, host)) }
                 note = if left == 0 { "That was the last try for now. Wait half a minute." } else if until.is_some() { ASK_AGAIN } else if left == 1 { "Wrong password. 1 try left." } else { "Wrong password. $left tries left." }
                 until = .None
@@ -844,7 +893,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
                 s.goodbye(seat, book, sock, mut ears)
                 bd.native.Native.clipboard_watch(seat.side, 0)
                 if seat.stop.load(.Acquire) { return .None }
-                return .Some(if until.is_some() { gave_up(host) } else { Parting { title: "$host stopped answering" } })
+                return .Some(if until.is_some() { gave_up(seat.look()) } else { Parting { title: "$host stopped answering" } })
             }
             _ => {}
         }
@@ -869,6 +918,8 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         tries = 0
         note = ""
         seat.over.store(false, .Release)
+        seat.restart_us.store(0, .Release)
+        seat.face.with { mut f => f.restarting = false }
         seat.at(.Live)
         scope {
             let hands = fork { control(seat, book, sock, uses.to_u32(), decodes, o.measure) }
@@ -880,11 +931,15 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             bd.native.Native.poke(seat.side)
         }
         bd.native.Native.clipboard_watch(seat.side, 0)
+        let restarts = seat.restarts()
+        // Some say goodbye before they restart.
+        let gone = if s.is_lost() { s.takes_back || restarts } else { restarts && s.phase is .Over(.HostEnded) }
         // A code is only good for one connection.
-        if s.is_lost() && s.takes_back && !seat.stop.load(.Acquire) && meeting.is_none() && !o.once {
-            seat.hold()
+        if gone && !seat.stop.load(.Acquire) && meeting.is_none() && !o.once {
+            seat.hold(restarts)
             cut = true
-            until = .Some(bd.link.now_us() + RETURN_US)
+            until = .Some(bd.link.now_us() + if restarts { RESTART_US } else { RETURN_US })
+            if !s.is_lost() { farewell = s.leave(seat, book, sock, mut ears) }
             continue
         }
         return s.leave(seat, book, sock, mut ears)
@@ -936,11 +991,14 @@ priv fn Seat.rest(seat: Seat, tries: u64, until_us: u64) -> bool needs { std.sys
 }
 
 /// Leaves the last picture there, and nothing that still acts on the other computer.
-priv fn Seat.hold(seat: Seat) needs { bd.native.Native } {
+priv fn Seat.hold(seat: Seat, restarting: bool) needs { bd.native.Native } {
     seat.link.with { mut l => l.clear() }
+    seat.typing.with { mut t => t.clear() }
     seat.face.with { mut f =>
         f.stage = .Reconnecting
+        f.restarting = restarting
         f.allow = 0
+        f.can = 0
         f.can_point = false
         f.stats = ""
     }
@@ -962,7 +1020,10 @@ priv fn Seat.drain(seat: Seat) -> Option<Vec<bd.wire.Msg>> needs { bd.native.Nat
 }
 
 priv fn lost(host: str, text: str = "") -> Parting { Parting { title: "The connection to $host was lost", text: text.clone() } }
-priv fn gave_up(host: str) -> Parting { lost(host, "It did not come back within a minute.") }
+priv fn gave_up(f: Face) -> Parting {
+    if !f.restarting { return lost(f.host, "It did not come back within a minute.") }
+    Parting { title: "${f.host} has not come back yet", text: "It was restarted from here five minutes ago. Someone may have to sign in there first." }
+}
 priv fn not_back(host: str) -> Parting { lost(host, "$host does not go on with this visit. You can start a new one.") }
 
 /// Exchanges hellos. Nothing when nobody answers for five seconds or until `end_us`, or after `stop`.
@@ -1081,7 +1142,10 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
             let mine = if std.os.target() is .Windows { bd.wire.OS_WINDOWS } else { bd.wire.OS_MAC }
             let chosen: Option<bool> = book.prefs.with { p => p.swap }
             seat.swap.store(chosen ?? (os != mine), .Release)
-            seat.face.with { mut f => f.displays = displays }
+            seat.face.with { mut f =>
+                f.displays = displays
+                f.os = os
+            }
         }
         .Allowed(bits) => {
             s.allow = bits
@@ -1092,6 +1156,7 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
             }
             seat.settle()
         }
+        .Can(bits) => seat.face.with { mut f => f.can = bits }
         .Stream { codec, w, h, fps } => {
             let name = bd.wire.codec_name(codec)
             s.picture = "$w × $h, $name"
@@ -1296,6 +1361,7 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
             offered = now
             seat.on_link { mut l => l.tell(sock, .Decodes(now)) }
         }
+        if seat.typing.with({ mut t => (try t.pop()).ok() }) is .Some(text) { seat.on_link { mut l => l.tell(sock, .Type(text.clone())) } }
         if bd.native.Native.wait(seat.side, mut ev, 250) == 0 { continue }
         let shows = seat.face.with { f => points(f) }
         if ev.kind == bd.native.BLUR { pointing = false }
@@ -1321,6 +1387,13 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
                 seat.on_link { mut l => l.tell(sock, .Resize(size)) }
             } else if ev.a == bd.native.MENU_USES {
                 seat.use_only(book, ev.b.to_u8())
+            } else if ev.a == bd.native.MENU_REFRESH {
+                // The next report asks for it.
+                seat.bad_picture.store(true, .Release)
+            } else if ev.a == bd.native.MENU_ACT {
+                let what = (ev.b & 0xFF).to_u8()
+                if what == bd.wire.ACT_RESTART { seat.restart_us.store(bd.link.now_us(), .Release) }
+                seat.on_link { mut l => l.tell(sock, .Act { what, on: ev.b & bd.native.ACT_OFF == 0 }) }
             } else {
                 seat.on_menu(book, ev.a, ev.b)
             }
