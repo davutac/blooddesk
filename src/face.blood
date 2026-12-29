@@ -205,6 +205,8 @@ pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
         if t.face.stage is .Asking { chosen, .. } {
             return page.child("password").child(if chosen { "hidden" } else { "typed" })
         }
+    } else if win is .Main && a.page is .Settings && a.naming {
+        return root_id().child("home").child("settings").child("all").child("list").child("online").child("name").child("server")
     } else if win is .Main && a.page is .Settings && a.choosing {
         return root_id().child("home").child("settings").child("all").child("list").child("sharing").child("choose").child(if a.show_draft { "visible" } else { "draft" })
     }
@@ -778,7 +780,7 @@ priv fn draw_internet(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let (title, hint) = match a.invitation {
         .Idle => ("Over the internet", if sharing { "Get a code for someone on another network." } else { "Share this computer to get a code." })
         .Finding => ("Getting a code…", "Looking for a direct way to this computer.")
-        .Ready { code, expires } => (code.clone(), "They type it into Connect  ·  ${remaining(expires, a.now_s)}")
+        .Ready { code, expires } => (code.clone(), "They type it into Connect${if a.server.is_empty() { "" } else { ", with ${a.server} as the server in Settings" }}  ·  ${remaining(expires, a.now_s)}")
         .Asking { name, expires } => ("$name wants to connect", "Is that who you gave the code?  ·  ${remaining(expires, a.now_s)}")
         .Connecting => ("Connecting…", "Keep BloodDesk open on both computers.")
         .Failed(why) => ("That didn’t work", why.clone())
@@ -1715,7 +1717,7 @@ pub fn waiting(a: bd.app.App) -> str {
 
 priv fn draw_settings(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let c = a.choices
-    v.key(.Escape, ui.Mods {}, .Open { page: if a.choosing { .Settings } else { .Connect } })
+    v.key(.Escape, ui.Mods {}, .Open { page: if a.choosing || a.naming { .Settings } else { .Connect } })
     let side = std.f32.floor((page_w(a) - LIST_W) / 2.0) + GUTTER
     v.scroll("all", ui.Box { h: .Fill }) { mut v =>
         v.col("list", ui.Box { pad: inset(side, 0.0, side, APART) }) { mut v =>
@@ -1767,6 +1769,8 @@ priv fn draw_settings(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
                     draw_switch("monitor", .Screen, "Virtual monitor", note, on, .ToggleExtra { which: .Monitor }, mut v)
                 }
             }
+            v.spacer("gap3", pt(1.0), pt(16.0))
+            v.col("online", card) { mut v => draw_server(a, mut v) }
             if a.can_update || !a.fingerprint.is_empty() {
                 v.spacer("gap2", pt(1.0), pt(16.0))
                 v.col("card", card) { mut v =>
@@ -1893,6 +1897,32 @@ priv fn draw_kind(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         v.row("change", ui.Box { h: pt(32.0), pad: inset(28.0, 0.0, 0.0, 0.0) }) { mut v => soft_button("change", "Change my password", .ChangeOwn, mut v) }
         v.spacer("air", pt(1.0), pt(12.0))
     }
+}
+
+/// Where codes lead.
+priv fn draw_server(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    v.row("own", setting_row()) { mut v =>
+        icon("icon", .Globe, QUIET, mut v)
+        let note = if a.naming {
+            "Leave it empty to use BloodDesk’s own. Both computers need the same one."
+        } else if a.server.is_empty() {
+            "Codes go through BloodDesk’s own server."
+        } else {
+            "Codes go through ${a.server}."
+        }
+        draw_words("Server", note, mut v)
+        if !a.naming { soft_button("change", "Change", .ChangeServer, mut v) }
+    }
+    if !a.naming { return }
+    let ready = a.new_server().is_some()
+    v.row("name", ui.Box { style: enter_style(mut v), h: pt(FIELD_H), gap: 8.0, pad: inset(28.0, 0.0, 0.0, 0.0), align: .Center }) { mut v =>
+        let spec = ui.FieldSpec { h: pt(FIELD_H), style: field_style(prompt_id(a), a.server_draft.is_empty(), mut v, GROUND) }
+        v.field("server", "desk.example.com", a.server_draft, spec) { move text => bd.app.Msg.ServerDraft { text } }
+        if ready { v.on_key(.Enter, ui.Mods {}, .SaveServer) }
+        quiet_button("cancel", "Cancel", .Open { page: .Settings }, mut v)
+        main_button("save", "Save", 76.0, FIELD_H, ready, .SaveServer, mut v)
+    }
+    v.spacer("air", pt(1.0), pt(12.0))
 }
 
 /// Something one can do, but does not have to.

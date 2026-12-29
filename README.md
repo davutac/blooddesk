@@ -35,7 +35,8 @@ control, allow Screen Recording and Accessibility when BloodDesk asks.
   There is no relay.
 - A [small online service](docs/usage.md#over-the-internet) introduces two computers that share a code. It
   sees their IP addresses, but never the code, the screen or a password. A public server of Cloudflare
-  tells them which address their router shows.
+  tells them which address their router shows. You can [run your own server](docs/self-hosting.md) instead of
+  both.
 - The cryptography comes from Blood's standard library, which **has not been audited**.
 
 [Using BloodDesk](docs/usage.md) explains every feature and limit, and [Building BloodDesk](docs/building.md)

@@ -186,6 +186,34 @@ test "going home discards an unfinished password" {
     a.draft.set("unfinished")
     let _ = a.go_home()
     assert a.draft.text.is_empty() && !a.choosing && !a.show_draft
+    let b = App { name: "Study", page: .Settings, naming: true, server_draft: "desk." }
+    let _ = b.go_home()
+    assert b.server_draft.is_empty() && !b.naming
+}
+
+test "a server of one's own is kept, and codes typed here lead there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
+            defer desk.close()
+            let around = Around.new("One", .None, Start {})
+            defer around.close()
+            let a = App { name: "One", page: .Settings }
+            for (typed, server) in [("desk example", Option<str>.None), ("https://Desk.example.com/", .Some("desk.example.com")), (" ", .Some(""))] {
+                a.naming = true
+                a.server_draft = typed.clone()
+                assert a.new_server() == server && a.wants_go()
+                a.save_server(desk, .Some("/home"))
+                assert a.naming == server.is_none()
+                if server is .Some(name) {
+                    assert bd.config.load_host("/home").server == name && desk.config.with { c => c.server == name }
+                }
+            }
+            a.server = "desk.example.com"
+            a.open(around, bd.viewer.Order { code: "K7QF-2MPA" }, "", 0)
+            assert around.seats[0].order.with { o => o.server == "desk.example.com" && o.code == "K7QF-2MPA" }
+        }
+    }
 }
 
 test "Windows gets no title bar from the toolkit, because ours is there" {

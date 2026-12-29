@@ -20,6 +20,8 @@ pub struct Order {
     pub to: str = ""
     /// Instead of that, what `bd.code.read` made of a code for a visit over the internet.
     pub code: str = ""
+    /// Where that code leads, as `HostConfig.server`.
+    pub server: str = ""
     /// Tried before asking.
     pub password: Option<str> = .None
     /// Decodes without a window.
@@ -458,11 +460,12 @@ priv fn matches_invite(identity: [u8; 32], answer: bd.crypt.Answer) -> bool {
 priv fn expired() -> Parting { Parting { title: "The code expired", text: "Ask for a new one and try again." } }
 priv fn no_address() -> Parting { Parting { title: "Couldn’t start a direct connection", text: bd.p2p.NO_ADDRESS } }
 
-priv fn no_room(why: bd.code.Trouble) -> Parting {
+priv fn no_room(why: bd.code.Trouble, server: str) -> Parting {
     match why {
+        .Gone if !server.is_empty() => Parting { title: "That code doesn’t work", text: "A code lasts five minutes and works once. Both computers need the same server in Settings, and this one uses $server." }
         .Gone => Parting { title: "That code doesn’t work", text: "Check it with the other person. A code lasts five minutes and works once." }
         .Taken => Parting { title: "That code was already used", text: "Ask for a new one." }
-        .Unreachable => Parting { title: "Couldn’t look up the code", text: bd.host.NO_EXCHANGE }
+        .Unreachable => Parting { title: "Couldn’t look up the code", text: bd.host.no_exchange(server) }
     }
 }
 
@@ -504,7 +507,7 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
             // Two NATs only open for each other if both sides know what the other one shows.
             if invite.routes.nat.is_some() {
                 stun.start(bd.link.now_us())
-                stun.found(bd.stun.server(), bd.link.now_us())
+                stun.found(bd.stun.server(room.server), bd.link.now_us())
             }
             let packet = std.bytes.Bytes.with_capacity(2048)
             while (gateway.pending() || stun.pending()) && !seat.stop.load(.Acquire) {
@@ -525,7 +528,7 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
     }
     let secret = bd.crypt.random32() catch { _ => return .Err(Parting { title: "Couldn’t answer the host" }) }
     let .Some((reply, path)) = invite.reply(raw, mine, secret) else { return .Err(no_address()) }
-    if room.answer(bd.code.Reply { name: book.name.clone(), reply }) is .Some(why) { return .Err(no_room(why)) }
+    if room.answer(bd.code.Reply { name: book.name.clone(), reply }) is .Some(why) { return .Err(no_room(why, room.server)) }
     seat.at(.Waiting { expires: invite.expires })
     let gone = Atomic.new(false)
     let done = Atomic.new(false)
@@ -590,9 +593,9 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     let local = std.sys.SocketAddr.unspecified(0)
     let n = bd.native.Network {}
     if !o.code.is_empty() {
-        let room = bd.code.Room.of(o.code) catch { _ => return .Some(no_room(.Unreachable)) }
+        let room = bd.code.Room.of(o.code, o.server) catch { _ => return .Some(no_room(.Unreachable, o.server)) }
         let raw = match room.join() {
-            .Err(why) => return .Some(no_room(why))
+            .Err(why) => return .Some(no_room(why, o.server))
             .Ok(b) => b
         }
         let invite = match verify(book, raw) {

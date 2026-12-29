@@ -1,0 +1,10 @@
+{
+	log {
+		# It would record who asked whenever something goes wrong.
+		exclude http.log.error http.handlers.reverse_proxy
+	}
+}
+
+{$DOMAIN} {
+	reverse_proxy exchange:8787
+}

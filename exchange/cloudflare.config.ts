@@ -23,7 +23,7 @@ export default defineConfig({
 			Rooms: exports.durableObject({ storage: "sqlite" }),
 		},
 		env: {
-			// Enough for every room that one source or network may have in src/index.ts: per minute, a
+			// Enough for every room that one source or network may have in src/rooms.ts: per minute, a
 			// host asks 30 times and a visitor 20 times.
 			SOURCE_LIMIT: bindings.rateLimit({
 				namespace: "4780",

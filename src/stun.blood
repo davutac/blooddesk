@@ -1,4 +1,4 @@
-/// Asks a public server which address and port a NAT shows to others (RFC 8489), from the very socket
+/// Asks a server which address and port a NAT shows to others (RFC 8489), from the very socket
 /// that a visit is to use. Asking also keeps that port open while the owner decides.
 ///
 /// The server learns this computer's public address and nothing else. It is only asked once someone gets
@@ -6,7 +6,9 @@
 namespace bd.stun
 
 /// Of the same company that runs the exchange, which sees the same addresses.
-pub const SERVER: str = "stun.cloudflare.com:3478"
+pub const SERVER: str = "stun.cloudflare.com"
+/// The usual one, and what `exchange/compose.yaml` opens.
+const PORT: u64 = 3478
 const COOKIE: u32 = 0x2112_A442
 const HEADER: u64 = 20
 const TRIES: u64 = 3
@@ -15,7 +17,11 @@ const LOOKUP_US: u64 = 5_000_000
 /// A NAT may forget a port that was silent for half a minute.
 const RENEW_US: u64 = 15_000_000
 
-pub fn server() -> Option<std.sys.SocketAddr> needs { std.sys.Dns } { bd.viewer.resolve(SERVER) }
+/// The one that goes with `exchange`, which is empty for ours. A server of someone's own is both.
+pub fn server(exchange: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let host = if exchange.is_empty() { SERVER.clone() } else { exchange.split(":")[0].clone() }
+    bd.viewer.resolve("$host:$PORT")
+}
 
 @derive(Copy, Eq)
 priv enum Phase {

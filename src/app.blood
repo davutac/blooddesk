@@ -255,6 +255,10 @@ pub struct App {
     pub choosing: bool = false
     pub draft: bd.hidden.Hidden = bd.hidden.Hidden {}
     pub show_draft: bool = false
+    /// Where codes lead, as `HostConfig.server`, and what the owner is typing instead.
+    pub server: str = ""
+    pub naming: bool = false
+    pub server_draft: str = ""
     /// The latest copy owns the check mark until its timer expires.
     pub copied: Option<CopyItem> = .None
     pub copy_id: u32 = 0
@@ -299,6 +303,9 @@ pub enum Msg {
     DraftHidden { change: ui.FieldChange }
     Draft { text: str }
     SaveOwn
+    ChangeServer
+    ServerDraft { text: str }
+    SaveServer
     To { text: str }
     Visit { spot: Spot }
     /// The Return key: whatever the page of a tab is waiting for. 0 is home.
@@ -679,6 +686,7 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     }
     a.tick_update(around, now)
     a.choices = desk.config.with { c => Choices.of(c) }
+    a.server = desk.config.with { c => c.server.clone() }
     a.take_code(st.password)
     a.fingerprint = st.fingerprint.clone()
     a.sharing = if st.port == 0 && around.failed.load(.Acquire) {
@@ -1125,10 +1133,12 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             if a.choices.has_own {
                 a.change(desk, home) { mut c => c.use_chosen = true }
             } else {
+                a.cancel_draft()
                 a.choosing = true
             }
         }
         .ChangeOwn => {
+            a.cancel_draft()
             a.page = .Settings
             a.choosing = true
         }
@@ -1137,6 +1147,13 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .DraftHidden { change } => { if a.choosing { a.draft.edit(move change, false) } }
         .Draft { text } => { if a.choosing { a.draft.set(move text) } }
         .SaveOwn => a.save_own(desk, home)
+        .ChangeServer => {
+            a.cancel_draft()
+            a.naming = true
+            a.server_draft = a.server.clone()
+        }
+        .ServerDraft { text } => { if a.naming { a.server_draft = move text } }
+        .SaveServer => a.save_server(desk, home)
         .To { text } => a.to = move text
         .Visit { spot } => {
             a.gone_us = bd.link.now_us()
@@ -1172,7 +1189,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             if a.front == 0 && a.page == page {
                 if page is .Connect {
                     cmds.focus(bd.face.address_id())
-                } else if a.choosing && !a.show_draft && a.draft.text.is_empty() {
+                } else if a.naming || a.choosing && !a.show_draft && a.draft.text.is_empty() {
                     cmds.focus(bd.face.prompt_id(a))
                 }
             }
@@ -1238,7 +1255,7 @@ pub fn App.is_stray(a: App, now_us: u64) -> bool { now_us < a.gone_us + TWICE_US
 
 /// Whether the current page has something to submit. Only the focused field or button takes Return.
 pub fn App.wants_go(a: App) -> bool {
-    if a.front != 0 { true } else if a.page is .Settings { a.choosing } else { !a.to.trim().is_empty() }
+    if a.front != 0 { true } else if a.page is .Settings { a.choosing || a.naming } else { !a.to.trim().is_empty() }
 }
 
 /// The Return key.
@@ -1246,7 +1263,7 @@ priv fn App.go(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>
     if a.index_of(tab) is .Some(i) { a.answer(around, i); return }
     if tab != 0 || a.front != 0 || !a.wants_go() { return }
     if a.page is .Settings {
-        a.save_own(desk, home)
+        if a.naming { a.save_server(desk, home) } else { a.save_own(desk, home) }
     } else {
         let to = a.to.trim().clone()
         a.to = ""
@@ -1324,7 +1341,9 @@ pub fn App.open(mut a: App, around: Around, o: bd.viewer.Order, name: str, os: u
         return
     }
     a.tabs.retain { t => t.seat != free }
-    around.seats[free].begin(o)
+    let order = o.clone()
+    order.server = a.server.clone()
+    around.seats[free].begin(order)
     let _ = around.jobs.try_send(free)
     a.serial += 1
     a.front = a.serial
@@ -1352,6 +1371,21 @@ priv fn App.cancel_draft(mut a: App) {
     a.choosing = false
     a.show_draft = false
     a.draft.clear()
+    a.naming = false
+    a.server_draft = ""
+}
+
+/// The server the owner is typing, or empty for the one of BloodDesk. Nothing while it cannot be one.
+pub fn App.new_server(a: App) -> Option<str> {
+    if a.server_draft.trim().is_empty() { .Some("") } else { bd.code.read_server(a.server_draft) }
+}
+
+/// A code that someone already has stays where it is.
+pub fn App.save_server(mut a: App, desk: bd.host.Desk, home: Option<str>) needs { std.sys.Fs } {
+    if !a.naming { return }
+    let .Some(server) = a.new_server() else { return }
+    a.cancel_draft()
+    a.change(desk, home) { mut c => c.server = server.clone() }
 }
 
 priv fn App.save_own(mut a: App, desk: bd.host.Desk, home: Option<str>) needs { std.sys.Fs, std.sys.Random } {

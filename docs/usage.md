@@ -79,7 +79,10 @@ just that. It sees the public IP address and port, but not the code or the other
 only asks it once you get or enter a code, and every 15 seconds until the visit starts, so that the
 router keeps the port open. If the host has a public IPv4 address, neither computer asks.
 
-Screen, sound and input never pass through either of them. They travel directly between the two
+**Your own server.** You can [run both services yourself](self-hosting.md) and name that server in
+Settings, on both computers. BloodDesk then asks neither of the two above.
+
+Screen, sound and input never pass through any of them. They travel directly between the two
 computers, which means that each can see the other’s address.
 
 **How it connects.** BloodDesk reads the network settings on each computer. It can use a public

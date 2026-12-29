@@ -1,6 +1,6 @@
 namespace bd.code
 
-/// What `exchange/src/index.ts` does, without the network.
+/// What `exchange/src/rooms.ts` does, without the network.
 @derive(Eq, Show)
 pub struct Held {
     pub id: str
@@ -11,6 +11,8 @@ pub struct Held {
 }
 
 pub struct Rooms {
+    /// Who runs it. Anyone else is not there.
+    pub server: str = ""
     pub all: Vec<Held> = []
     pub down: bool = false
     /// Everything anyone has sent.
@@ -51,15 +53,15 @@ pub fn Rooms.ask(mut st: Rooms, room: str, verb: str, body: [u8]) -> std.Result<
 }
 
 pub layer Memory(move state: std.sync.Shared<std.sync.Mutex<Rooms>>): Exchange {
-    fn ask(room: [u8], verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
+    fn ask(server: str, room: [u8], verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
         let id = std.enc.hex_str(room)
-        std.sync.Shared.with_mutex<Rooms, std.Result<Vec<u8>, Trouble>>(state, |mut st: Rooms| -> std.Result<Vec<u8>, Trouble> { st.ask(id, verb, body) })
+        std.sync.Shared.with_mutex<Rooms, std.Result<Vec<u8>, Trouble>>(state, |mut st: Rooms| -> std.Result<Vec<u8>, Trouble> { if st.server == server { st.ask(id, verb, body) } else { .Err(.Unreachable) } })
     }
 }
 
 /// For tests that have nothing to do with codes.
 pub layer Nowhere: Exchange {
-    fn ask(_room: [u8], _verb: str, _body: [u8]) -> std.Result<Vec<u8>, Trouble> { assert false }
+    fn ask(_server: str, _room: [u8], _verb: str, _body: [u8]) -> std.Result<Vec<u8>, Trouble> { assert false }
 }
 
 test "a code is read the way people type it, and names of computers are not codes" {
@@ -73,6 +75,16 @@ test "a code is read the way people type it, and names of computers are not code
     for typed in ["", "K7QF-2MP", "K7QF-2MPAA", "K7Q-F2MPA", "K7QF_2MPA", "K7QF-2MP0", "K7QF-2MPO", "K7QFé2MP", "TEST-DESK", "desktop7",
         "192.168.1.2", "server22:47800", "abcd.ef2"] {
         assert read(typed).is_none()
+    }
+}
+
+test "a server is read the way people type or paste it" {
+    for (typed, server) in [("desk.example.com", "desk.example.com"), (" https://Desk.Example.com/ ", "desk.example.com"), ("desk.example.com:8443", "desk.example.com:8443"), ("192.0.2.7", "192.0.2.7"), ("attic", "attic")] {
+        assert read_server(typed) == .Some(server.clone())
+    }
+    for typed in ["", " ", "https://", "http://desk.example.com", "desk.example.com/v1", "desk.example.com:0", "desk.example.com:65536", "desk:", ":443", "a:b:c", "desk..com",
+        ".com", "-desk.com", "desk-.com", "me@desk.com", "desk com", "désk.com", "desk?x", "desk#x"] {
+        assert read_server(typed).is_none()
     }
 }
 

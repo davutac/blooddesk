@@ -38,6 +38,8 @@ pub struct HostConfig {
     pub chosen: Option<Chosen> = .None
     /// Ask for the chosen password rather than the rotating one.
     pub use_chosen: bool = false
+    /// Where codes lead, here and when visiting others. Empty for the one of BloodDesk.
+    pub server: str = ""
 }
 
 @derive(std.Json, Eq, Show)
