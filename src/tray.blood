@@ -6,6 +6,10 @@ pub struct Sign {
     /// `bd.native.TRAY_*`.
     pub state: u32
     pub words: str
+    /// The visits the owner can end from there, as `bd.wire.Visitor.session`.
+    pub visits: Vec<u32> = []
+    /// Who they are, in the same order, a line for each.
+    pub names: str = ""
 }
 
 /// How things are. `sharing`: the owner wants to let others in.
@@ -13,5 +17,7 @@ pub fn sign(st: bd.host.Status, sharing: bool) -> Sign {
     if !sharing { return Sign { state: bd.native.TRAY_OFF, words: "Sharing is off" } }
     // Something else has the port, or it is about to.
     if st.port == 0 { return Sign { state: bd.native.TRAY_WAITING, words: "Not ready for visitors yet" } }
-    Sign { state: if st.viewers.is_empty() { bd.native.TRAY_ON } else { bd.native.TRAY_BUSY }, words: bd.host.who(st.viewers) }
+    if st.viewers.is_empty() { return Sign { state: bd.native.TRAY_ON, words: bd.host.who([]) } }
+    let names = [bd.host.name_of(v.name) for v in st.viewers]
+    Sign { state: bd.native.TRAY_BUSY, words: bd.host.who(st.viewers), visits: [v.session for v in st.viewers], names: std.text.join(names, "\n") }
 }

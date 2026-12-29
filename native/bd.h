@@ -47,6 +47,7 @@ enum { BD_HELPER_NONE = 0, BD_HELPER_OFFERED = 1, BD_HELPER_READY = 2, BD_HELPER
 enum { BD_SERVICE_NONE = 0, BD_SERVICE_OFFERED = 1, BD_SERVICE_READY = 2, BD_SERVICE_OLD = 3, BD_SERVICE_BLOCKED = 4 }; // BLOCKED: the owner has to allow it first
 // How this computer is shared in the background. OFF: its owner does not want that now. WAITING: it cannot yet. BUSY: someone is here.
 enum { BD_TRAY_NONE = 0, BD_TRAY_OFF = 1, BD_TRAY_WAITING = 2, BD_TRAY_ON = 3, BD_TRAY_BUSY = 4 };
+enum { BD_TRAY_FLIPPED = -1 }; // what bd_tray answers when the owner turned sharing on or off
 enum { BD_GO_ON = 0, BD_END = 1, BD_END_SOON = 2 };
 enum { BD_POINT_GONE = 0, BD_POINT_DOWN = 1, BD_POINT_MOVE = 2, BD_POINT_UP = 3 };
 
@@ -184,8 +185,10 @@ uint32_t bd_service_wish(const uint8_t *owner, size_t len); // in what it runs: 
 // the main thread can.
 void bd_stay_hidden(uint32_t ms);
 // Shows that in the menu bar, or next to the clock on Windows, with a menu that opens the window. `words` say
-// it too. NONE takes it away. From the main thread, again and again. 1: the owner turned sharing on or off.
-int32_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint8_t *home, size_t home_len);
+// it too. The menu can also end each of the `visits`, with the names of who is there in the same order, a line for
+// each. NONE takes it away. From the main thread, again and again. Answers what the owner picked since the last
+// time: BD_TRAY_FLIPPED, the visit to end, or 0 for neither.
+int64_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint32_t *visits, size_t count, const uint8_t *names, size_t names_len, const uint8_t *home, size_t home_len);
 
 // Viewer. Each view draws one remote screen inside a window of the program, below the band at its top.
 // These come from the thread that owns the session:

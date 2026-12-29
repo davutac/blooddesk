@@ -124,13 +124,14 @@ priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std
         }
         defer served.join_ok()
         defer desk.stop.store(true, .Release)
-        defer { let _ = bd.native.Native.tray(bd.native.TRAY_NONE, "", "") }
+        defer { let _ = bd.native.Native.tray(bd.native.TRAY_NONE, "", [], "", "") }
         loop {
             bd.native.Native.stay_hidden(200)
             round += 1
             if desk.saved.swap(false, .AcqRel) { desk.read_again(home) }
             let sign = desk.status.with { st => bd.tray.sign(st, desk.config.with { c => c.sharing }) }
-            if bd.native.Native.tray(sign.state, sign.words, home) != 0 { desk.flip_sharing(home) }
+            let picked = bd.native.Native.tray(sign.state, sign.words, sign.visits, sign.names, home)
+            if picked == bd.native.TRAY_FLIPPED { desk.flip_sharing(home) } else if picked > 0 { desk.dismiss(picked.to_u32()) }
             if desk.restart.load(.Acquire) { break }
             let wish = if round % 5 == 0 { bd.native.Native.service_wish(owner) } else { bd.native.GO_ON }
             let free = desk.status.with { st => st.viewers.is_empty() }

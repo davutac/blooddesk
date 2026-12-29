@@ -88,6 +88,8 @@ pub const TRAY_OFF: u32 = 1
 pub const TRAY_WAITING: u32 = 2
 pub const TRAY_ON: u32 = 3
 pub const TRAY_BUSY: u32 = 4
+/// What `Native.tray` answers when the owner turned sharing on or off.
+pub const TRAY_FLIPPED: i64 = -1
 
 // What `Native.service_wish` answers.
 pub const GO_ON: u32 = 0
@@ -295,9 +297,10 @@ pub shareable extern service Native {
     /// Takes `ms` milliseconds.
     fn stay_hidden(ms: u32) = "bd_stay_hidden";
     /// For the one in the background, from its main thread: shows one of `TRAY_*` and `words` in the menu bar, or
-    /// next to the clock on Windows. The menu there opens a window with the settings in `home`. Answers 1 when
-    /// the owner has used it to turn sharing on or off.
-    fn tray(state: u32, words: [u8], home: [u8]) -> i32 = "bd_tray";
+    /// next to the clock on Windows. The menu there opens a window with the settings in `home`, and can end each of
+    /// the `visits`. `names` says who they are, in the same order and a line for each. Answers what the owner picked
+    /// since the last time: `TRAY_FLIPPED`, the visit to end, or 0 for neither.
+    fn tray(state: u32, words: [u8], visits: [u32], names: [u8], home: [u8]) -> i64 = "bd_tray";
     fn view_open(view: u32, o: View) -> i32 = "bd_view_open";
     fn view_close(view: u32) = "bd_view_close";
     fn view_scale(view: u32, scale: u32) = "bd_view_scale";

@@ -10,14 +10,23 @@
 #include <wchar.h>
 
 enum { TRAY_LOOK = WM_APP + 1, TRAY_GONE, TRAY_USED };
-enum { PICK_OPEN = 1, PICK_SHARE };
+enum { PICK_OPEN = 1, PICK_SHARE, PICK_GUEST }; // the last one and those after it: the guests, in their order
 #define WORDS_MAX 512
+#define GUESTS_MAX 8 // as in src/host.blood
+#define NAME_MAX 80  // more than bd.wire.printable leaves
 
-static SRWLOCK lock = SRWLOCK_INIT; // guards these two
+typedef struct {
+    uint32_t visit;
+    WCHAR name[NAME_MAX];
+} Guest;
+
+static SRWLOCK lock = SRWLOCK_INIT; // guards these four
 static uint32_t state;
 static WCHAR words[WORDS_MAX];
+static Guest guests[GUESTS_MAX];
+static int guest_count;
 
-static volatile LONG flipped;
+static volatile LONG64 picked; // what bd_tray answers next
 static HANDLE ready; // the thread has its window, or cannot have one
 static HWND window;
 static UINT reborn;  // the taskbar is new, and knows none of the icons
@@ -101,19 +110,34 @@ static void open_window(void) {
     started = it.hProcess;
 }
 
+// For a menu. Alone, an & underlines the letter after it. `out` has room for twice as much as `text`.
+static void escape(const WCHAR *text, WCHAR *out) {
+    for (; *text; text++) {
+        if (*text == '&') *out++ = '&';
+        *out++ = *text;
+    }
+    *out = 0;
+}
+
 static void open_menu(HWND w, int x, int y) {
     WCHAR text[WORDS_MAX], plain[WORDS_MAX * 2];
     uint32_t now = look(text);
-    size_t n = 0;
-    // Alone, this sign underlines the letter after it.
-    for (const WCHAR *c = text; *c; c++) {
-        if (*c == '&') plain[n++] = '&';
-        plain[n++] = *c;
-    }
-    plain[n] = 0;
+    // Others may come and go while the menu is open.
+    Guest there[GUESTS_MAX];
+    AcquireSRWLockShared(&lock);
+    int count = guest_count;
+    memcpy(there, guests, sizeof there);
+    ReleaseSRWLockShared(&lock);
     HMENU m = CreatePopupMenu();
     if (!m) return;
+    escape(text, plain);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, plain);
+    for (int i = 0; i < count; i++) {
+        WCHAR name[NAME_MAX * 2], line[NAME_MAX * 2 + 16];
+        escape(there[i].name, name);
+        swprintf(line, ARRAYSIZE(line), L"Disconnect %ls", name);
+        AppendMenuW(m, MF_STRING, PICK_GUEST + i, line);
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, PICK_OPEN, L"Open BloodDesk");
     AppendMenuW(m, MF_STRING | (now == BD_TRAY_OFF ? MF_UNCHECKED : MF_CHECKED), PICK_SHARE, L"Share this computer");
@@ -123,7 +147,8 @@ static void open_menu(HWND w, int x, int y) {
     PostMessageW(w, WM_NULL, 0, 0);
     DestroyMenu(m);
     if (pick == PICK_OPEN) open_window();
-    if (pick == PICK_SHARE) InterlockedExchange(&flipped, 1);
+    if (pick == PICK_SHARE) InterlockedExchange64(&picked, BD_TRAY_FLIPPED);
+    if (pick >= PICK_GUEST) InterlockedExchange64(&picked, there[pick - PICK_GUEST].visit);
 }
 
 static LRESULT CALLBACK on_tray(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
@@ -162,7 +187,21 @@ static DWORD WINAPI run(void *unused) {
     return 0;
 }
 
-int32_t bd_tray(uint32_t now, const uint8_t *text, size_t len, const uint8_t *home, size_t home_len) {
+// Fills `out` with who is there, and answers how many that are.
+static int list(Guest out[GUESTS_MAX], const uint32_t *visits, size_t count, const uint8_t *names, size_t len) {
+    int n = 0;
+    for (size_t at = 0; n < GUESTS_MAX && (size_t)n < count; n++) {
+        size_t end = at;
+        while (end < len && names[end] != '\n') end++;
+        out[n].visit = visits[n];
+        int k = end > at ? MultiByteToWideChar(CP_UTF8, 0, (const char *)names + at, (int)(end - at), out[n].name, NAME_MAX - 1) : 0;
+        out[n].name[k] = 0;
+        at = end < len ? end + 1 : len;
+    }
+    return n;
+}
+
+int64_t bd_tray(uint32_t now, const uint8_t *text, size_t len, const uint32_t *visits, size_t count, const uint8_t *names, size_t names_len, const uint8_t *home, size_t home_len) {
     static HANDLE thread;
     // Before the owner has signed in there is nobody to show it to, and what it opened would have every right.
     if (bd_is_system()) return 0;
@@ -182,13 +221,17 @@ int32_t bd_tray(uint32_t now, const uint8_t *text, size_t len, const uint8_t *ho
     WCHAR next[WORDS_MAX];
     int n = len && len < WORDS_MAX ? MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, next, WORDS_MAX - 1) : 0;
     next[n] = 0;
+    Guest here[GUESTS_MAX] = {0};
+    int found = list(here, visits, count, names, names_len);
     AcquireSRWLockExclusive(&lock);
     BOOL same = state == now && !wcscmp(words, next);
     state = now;
     wcscpy(words, next);
+    memcpy(guests, here, sizeof guests);
+    guest_count = found;
     ReleaseSRWLockExclusive(&lock);
     // Without this it would stay there until the mouse touches it.
     if (now == BD_TRAY_NONE) SendMessageTimeoutW(window, TRAY_GONE, 0, 0, SMTO_NORMAL, 1000, NULL);
     else if (!same) PostMessageW(window, TRAY_LOOK, 0, 0);
-    return InterlockedExchange(&flipped, 0);
+    return InterlockedExchange64(&picked, 0);
 }
