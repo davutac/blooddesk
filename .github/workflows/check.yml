@@ -27,7 +27,8 @@ jobs:
           persist-credentials: false
 
       - name: Take the Blood that releases are made with
-        run: sed -n 's/^  \(BLOOD_[A-Z0-9_]*\): /\1=/p' .github/workflows/release.yml | tee -a "$GITHUB_ENV"
+        run: |
+          sed -n 's/^  \(BLOOD_[A-Z0-9_]*\): /\1=/p' .github/workflows/release.yml | tee -a "$GITHUB_ENV"
 
       - name: Set up Blood
         run: |
@@ -76,7 +77,8 @@ jobs:
 
       - name: Take the Blood that releases are made with
         shell: bash
-        run: sed -n 's/^  \(BLOOD_[A-Z0-9_]*\): /\1=/p' .github/workflows/release.yml | tee -a "$GITHUB_ENV"
+        run: |
+          sed -n 's/^  \(BLOOD_[A-Z0-9_]*\): /\1=/p' .github/workflows/release.yml | tee -a "$GITHUB_ENV"
 
       - name: Set up Blood
         run: |
