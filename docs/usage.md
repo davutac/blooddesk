@@ -78,8 +78,9 @@ means that each can see the other’s address.
 
 **How it connects.** BloodDesk reads the network settings on each computer. It can use a public
 IPv4 address, ask the local IPv4 router for a temporary port, or use global IPv6 addresses on both
-computers. If the host can only connect out, the visitor can offer a reachable IPv4 address. The
-host then starts the connection once you allow it.
+computers. If the host can only connect out over IPv4, the visitor can offer a reachable IPv4 address.
+Once you allow the visit, both computers try every route they have and stay on the first that works.
+So if IPv6 is blocked somewhere, IPv4 can still carry the visit, and the other way round.
 
 **Temporary ports.** Getting or entering a code can ask your own router for a UDP mapping
 using [PCP](https://www.rfc-editor.org/rfc/rfc6887.html) or [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html).

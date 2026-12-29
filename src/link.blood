@@ -87,8 +87,9 @@ pub fn open_socket(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, bd.
     move sock
 }
 
-/// Only the host needs extra sockets. The LAN listener and the owner's local channel
-/// are never mapped. A visit stays on the socket and address family that admitted it.
+/// The host needs extra sockets for visits over the internet: the LAN listener and the owner's local
+/// channel are never mapped. A visitor needs one while it tries IPv6 next to IPv4. A visit stays on
+/// the socket and address family that admitted it.
 pub struct Sockets {
     pub main: std.os.Fd
     four: std.sync.Mutex<Option<std.os.Fd>>
@@ -153,6 +154,25 @@ pub fn Sockets.receive_invited(s: Sockets, v6: bool, mut into: std.bytes.Bytes) 
     s.extra(v6).with { slot =>
         if slot is .Some(fd) { receive(fd, mut into) } else { Option<std.sys.SocketAddr>.None }
     }
+}
+
+/// What a visitor sends goes out on the one of its sockets that speaks the family of `to`.
+pub fn Sockets.reach(s: Sockets, to: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net, std.tasks.Tasks, bd.native.Native } {
+    s.extra(to is .V6 { .. }).with { slot =>
+        if slot is .Some(fd) { transmit(fd, to, packet) } else { transmit(s.main, to, packet) }
+    }
+}
+
+/// A visitor goes on with the socket that `peer` answered, and closes the other one.
+pub fn Sockets.keep(mut s: Sockets, mut e: Ears, peer: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll } {
+    if peer is .V6 { .. } {
+        let six = s.six.with { mut slot => slot.take() }
+        if move six is .Some(fd) {
+            let _ = try std.sys.Poll.deregister_fd(mut e.poller, s.main.borrow())
+            std.sys.Net.close_quiet(std.mem.replace(mut s.main, move fd))
+        }
+    }
+    s.stop_listening(mut e)
 }
 
 /// Waits for packets on the registered sockets.

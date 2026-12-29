@@ -9,9 +9,14 @@ priv fn outside(port: u16) -> std.sys.SocketAddr {
     std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0000 | port.to_u32()), port)
 }
 
+@derive(Copy, Eq)
+priv enum Family { Four, Six }
+
 priv struct Routers {
     pmp: bool = false
     excessive: bool = false
+    /// Nothing gets through over this one.
+    broken: Option<Family> = .None
     mapped: Vec<u16> = []
     // The source of a datagram already on the wire survives the deletion of its lease.
     assigned: Vec<u16> = []
@@ -101,6 +106,7 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
         let to = std.sync.Shared.with_mutex<Routers, u16>(state, |mut st: Routers| -> u16 {
             let dst = if addr is .V4 { ip, .. } && ip.bits() >> 16 == 0x0B01 { (ip.bits() & 65535).to_u16() } else { addr.port() }
             assert bd.p2p.usable(addr) && addr == st.external(dst)
+            if st.broken == .Some(if addr is .V6 { .. } { .Six } else { .Four }) { return 0 }
             if !st.opened.contains((src, dst)) { st.opened.push((src, dst)) }
             if st.mapped.contains(dst) || st.opened.contains((dst, src)) || addr is .V4 { .. } && st.direct.contains(addr) { dst } else { 0 }
         })
@@ -277,9 +283,9 @@ test "either side can end it before the visit, and hears when the other one does
 }
 
 /// Only one side can accept unsolicited IPv4 packets. In the IPv6 case neither firewall does.
-priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: bool, connected: bool)
+priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: bool, connected: bool, broken: Option<Family> = .None)
     needs { bd.native.System } fails { std.os.Errno } {
-    let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
+    let routers = std.sync.Shared.new_mutex<Routers>(Routers { broken })
     defer std.sync.Shared.release_mutex<Routers>(move routers)
     let handle = routers.share()
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
@@ -322,10 +328,10 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
                 seat.leave()
                 assert within(3_000) { !seat.taken() && names(desk).is_empty() }
             }
-            assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool {
+            assert within(3_000) { std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool {
                 st.mapped.is_empty() && st.removed == (if mapped { 1 } else { 0 }) && st.requests == st.removed &&
                     st.opened.len() == (if connected { 2 } else { 0 })
-            })
+            }) }
         }
     }
 }
@@ -365,6 +371,21 @@ test "a visitor without IPv6 can supply an IPv4 mapping in reply to an IPv6 invi
     let host = bd.native.Network { ipv4: 0x0A00_0002, ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(host, WIFI, true, true)?
+    }
+}
+
+@tag("video")
+test "with IPv4 and IPv6 on both sides, the one that works carries the visit" {
+    let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
+    let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
+    // Either side may be the one whose router maps a port.
+    let near = bd.native.Network { ipv4: WIFI.ipv4, gateway: WIFI.gateway, ipv6: six }
+    let far = bd.native.Network { ipv4: 0x0A00_0002, ipv6: six_away }
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        for broken in [Family.Four, Family.Six] {
+            try_route(near, far, true, true, .Some(broken))?
+            try_route(far, near, true, true, .Some(broken))?
+        }
     }
 }
 

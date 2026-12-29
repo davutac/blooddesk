@@ -1,17 +1,14 @@
 /// How two computers that share a code (`bd.code`) find a direct way to each other. The host makes an
-/// invite and the visitor a reply, each with a public key. Either side can supply the reachable
-/// endpoint. Nothing is sent to the visitor before the owner of the host has let them in, and that
-/// takes the place of the password.
+/// invite and the visitor a reply, each with a public key and every address it may be reached at. Both
+/// try all of them, and the first that works carries the visit. Nothing is sent to the visitor before
+/// the owner of the host has let them in, and that takes the place of the password.
 namespace bd.p2p
 
 pub const LIFETIME_S: u64 = 300
-pub const VERSION: u8 = 3
+pub const VERSION: u8 = 4
 pub const UNREACHABLE: str = "These networks may block direct UDP. Try another network or a VPN."
 pub const NO_ADDRESS: str = "Neither side has a direct route. Try another network or a VPN."
 pub const MOVED: str = "The network changed. Start again with a new code."
-/// On IPv4 the side behind a closed router can initiate the connection. Never send to this
-/// marker. Learn its address only from a packet that proves possession of the approved key.
-pub const OUTBOUND: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0)
 const DETAILS: u64 = 72
 const RETURN_DETAILS: u64 = 32
 /// How long it may take to find a route and leave the invite at the exchange.
@@ -41,43 +38,90 @@ pub fn usable(addr: std.sys.SocketAddr) -> bool {
     true
 }
 
-priv fn write_address(mut b: std.bytes.Bytes, addr: std.sys.SocketAddr) {
-    if addr == OUTBOUND { b.push_byte(0); return }
-    match addr {
-        .V4 { ip, .. } => { b.push_byte(4); b.push_u32_be(ip.bits()) }
-        .V6 { ip, .. } => { b.push_byte(6); b.push_bytes(ip.octets()) }
+/// Where one side may be reached. All empty if it can only connect out: then the other side never sends
+/// first, and learns the address from a packet that proves possession of the approved key.
+@derive(Eq, Show)
+pub struct Routes {
+    /// A public address, or a port that the router has mapped. Takes packets from anyone.
+    pub four: Option<std.sys.SocketAddr> = .None
+    /// What a NAT shows to others. Takes packets only once this side has sent some to them.
+    pub nat: Option<std.sys.SocketAddr> = .None
+    /// The firewall in front of it usually wants the same.
+    pub six: Option<std.sys.SocketAddr> = .None
+}
+
+const FOUR: u8 = 1
+const NAT: u8 = 2
+const SIX: u8 = 4
+
+pub fn Routes.all(r: Routes) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for route in [r.four, r.nat, r.six] {
+        if route is .Some(addr) && !out.contains(addr) { out.push(addr) }
     }
-    b.push_u16_be(addr.port())
+    out
 }
 
-priv fn read_address(b: [u8]) -> Option<std.sys.SocketAddr> {
-    if b.len() == 1 && b[0] == 0 { return .Some(OUTBOUND) }
-    let addr = if b.len() == 7 && b[0] == 4 {
-        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 1)), std.bytes.load_u16_be(b, 5))
-    } else if b.len() == 19 && b[0] == 6 {
+pub fn Routes.is_empty(r: Routes) -> bool { r == Routes {} }
+
+priv fn Routes.valid(r: Routes) -> bool {
+    r.all().all({ a => usable(a) }) && !(r.four is .Some(.V6 { .. })) && !(r.nat is .Some(.V6 { .. })) && !(r.six is .Some(.V4 { .. }))
+}
+
+/// The routes of `them` that a side with `mine` can use. Nothing if the two cannot meet at all: over IPv6
+/// that takes an address on both sides, over IPv4 a reachable one on either, or a NAT on both.
+priv fn towards(them: Routes, mine: Routes) -> Option<Routes> {
+    let out = them
+    if mine.six.is_none() { out.six = .None }
+    if out.six.is_none() && them.four.is_none() && mine.four.is_none() && !(them.nat.is_some() && mine.nat.is_some()) { return .None }
+    .Some(out)
+}
+
+/// Which routes there are, and then their addresses.
+priv fn write_routes(mut b: std.bytes.Bytes, r: Routes) {
+    b.push_byte((if r.four.is_some() { FOUR } else { 0 }) | (if r.nat.is_some() { NAT } else { 0 }) | (if r.six.is_some() { SIX } else { 0 }))
+    for route in [r.four, r.nat, r.six] {
+        let .Some(addr) = route else { continue }
+        match addr {
+            .V4 { ip, .. } => b.push_u32_be(ip.bits())
+            .V6 { ip, .. } => b.push_bytes(ip.octets())
+        }
+        b.push_u16_be(addr.port())
+    }
+}
+
+priv fn read_four(b: [u8]) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 0)), std.bytes.load_u16_be(b, 4))
+}
+
+/// The routes in front of the last `tail` bytes.
+priv fn routes_of(b: [u8], tail: u64) -> Option<Routes> {
+    if b.len() <= tail || b[0] > (FOUR | NAT | SIX) { return .None }
+    let has = b[0]
+    let size = 1 + (if has & FOUR != 0 { 6 } else { 0 }) + (if has & NAT != 0 { 6 } else { 0 }) + (if has & SIX != 0 { 18 } else { 0 })
+    if b.len() != size + tail { return .None }
+    let r = Routes {}
+    let at: u64 = 1
+    if has & FOUR != 0 { r.four = .Some(read_four(b[at..at + 6])); at += 6 }
+    if has & NAT != 0 { r.nat = .Some(read_four(b[at..at + 6])); at += 6 }
+    if has & SIX != 0 {
         let ip: [u8; 16] = [0; 16]
-        let _ = std.slice.copy_bytes(mut ip, b[1..17])
-        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), std.bytes.load_u16_be(b, 17))
-    } else { return .None }
-    if usable(addr) { .Some(addr) } else { .None }
-}
-
-/// The address in front of the last `tail` bytes.
-priv fn address_of(b: [u8], tail: u64) -> Option<std.sys.SocketAddr> {
-    if b.len() <= tail { return .None }
-    read_address(b[0..b.len() - tail])
+        let _ = std.slice.copy_bytes(mut ip, b[at..at + 16])
+        r.six = .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), std.bytes.load_u16_be(b, at + 16)))
+    }
+    if r.valid() { .Some(r) } else { .None }
 }
 
 pub struct Invite {
-    pub peer: std.sys.SocketAddr
+    pub routes: Routes
     pub expires: u64
     pub identity: [u8; 32]
     public_key: [u8; 32]
 }
 
-priv fn signed(me: bd.crypt.Identity, secret: [u8; 32], addr: std.sys.SocketAddr, expires: u64) -> Vec<u8> {
+priv fn signed(me: bd.crypt.Identity, secret: [u8; 32], routes: Routes, expires: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
-    write_address(mut b, addr)
+    write_routes(mut b, routes)
     b.push_u64_be(expires)
     b.push_bytes(me.public)
     b.push_bytes(std.crypto.x25519_public(secret))
@@ -87,49 +131,38 @@ priv fn signed(me: bd.crypt.Identity, secret: [u8; 32], addr: std.sys.SocketAddr
 }
 
 pub fn read_invite(b: [u8]) -> Option<Invite> {
-    let peer = address_of(b, DETAILS + 64)?
+    let routes = routes_of(b, DETAILS + 64)?
     let end = b.len() - 64
     let identity = bd.crypt.array32(b[end - 64..end - 32])
     if !bd.crypt.check_invite(identity, b[0..end], b[end..]) { return .None }
-    .Some(Invite { peer, expires: std.bytes.load_u64_be(b, end - DETAILS), identity, public_key: bd.crypt.array32(b[end - 32..end]) })
+    .Some(Invite { routes, expires: std.bytes.load_u64_be(b, end - DETAILS), identity, public_key: bd.crypt.array32(b[end - 32..end]) })
 }
 
 /// What each side expects from the other. The invite and the reply alone cannot produce these proofs.
-@derive(Copy)
 pub struct Path {
-    pub peer: std.sys.SocketAddr
+    /// Where the other side may be.
+    pub routes: Routes
     key: [u8; 32]
 }
 
-/// `raw` is what the invite was read from.
-pub fn Invite.reply(i: Invite, raw: [u8], addr: std.sys.SocketAddr, secret: [u8; 32]) -> Option<(Vec<u8>, Path)> {
-    if addr != OUTBOUND && !usable(addr) { return .None }
-    let target = destination(i.peer, addr)?
+/// `raw` is what the invite was read from, and `mine` where the visitor may be reached.
+pub fn Invite.reply(i: Invite, raw: [u8], mine: Routes, secret: [u8; 32]) -> Option<(Vec<u8>, Path)> {
+    if !mine.valid() { return .None }
+    let routes = towards(i.routes, mine)?
     let b = std.bytes.Bytes.new()
-    write_address(mut b, addr)
+    write_routes(mut b, mine)
     b.push_bytes(std.crypto.x25519_public(secret))
     let key = bd.crypt.invite_key(secret, i.public_key, raw, b)?
     b.push_bytes(std.crypto.hmac_sha256(key, "reply"))
-    .Some((std.bytes.Bytes.into_vec(move b), Path { peer: target, key }))
-}
-
-/// Both sides can punch IPv6 firewalls. If the visitor lacks IPv6, the host may instead
-/// connect out to a reachable IPv4 address in the reply. Two outbound-only peers cannot meet.
-priv fn destination(host: std.sys.SocketAddr, visitor: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
-    if visitor is .V6 { .. } && !(host is .V6 { .. }) { return .None }
-    if host == OUTBOUND || host.family() != visitor.family() {
-        return if visitor == OUTBOUND { .None } else { .Some(OUTBOUND) }
-    }
-    .Some(host)
+    .Some((std.bytes.Bytes.into_vec(move b), Path { routes, key }))
 }
 
 priv fn accept(invite: [u8], secret: [u8; 32], b: [u8]) -> Option<Path> {
-    let peer = address_of(b, RETURN_DETAILS + 32)?
+    let routes = routes_of(b, RETURN_DETAILS + 32)?
     let end = b.len() - 32
     let key = bd.crypt.invite_key(secret, bd.crypt.array32(b[end - RETURN_DETAILS..end]), invite, b[0..end])?
     if !std.crypto.ct_eq(std.crypto.hmac_sha256(key, "reply"), b[end..]) { return .None }
-    let _ = destination(read_invite(invite)?.peer, peer)?
-    .Some(Path { peer, key })
+    .Some(Path { routes: towards(routes, read_invite(invite)?.routes)?, key })
 }
 
 @derive(Copy)
@@ -148,10 +181,12 @@ pub fn Path.probe(p: Path, signal: Signal) -> [u8; 33] {
     packet
 }
 
-/// An outbound peer has no advertised address. A known peer must keep its IP. Only a valid
-/// check may supply the source port.
+/// The other side must keep the IP of a route it gave. It may connect out over IPv4 without having
+/// given one. Only a valid check may supply the source port.
 priv fn Path.candidate(p: Path, from: std.sys.SocketAddr) -> bool {
-    usable(from) && (if p.peer == OUTBOUND { from is .V4 { .. } } else { from.ip() == p.peer.ip() })
+    if !usable(from) { return false }
+    let r = p.routes
+    from is .V4 { .. } && r.four.is_none() && r.nat.is_none() || r.all().any({ a => a.ip() == from.ip() })
 }
 
 pub fn Path.heard(p: Path, signal: Signal, from: std.sys.SocketAddr, data: [u8]) -> bool {
@@ -205,13 +240,14 @@ pub struct Host {
     /// The way to whoever is asking, and once the owner allows it, to the visitor.
     asking: Option<Path> = .None
     path: Option<Path> = .None
-    /// The visitor has said hello, and from then on keeps their address.
-    met: bool = false
+    /// Where the visitor said hello from. They keep that address.
+    met: Option<std.sys.SocketAddr> = .None
     until_us: u64 = 0
     expires: u64 = 0
     give_up_us: u64 = 0
     next_us: u64 = 0
-    echo_us: u64 = 0
+    /// For IPv4 and IPv6, so that checks on one do not go unanswered because of the other.
+    echo_us: [u64; 2] = [0; 2]
 }
 
 pub fn Host.active(h: Host) -> bool { !(h.status is .Idle || h.status is .Failed(_)) }
@@ -227,9 +263,9 @@ pub fn Host.start(mut h: Host, now: u64) {
 /// Whether the invite still has to be made.
 pub fn Host.needs_invite(h: Host) -> bool { h.status is .Finding && h.invite.is_empty() }
 
-pub fn Host.offer(mut h: Host, me: bd.crypt.Identity, at: std.sys.SocketAddr, now: u64, wall: u64) needs { std.sys.Random } {
+pub fn Host.offer(mut h: Host, me: bd.crypt.Identity, at: Routes, now: u64, wall: u64) needs { std.sys.Random } {
     if !h.needs_invite() { return }
-    if now >= h.until_us || at != OUTBOUND && !usable(at) { h.stop(NO_ADDRESS); return }
+    if now >= h.until_us || !at.valid() { h.stop(NO_ADDRESS); return }
     h.secret = bd.crypt.random32() catch { _ => { h.stop("Couldn’t create a code."); return } }
     h.expires = wall + LIFETIME_S
     h.invite = signed(me, h.secret, at, h.expires)
@@ -269,7 +305,7 @@ pub fn Host.allow(mut h: Host, now: u64, wall: u64) {
     h.give_up_us = now + 20_000_000
 }
 
-/// After the owner has allowed the visit, check the path for up to twenty seconds.
+/// After the owner has allowed the visit, check every route for up to twenty seconds.
 pub fn Host.tick(mut h: Host, now: u64, wall: u64, send: |std.sys.SocketAddr, [u8]| -> ()) {
     if !h.active() { return }
     if h.status is .Finding {
@@ -278,17 +314,18 @@ pub fn Host.tick(mut h: Host, now: u64, wall: u64, send: |std.sys.SocketAddr, [u
     }
     if h.status is .Connecting && now >= h.give_up_us { h.stop(UNREACHABLE); return }
     if !h.fresh(now, wall) { h.stop(EXPIRED); return }
-    if h.status is .Connecting && !h.met && now >= h.next_us && h.path is .Some(p) && p.peer != OUTBOUND {
+    if h.status is .Connecting && h.met.is_none() && now >= h.next_us && h.path is .Some(p) {
         h.next_us = now + 300_000
-        send(p.peer, p.probe(.Host))
+        for to in p.routes.all() { send(to, p.probe(.Host)) }
     }
 }
 
 /// Do not send anything to a claimed peer until the owner has let them in.
 pub fn Host.hear(mut h: Host, from: std.sys.SocketAddr, packet: [u8], now: u64, wall: u64, send: |std.sys.SocketAddr, [u8]| -> ()) {
     if h.path is .Some(p) && h.fresh(now, wall) {
-        if now >= h.echo_us && (!h.met || from == p.peer) && p.heard(.Viewer, from, packet) {
-            h.echo_us = now + 250_000
+        let family: u64 = if from is .V6 { .. } { 1 } else { 0 }
+        if now >= h.echo_us[family] && from == (h.met ?? from) && p.heard(.Viewer, from, packet) {
+            h.echo_us[family] = now + 250_000
             send(from, p.probe(.Host))
         }
     }
@@ -297,9 +334,7 @@ pub fn Host.hear(mut h: Host, from: std.sys.SocketAddr, packet: [u8], now: u64, 
 pub fn Host.hello(mut h: Host, from: std.sys.SocketAddr, packet: [u8], now: u64, wall: u64) -> bool {
     let .Some(path) = h.path else { return false }
     if !h.fresh(now, wall) || !path.valid_hello(from, packet) { return false }
-    if h.met && from != path.peer { return false }
-    path.peer = from
-    h.path = .Some(path)
-    h.met = true
+    if from != (h.met ?? from) { return false }
+    h.met = .Some(from)
     true
 }

@@ -30,8 +30,8 @@ control, allow Screen Recording and Accessibility when BloodDesk asks.
 ## Good to know
 
 - Visits over the internet use direct IPv4 or IPv6. BloodDesk can ask your own router for a temporary
-  UDP port using PCP or NAT-PMP. Either computer can supply the reachable address. If neither
-  can, or a firewall blocks direct UDP, the visit cannot start. There is no relay.
+  UDP port using PCP or NAT-PMP. Either computer can supply the reachable address, and both try every
+  route they have. If none works, the visit cannot start. There is no relay.
 - A [small online service](docs/usage.md#over-the-internet) introduces two computers that share a code. It
   sees their IP addresses, but never the code, the screen or a password.
 - The cryptography comes from Blood's standard library, which **has not been audited**.

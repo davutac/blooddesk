@@ -3,6 +3,9 @@ namespace bd.p2p
 const HOME: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0101), 41000)
 const AWAY: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0C01_0101), 42000)
 
+/// Only reachable over IPv4, or not at all.
+priv fn at(four: std.sys.SocketAddr) -> Routes { Routes { four: .Some(four) } }
+
 test "only public unicast endpoints with high ports are candidates" {
     assert usable(HOME) && usable(AWAY)
     assert !usable(HOME.with_port(0)) && !usable(HOME.with_port(53)) && !usable(std.sys.SocketAddr.localhost_v6(4000))
@@ -21,21 +24,21 @@ priv fn changed(b: [u8], i: u64) -> Vec<u8> {
 
 test "an invite binds address, expiry and identity and a reply fits only that invite" {
     let me = bd.crypt.Identity.from_seed([4; 32])
-    let text = signed(me, [8; 32], HOME, 500)
+    let text = signed(me, [8; 32], at(HOME), 500)
     let .Some(invite) = read_invite(text) else { assert false }
-    assert invite.identity == me.public && invite.peer == HOME && invite.expires == 500
+    assert invite.identity == me.public && invite.routes == at(HOME) && invite.expires == 500
     for n in 0..text.len() { assert read_invite(text[0..n]).is_none() }
     for n in 0..text.len() { assert read_invite(changed(text, n)).is_none() }
-    assert read_invite(signed(me, [8; 32], std.sys.SocketAddr.localhost(50_002), 500)).is_none()
+    assert read_invite(signed(me, [8; 32], at(std.sys.SocketAddr.localhost(50_002)), 500)).is_none()
 
-    let .Some((reply, viewer)) = invite.reply(text, AWAY, [6; 32]) else { assert false }
+    let .Some((reply, viewer)) = invite.reply(text, at(AWAY), [6; 32]) else { assert false }
     assert read_invite(reply).is_none()
     for n in 0..reply.len() { assert accept(text, [8; 32], reply[0..n]).is_none() }
     for n in [0u64, 11, 25, 45, 70] { assert accept(text, [8; 32], changed(reply, n)).is_none() }
     assert accept(text, [9; 32], reply).is_none()
-    assert accept(signed(me, [8; 32], HOME, 501), [8; 32], reply).is_none()
+    assert accept(signed(me, [8; 32], at(HOME), 501), [8; 32], reply).is_none()
     let .Some(host) = accept(text, [8; 32], reply) else { assert false }
-    assert host.peer == AWAY && viewer.peer == HOME
+    assert host.routes == at(AWAY) && viewer.routes == at(HOME)
     assert viewer.heard(.Host, HOME, host.probe(.Host))
     assert host.heard(.Viewer, AWAY.with_port(50000), viewer.probe(.Viewer))
     assert !host.heard(.Viewer, HOME, viewer.probe(.Viewer))
@@ -48,14 +51,14 @@ test "an invite binds address, expiry and identity and a reply fits only that in
 
 test "each hello proves possession of the agreed key" {
     provide { std.sys.Random.Live } {
-        let p = Path { peer: AWAY, key: [2; 32] }
+        let p = Path { routes: at(AWAY), key: [2; 32] }
         let o = bd.crypt.offer()?
         assert !p.valid_hello(AWAY, o.packet)
         p.stamp(mut o)
         assert p.valid_hello(AWAY, o.packet)
         assert !p.valid_hello(HOME, o.packet)
         assert !p.valid_hello(AWAY, o.packet.view_range(0, 100))
-        let wrong = Path { peer: AWAY, key: [4; 32] }
+        let wrong = Path { routes: at(AWAY), key: [4; 32] }
         assert !wrong.valid_hello(AWAY, o.packet)
         o.packet.set(18, o.packet.byte(18) ^ 1)
         assert !p.valid_hello(AWAY, o.packet)
@@ -66,7 +69,7 @@ priv fn ready(me: bd.crypt.Identity) -> Host needs { std.sys.Random } {
     let h = Host {}
     h.start(1)
     assert h.needs_invite()
-    h.offer(me, HOME, 10, 100)
+    h.offer(me, at(HOME), 10, 100)
     assert h.status is .Finding && !h.needs_invite() && !h.invite.is_empty()
     h.show("K7QF-2MPA", 10, 100)
     assert h.status == .Ready { code: "K7QF-2MPA", expires: 400 }
@@ -79,8 +82,8 @@ test "the owner lets the visitor in and cancelling revokes all proofs" {
         let h = ready(me)
         let code = h.invite.clone()
         let .Some(invite) = read_invite(code) else { assert false }
-        let .Some((reply, p)) = invite.reply(code, AWAY, [6; 32]) else { assert false }
-        let .Some((other, q)) = invite.reply(code, AWAY, [7; 32]) else { assert false }
+        let .Some((reply, p)) = invite.reply(code, at(AWAY), [6; 32]) else { assert false }
+        let .Some((other, q)) = invite.reply(code, at(AWAY), [7; 32]) else { assert false }
         let hello = bd.crypt.offer()?
         p.stamp(mut hello)
         let sent: u64 = 0
@@ -106,7 +109,7 @@ test "the owner lets the visitor in and cancelling revokes all proofs" {
         assert !h.hello(actual, another.packet, 90, 100)
         q.stamp(mut another)
         assert !h.hello(actual, another.packet, 100, 100)
-        assert h.hello(actual, hello.packet, 110, 100) && h.met
+        assert h.hello(actual, hello.packet, 110, 100) && h.met == .Some(actual)
         assert !h.hello(AWAY, hello.packet, 120, 100)
         h.stop()
         assert h.status is .Idle && h.path.is_none() && h.invite.is_empty() && !h.active()
@@ -131,7 +134,7 @@ test "clock changes and a blocked path cannot extend an invitation" {
         for (now, wall) in [(300_000_010u64, 99u64), (20, 400)] {
             let h = ready(me)
             let .Some(invite) = read_invite(h.invite) else { assert false }
-            let .Some((reply, _p)) = invite.reply(h.invite, AWAY, [7; 32]) else { assert false }
+            let .Some((reply, _p)) = invite.reply(h.invite, at(AWAY), [7; 32]) else { assert false }
             assert h.ask("Ann", reply)
             assert h.fresh(299_999_999, 399) && !h.fresh(now, wall)
             h.allow(now, wall)
@@ -141,7 +144,7 @@ test "clock changes and a blocked path cannot extend an invitation" {
         }
         let h = ready(me)
         let .Some(invite) = read_invite(h.invite) else { assert false }
-        let .Some((reply, path)) = invite.reply(h.invite, AWAY, [7; 32]) else { assert false }
+        let .Some((reply, path)) = invite.reply(h.invite, at(AWAY), [7; 32]) else { assert false }
         assert h.ask("Ann", reply)
         h.allow(100, 100)
         let sent: u32 = 0
@@ -153,15 +156,15 @@ test "clock changes and a blocked path cannot extend an invitation" {
         h.tick(30_000_100, 101) { _a, _b => sent += 1 }
         assert h.status == .Failed(NO_ADDRESS) && sent == 2
         h.start(200)
-        h.offer(me, std.sys.SocketAddr.localhost(5351), 201, 101)
+        h.offer(me, at(std.sys.SocketAddr.localhost(5351)), 201, 101)
         assert h.status == .Failed(NO_ADDRESS)
         h.start(300)
-        h.offer(me, HOME, 301, 100)
+        h.offer(me, at(HOME), 301, 100)
         h.tick(30_000_300, 101) { _a, _b => sent += 1 }
         assert h.status == .Failed(bd.host.NO_EXCHANGE)
         // It took so long to hand out that nobody could use it any more.
         h.start(400)
-        h.offer(me, HOME, 401, 100)
+        h.offer(me, at(HOME), 401, 100)
         h.show("K7QF-2MPA", 402, 400)
         assert h.status is .Finding
     }
@@ -179,44 +182,93 @@ test "only unscoped public IPv6 peers may be reached from an invite" {
     let host = std.sys.SocketAddr.v6(ip, 48900)
     let away = std.sys.SocketAddr.parse_ip("2a01:321::87", 48901)?
     let me = bd.crypt.Identity.from_seed([4; 32])
-    let code = signed(me, [8; 32], host, 500)
+    let code = signed(me, [8; 32], Routes { six: .Some(host) }, 500)
     let .Some(invite) = read_invite(code) else { assert false }
-    assert invite.peer == host
-    let .Some((reply, path)) = invite.reply(code, away, [6; 32]) else { assert false }
+    assert invite.routes == Routes { six: .Some(host) }
+    let .Some((reply, path)) = invite.reply(code, Routes { six: .Some(away) }, [6; 32]) else { assert false }
     let .Some(peer) = accept(code, [8; 32], reply) else { assert false }
-    assert path.peer == host && peer.peer == away
-    assert path.heard(.Host, host, peer.probe(.Host))
-    assert !path.heard(.Host, HOME, peer.probe(.Host))
-    assert invite.reply(code, OUTBOUND, [6; 32]).is_none()
-    let .Some((back, waiting)) = invite.reply(code, AWAY, [6; 32]) else { assert false }
+    assert path.routes.all() == [host] && peer.routes.all() == [away]
+    assert path.heard(.Host, host, peer.probe(.Host)) && !path.heard(.Host, away, peer.probe(.Host))
+    assert invite.reply(code, Routes {}, [6; 32]).is_none()
+    // Without IPv6 the visitor waits for the host to connect out over IPv4.
+    let .Some((back, waiting)) = invite.reply(code, at(AWAY), [6; 32]) else { assert false }
     let .Some(returning) = accept(code, [8; 32], back) else { assert false }
-    assert waiting.peer == OUTBOUND && returning.peer == AWAY
+    assert waiting.routes.is_empty() && returning.routes == at(AWAY)
+}
+
+test "both sides try every route they have in common, and the visit stays on the first that works" {
+    provide { std.sys.Random.Live } {
+        let me = bd.crypt.Identity.from_seed([4; 32])
+        let six = std.sys.SocketAddr.parse_ip("2601:123::2345", 48900)?
+        let six_away = std.sys.SocketAddr.parse_ip("2a01:321::87", 48901)?
+        let nat = std.sys.SocketAddr.parse_ip("13.1.1.1", 43000)?
+        let nat_away = std.sys.SocketAddr.parse_ip("14.1.1.1", 44000)?
+        let host = Routes { four: .Some(HOME), nat: .Some(nat), six: .Some(six) }
+        let visitor = Routes { four: .Some(AWAY), nat: .Some(nat_away), six: .Some(six_away) }
+        let code = signed(me, [8; 32], host, 500)
+        for n in 0..code.len() { assert read_invite(code[0..n]).is_none() && read_invite(changed(code, n)).is_none() }
+        let .Some(i) = read_invite(code) else { assert false }
+        assert i.routes == host && i.routes.all() == [HOME, nat, six]
+        // An address in the wrong place is none.
+        assert read_invite(signed(me, [8; 32], Routes { six: .Some(HOME) }, 500)).is_none()
+        assert i.reply(code, Routes { four: .Some(six_away) }, [6; 32]).is_none()
+
+        // A NAT opens only from the inside, so both sides have to know that of the other.
+        let behind = signed(me, [8; 32], Routes { nat: .Some(nat) }, 500)
+        let .Some(b) = read_invite(behind) else { assert false }
+        assert b.reply(behind, Routes { nat: .Some(nat_away) }, [6; 32]).is_some()
+        assert b.reply(behind, Routes {}, [6; 32]).is_none() && b.reply(behind, Routes { six: .Some(six_away) }, [6; 32]).is_none()
+
+        let h = Host {}
+        h.start(1)
+        h.offer(me, host, 10, 100)
+        h.show("K7QF-2MPA", 10, 100)
+        let .Some(own) = read_invite(h.invite) else { assert false }
+        let .Some((reply, p)) = own.reply(h.invite, visitor, [6; 32]) else { assert false }
+        assert p.routes == host && h.ask("Ann", reply)
+        h.allow(20, 100)
+        let tried: Vec<std.sys.SocketAddr> = []
+        h.tick(30, 100) { to, _b => tried.push(to) }
+        assert tried == [AWAY, nat_away, six_away]
+        // Neither family has to wait for the other to get an answer.
+        tried.clear()
+        for from in [AWAY, six_away, AWAY, six_away] { h.hear(from, p.probe(.Viewer), 300_000, 100) { to, _b => tried.push(to) } }
+        assert tried == [AWAY, six_away]
+        let hello = bd.crypt.offer()?
+        p.stamp(mut hello)
+        assert !h.hello(HOME, hello.packet, 310_000, 100)
+        assert h.hello(six_away, hello.packet, 320_000, 100) && !h.hello(AWAY, hello.packet, 330_000, 100)
+        tried.clear()
+        h.tick(900_000, 100) { to, _b => tried.push(to) }
+        h.hear(AWAY, p.probe(.Viewer), 900_000, 100) { to, _b => tried.push(to) }
+        assert tried.is_empty()
+    }
 }
 
 test "an outbound peer is learned only through the approved key and never from a LAN packet" {
     provide { std.sys.Random.Live } {
         let me = bd.crypt.Identity.from_seed([4; 32])
-        for (host, visitor) in [(HOME, OUTBOUND), (OUTBOUND, AWAY)] {
+        for (host, visitor) in [(at(HOME), Routes {}), (Routes {}, at(AWAY))] {
             let code = signed(me, [8; 32], host, 500)
             let .Some(i) = read_invite(code) else { assert false }
             let .Some((reply, v)) = i.reply(code, visitor, [6; 32]) else { assert false }
             let .Some(h) = accept(code, [8; 32], reply) else { assert false }
-            assert h.peer == visitor && v.peer == host
+            assert h.routes == visitor && v.routes == host
             let sig = v.probe(.Viewer)
             assert h.heard(.Viewer, AWAY, sig) && v.heard(.Host, HOME, h.probe(.Host))
             assert !h.heard(.Viewer, std.sys.SocketAddr.localhost(4096), sig)
             assert !h.heard(.Viewer, AWAY, h.probe(.Host))
             assert !h.heard(.Viewer, AWAY, [0; 33])
-            assert !h.heard(.Viewer, OUTBOUND, sig)
+            assert !h.heard(.Viewer, std.sys.SocketAddr.unspecified(0), sig)
             let o = bd.crypt.offer()?
             v.stamp(mut o)
             assert h.valid_hello(AWAY, o.packet)
             assert !h.valid_hello(std.sys.SocketAddr.localhost(4096), o.packet)
             assert !h.valid_hello(std.sys.SocketAddr.parse_ip("2a01:321::87", 48901)?, o.packet)
         }
-        let code = signed(me, [8; 32], OUTBOUND, 500)
+        let code = signed(me, [8; 32], Routes {}, 500)
         let .Some(i) = read_invite(code) else { assert false }
-        assert i.reply(code, OUTBOUND, [6; 32]).is_none()
-        assert i.reply(code, std.sys.SocketAddr.unspecified(50000), [6; 32]).is_none()
+        assert i.reply(code, Routes {}, [6; 32]).is_none()
+        assert i.reply(code, at(std.sys.SocketAddr.unspecified(50000)), [6; 32]).is_none()
     }
 }
