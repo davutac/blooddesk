@@ -141,3 +141,16 @@ test "invites remember identities and preferences without replacing known LAN ad
     c.pin("10.0.0.3:47800", "bb", "Barn", 2)
     assert c.known.len() == 3 && c.about("bb").addr == "10.0.0.3:47800"
 }
+
+@target(os: "macos")
+test "saving again replaces the file, leaves nothing next to it and lets nobody else read it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bd-config")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        let home = folder.join("BloodDesk")?
+        for seed in ["ab", "cd"] { save_host(home, HostConfig { seed: seed.clone() })? }
+        assert load_host(home).seed == "cd"
+        assert std.sys.Fs.list(home)?.map({ e => e.name.clone() }) == ["host.json"]
+        assert std.sys.Fs.stat(std.path.join(home, "host.json"))?.mode & 0o777 == 0o600
+    }
+}

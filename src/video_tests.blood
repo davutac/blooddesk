@@ -10,9 +10,8 @@ priv fn body_of(frame: u32) -> Vec<u8> {
     std.rand.stream_bytes(frame.to_u64(), 1 + (frame.to_u64() * 7919) % 60_000)
 }
 
-/// Sends `frames` frames at 60 fps over a link with `loss_pct` loss and a 4 ms round trip.
-priv fn play(frames: u32, loss_pct: u64, seed: u64) -> Run {
-    let rng = std.rand.seeded(seed)
+/// Sends `frames` frames at 60 fps over a link with a 4 ms round trip, which loses `loss_pct` as `t` says.
+priv fn play(frames: u32, loss_pct: u64, mut t: std.Tape) -> Run {
     let out = Run {}
     let hist = History {}
     let batch = [std.bytes.Bytes.new() for _i in 0..16u64]
@@ -34,7 +33,7 @@ priv fn play(frames: u32, loss_pct: u64, seed: u64) -> Run {
         // Four 4 ms ticks per frame.
         for _t in 0..4u64 {
             for p in air {
-                if rng.below(100) >= loss_pct { asm.on_chunk(p.view_of()[1..], now) }
+                if t.pick(100) < 100 - loss_pct { asm.on_chunk(p.view_of()[1..], now) }
             }
             air = []
             while asm.pop(now) is .Some(fr) {
@@ -64,7 +63,8 @@ priv fn play(frames: u32, loss_pct: u64, seed: u64) -> Run {
 }
 
 test "every frame plays, in order, on a clean link" {
-    let r = play(120, 0, 1)
+    let t = std.tape.fresh(1)
+    let r = play(120, 0, mut t)
     assert r.shown.len() == 120
     assert r.wrong == 0
     assert r.keys_asked == 0
@@ -181,18 +181,18 @@ test "a large frame still being sent in batches needs no repair" {
 }
 
 test "ordinary loss is repaired without a key frame" {
-    let r = play(300, 2, 7)
+    let t = std.tape.fresh(7)
+    let r = play(300, 2, mut t)
     assert r.wrong == 0
     assert r.keys_asked == 0
     assert r.shown.len() >= 298
 }
 
 test "terrible loss still never shows a damaged or late frame" {
-    for seed in 1..=4u64 {
-        let r = play(200, 35, seed)
-        assert r.wrong == 0
-        assert r.shown.len() > 60
-        for i in 1..r.shown.len() { assert r.shown[i] > r.shown[i - 1] }
+    verify.property(trials: 20) { mut t =>
+        let r = play(200, 35, mut t)
+        for i in 1..r.shown.len() { if r.shown[i] <= r.shown[i - 1] { return false } }
+        r.wrong == 0 && r.shown.len() > 60
     }
 }
 

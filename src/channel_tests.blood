@@ -1,10 +1,10 @@
 namespace bd.channel
 
-/// Runs `msgs` over a link that drops, repeats and reorders, and answers what came out.
-priv fn carry(msgs: Vec<Vec<u8>>, loss_pct: u64, seed: u64) -> (Vec<Vec<u8>>, u64) {
-    let rng = std.rand.seeded(seed)
-    let tx = Outbox {}
-    let rx = Inbox {}
+/// Runs `msgs` over a link that drops, repeats and reorders as `t` says, and answers what came out. The segments
+/// count from `start`.
+priv fn carry(msgs: Vec<Vec<u8>>, loss_pct: u64, mut t: std.Tape, start: u32 = 0) -> (Vec<Vec<u8>>, u64) {
+    let tx = Outbox { base: start }
+    let rx = Inbox { next: start }
     for m in msgs { tx.push(m) }
     let got: Vec<Vec<u8>> = []
     let scratch = std.bytes.Bytes.new()
@@ -16,21 +16,23 @@ priv fn carry(msgs: Vec<Vec<u8>>, loss_pct: u64, seed: u64) -> (Vec<Vec<u8>>, u6
             air.push(p.to_vec())
         }
         sent += air.len()
-        rng.shuffle(mut air.view_of_mut())
+        for i in 1..air.len() { air.swap(i - 1, i - 1 + t.pick(air.len() - i + 1)) }
         for p in air {
-            if rng.below(100) < loss_pct { continue }
+            if t.pick(100) >= 100 - loss_pct { continue }
             rx.on_segment(p.view_of()[1..], mut got)
-            if rng.below(10) == 0 { rx.on_segment(p.view_of()[1..], mut got) }
+            if t.pick(10) == 9 { rx.on_segment(p.view_of()[1..], mut got) }
         }
         now += 2_000
         if rx.owes_ack {
             rx.write_ack(mut scratch)
-            if rng.below(100) >= loss_pct {
+            if t.pick(100) < 100 - loss_pct {
                 let r = std.bytes.Reader.new(scratch.view_of()[1..])
                 tx.on_ack(r.u32_le() ?? 0, r.u64_le() ?? 0, now, 2_000)
             }
         }
     }
+    // The sender knows that everything arrived.
+    assert tx.is_idle()
     (move got, sent)
 }
 
@@ -42,7 +44,8 @@ priv fn sample(n: u64) -> Vec<Vec<u8>> {
 
 test "messages arrive whole and in order on a clean link" {
     let msgs = sample(200)
-    let (got, sent) = carry(msgs, 0, 1)
+    let t = std.tape.fresh(1)
+    let (got, sent) = carry(msgs, 0, mut t)
     assert got == msgs
     // Nothing is sent twice when nothing is lost.
     let need: u64 = 0
@@ -51,22 +54,26 @@ test "messages arrive whole and in order on a clean link" {
 }
 
 test "messages survive heavy loss, repeats and reordering" {
-    let msgs = sample(120)
-    for seed in 1..=6u64 {
-        let (got, _sent) = carry(msgs, 30, seed)
-        assert got == msgs
+    verify.property(trials: 60) { mut t =>
+        let msgs = sample(t.uint_span(1, 120))
+        // Also where the numbers of the segments start over.
+        let start = 0u32.wrapping_sub(t.pick(300).to_u32())
+        let (got, _sent) = carry(msgs, 30, mut t, start)
+        got == msgs
     }
 }
 
 test "a clipboard sized message gets through" {
     let msgs: Vec<Vec<u8>> = [std.rand.stream_bytes(3, 1_000_000)]
-    let (got, _sent) = carry(msgs, 5, 9)
+    let t = std.tape.fresh(9)
+    let (got, _sent) = carry(msgs, 5, mut t)
     assert got == msgs
 }
 
 test "empty messages are messages" {
     let msgs: Vec<Vec<u8>> = [[], [1], []]
-    let (got, _sent) = carry(msgs, 0, 2)
+    let t = std.tape.fresh(2)
+    let (got, _sent) = carry(msgs, 0, mut t)
     assert got == msgs
 }
 

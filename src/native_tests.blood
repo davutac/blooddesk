@@ -1,0 +1,46 @@
+namespace bd.native
+
+/// What `native/bd.h` would say if it were made from `native.blood`, laid over what it does say: a C compiler refuses
+/// any difference between the two. A structure that is missing here does too, once a function takes it.
+priv fn compared() -> str {
+    let types = abi.c_header("BD_TYPES", [
+        Event.c_decl(.None), Display.c_decl(.None), Place.c_decl(.None), TabAt.c_decl(.None),
+        Capture.c_decl(.None), View.c_decl(.None), Heard.c_decl(.None), Network.c_decl(.None),
+    ])
+    let out: str = """
+#include "bd.h"
+#define SAME(T, f) _Static_assert(sizeof(T) == sizeof(Bd##T) && offsetof(T, f) == offsetof(Bd##T, f) && \\
+    __builtin_types_compatible_p(__typeof__(((T *)0)->f), __typeof__(((Bd##T *)0)->f)), "Bd" #T "." #f " differs")
+
+"""
+    out.push(types)
+    let names: Vec<str> = []
+    for line in types.lines() {
+        // One for each field: offsetof(Event, kind)
+        if line.starts_with("_Static_assert(offsetof(") {
+            let field = line.split("offsetof(")[1].split(")")[0]
+            out.push("SAME($field);\n")
+            let name = field.split(",")[0]
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    // From here on the names mean the ones in the header, which its functions take.
+    for name in names { out.push("#define $name Bd$name\n") }
+    out.push(C_for_Native().replace("struct ", ""))
+    out
+}
+
+test "both halves agree on every function and structure between them" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bd-native")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        let file = folder.join("compared.c")?
+        std.sys.write_text(file, compared())?
+        let clang = std.sys.command(std.r#test.find_clang())
+        clang.args = ["-std=c23", "-fsyntax-only", "-I", "native", file]
+        let done = std.sys.Process.run_status(clang)?
+        let agree = done.status is .Code { code: 0 }
+        if !agree { std.sys.Stdio.eprintln(done.stderr) }
+        assert agree
+    }
+}

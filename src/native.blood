@@ -1,4 +1,4 @@
-/// The operating system half, declared once: `native/bd.h` as Blood sees it.
+/// The operating system half: `native/bd.h` as Blood sees it. `native_tests.blood` compares the two.
 namespace bd.native
 
 /// Events belong to a side: the host, or one of the views, which are 1 to `VIEWS`. What the host hears has
@@ -109,7 +109,7 @@ pub const FILL: u32 = 3
 /// Brings it to the front.
 pub const RAISE: u32 = 4
 
-@repr(C) @derive(Copy)
+@repr(C) @derive(Copy, abi.C)
 pub struct Event {
     pub kind: u32 = 0
     pub a: u32 = 0
@@ -120,7 +120,7 @@ pub struct Event {
     pub len: u32 = 0
 }
 
-@repr(C) @derive(Copy, Eq, Show)
+@repr(C) @derive(Copy, Eq, Show, abi.C)
 pub struct Display {
     pub w: u32 = 0
     pub h: u32 = 0
@@ -130,7 +130,7 @@ pub struct Display {
 }
 
 /// A part of the desktop: in points on macOS, in pixels on Windows. `y` grows downwards on both.
-@repr(C) @derive(Copy, Eq, Show, std.Json)
+@repr(C) @derive(Copy, Eq, Show, std.Json, abi.C)
 pub struct Place {
     pub x: i32 = 0
     pub y: i32 = 0
@@ -139,7 +139,7 @@ pub struct Place {
 }
 
 /// A tab, in points: its place in the band of the window with the tabs, if it has any, and where the mouse has it.
-@repr(C) @derive(Copy, Eq, Show)
+@repr(C) @derive(Copy, Eq, Show, abi.C)
 pub struct TabAt {
     pub x: i32 = 0
     pub y: i32 = 0
@@ -151,7 +151,7 @@ pub struct TabAt {
     pub minutes: i32 = -1
 }
 
-@repr(C) @derive(Copy, Eq, Show)
+@repr(C) @derive(Copy, Eq, Show, abi.C)
 pub struct Capture {
     pub display: u32
     pub codec: u32
@@ -164,7 +164,7 @@ pub struct Capture {
     pub synthetic: u32
 }
 
-@repr(C) @derive(Copy)
+@repr(C) @derive(Copy, abi.C)
 pub struct View {
     pub scale: u32
     pub hidden: u32
@@ -172,20 +172,21 @@ pub struct View {
 }
 
 /// How much sound from the other side waits to be played, and how often it has run out so far.
-@repr(C) @derive(Copy, Eq, Show)
+@repr(C) @derive(Copy, Eq, Show, abi.C)
 pub struct Heard {
     pub held_us: u32 = 0
     pub gaps: u32 = 0
 }
 
 /// Addresses of the primary routes. Reading them must not send a discovery packet.
-@repr(C) @derive(Copy, Eq, Show)
+@repr(C) @derive(Copy, Eq, Show, abi.C)
 pub struct Network {
     pub ipv4: u32 = 0
     pub gateway: u32 = 0
     pub ipv6: [u8; 16] = [0; 16]
 }
 
+@derive(abi.C)
 pub shareable extern service Native {
     fn wait(side: u32, mut ev: Event, timeout_ms: u32) -> i32 = "bd_wait";
     fn take(side: u32, mut buf: [u8]) = "bd_take";
