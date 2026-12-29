@@ -378,6 +378,8 @@ static void look(uint32_t side) {
     pthread_mutex_unlock(&clip_lock);
     if (!fresh || is_private(p)) return;
     NSData *text = [[p stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
+    // Something else may have been copied since the first look, and that may be private. The next look sees it.
+    if (p.changeCount != now || is_private(p)) return;
     if (text.length && text.length <= CLIP_MAX) bd_push(&bd_queues[side], (BdEvent){.kind = BD_CLIPBOARD}, text.bytes, text.length);
 }
 
@@ -386,7 +388,7 @@ void bd_clipboard_watch(uint32_t side, uint32_t on) {
     pthread_mutex_lock(&clip_lock);
     BOOL running = watchers[side] != nil;
     if (on && !running) {
-        // Only ordinary direct visits offer clipboard contents from before the connection.
+        // Only direct visits to a computer that is known offer clipboard contents from before the connection.
         seen[side] = side != BD_HOST && on != BD_CLIP_CHANGES_ONLY ? -1 : NSPasteboard.generalPasteboard.changeCount;
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, side != BD_HOST ? dispatch_get_main_queue() : dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_timer(t, DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);

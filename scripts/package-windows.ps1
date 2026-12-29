@@ -31,9 +31,25 @@ blood build -o $exe
 $failed = $LASTEXITCODE
 $env:LIB = $before
 if ($failed) { throw "blood build failed ($failed)" }
-if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe)) -match '(VCRUNTIME|MSVCP)\d+[_0-9A-Z]*\.dll') {
+$bytes = [IO.File]::ReadAllBytes($exe)
+if ([Text.Encoding]::ASCII.GetString($bytes) -match '(VCRUNTIME|MSVCP)\d+[_0-9A-Z]*\.dll') {
     throw "$exe needs $($Matches[0]), which not every computer has"
 }
+
+# Has Windows look for the DLLs that the program names only among its own. Otherwise one that lies next to it,
+# such as in Downloads, would run with its rights. Blood does not let a package pass /DEPENDENTLOADFLAG to the
+# linker, so this writes what that would: LOAD_LIBRARY_SEARCH_SYSTEM32, 78 bytes into the load configuration.
+$pe = [BitConverter]::ToInt32($bytes, 60)
+$config = [BitConverter]::ToUInt32($bytes, $pe + 216)
+$at = 0
+for ($i = 0; $i -lt [BitConverter]::ToUInt16($bytes, $pe + 6); $i++) {
+    $section = $pe + 24 + [BitConverter]::ToUInt16($bytes, $pe + 20) + 40 * $i
+    $into = [long]$config - [BitConverter]::ToUInt32($bytes, $section + 12)
+    if ($into -ge 0 -and $into -lt [BitConverter]::ToUInt32($bytes, $section + 16)) { $at = [BitConverter]::ToUInt32($bytes, $section + 20) + $into }
+}
+if (-not $config -or -not $at -or [BitConverter]::ToUInt32($bytes, $at) -lt 80) { throw "$exe has no load configuration" }
+[BitConverter]::GetBytes([uint16]0x800).CopyTo($bytes, $at + 78)
+[IO.File]::WriteAllBytes($exe, $bytes)
 
 # The driver of the virtual monitor. It uses no C library, so that it runs on any Windows as it is.
 New-Item -ItemType Directory -Force build | Out-Null

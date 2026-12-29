@@ -299,7 +299,7 @@ static DWORD WINAPI watch(void *unused) {
 void bd_clipboard_watch(uint32_t side, uint32_t on) {
     if (side > BD_VIEWS) return;
     AcquireSRWLockExclusive(&clip_lock);
-    // Only ordinary direct visits offer clipboard contents from before the connection.
+    // Only direct visits to a computer that is known offer clipboard contents from before the connection.
     if (on && !watching[side]) seen[side] = side != BD_HOST && on != BD_CLIP_CHANGES_ONLY ? 0 : GetClipboardSequenceNumber();
     watching[side] = on != 0;
     if (on && !watcher) watcher = CreateThread(NULL, 0, watch, NULL, 0, NULL);

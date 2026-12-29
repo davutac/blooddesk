@@ -271,12 +271,20 @@ pub fn after(a: u32, b: u32) -> bool {
     d != 0 && d < 0x8000_0000
 }
 
-/// Text from the network, made safe to show: no control characters, and not endless.
+/// Whether a character only steers the ones around it, or does not show at all. With these one name could look
+/// like another, or turn around the words that follow it.
+priv fn is_unseen(c: u32) -> bool {
+    c < 0x20 || c >= 0x7F && c < 0xA0 || c == 0xAD || c == 0x61C || c == 0x180E || c >= 0x200B && c <= 0x200F ||
+        c >= 0x2028 && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c == 0x3164 || c == 0xFEFF || c >= 0xFFF9 && c <= 0xFFFB ||
+        c >= 0xE0000 && c <= 0xE0FFF
+}
+
+/// Text from the network, made safe to show: nothing that hides or steers, and not endless.
 pub fn printable(raw: str) -> str {
     let out = ""
     for c in raw.chars() {
         if out.len() >= 64 { break }
-        if c >= 32 && !(c >= 127 && c < 160) { out.push_char(c) }
+        if !is_unseen(c) { out.push_char(c) }
     }
     out
 }

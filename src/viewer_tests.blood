@@ -147,3 +147,16 @@ test "a code leads only to the computer that made it, and never to a question fo
     a.identity = [1; 32]
     assert !matches_invite(me.public, a)
 }
+
+test "a computer that is not known gets nothing that was copied before the visit" {
+    let all = bd.wire.ALLOW_ALL
+    assert clip_watch(Face { allow: all }) == bd.native.CLIP_CHANGES_ONLY
+    assert clip_watch(Face { allow: all, known: true }) == 1
+    assert clip_watch(Face { allow: all, known: true, invited: true }) == bd.native.CLIP_CHANGES_ONLY
+    // Nothing at all, unless both want it.
+    let without = all & ~bd.wire.ALLOW_CLIPBOARD
+    for known in [false, true] {
+        assert clip_watch(Face { allow: without, known }) == 0
+        assert clip_watch(Face { allow: all, uses: without, known }) == 0
+    }
+}

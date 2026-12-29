@@ -2,7 +2,7 @@ namespace bd.crypt
 
 priv fn answer(name: str) -> Answer {
     Answer {
-        session: 77, identity: [0; 32], salt: [9; 16], mem_kib: 1024, iterations: KDF_ITERATIONS
+        session: 77, identity: [0; 32], salt: [9; 16], mem_kib: KDF_MEM_KIB, iterations: KDF_ITERATIONS
         lock: .Rotating, name: name.clone()
     }
 }
@@ -47,6 +47,17 @@ test "a tampered reply is refused" {
         let other = offer()?
         assert (try finish(other, reply)).is_err()
         assert (try finish(o, reply.view_range(0, 40))).is_err()
+    }
+}
+
+test "a host cannot ask for a proof that gives the password away, or for all our memory" {
+    provide { std.sys.Random.Live } {
+        let me = Identity.from_seed(random32()?)
+        for (cost, fine) in [(1024u32, false), (KDF_MEM_KIB - 1, false), (KDF_MEM_KIB, true), (262_145, false)] {
+            let o = offer()?
+            let (reply, _keys) = accept(o.packet, me, Answer { mem_kib: cost, ..answer("Studio") })?
+            assert (try finish(o, reply)).is_ok() == fine
+        }
     }
 }
 
