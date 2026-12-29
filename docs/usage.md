@@ -73,14 +73,22 @@ same code. It runs on Cloudflare, which keeps records of its own: for up to 31 d
 requests with the IP address and the time, but not the code or the messages. BloodDesk only contacts
 the service once you get or enter a code. The [source](../exchange) is part of this repository.
 
-Screen, sound and input never pass through it. They travel directly between the two computers, which
-means that each can see the other’s address.
+**What the address server sees.** A router usually hides which address and port others see. So a
+computer behind one also asks `stun.cloudflare.com`, a public server of Cloudflare, which answers with
+just that. It sees the public IP address and port, but not the code or the other computer. BloodDesk
+only asks it once you get or enter a code, and every 15 seconds until the visit starts, so that the
+router keeps the port open. If the host has a public IPv4 address, neither computer asks.
+
+Screen, sound and input never pass through either of them. They travel directly between the two
+computers, which means that each can see the other’s address.
 
 **How it connects.** BloodDesk reads the network settings on each computer. It can use a public
 IPv4 address, ask the local IPv4 router for a temporary port, or use global IPv6 addresses on both
 computers. If the host can only connect out over IPv4, the visitor can offer a reachable IPv4 address.
-Once you allow the visit, both computers try every route they have and stay on the first that works.
-So if IPv6 is blocked somewhere, IPv4 can still carry the visit, and the other way round.
+If neither has one, both send to the address that the other’s router shows, which makes most home
+routers let the answers in (UDP hole punching). Once you allow the visit, both computers try every
+route they have and stay on the first that works. So if IPv6 is blocked somewhere, IPv4 can still
+carry the visit, and the other way round.
 
 **Temporary ports.** Getting or entering a code can ask your own router for a UDP mapping
 using [PCP](https://www.rfc-editor.org/rfc/rfc6887.html) or [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html).
@@ -89,10 +97,11 @@ It renews a lease as needed and requests removal when the last code or visit usi
 ends. If the app quits unexpectedly or the removal packet gets lost, the router’s lease expires
 on its own. BloodDesk never requests a permanent rule or maps the ordinary LAN port.
 
-**If it fails.** A router may lack PCP and NAT-PMP, block inbound UDP, or sit behind another router
-or your provider’s NAT. If neither computer can offer a reachable IPv4 address and the two cannot
-connect over IPv6, try a different network or use a direct address through a VPN. There’s no
-relay. If either computer changes networks, start again with a new code.
+**If it fails.** Some routers, and many mobile and company networks, show a different port to each
+destination or block UDP. If even one of the computers is behind one of those, it may take a reachable
+IPv4 address on the other side, or IPv6 on both. Without that, try a different network or use a direct
+address through a VPN. There’s no relay. If either computer changes networks, start again with a new
+code.
 
 ### Passwords and permissions
 

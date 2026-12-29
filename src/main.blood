@@ -104,7 +104,7 @@ priv fn window(move start: bd.app.Start) -> u8 needs { bd.native.System, std.sys
 
 /// Shares this computer without a window, for as long as the system wants that. Windows says who the owner
 /// is and where the settings are, because it also starts this before anyone has signed in.
-priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Env } {
+priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Env } {
     bd.native.Native.stay_hidden(0)
     let owner = if args.len() == 2 { args[0].clone() } else { "" }
     let home = if args.len() == 2 { args[1].clone() } else { bd.config.folder() }
@@ -186,7 +186,7 @@ priv fn update() -> u8 needs { bd.native.Native, std.sys.Process, std.sys.Stdio 
     }
 }
 
-priv fn host() -> u8 needs { bd.native.System, std.sys.Env, std.sys.Stdio } {
+priv fn host() -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Env, std.sys.Stdio } {
     bd.native.Native.stay_hidden(0)
     let config = open_host_config(bd.config.folder()) catch { _ => return say("cannot write to ${bd.config.folder()}") }
     let desk = bd.host.Desk.new(move config, bd.host.computer_name())

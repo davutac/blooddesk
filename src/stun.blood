@@ -1,0 +1,132 @@
+/// Asks a public server which address and port a NAT shows to others (RFC 8489), from the very socket
+/// that a visit is to use. Asking also keeps that port open while the owner decides.
+///
+/// The server learns this computer's public address and nothing else. It is only asked once someone gets
+/// or enters a code.
+namespace bd.stun
+
+/// Of the same company that runs the exchange, which sees the same addresses.
+pub const SERVER: str = "stun.cloudflare.com:3478"
+const COOKIE: u32 = 0x2112_A442
+const HEADER: u64 = 20
+const TRIES: u64 = 3
+/// The name of the server may take this long to look up. A visit may work without it.
+const LOOKUP_US: u64 = 5_000_000
+/// A NAT may forget a port that was silent for half a minute.
+const RENEW_US: u64 = 15_000_000
+
+pub fn server() -> Option<std.sys.SocketAddr> needs { std.sys.Dns } { bd.viewer.resolve(SERVER) }
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Idle
+    /// Someone looks up the server.
+    Looking
+    Asking
+    Known
+    Failed
+}
+
+pub struct Client {
+    phase: Phase = .Idle
+    server: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0)
+    /// Only an answer to the outstanding request has it.
+    id: [u8; 12] = [0; 12]
+    tries: u64 = 0
+    due_us: u64 = 0
+    nat: Option<std.sys.SocketAddr> = .None
+    moved: bool = false
+}
+
+pub fn Client.is_idle(c: Client) -> bool { c.phase is .Idle }
+
+/// Whether an answer may still come, for the first time.
+pub fn Client.pending(c: Client) -> bool { c.nat.is_none() && (c.phase is .Looking || c.phase is .Asking) }
+
+/// What others see, as long as it is what they were told.
+pub fn Client.address(c: Client) -> Option<std.sys.SocketAddr> { if c.moved { .None } else { c.nat } }
+
+/// The network has another public address now.
+pub fn Client.lost(c: Client) -> bool { c.moved }
+
+/// From here it waits for `found`.
+pub fn Client.start(mut c: Client, now: u64) { c = Client { phase: .Looking, due_us: now + LOOKUP_US } }
+
+pub fn Client.found(mut c: Client, server: Option<std.sys.SocketAddr>, now: u64) needs { std.sys.Random } {
+    if !(c.phase is .Looking) { return }
+    if server is .Some(addr) {
+        c.server = addr
+        c.ask(now)
+    } else {
+        c.phase = .Failed
+    }
+}
+
+pub fn Client.stop(mut c: Client) { c = Client {} }
+
+/// A new request, and not the last one again: a late answer to that says nothing about now.
+priv fn Client.ask(mut c: Client, now: u64) needs { std.sys.Random } {
+    c.tries = 0
+    c.due_us = now
+    c.phase = .Asking
+    let raw = std.sys.Random.bytes(12) catch { _ => { c.give_up(now); return } }
+    let _ = std.slice.copy_bytes(mut c.id, raw)
+}
+
+/// An address that was right a moment ago probably still is, so only the first request can fail.
+priv fn Client.give_up(mut c: Client, now: u64) {
+    c.phase = if c.nat.is_some() { .Known } else { .Failed }
+    c.due_us = now + RENEW_US
+}
+
+pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> ()) needs { std.sys.Random } {
+    if c.phase is .Idle || c.phase is .Failed || now < c.due_us { return }
+    if c.phase is .Looking { c.phase = .Failed; return }
+    if c.phase is .Known { c.ask(now) }
+    if !(c.phase is .Asking) { return }
+    if c.tries >= TRIES { c.give_up(now); return }
+    let b = std.bytes.Bytes.with_capacity(HEADER)
+    b.push_u32_be(0x0001_0000)
+    b.push_u32_be(COOKIE)
+    b.push_bytes(c.id)
+    c.due_us = now + (250_000u64 << c.tries)
+    c.tries += 1
+    send(c.server, b)
+}
+
+/// Anything but the answer to the outstanding request has no effect.
+pub fn Client.hear(mut c: Client, from: std.sys.SocketAddr, packet: [u8], now: u64) {
+    if !(c.phase is .Asking) || c.tries == 0 || from != c.server { return }
+    let .Some(addr) = read(packet, c.id) else { return }
+    // Invites already name the first one. Another port is no reason to give up, because the other side
+    // accepts any port of the same address.
+    if c.nat is .Some(old) {
+        if old.ip() != addr.ip() { c.moved = true }
+    } else {
+        c.nat = .Some(addr)
+    }
+    c.phase = .Known
+    c.due_us = now + RENEW_US
+}
+
+/// The XOR-MAPPED-ADDRESS of a success response.
+priv fn read(b: [u8], id: [u8; 12]) -> Option<std.sys.SocketAddr> {
+    if b.len() < HEADER || std.bytes.load_u16_be(b, 0) != 0x0101 || std.bytes.load_u16_be(b, 2).to_u64() != b.len() - HEADER { return .None }
+    if std.bytes.load_u32_be(b, 4) != COOKIE || b[8..20] != id { return .None }
+    let at = HEADER
+    while at + 4 <= b.len() {
+        let kind = std.bytes.load_u16_be(b, at)
+        let size = std.bytes.load_u16_be(b, at + 2).to_u64()
+        at += 4
+        if size > b.len() - at { return .None }
+        if kind == 0x0020 {
+            if size != 8 || b[at + 1] != 1 { return .None }
+            let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, at + 4) ^ COOKIE)
+            let addr = std.sys.SocketAddr.v4(ip, std.bytes.load_u16_be(b, at + 2) ^ 0x2112)
+            return if bd.p2p.usable(addr) { .Some(addr) } else { .None }
+        }
+        // Each one is padded to four bytes.
+        at += (size + 3) / 4 * 4
+    }
+    .None
+}

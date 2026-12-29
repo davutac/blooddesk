@@ -1,0 +1,112 @@
+namespace bd.stun
+
+priv const CLOUD: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xA29F_CF00), 3478)
+priv const SEEN: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0102), 50001)
+
+/// What a server answers to someone at `addr`. For tests of whole visits too.
+pub fn answer(request: [u8], addr: std.sys.SocketAddr) -> std.bytes.Bytes {
+    assert request.len() == HEADER && std.bytes.load_u32_be(request, 0) == 0x0001_0000 && std.bytes.load_u32_be(request, 4) == COOKIE
+    let .V4 { ip, .. } = addr else { assert false }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0x0101_0014)
+    b.push_bytes(request[4..20])
+    // Something else comes first, with padding.
+    b.push_u32_be(0x8022_0003)
+    b.push_u32_be(0x6162_6300)
+    b.push_u32_be(0x0020_0008)
+    b.push_u16_be(1)
+    b.push_u16_be(addr.port() ^ 0x2112)
+    b.push_u32_be(ip.bits() ^ COOKIE)
+    move b
+}
+
+/// The request that is due, if any.
+priv fn sent(mut c: Client, now: u64) -> Vec<u8> needs { std.sys.Random } {
+    let out: Vec<u8> = []
+    c.tick(now) { to, b => assert to == CLOUD && out.is_empty(); out = b.to_vec() }
+    out
+}
+
+test "the answer of the server is read, and a forged or broken one is not" {
+    provide { std.sys.Random.Live } {
+        let c = Client {}
+        assert c.is_idle() && !c.pending() && sent(mut c, 0).is_empty()
+        c.start(0)
+        assert c.pending() && sent(mut c, 10).is_empty()
+        c.found(.Some(CLOUD), 20)
+        // Nothing was asked yet.
+        c.hear(CLOUD, answer([0, 1, 0, 0, 0x21, 0x12, 0xA4, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], SEEN), 20)
+        assert c.address().is_none()
+        let q = sent(mut c, 20)
+        let good = answer(q, SEEN)
+        c.hear(CLOUD.with_port(3479), good, 30)
+        c.hear(SEEN, good, 30)
+        for n in 0..good.len() { c.hear(CLOUD, good.view_range(0, n), 30) }
+        // Another request, another kind of message, another protocol.
+        for i in [0u64, 1, 3, 4, 8, 19] {
+            let bad = good.clone()
+            bad.set(i, bad.byte(i) ^ 1)
+            c.hear(CLOUD, bad, 30)
+        }
+        for ip in ["10.0.0.1", "127.0.0.1", "192.168.1.1", "100.64.0.1", "224.0.0.1"] {
+            c.hear(CLOUD, answer(q, std.sys.SocketAddr.parse_ip(ip, 50001)?), 30)
+        }
+        assert c.pending() && c.address().is_none()
+        c.hear(CLOUD, good, 40)
+        assert !c.pending() && c.address() == .Some(SEEN) && !c.lost()
+        c.stop()
+        assert c.is_idle() && c.address().is_none()
+    }
+}
+
+test "a server that nobody finds or that never answers does not hold up a visit for long" {
+    provide { std.sys.Random.Live } {
+        let c = Client {}
+        c.start(0)
+        c.found(.None, 10)
+        assert !c.pending() && !c.is_idle()
+        c.start(0)
+        c.tick(LOOKUP_US) { _a, _b => assert false }
+        assert !c.pending()
+        c.found(.Some(CLOUD), LOOKUP_US)
+        assert sent(mut c, LOOKUP_US + 1).is_empty()
+
+        c.start(0)
+        c.found(.Some(CLOUD), 0)
+        let first = sent(mut c, 0)
+        assert sent(mut c, 249_999).is_empty()
+        assert sent(mut c, 250_000) == first && sent(mut c, 750_000) == first && c.pending()
+        assert sent(mut c, 1_750_000).is_empty() && !c.pending() && c.address().is_none()
+        assert sent(mut c, 60_000_000).is_empty()
+    }
+}
+
+test "the port stays open for as long as a code lasts, even if some answers get lost" {
+    provide { std.sys.Random.Live } {
+        let c = Client {}
+        c.start(0)
+        c.found(.Some(CLOUD), 0)
+        let last: u64 = 0
+        let asked: u64 = 0
+        let ids: Vec<Vec<u8>> = []
+        for i in 0..3_000u64 {
+            let now = i * 100_000
+            let q = sent(mut c, now)
+            if q.is_empty() { continue }
+            assert now - last <= 18_000_000
+            last = now
+            asked += 1
+            if !ids.contains(q) { ids.push(q.clone()) }
+            // Every other request goes unanswered.
+            if ids.len() % 2 == 1 { c.hear(CLOUD, answer(q, SEEN.with_port(50_001 + (i % 7).to_u16())), now) }
+            assert c.address() == .Some(SEEN) && !c.lost()
+        }
+        assert last > 280_000_000 && ids.len() > 15 && asked < 60
+        // The answer to an earlier request is too late.
+        let q = sent(mut c, 400_000_000)
+        c.hear(CLOUD, answer(ids[0], CLOUD.with_port(50_001)), 400_000_000)
+        assert !c.lost()
+        c.hear(CLOUD, answer(q, CLOUD.with_port(50_001)), 400_000_000)
+        assert c.lost() && c.address().is_none()
+    }
+}

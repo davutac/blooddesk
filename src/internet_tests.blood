@@ -1,8 +1,10 @@
 /// Only loopback traffic. A synthetic router grants an explicit lease to one high port and
-/// accepts replies to outbound datagrams. DNS and all other destinations fail the test.
+/// accepts replies to outbound datagrams. A synthetic server tells what a NAT shows to others. Any other
+/// name or destination fails the test.
 namespace bd.viewer
 
 priv const ROUTER: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xC0A8_0101), 5351)
+priv const CLOUD: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xA29F_CF00), 3478)
 priv const WIFI: bd.native.Network = bd.native.Network { ipv4: 0xC0A8_0123, gateway: 0xC0A8_0101 }
 
 priv fn outside(port: u16) -> std.sys.SocketAddr {
@@ -22,14 +24,30 @@ priv struct Routers {
     assigned: Vec<u16> = []
     opened: Vec<(u16, u16)> = []
     direct: Vec<std.sys.SocketAddr> = []
+    /// Networks whose NAT takes another port for each destination, and the ports behind those.
+    symmetric: Vec<u32> = []
+    fickle: Vec<u16> = []
+    /// NATs let in any port of an address that something was sent to, not only that very port.
+    lenient: bool = false
+    sent: Vec<(u16, std.sys.SocketAddr)> = []
+    /// Who asked the server.
+    asked: Vec<u16> = []
     removed: u64 = 0
     requests: u64 = 0
 }
 
+/// Where the other computer sees packets from `port` come from.
 priv fn Routers.external(st: Routers, port: u16) -> std.sys.SocketAddr {
     for addr in st.direct { if addr.port() == port { return addr } }
     let peer = outside(port)
-    if st.assigned.contains(port) { peer.with_port(port ^ 0x2000) } else { peer }
+    if st.assigned.contains(port) { peer.with_port(port ^ 0x2000) } else if st.fickle.contains(port) { peer.with_port(port ^ 0x4000) } else { peer }
+}
+
+/// Whether a packet from `src` to `addr`, which belongs to `dst`, arrives.
+priv fn Routers.lets_in(st: Routers, src: u16, addr: std.sys.SocketAddr, dst: u16) -> bool {
+    if addr != st.external(dst) { return false }
+    if st.mapped.contains(dst) || addr is .V4 { .. } && st.direct.contains(addr) { return true }
+    st.sent.contains((dst, st.external(src))) || st.lenient && st.opened.contains((dst, src))
 }
 
 priv fn Routers.mapping(mut st: Routers, b: [u8]) -> std.bytes.Bytes {
@@ -81,8 +99,11 @@ priv fn Routers.mapping(mut st: Routers, b: [u8]) -> std.bytes.Bytes {
     move reply
 }
 
-priv layer NoDns: std.sys.Dns {
-    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { assert false }
+priv layer Names(known: bool): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        assert host == "stun.cloudflare.com"
+        if known { [CLOUD.ip().text()] } else { [] }
+    }
 }
 
 priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): std.sys.Net needs { std.sys.Net } {
@@ -90,9 +111,10 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
         let local = if addr is .V6 { .. } { std.sys.SocketAddr.localhost_v6(addr.port()) } else { std.sys.SocketAddr.localhost(addr.port()) }
         std.sys.Net.bind(fd, local)?
         let here = addr.with_port(std.sys.Net.local_port(fd)?)
-        if bd.p2p.usable(here) {
-            std.sync.Shared.with_mutex<Routers, ()>(state, |mut st: Routers| { st.direct.push(here) })
-        }
+        std.sync.Shared.with_mutex<Routers, ()>(state, |mut st: Routers| {
+            if bd.p2p.usable(here) { st.direct.push(here) }
+            if here is .V4 { ip, port } && st.symmetric.contains(ip.bits()) { st.fickle.push(port) }
+        })
     }
 
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
@@ -102,13 +124,19 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
             if !response.is_empty() { let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(src), response)? }
             return bytes.len()
         }
+        if addr == CLOUD {
+            std.sync.Shared.with_mutex<Routers, ()>(state, |mut st: Routers| { st.asked.push(src) })
+            let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(src), bd.stun.answer(bytes, outside(src)))?
+            return bytes.len()
+        }
         if addr == std.sys.SocketAddr.localhost(addr.port()) { return std.sys.Net.send_to(fd, addr, bytes)? }
         let to = std.sync.Shared.with_mutex<Routers, u16>(state, |mut st: Routers| -> u16 {
             let dst = if addr is .V4 { ip, .. } && ip.bits() >> 16 == 0x0B01 { (ip.bits() & 65535).to_u16() } else { addr.port() }
-            assert bd.p2p.usable(addr) && addr == st.external(dst)
+            assert bd.p2p.usable(addr) && (addr == st.external(dst) || addr == outside(dst) && st.asked.contains(dst))
             if st.broken == .Some(if addr is .V6 { .. } { .Six } else { .Four }) { return 0 }
             if !st.opened.contains((src, dst)) { st.opened.push((src, dst)) }
-            if st.mapped.contains(dst) || st.opened.contains((dst, src)) || addr is .V4 { .. } && st.direct.contains(addr) { dst } else { 0 }
+            if !st.sent.contains((src, addr)) { st.sent.push((src, addr)) }
+            if st.lets_in(src, addr, dst) { dst } else { 0 }
         })
         if to == 0 { return bytes.len() }
         let local = if addr is .V6 { .. } { std.sys.SocketAddr.localhost_v6(to) } else { std.sys.SocketAddr.localhost(to) }
@@ -120,7 +148,7 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
         let src = got.addr.port()
         let dst = std.sys.Net.local_port(fd)?
         if src == dst {
-            got.addr = ROUTER
+            got.addr = if std.bytes.load_u16_be(into, 0) == 0x0101 { CLOUD } else { ROUTER }
         } else {
             got.addr = std.sync.Shared.with_mutex<Routers, std.sys.SocketAddr>(state, |mut st: Routers| -> std.sys.SocketAddr {
                 if st.opened.contains((src, dst)) { st.external(src) } else { std.sys.SocketAddr.localhost(src) }
@@ -153,7 +181,7 @@ test "a code leads through two routers to a background host, whose owner only ha
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
-        provide { BehindRouters(move handle), NoDns } {
+        provide { BehindRouters(move handle), Names(true) } {
             let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
             let back = bd.host.Desk.new(config.clone(), "Attic")
             defer back.close()
@@ -178,7 +206,7 @@ test "a code leads through two routers to a background host, whose owner only ha
                 defer watched.join_ok()
                 defer front.stop.store(true, .Release)
                 assert within(5_000) { front.status.with { st => st.background } }
-                assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.mapped.is_empty() })
+                assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.mapped.is_empty() && st.asked.is_empty() })
 
                 let code = code_of(front)
                 // The exchange may restart, and then knows nothing any more.
@@ -231,7 +259,7 @@ test "either side can end it before the visit, and hears when the other one does
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
-        provide { BehindRouters(move handle), NoDns } {
+        provide { BehindRouters(move handle), Names(true) } {
             let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
             let desk = bd.host.Desk.new(move config, "Attic")
             defer desk.close()
@@ -263,7 +291,7 @@ test "either side can end it before the visit, and hears when the other one does
                             assert soon(desk, { st => st == .Failed("The visitor left.") })
                         } else {
                             assert soon(desk, { st => st is .Idle })
-                            assert seat.look().stage is .Ended { title: "You weren’t let in", .. }
+                            assert seat.look().stage is .Ended { title: "The visit didn’t start", .. }
                         }
                         assert names(desk).is_empty()
                     }
@@ -282,16 +310,27 @@ test "either side can end it before the visit, and hears when the other one does
     }
 }
 
-/// Only one side can accept unsolicited IPv4 packets. In the IPv6 case neither firewall does.
-priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: bool, connected: bool, broken: Option<Family> = .None)
+/// How a visit is meant to end up.
+@derive(Copy, Eq)
+priv enum End {
+    Connected
+    /// Nobody even gets to ask, because there is no route.
+    NoRoute
+    /// There seemed to be one, but nothing gets through.
+    Stuck
+}
+
+/// Only one side can accept unsolicited IPv4 packets, or none. With IPv6 neither firewall does.
+priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: bool, end: End, move world: Routers = Routers {}, known: bool = true)
     needs { bd.native.System } fails { std.os.Errno } {
-    let routers = std.sync.Shared.new_mutex<Routers>(Routers { broken })
+    let asks = known && host.ipv4 != 0 && bd.gateway.direct4(host, 1024).is_none()
+    let routers = std.sync.Shared.new_mutex<Routers>(move world)
     defer std.sync.Shared.release_mutex<Routers>(move routers)
     let handle = routers.share()
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { BehindRouters(move handle), NoDns, bd.code.Memory(move door) } {
+    provide { BehindRouters(move handle), Names(known), bd.code.Memory(move door) } {
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
         let desk = bd.host.Desk.new(move config, "Host")
         defer desk.close()
@@ -315,7 +354,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
             }
             defer visited.join_ok()
             defer seat.leave()
-            if !connected {
+            if end is .NoRoute {
                 assert within(4_000) { seat.look().stage is .Ended { text, .. } && text == bd.p2p.NO_ADDRESS }
                 assert names(desk).is_empty()
                 desk.invite(.Cancel)
@@ -323,6 +362,13 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
                 assert soon(desk, { st => st is .Asking { name: "Guest", .. } })
                 assert seat.look().stage is .Waiting { .. } || within(3_000) { seat.look().stage is .Waiting { .. } }
                 desk.invite(.Allow)
+                if end is .Stuck {
+                    assert !within(2_000) { frames(seat) > 0 || !(seat.look().stage is .Waiting { .. }) }
+                    assert desk.status.with { st => st.invitation is .Connecting } && names(desk).is_empty()
+                    desk.invite(.Cancel)
+                    assert within(5_000) { seat.look().stage is .Ended { title: "The visit didn’t start", .. } }
+                    return
+                }
                 assert within(8_000) { frames(seat) > 3 }
                 assert names(desk) == ["Guest"]
                 seat.leave()
@@ -330,7 +376,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
             }
             assert within(3_000) { std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool {
                 st.mapped.is_empty() && st.removed == (if mapped { 1 } else { 0 }) && st.requests == st.removed &&
-                    st.opened.len() == (if connected { 2 } else { 0 })
+                    st.opened.len() == (if end is .Connected { 2 } else { 0 }) && st.asked.is_empty() != asks
             }) }
         }
     }
@@ -339,7 +385,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
 @tag("video")
 test "a visitor's temporary mapping lets an outbound-only host connect" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
-        try_route(bd.native.Network { ipv4: 0x0A00_0002 }, WIFI, true, true)?
+        try_route(bd.native.Network { ipv4: 0x0A00_0002 }, WIFI, true, .Connected)?
     }
 }
 
@@ -348,21 +394,43 @@ test "two IPv6 peers punch both firewalls without a mapping" {
     let a = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
     let b = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2a01:321::87")?.octets() }
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
-        try_route(a, b, false, true)?
+        try_route(a, b, false, .Connected)?
+    }
+}
+
+/// Two networks whose routers do not map ports.
+priv const HOME: bd.native.Network = bd.native.Network { ipv4: 0x0A00_0002 }
+priv const AWAY: bd.native.Network = bd.native.Network { ipv4: 0xAC10_0102 }
+
+@tag("video")
+test "two NATs open for each other once both sides know what the other one shows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_route(HOME, AWAY, false, .Connected)?
+        // One side may take another port for each destination, if the other is not strict about that.
+        for odd in [HOME, AWAY] { try_route(HOME, AWAY, false, .Connected, Routers { symmetric: [odd.ipv4], lenient: true })? }
     }
 }
 
 @tag("video")
-test "two closed networks fail without leaking traffic to a public service" {
+test "NATs that take another port for each destination and are strict end in a clear refusal" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
-        try_route(bd.native.Network { ipv4: 0x0A00_0002 }, bd.native.Network { ipv4: 0xAC10_0102 }, false, false)?
+        try_route(HOME, AWAY, false, .Stuck, Routers { symmetric: [HOME.ipv4, AWAY.ipv4] })?
+    }
+}
+
+@tag("video")
+test "without the server that tells what a NAT shows, two closed networks cannot meet" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_route(HOME, AWAY, false, .NoRoute, Routers {}, false)?
+        // A mapped port does not need it.
+        try_route(HOME, WIFI, true, .Connected, Routers {}, false)?
     }
 }
 
 @tag("video")
 test "a public IPv4 listener lets a private visitor dial out with no mapping" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
-        try_route(bd.native.Network { ipv4: 0x0D01_0102 }, WIFI, false, true)?
+        try_route(bd.native.Network { ipv4: 0x0D01_0102 }, WIFI, false, .Connected)?
     }
 }
 
@@ -370,7 +438,7 @@ test "a public IPv4 listener lets a private visitor dial out with no mapping" {
 test "a visitor without IPv6 can supply an IPv4 mapping in reply to an IPv6 invite" {
     let host = bd.native.Network { ipv4: 0x0A00_0002, ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
-        try_route(host, WIFI, true, true)?
+        try_route(host, WIFI, true, .Connected)?
     }
 }
 
@@ -383,8 +451,8 @@ test "with IPv4 and IPv6 on both sides, the one that works carries the visit" {
     let far = bd.native.Network { ipv4: 0x0A00_0002, ipv6: six_away }
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for broken in [Family.Four, Family.Six] {
-            try_route(near, far, true, true, .Some(broken))?
-            try_route(far, near, true, true, .Some(broken))?
+            try_route(near, far, true, .Connected, Routers { broken: .Some(broken) })?
+            try_route(far, near, true, .Connected, Routers { broken: .Some(broken) })?
         }
     }
 }

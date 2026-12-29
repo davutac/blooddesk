@@ -2,7 +2,8 @@
 /// see the same picture, which is encoded once and is what the slowest connection can carry.
 ///
 /// `serve` receives, decides and keeps time; `pump` waits for the encoder and the other local events and
-/// sends them. `hand_out` waits for the exchange. They meet in `Desk`.
+/// sends them. `hand_out` waits for the exchange, and `look_up` for the name of a server. They meet in
+/// `Desk`.
 namespace bd.host
 
 /// A viewer that has not been heard for this long is gone.
@@ -77,6 +78,14 @@ priv struct Mail {
     trouble: str = ""
 }
 
+/// Who can tell this computer its public address. Finding that out may take seconds.
+@derive(Copy)
+priv enum Lookup {
+    Idle
+    Wanted
+    Found(Option<std.sys.SocketAddr>)
+}
+
 /// The meeting place of the owner's window and the threads. End it with `Desk.close`.
 pub struct Desk {
     /// What this computer calls itself.
@@ -98,6 +107,7 @@ pub struct Desk {
     /// Other computers here that look for company.
     pub askers: std.sync.Mutex<bd.discover.Askers>
     mail: std.sync.Mutex<Mail>
+    lookup: std.sync.Mutex<Lookup>
     /// Sharing has ended, for now or for good.
     over: Atomic<bool>
     /// The way to each viewer.
@@ -127,6 +137,7 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str) -> Desk {
         over: Atomic.new(false)
         askers: std.sync.Mutex.new(bd.discover.Askers {})
         mail: std.sync.Mutex.new(Mail {})
+        lookup: std.sync.Mutex.new(.Idle)
         links: std.sync.Mutex.new([])
         history: std.sync.Mutex.new(bd.video.History {})
         away: Atomic.new(0)
@@ -139,12 +150,13 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str) -> Desk {
 priv fn Desk.is_over(d: Desk) -> bool { d.stop.load(.Acquire) || d.over.load(.Acquire) }
 
 pub fn Desk.close(move d: Desk) {
-    let Desk { config, status, orders, askers, mail, links, history, .. } = move d
+    let Desk { config, status, orders, askers, mail, lookup, links, history, .. } = move d
     let _ = std.sync.Mutex.into_inner(move config)
     let _ = std.sync.Mutex.into_inner(move orders)
     let _ = std.sync.Mutex.into_inner(move status)
     let _ = std.sync.Mutex.into_inner(move askers)
     let _ = std.sync.Mutex.into_inner(move mail)
+    let _ = std.sync.Mutex.into_inner(move lookup)
     let _ = std.sync.Mutex.into_inner(move links)
     let _ = std.sync.Mutex.into_inner(move history)
 }
@@ -279,6 +291,7 @@ priv struct Server {
     rotating: Secret
     invitation: bd.p2p.Host = bd.p2p.Host {}
     internet: Option<Internet> = .None
+    stun: bd.stun.Client = bd.stun.Client {}
     guard: bd.password.Guard = bd.password.Guard {}
     repairs: Vec<std.bytes.Bytes> = video_buffers()
     callers: Vec<Caller> = []
@@ -334,7 +347,7 @@ priv fn make_secret(text: str) -> Secret needs { std.sys.Random } fails { std.os
 }
 
 /// Shares this computer until `desk.stop`, or until it has to give way.
-pub fn run(desk: Desk, o: Options) needs { bd.native.System } fails { std.sys.IoError, std.os.Errno } {
+pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails { std.sys.IoError, std.os.Errno } {
     let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(o.ip, o.port))?
     defer sock.close()
     let me = desk.config.with { mut c => c.identity()? }
@@ -351,6 +364,7 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System } fails { std.sys.Io
         defer ears.join_ok()
         let post = fork {
             while !desk.is_over() {
+                look_up(desk)
                 hand_out(desk)
                 std.tasks.sleep(std.time.millis(50)) catch { _ => break }
             }
@@ -358,6 +372,12 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System } fails { std.sys.Io
         defer post.join_ok()
         serve(desk, sock, me, port, o)?
     }
+}
+
+priv fn look_up(desk: Desk) needs { std.sys.Dns } {
+    if !desk.lookup.with({ l => l is .Wanted }) { return }
+    let server = bd.stun.server()
+    desk.lookup.with { mut l => l = .Found(server) }
 }
 
 /// Takes the invite to the exchange, if there is one, and waits there for a reply until nobody wants it
@@ -529,6 +549,7 @@ priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from:
     if packet.is_empty() { return }
     if invited && packet[0] != bd.wire.P_HELLO && packet[0] != bd.wire.P_DATA {
         if s.invitation.active() {
+            s.stun.hear(from, packet, bd.link.now_us())
             s.invitation.hear(from, packet, bd.link.now_us(), bd.p2p.now_s()) { to, p => sock.send(true, to, p) }
         }
         return
@@ -1297,9 +1318,23 @@ priv fn open_internet(sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys
     .Some(move internet)
 }
 
-priv fn Internet.offer(i: Internet, gateway: bd.gateway.Client) -> bd.p2p.Routes {
+priv fn Internet.offer(i: Internet, gateway: bd.gateway.Client, stun: bd.stun.Client) -> bd.p2p.Routes {
     let four = bd.gateway.direct4(i.network, i.four)
-    bd.p2p.Routes { four: if four.is_some() { four } else { gateway.mapped() }, six: bd.gateway.direct6(i.network, i.six) }
+    bd.p2p.Routes { four: if four.is_some() { four } else { gateway.mapped() }, nat: stun.address(), six: bd.gateway.direct6(i.network, i.six) }
+}
+
+/// Finds out what the NAT in front of the IPv4 socket shows to others, and keeps that open until the
+/// visit has started. Without a NAT there is nothing to ask.
+priv fn Server.tick_stun(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: Internet, now: u64) needs { bd.native.System } {
+    if !s.invitation.active() { s.stun.stop(); return }
+    if i.four < 1024 || bd.gateway.direct4(i.network, i.four).is_some() { return }
+    if s.invitation.needs_invite() && s.stun.is_idle() {
+        s.stun.start(now)
+        desk.lookup.with { mut l => l = .Wanted }
+    }
+    let found = desk.lookup.with { mut l => if l is .Found(_) { std.mem.replace(mut l, .Idle) } else { Lookup.Idle } }
+    if found is .Found(server) { s.stun.found(server, now) }
+    s.stun.tick(now) { to, p => sock.send(true, to, p) }
 }
 
 /// Keep the internet listener open only for an outstanding invite or its visitors. The main
@@ -1314,18 +1349,19 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
     if s.internet is .Some(route) {
         let i = route
         gateway.tick(now)
+        s.tick_stun(desk, sock, i, now)
         if s.invitation.active() && now >= i.check_us {
             i.check_us = now + 5_000_000
             let current = bd.native.Routes.primary()
-            let offered = i.offer(gateway)
+            let offered = i.offer(gateway, s.stun)
             // Computers change their IPv6 address now and then. That matters only if nothing else is left.
             let changed = current.ipv4 != i.network.ipv4 || current.gateway != i.network.gateway ||
-                offered.six.is_some() && offered.four.is_none() && current.ipv6 != i.network.ipv6
+                offered.six.is_some() && offered.four.is_none() && offered.nat.is_none() && current.ipv6 != i.network.ipv6
             if changed { s.cancel_invite(bd.p2p.MOVED) }
         }
-        if gateway.lost() && s.invitation.active() && i.offer(gateway).is_empty() { s.cancel_invite(bd.p2p.MOVED) }
-        if s.invitation.needs_invite() && !gateway.pending() {
-            s.invitation.offer(s.me, i.offer(gateway), now, bd.p2p.now_s())
+        if (gateway.lost() || s.stun.lost()) && s.invitation.active() && i.offer(gateway, s.stun).is_empty() { s.cancel_invite(bd.p2p.MOVED) }
+        if s.invitation.needs_invite() && !gateway.pending() && !s.stun.pending() {
+            s.invitation.offer(s.me, i.offer(gateway, s.stun), now, bd.p2p.now_s())
         }
         s.internet = .Some(i)
     }

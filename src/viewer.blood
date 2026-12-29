@@ -483,14 +483,15 @@ priv fn verify(book: Book, raw: [u8]) -> std.Result<bd.p2p.Invite, Parting> need
 }
 
 /// Prefer a normal outbound connection. Only if the host cannot take one over IPv4 do we ask
-/// this router for a lease, for the host to connect to.
+/// this router for a lease, for the host to connect to. Both NATs may also open for each other.
 priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book: Book, room: bd.code.Room, raw: [u8], invite: bd.p2p.Invite,
-    n: bd.native.Network, local: std.sys.SocketAddr, mut gateway: bd.gateway.Client) -> std.Result<Meeting, Parting> needs { bd.native.System } {
+    n: bd.native.Network, local: std.sys.SocketAddr, mut gateway: bd.gateway.Client) -> std.Result<Meeting, Parting> needs { bd.native.System, std.sys.Dns } {
     let wall = bd.p2p.now_s()
     if invite.expires <= wall { return .Err(expired()) }
     let until_us = bd.link.now_us() + std.num.min(invite.expires - wall, bd.p2p.LIFETIME_S) * 1_000_000
     let port = std.sys.Net.local_port(sock.main) catch { _ => return .Err(no_address()) }
     let mine = bd.p2p.Routes {}
+    let stun = bd.stun.Client {}
     if local is .V6 { .. } {
         mine.six = .Some(local.with_port(port))
     } else {
@@ -498,16 +499,28 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
         if invite.routes.six.is_some() && bd.gateway.direct6(n, 1024) is .Some(addr) {
             mine.six = bd.gateway.direct6(n, sock.listen(mut ears, addr) ?? 0)
         }
-        if invite.routes.four.is_none() && mine.four.is_none() {
-            gateway.start(n, port)
-            while gateway.pending() && !seat.stop.load(.Acquire) {
+        if mine.four.is_none() {
+            if invite.routes.four.is_none() { gateway.start(n, port) }
+            // Two NATs only open for each other if both sides know what the other one shows.
+            if invite.routes.nat.is_some() {
+                stun.start(bd.link.now_us())
+                stun.found(bd.stun.server(), bd.link.now_us())
+            }
+            let packet = std.bytes.Bytes.with_capacity(2048)
+            while (gateway.pending() || stun.pending()) && !seat.stop.load(.Acquire) {
                 let now = bd.link.now_us()
                 if now >= until_us || bd.p2p.now_s() >= invite.expires { return .Err(expired()) }
                 gateway.tick(now)
-                if gateway.pending() { ears.wait(30) }
+                stun.tick(now) { to, p => bd.link.transmit(sock.main, to, p) }
+                if gateway.pending() || stun.pending() { ears.wait(30) }
+                for _i in 0..64u64 {
+                    let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
+                    stun.hear(from, packet, bd.link.now_us())
+                }
             }
             if seat.stop.load(.Acquire) { return .Err(Parting { title: "Cancelled" }) }
             mine.four = gateway.mapped()
+            mine.nat = stun.address()
         }
     }
     let secret = bd.crypt.random32() catch { _ => return .Err(Parting { title: "Couldn’t answer the host" }) }
@@ -530,7 +543,7 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
         }
         defer watch.join_ok()
         defer done.store(true, .Release)
-        await_host(seat, sock, mut ears, path, gone, invite, until_us, mut gateway)
+        await_host(seat, sock, mut ears, path, gone, invite, until_us, mut gateway, mut stun)
     }
     // Do not leave the owner with a question about someone who is not there any more.
     if out.is_err() && !gone.load(.Acquire) { room.close() }
@@ -543,14 +556,16 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
 
 /// Waits for the host's first packet, which it sends once its owner has allowed the visit.
 priv fn await_host(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, path: bd.p2p.Path, gone: Atomic<bool>,
-    invite: bd.p2p.Invite, until_us: u64, mut gateway: bd.gateway.Client) -> std.Result<Meeting, Parting> needs { bd.native.System } {
+    invite: bd.p2p.Invite, until_us: u64, mut gateway: bd.gateway.Client, mut stun: bd.stun.Client) -> std.Result<Meeting, Parting> needs { bd.native.System } {
     let packet = std.bytes.Bytes.with_capacity(2048)
     let next_us: u64 = 0
     while !seat.stop.load(.Acquire) {
         let now = bd.link.now_us()
         if now >= until_us || bd.p2p.now_s() >= invite.expires { return .Err(expired()) }
         gateway.tick(now)
-        if gateway.lost() && path.routes.is_empty() { return .Err(Parting { title: "Connection lost", text: bd.p2p.MOVED }) }
+        stun.tick(now) { to, p => bd.link.transmit(sock.main, to, p) }
+        let only_nat = path.routes.four.is_none() && path.routes.six.is_none() && gateway.mapped().is_none()
+        if gateway.lost() && path.routes.is_empty() || stun.lost() && only_nat { return .Err(Parting { title: "Connection lost", text: bd.p2p.MOVED }) }
         if now >= next_us {
             next_us = now + 1_000_000
             for to in path.routes.all() { sock.reach(to, path.probe(.Viewer)) }
@@ -559,11 +574,12 @@ priv fn await_host(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, pa
         for i in 0..128u64 {
             let got = if i < 64 { bd.link.receive(sock.main, mut packet) } else { sock.receive_invited(true, mut packet) }
             let .Some(from) = got else { continue }
+            stun.hear(from, packet, now)
             if path.heard(.Host, from, packet) {
                 return .Ok(Meeting { path: path.clone(), peer: from, identity: invite.identity, expires: invite.expires, until_us })
             }
         }
-        if gone.load(.Acquire) { return .Err(Parting { title: "You weren’t let in", text: "The other person declined or closed the code." }) }
+        if gone.load(.Acquire) { return .Err(Parting { title: "The visit didn’t start", text: "The other person closed the code, or these networks block a direct connection." }) }
     }
     .Err(Parting { title: "Cancelled" })
 }

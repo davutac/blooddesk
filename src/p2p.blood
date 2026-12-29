@@ -181,12 +181,12 @@ pub fn Path.probe(p: Path, signal: Signal) -> [u8; 33] {
     packet
 }
 
-/// The other side must keep the IP of a route it gave. It may connect out over IPv4 without having
-/// given one. Only a valid check may supply the source port.
+/// The other side must keep the IP of a route that it can be reached at. Without one over IPv4 it may
+/// connect out from any, because a NAT may have several. Only a valid check may supply the source port.
 priv fn Path.candidate(p: Path, from: std.sys.SocketAddr) -> bool {
     if !usable(from) { return false }
     let r = p.routes
-    from is .V4 { .. } && r.four.is_none() && r.nat.is_none() || r.all().any({ a => a.ip() == from.ip() })
+    from is .V4 { .. } && r.four.is_none() || r.all().any({ a => a.ip() == from.ip() })
 }
 
 pub fn Path.heard(p: Path, signal: Signal, from: std.sys.SocketAddr, data: [u8]) -> bool {
