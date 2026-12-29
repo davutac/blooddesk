@@ -44,7 +44,7 @@ is no question from BloodDesk. If you get an error about the certificate or the 
 ## The relay
 
 Once the host clicks Allow, both computers try every direct route for three seconds. Only if none works does
-the visit go through your server. It stays there until it ends, and **Statistics** says "through your server"
+the visit go through your server. It stays there until it ends, and **Statistics** says "relayed"
 next to the round trip. The server passes on encrypted packets, and cannot see or change what is in them.
 
 A relayed visit uses your server's traffic, and once in each direction: a picture of 20 Mbit/s is 20 in and
