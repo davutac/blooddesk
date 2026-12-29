@@ -628,7 +628,7 @@ pub fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
         sh.on_close(.Close { tab: t.id })
     }
     // A window that is let go over the tabs should not lie there for long.
-    let soon = out || a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking }) || a.own_buttons && !a.under && a.is_live()
+    let soon = out || a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking || t.face.stage is .Reconnecting }) || a.own_buttons && !a.under && a.has_picture()
     sh.every(if soon { "soon" } else { "tick" }, std.time.millis(if soon { SOON_MS } else { TICK_MS }), .Tick)
 }
 
@@ -777,17 +777,23 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native } {
     if a.front != 0 { a.offer = false }
     let open = if a.options is .Some(d) { d.tab } else { 0 }
     let side: u32 = 0
+    // While a connection is lost, this program has something to say over the last picture.
+    let over = false
     for t in a.tabs {
         around.seats[t.seat].set_front(t.own.is_some() || t.id == a.front)
-        if t.own.is_none() && t.id == a.front && t.face.stage is .Live { side = around.seats[t.seat].side }
+        if t.own.is_none() && t.id == a.front && t.face.stage.has_picture() {
+            side = around.seats[t.seat].side
+            over = t.face.stage is .Reconnecting
+        }
     }
-    a.under = bd.native.Native.view_show(0, side, if open != 0 && open == a.front { 1 } else { 0 }) != 0
+    a.under = bd.native.Native.view_show(0, side, if over || open != 0 && open == a.front { 1 } else { 0 }) != 0
     let (from, to) = bd.face.free_strip(a)
     a.full = bd.native.Native.band(0, bd.face.BAND.to_u32(), from.to_u32(), to.to_u32()) != 0
     for i in 0..a.tabs.len() {
         let .Some(own) = a.tabs[i].own else { continue }
         let win = around.seats[a.tabs[i].seat].side
-        let under = bd.native.Native.view_show(win, if a.tabs[i].face.stage is .Live { win } else { 0 }, if open == a.tabs[i].id { 1 } else { 0 }) != 0
+        let covered = a.tabs[i].face.stage is .Reconnecting || open == a.tabs[i].id
+        let under = bd.native.Native.view_show(win, if a.tabs[i].face.stage.has_picture() { win } else { 0 }, if covered { 1 } else { 0 }) != 0
         let (from, to) = bd.face.own_strip(a, i, own)
         let full = bd.native.Native.band(win, bd.face.BAND.to_u32(), from.to_u32(), to.to_u32()) != 0
         a.tabs[i].own = .Some(Own { under, full, ..own })
@@ -992,23 +998,33 @@ pub fn App.front_tab(a: App) -> Option<u64> { a.tabs.find_index { t => t.id == a
 /// The tab in which `s` is being visited right now.
 pub fn App.visit_to(a: App, s: Spot) -> Option<u64> { a.tabs.find_index { t => !t.is_over() && t.is_to(s) } }
 
-/// Two tabs that turned out to be visits to one computer, the older first. That shows only once the
-/// computer has answered, because it can be reached by several names and addresses.
+/// Two tabs that turned out to be visits to one computer, the one that stays first: the older, unless only the
+/// other is live. That shows only once the computer has answered, because it can be reached by several names and
+/// addresses.
 pub fn App.twins(a: App) -> Option<(u32, u32)> {
     for i in 0..a.tabs.len() {
         let t = a.tabs[i]
-        if t.is_over() || t.face.whom.is_empty() { continue }
+        if !t.is_settled() { continue }
         for j in i + 1..a.tabs.len() {
-            if !a.tabs[j].is_over() && a.tabs[j].face.whom == t.face.whom { return .Some((t.id, a.tabs[j].id)) }
+            let u = a.tabs[j]
+            if !u.is_settled() || u.face.whom != t.face.whom { continue }
+            return .Some(if u.face.stage is .Live && !(t.face.stage is .Live) { (u.id, t.id) } else { (t.id, u.id) })
         }
     }
     .None
 }
 
+/// Whether it is clear whom this tab visits. Not while the person has to say whether another computer than
+/// expected is the right one: they have to see that question.
+priv fn Tab.is_settled(t: Tab) -> bool { !t.is_over() && !t.face.whom.is_empty() && !(t.face.stage is .Changed { .. }) }
+
 pub fn App.is_live(a: App) -> bool {
     let .Some(i) = a.front_tab() else { return false }
     a.tabs[i].face.stage is .Live
 }
+
+/// Whether the tab in front shows another computer, or what it last showed.
+pub fn App.has_picture(a: App) -> bool { a.front_tab() is .Some(i) && a.tabs[i].face.stage.has_picture() }
 
 /// Where each window wants the cursor.
 priv fn App.prompts(a: App) -> Vec<(Win, ui.Id)> {

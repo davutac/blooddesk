@@ -107,6 +107,8 @@ pub struct Keys {
     pub opener: Opener
     /// Ties a password proof to this session.
     pub binding: [u8; 32]
+    /// Known to these two only. Proves later who was in this session, after the connection was lost.
+    pub again: [u8; 32]
 }
 
 pub struct Offer {
@@ -173,6 +175,7 @@ priv fn derive(secret: [u8; 32], peer: [u8; 32], hash: [u8; 32], host: bool) -> 
         sealer: Sealer { key: aes(tx)? }
         opener: Opener { key: aes(rx)? }
         binding: expand(prk, "password proof")
+        again: expand(prk, "coming back")
     }
 }
 

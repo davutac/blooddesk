@@ -118,6 +118,15 @@ code.
 after every visit, unless you set your own. You can also let everybody on your own network in without
 a password. That is off until you turn it on.
 
+**If the connection drops.** A visit by name or address keeps the last picture and tries for a minute to go
+on, for example after a change of network. It needs no password for that, even though the other computer may
+have a new one by then: the two agreed on a secret of their own during the visit, which is good for 90 seconds
+after the loss, and the visitor may do what they could before. If the owner disconnects the visitor or turns
+sharing off in the meantime, it is no longer good. The same goes for "New password", unless you set your own, and
+for changing your own. The visitor then has to start over. Both computers need a version that can do this,
+otherwise the visit ends when the connection drops. So does a visit [with a code](#over-the-internet), which needs
+a new code.
+
 On a first visit, compare the fingerprint in the password prompt with the one in Settings on the other
 computer. The button next to the fingerprint in Settings copies it. If BloodDesk warns that the identity
 has changed, close the tab unless you can verify the new fingerprint. What you copied before a first visit

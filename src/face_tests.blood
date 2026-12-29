@@ -247,7 +247,7 @@ test "a computer with an open tab says so, and its button leads there" {
     let asking: bd.viewer.Stage = .Asking { chosen: false, note: "", fingerprint: "" }
     let ended: bd.viewer.Stage = .Ended { title: "Disconnected", text: "" }
     for near in [true, false] {
-        for (stage, more) in [(bd.viewer.Stage.Live, ", Connected"), (bd.viewer.Stage.Reaching, ", Connecting"), (asking.clone(), ", Needs password"), (ended.clone(), "")] {
+        for (stage, more) in [(bd.viewer.Stage.Live, ", Connected"), (bd.viewer.Stage.Reaching, ", Connecting"), (asking.clone(), ", Needs password"), (bd.viewer.Stage.Reconnecting, ", Reconnecting"), (ended.clone(), "")] {
             let a = with_tabs(1, WIDTH)
             a.tabs[0].face = bd.viewer.Face { stage: stage.clone(), whom: "aa" }
             if near { a.spots = [spot.clone()] } else { a.recent = [spot.clone()] }
@@ -877,6 +877,27 @@ priv fn w_has(a: bd.app.App, id: ui.Id) -> bool {
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
     w.rect_of(id).is_some()
+}
+
+test "a lost connection leaves the picture and the tabs, and only a click ends the visit" {
+    for (width, height, full) in [(MIN_W, MIN_H, false), (WIDTH, HEIGHT, false), (WIDTH, HEIGHT, true)] {
+        let a = with_tabs(2, width)
+        a.height = height
+        a.front = 1
+        a.under = true
+        a.full = full
+        a.tabs[0].face.stage = .Reconnecting
+        let place = ui.key("window").child("lost").child("place").child("panel")
+        assert w_has(a, place) && !w_has(a, root_id().child("page1"))
+        assert press(a, place.child("cancel"), .None, .None) == "leave"
+        // Whoever is typing or clicking at that moment does not mean this.
+        assert prompt_id(a).is_none()
+        for key in [ui.KeyIn.Enter, .Escape] { assert press(a, ui.Id.none(), .None, .Some(key)) == "" }
+        assert press(a, ui.Id.none(), .Some((width * 0.5, height - 10.0)), .None) == ""
+        if !full { assert press(a, root_id().child("band").child("New tab"), .None, .None) == "else" }
+        a.front = 2
+        assert !w_has(a, place)
+    }
 }
 
 test "the level in the small screen only rises on the way in, and is gone when the visit is over" {

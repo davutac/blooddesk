@@ -120,6 +120,9 @@ test "a computer that is being visited is known by its identity, and by its addr
     // Another computer has the address now.
     a.tabs = [visit(1, "10.0.0.2", "bb", .Live)]
     assert a.visit_to(attic).is_none()
+    // Trying to go on is not over.
+    a.tabs = [visit(1, "10.0.0.2", "aa", .Reconnecting)]
+    assert a.visit_to(attic) == .Some(0)
     // It may be visited again after that visit is over.
     a.tabs = [visit(1, "10.0.0.2", "aa", over())]
     assert a.visit_to(attic).is_none() && a.tabs[0].is_to(attic)
@@ -140,6 +143,25 @@ test "a second visit to one computer makes way for the first" {
     // Not for one that is over.
     a.tabs[0] = visit(1, "10.0.0.2", "aa", over())
     assert a.twins().is_none()
+}
+
+test "a visit that is live never makes way for one that is not, nor for a question about who answered" {
+    let changed = bd.viewer.Stage.Changed { fingerprint: "K7QF" }
+    // The older one lost its connection, and the computer of the other one answers there now.
+    let a = App { name: "x", tabs: [visit(1, "10.0.0.2", "bb", changed.clone()), visit(2, "10.0.0.3", "bb", .Live)] }
+    assert a.twins().is_none()
+    a.tabs[0] = visit(1, "10.0.0.2", "bb", .Checking)
+    assert a.twins() == .Some((2, 1))
+    a.tabs[0] = visit(1, "10.0.0.2", "bb", .Reconnecting)
+    assert a.twins() == .Some((2, 1))
+    // The other way round the question stays too.
+    a.tabs = [visit(1, "10.0.0.2", "bb", .Live), visit(2, "10.0.0.3", "bb", changed.clone())]
+    assert a.twins().is_none()
+}
+
+test "a tab only says that it is connected while it is" {
+    let a = App { name: "x", tabs: [visit(1, "10.0.0.2", "aa", .Live), visit(2, "10.0.0.3", "bb", .Reconnecting)] }
+    assert a.tab_at(0).live == 1 && a.tab_at(1).live == 0
 }
 
 priv fn free(s: bd.viewer.Seat) { s.busy.store(false, .Release) }
