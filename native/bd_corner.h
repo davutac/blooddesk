@@ -14,14 +14,14 @@
 #define BD_CORNER_IN 0.12    // to appear and to go
 #define BD_CORNER_OUT 0.2
 
-#define BD_CORNER_INK 0xE3E4E6
-#define BD_CORNER_EDGE 0x3A3A3D
+#define BD_CORNER_INK 0xEAE5E4
+#define BD_CORNER_EDGE 0x3E3738
 #define BD_CORNER_LINE 1.2 // how thick the icon is
 // How it looks at rest, under the mouse and while it is pressed.
 static const struct {
     unsigned color;
     double cover;
-} BD_CORNER_LOOK[3] = {{0x0F0F11, 0.82}, {0x2A2A2D, 0.94}, {0x3A3A3D, 0.94}};
+} BD_CORNER_LOOK[3] = {{0x110E0F, 0.82}, {0x2F292A, 0.94}, {0x3E3738, 0.94}};
 
 // The icon: four corners that point inwards, on a grid of 16 in the middle of the button. Its lines
 // lie in the middle of a pixel, or they would look blurred on ordinary screens.

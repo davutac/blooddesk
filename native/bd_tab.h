@@ -17,10 +17,10 @@
 #define BD_TAB_SIZE 13.0
 #define BD_TAB_LINE 1.3      // how thick the icon and the cross are
 
-#define BD_TAB_BACK 0x202022
-#define BD_TAB_EDGE 0x3A3A3D
-#define BD_TAB_INK 0xE3E4E6
-#define BD_TAB_QUIET 0x808183
+#define BD_TAB_BACK 0x252021
+#define BD_TAB_EDGE 0x3E3738
+#define BD_TAB_INK 0xEAE5E4
+#define BD_TAB_QUIET 0x867E7D
 #define BD_TAB_LIVE 0x81C672
 
 #define BD_TAB_LATE 0.5   // from when the button came up until nobody can have missed it

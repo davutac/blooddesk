@@ -8,7 +8,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
-#define GROUND 0x0F0F11 // of our windows
+#define GROUND 0x110E0F // of our windows
 #define WINDOW_ROUND 16.0
 #define UNFOLD 0.34 // seconds
 #define FOLD 0.28
