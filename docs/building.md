@@ -19,13 +19,32 @@ While you work on it: `blood test`, then `blood check`, `blood lint` and
 
 The tests in `src/internet_tests.blood` run a host and a viewer with a synthetic picture. They
 exercise the background host, temporary UDP leases, reverse connections and IPv6 over loopback.
-They reject DNS requests and never contact your router. `src/gateway_tests.blood` checks the
-router protocol, expiry, renewal and removal. To check a real router pair, use two computers on different networks
-and follow [Over the internet](usage.md#over-the-internet). Confirm that cancelling before the
-password prevents admission, then start over with a fresh invite and verify video and disconnect.
+They reject DNS requests, exchange codes in memory, and never contact your router.
+`src/gateway_tests.blood` checks the router protocol, expiry, renewal and removal. To check a real
+router pair, use two computers on different networks and follow
+[Over the internet](usage.md#over-the-internet). Confirm that Decline keeps the visitor out, then
+start over with a new code and verify video and disconnect.
 
 After changing `LICENSE` or moving to another version of Blood, run `scripts/notices.sh`. It renews the
 license notices that every download comes with.
+
+## The exchange
+
+`exchange/` is the Cloudflare Worker that introduces two computers with the same code. It needs Node 24
+and [`cf`](https://developers.cloudflare.com/cf/), which `npm ci` installs. In that folder:
+
+| Command | |
+|---|---|
+| `npm test` and `npm run check` | test and check it |
+| `npm run dev -- --port 8787` | run it on this computer |
+| `npm run deploy` | put it online at `exchange.blooddesk.app` |
+
+One Durable Object keeps all codes in memory, so the number of objects never grows and nothing stays
+behind. Never use its storage: Cloudflare can restore that for 30 days. If the object restarts, the
+hosts open their codes again. Logs and traces are off, because they would record who used it.
+
+The address is `EXCHANGE` in `src/code.blood`. Every released version looks there, so keep it working,
+and put it online before releasing a version that needs it.
 
 ## Release
 

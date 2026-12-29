@@ -176,7 +176,9 @@ pub shareable extern service Native {
     fn fetch(url: [u8], mut out: [u8]) -> i64 = "bd_fetch";
     /// How much of it has arrived so far.
     fn fetched() -> u64 = "bd_fetched";
-    /// Ends that, and lets nothing new begin.
+    /// The same for a short message and its answer. Any thread may, also several at once.
+    fn post(url: [u8], body: [u8], mut out: [u8]) -> i64 = "bd_post";
+    /// Ends both, and lets nothing new begin.
     fn fetch_stop() = "bd_fetch_stop";
     /// Puts `file`, a released one, where this program is. Answers 0 or the system's error.
     fn update_put(file: [u8]) -> u32 = "bd_update_put";
@@ -290,7 +292,7 @@ pub layer LocalRoutes: Routes needs { Native } {
 
 /// Everything a session needs from this computer.
 pub bundle System = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, bd.code.Exchange
 }
 
 /// The payload of the event the last `Native.wait` returned.

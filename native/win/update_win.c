@@ -23,23 +23,34 @@ int32_t bd_update_can(void) {
 // ---------------------------------------------------------------- from the network
 
 static SRWLOCK asking = SRWLOCK_INIT; // for these two
-static HINTERNET request;
+static HINTERNET requests[16]; // every visit, the host and the updater may ask at the same time
 static BOOL stopped;
 static volatile LONG64 arrived;
 
-// Closing the request is what ends a call that waits for the network.
-static void hang_up(BOOL for_good) {
+// Closing a request is what ends a call that waits for the network.
+static void hang_up(HINTERNET *slot) {
     AcquireSRWLockExclusive(&asking);
-    if (request) WinHttpCloseHandle(request);
-    request = NULL;
-    stopped |= for_good;
+    if (*slot) WinHttpCloseHandle(*slot);
+    *slot = NULL;
     ReleaseSRWLockExclusive(&asking);
 }
 
-static int64_t ask(HINTERNET it, uint8_t *out, size_t room) {
+// Keeps `it` where bd_fetch_stop finds it, or closes it.
+static HINTERNET *keep(HINTERNET it) {
+    HINTERNET *slot = NULL;
+    AcquireSRWLockExclusive(&asking);
+    for (size_t i = 0; !stopped && !slot && i < ARRAYSIZE(requests); i++)
+        if (!requests[i]) slot = &requests[i];
+    if (slot) *slot = it;
+    ReleaseSRWLockExclusive(&asking);
+    if (!slot) WinHttpCloseHandle(it);
+    return slot;
+}
+
+static int64_t ask(HINTERNET it, const uint8_t *body, size_t body_len, uint8_t *out, size_t room) {
     DWORD status = 0, size = sizeof status, n = 0;
     size_t have = 0;
-    if (!WinHttpSendRequest(it, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(it, NULL)) return -1;
+    if (!WinHttpSendRequest(it, body ? L"Content-Type: application/octet-stream" : WINHTTP_NO_ADDITIONAL_HEADERS, body ? (DWORD)-1 : 0, (void *)body, (DWORD)body_len, (DWORD)body_len, 0) || !WinHttpReceiveResponse(it, NULL)) return -1;
     if (!WinHttpQueryHeaders(it, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) return -1;
     if (status != HTTP_STATUS_OK) return -(int64_t)status;
     for (;;) {
@@ -50,37 +61,51 @@ static int64_t ask(HINTERNET it, uint8_t *out, size_t room) {
         if (!n) return (int64_t)have;
         if (!left) return -1;
         have += n;
-        InterlockedExchange64(&arrived, (LONG64)have);
+        if (!body) InterlockedExchange64(&arrived, (LONG64)have);
     }
 }
 
-int64_t bd_fetch(const uint8_t *url, size_t len, uint8_t *out, size_t room) {
+// With `body` it posts that, else it gets what is there.
+static int64_t call(const uint8_t *url, size_t len, const uint8_t *body, size_t body_len, uint8_t *out, size_t room) {
     WCHAR all[1024], host[256];
     URL_COMPONENTS part = {.dwStructSize = sizeof part, .lpszHostName = host, .dwHostNameLength = ARRAYSIZE(host), .dwUrlPathLength = 1};
-    InterlockedExchange64(&arrived, 0);
     int n = len && len < ARRAYSIZE(all) ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)url, (int)len, all, ARRAYSIZE(all) - 1) : 0;
     all[n] = 0;
     if (!n || !WinHttpCrackUrl(all, 0, 0, &part)) return -1;
     HINTERNET session = WinHttpOpen(L"BloodDesk", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    HINTERNET server = session && WinHttpSetTimeouts(session, 10000, 10000, 20000, 20000) ? WinHttpConnect(session, host, part.nPort, 0) : NULL;
+    int wait = body ? 8000 : 20000;
+    HINTERNET server = session && WinHttpSetTimeouts(session, wait / 2, wait / 2, wait, wait) ? WinHttpConnect(session, host, part.nPort, 0) : NULL;
     // From a secure address it never follows to one that is not.
-    HINTERNET it = server ? WinHttpOpenRequest(server, L"GET", part.lpszUrlPath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, part.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : NULL;
+    HINTERNET it = server ? WinHttpOpenRequest(server, body ? L"POST" : L"GET", part.lpszUrlPath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, part.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : NULL;
     int64_t got = -1;
-    if (it) {
-        AcquireSRWLockExclusive(&asking);
-        BOOL go = !stopped;
-        request = it;
-        ReleaseSRWLockExclusive(&asking);
-        if (go) got = ask(it, out, room);
-        hang_up(FALSE);
+    DWORD no = WINHTTP_DISABLE_REDIRECTS;
+    if (it && body) WinHttpSetOption(it, WINHTTP_OPTION_DISABLE_FEATURE, &no, sizeof no);
+    HINTERNET *slot = it ? keep(it) : NULL;
+    if (slot) {
+        got = ask(it, body, body_len, out, room);
+        hang_up(slot);
     }
     if (server) WinHttpCloseHandle(server);
     if (session) WinHttpCloseHandle(session);
     return got;
 }
 
+int64_t bd_fetch(const uint8_t *url, size_t len, uint8_t *out, size_t room) {
+    InterlockedExchange64(&arrived, 0);
+    return call(url, len, NULL, 0, out, room);
+}
+
+int64_t bd_post(const uint8_t *url, size_t len, const uint8_t *body, size_t body_len, uint8_t *out, size_t room) {
+    return call(url, len, body, body_len, out, room);
+}
+
 uint64_t bd_fetched(void) { return (uint64_t)InterlockedCompareExchange64(&arrived, 0, 0); }
-void bd_fetch_stop(void) { hang_up(TRUE); }
+void bd_fetch_stop(void) {
+    AcquireSRWLockExclusive(&asking);
+    stopped = TRUE;
+    ReleaseSRWLockExclusive(&asking);
+    for (size_t i = 0; i < ARRAYSIZE(requests); i++) hang_up(&requests[i]);
+}
 
 // ---------------------------------------------------------------- onto the disk
 

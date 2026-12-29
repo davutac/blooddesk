@@ -1,8 +1,8 @@
 /// Shares this computer: lets viewers in, sends them picture and sound, and does what they ask. All of them
 /// see the same picture, which is encoded once and is what the slowest connection can carry.
 ///
-/// Two threads. `serve` receives, decides and keeps time; `pump` waits for the encoder and the other
-/// local events and sends them. They meet in `Desk`.
+/// `serve` receives, decides and keeps time; `pump` waits for the encoder and the other local events and
+/// sends them. `hand_out` waits for the exchange. They meet in `Desk`.
 namespace bd.host
 
 /// A viewer that has not been heard for this long is gone.
@@ -36,6 +36,9 @@ const BURST: u64 = 64
 const BATCH: u64 = 16
 /// How long a connection that lost something is not trusted with sound.
 const LOSSY_US: u64 = 10_000_000
+/// Between looks for someone who has used the code.
+const LOOK_EVERY_US: u64 = 2_000_000
+pub const NO_EXCHANGE: str = "BloodDesk’s online service can’t be reached. Check your connection and try again."
 
 @derive(Copy)
 pub struct Options {
@@ -65,7 +68,16 @@ pub struct Status {
     pub invitation: bd.p2p.Status = .Idle
 }
 
-/// The meeting place of the owner's window and the two threads. End it with `Desk.close`.
+/// An invite on its way to a visitor, and what comes back.
+priv struct Mail {
+    /// Empty: nothing to hand out.
+    invite: Vec<u8> = []
+    code: str = ""
+    reply: Option<bd.code.Reply> = .None
+    trouble: str = ""
+}
+
+/// The meeting place of the owner's window and the threads. End it with `Desk.close`.
 pub struct Desk {
     /// What this computer calls itself.
     pub name: str
@@ -85,6 +97,7 @@ pub struct Desk {
     pub kept: Atomic<bool>
     /// Other computers here that look for company.
     pub askers: std.sync.Mutex<bd.discover.Askers>
+    mail: std.sync.Mutex<Mail>
     /// Sharing has ended, for now or for good.
     over: Atomic<bool>
     /// The way to each viewer.
@@ -113,6 +126,7 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str) -> Desk {
         kept: Atomic.new(false)
         over: Atomic.new(false)
         askers: std.sync.Mutex.new(bd.discover.Askers {})
+        mail: std.sync.Mutex.new(Mail {})
         links: std.sync.Mutex.new([])
         history: std.sync.Mutex.new(bd.video.History {})
         away: Atomic.new(0)
@@ -125,11 +139,12 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str) -> Desk {
 priv fn Desk.is_over(d: Desk) -> bool { d.stop.load(.Acquire) || d.over.load(.Acquire) }
 
 pub fn Desk.close(move d: Desk) {
-    let Desk { config, status, orders, askers, links, history, .. } = move d
+    let Desk { config, status, orders, askers, mail, links, history, .. } = move d
     let _ = std.sync.Mutex.into_inner(move config)
     let _ = std.sync.Mutex.into_inner(move orders)
     let _ = std.sync.Mutex.into_inner(move status)
     let _ = std.sync.Mutex.into_inner(move askers)
+    let _ = std.sync.Mutex.into_inner(move mail)
     let _ = std.sync.Mutex.into_inner(move links)
     let _ = std.sync.Mutex.into_inner(move history)
 }
@@ -165,9 +180,9 @@ pub fn Desk.grant(desk: Desk, session: u32, allow: u8) {
 /// Has a visitor leave.
 pub fn Desk.dismiss(desk: Desk, session: u32) { desk.orders.with { mut o => o.push(.Dismiss(session)) } }
 
-/// Start or cancel a visit over the internet, or approve one particular reply.
+/// Gets a code for a visit over the internet, lets in who used it, or takes it back.
 pub fn Desk.invite(desk: Desk, request: bd.p2p.Request) {
-    desk.orders.with { mut o => o.push(.Invite(request.clone())) }
+    desk.orders.with { mut o => o.push(.Invite(request)) }
 }
 
 /// What the owner wants of the viewers since the last look.
@@ -334,8 +349,63 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System } fails { std.sys.Io
             if !o.quiet { answer_queries(desk, me, port) }
         }
         defer ears.join_ok()
+        let post = fork {
+            while !desk.is_over() {
+                hand_out(desk)
+                std.tasks.sleep(std.time.millis(50)) catch { _ => break }
+            }
+        }
+        defer post.join_ok()
         serve(desk, sock, me, port, o)?
     }
+}
+
+/// Takes the invite to the exchange, if there is one, and waits there for a reply until nobody wants it
+/// any more. Each question to the exchange may take seconds, so `serve` must not ask it.
+priv fn hand_out(desk: Desk) needs { bd.native.System } {
+    let invite = desk.mail.with { m => if m.trouble.is_empty() { m.invite.clone() } else { [] } }
+    if invite.is_empty() { return }
+    let .Some((code, room)) = open_room(invite) else {
+        desk.mail.with { mut m => if m.invite == invite { m.trouble = NO_EXCHANGE } }
+        return
+    }
+    defer room.close()
+    desk.mail.with { mut m => if m.invite == invite { m.code = code.clone() } }
+    let look_us = bd.link.now_us() + LOOK_EVERY_US
+    let answered = false
+    while !desk.is_over() && desk.mail.with({ m => m.invite == invite }) {
+        if bd.link.now_us() >= look_us {
+            match room.look() {
+                .Ok(reply) => {
+                    if reply.is_some() { answered = true }
+                    desk.mail.with { mut m => if m.invite == invite && reply.is_some() { m.reply = reply.clone() } }
+                }
+                // The exchange only has a memory, which a restart clears. The code stays good.
+                .Err(.Gone) if !answered => { let _ = room.open(invite) }
+                .Err(.Gone) => {
+                    desk.mail.with { mut m => if m.invite == invite { m.trouble = "The visitor left." } }
+                    return
+                }
+                // The next look may get through.
+                .Err(_) => {}
+            }
+            look_us = bd.link.now_us() + LOOK_EVERY_US
+        }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => return }
+    }
+}
+
+priv fn open_room(invite: [u8]) -> Option<(str, bd.code.Room)> needs { bd.native.System } {
+    for _try in 0..3u64 {
+        let code = (try bd.code.generate()).ok()?
+        let room = (try bd.code.Room.of(code)).ok()?
+        match room.open(invite) {
+            .None => return .Some((code, room))
+            .Some(.Taken) => {}
+            .Some(_) => return .None
+        }
+    }
+    .None
 }
 
 /// Tells anyone on this network who asks that this computer is here.
@@ -437,7 +507,7 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
         s.tick_invite(desk, sock, mut ears, o.ip, mut gateway)
         s.tick(desk, sock)?
     }
-    s.cancel_invite(sock)
+    desk.mail.with { mut m => m = Mail {} }
     s.end_all(desk, sock)
     s.tick(desk, sock)?
     for k in mut s.keepers { k.link.tell(sock, .Bye(.HostEnded)) }
@@ -508,7 +578,8 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
     }
     s.hellos += 1
     if s.hellos > HELLOS_PER_S { return }
-    let lock: bd.password.Lock = if !invited && open_lan && is_local(from) { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
+    // The owner has let this very visitor in already.
+    let lock: bd.password.Lock = if invited || open_lan && is_local(from) { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
     let secret = chosen ?? s.rotating
     let session = bd.crypt.random_u32() catch { _ => return }
     let a = bd.crypt.Answer {
@@ -526,7 +597,7 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
         inbox: bd.channel.Inbox { limit: STRANGER_MSG_MAX }
         binding, lock, secret
         reply: move reply
-        until_us: now + (if invited { bd.p2p.LIFETIME_S * 1_000_000 } else { PATIENCE_US })
+        until_us: now + PATIENCE_US
     })
 }
 
@@ -565,17 +636,8 @@ priv fn Server.on_caller(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u6
     }
 }
 
-/// Never honor the previous password if the owner changed it while a visitor was typing.
-priv fn Server.current(s: Server, desk: Desk, i: u64) -> bool {
-    let c: view Caller = s.callers[i]
-    let chosen = desk.config.with { conf => if conf.use_chosen { read_secret(conf.chosen) } else { Option<Secret>.None } }
-    let current = chosen ?? s.rotating
-    if c.lock is .Open || (c.lock is .Chosen) != chosen.is_some() || c.lock is .Rotating && desk.rotate.load(.Acquire) { return false }
-    current.salt == c.secret.salt && std.crypto.ct_eq(current.key, c.secret.key)
-}
-
-priv fn Server.cancel_invite(mut s: Server, sock: bd.link.Sockets, why: str = "") needs { bd.native.System } {
-    s.invitation.cancel(why) { to, p => sock.send(true, to, p) }
+priv fn Server.cancel_invite(mut s: Server, why: str = "") {
+    s.invitation.stop(why)
     s.callers.retain { c => !c.link.invited || c.done }
 }
 
@@ -584,13 +646,7 @@ priv fn Server.hear(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
     if m is .Keep(proof) { s.keep(desk, sock, i, proof) }
     if m is .Auth { proof, name, decodes, want } {
         if !desk.config.with({ c => c.sharing }) { return }
-        if s.callers[i].link.invited {
-            if !(s.invitation.status is .Password) || !s.invitation.fresh(bd.link.now_us(), bd.p2p.now_s()) { return }
-            if !s.current(desk, i) {
-                s.cancel_invite(sock, "Password changed. Copy a new invite.")
-                return
-            }
-        }
+        if s.callers[i].link.invited && !(s.invitation.active() && s.invitation.fresh(bd.link.now_us(), bd.p2p.now_s())) { return }
         let why = s.judge(i, proof, decodes)
         if why is .Some(refusal) {
             s.refuse(desk, sock, i, refusal)
@@ -699,7 +755,7 @@ priv fn Server.refuse(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, 
         left = tries
         if rotate { desk.rotate.store(true, .Release) }
     }
-    if s.callers[i].link.invited && (!(why is .WrongPassword) || left == 0) { s.invitation.stop() }
+    if s.callers[i].link.invited { s.invitation.stop() }
     s.callers[i].done = true
     s.callers[i].until_us = now + FAREWELL_US
     s.callers[i].link.tell(sock, .Refused { why, tries_left: left.to_u8() })
@@ -1058,7 +1114,7 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
         }
         .ReleaseAll => s.let_go(i, bd.wire.ALLOW_ALL)
         .Clip(text) => {
-            if s.guests[i].gets & bd.wire.ALLOW_CLIPBOARD != 0 && text.len() <= bd.wire.CLIP_MAX && !bd.p2p.contains_code(text) {
+            if s.guests[i].gets & bd.wire.ALLOW_CLIPBOARD != 0 && text.len() <= bd.wire.CLIP_MAX {
                 bd.native.Native.clipboard_set(bd.native.HOST, text)
                 // To this computer that is no news, but it is to the others.
                 desk.on_links(.None) { mut l =>
@@ -1196,8 +1252,8 @@ priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: bd.link.Sockets) n
                         s.invitation.start(bd.link.now_us())
                     }
                 }
-                .Reply(text) => s.invitation.use_reply(text, bd.link.now_us(), bd.p2p.now_s())
-                .Cancel => s.cancel_invite(sock)
+                .Allow => s.invitation.allow(bd.link.now_us(), bd.p2p.now_s())
+                .Cancel => s.cancel_invite()
             }
         }
         if m is .Grant { session, allow } {
@@ -1245,10 +1301,7 @@ priv fn Internet.offer(i: Internet, gateway: bd.gateway.Client) -> std.sys.Socke
 /// Keep the internet listener open only for an outstanding invite or its visitors. The main
 /// listener never participates, even when both kinds of visit are in progress.
 priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys.Ipv4Addr, mut gateway: bd.gateway.Client) needs { bd.native.System } {
-    if s.invitation.active() && !desk.config.with({ c => c.sharing }) { s.cancel_invite(sock) }
-    if s.invitation.status is .Password && s.callers.find_index({ c => c.link.invited && !c.done }) is .Some(i) && !s.current(desk, i) {
-        s.cancel_invite(sock, "Password changed. Copy a new invite.")
-    }
+    if s.invitation.active() && !desk.config.with({ c => c.sharing }) { s.cancel_invite() }
     if s.invitation.active() && s.internet.is_none() {
         s.internet = open_internet(sock, mut ears, ip, mut gateway)
         if s.internet.is_none() { s.invitation.stop("No internet route. Check your network and try again.") }
@@ -1262,10 +1315,10 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
             let current = bd.native.Routes.primary()
             let changed = current.ipv4 != i.network.ipv4 || current.gateway != i.network.gateway ||
                 i.offer(gateway) is .V6 { .. } && current.ipv6 != i.network.ipv6
-            if changed { s.cancel_invite(sock, bd.p2p.MOVED) }
+            if changed { s.cancel_invite(bd.p2p.MOVED) }
         }
-        if gateway.lost() && s.invitation.active() { s.cancel_invite(sock, bd.p2p.MOVED) }
-        if s.invitation.status is .Finding && !gateway.pending() {
+        if gateway.lost() && s.invitation.active() { s.cancel_invite(bd.p2p.MOVED) }
+        if s.invitation.needs_invite() && !gateway.pending() {
             // Only bind a globally addressed IPv6 socket when we need it. Keep the private
             // IPv4 socket for a reverse connection if the other computer lacks IPv6.
             if i.six == 0 && ip == std.sys.Ipv4Addr.UNSPECIFIED && i.offer(gateway) == bd.p2p.OUTBOUND &&
@@ -1283,6 +1336,7 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
     if s.invitation.active() {
         s.invitation.tick(now, bd.p2p.now_s()) { to, p => sock.send(true, to, p) }
     }
+    s.sort_mail(desk, now)
     if s.internet.is_some() && !s.invitation.active() {
         s.callers.retain { c => !c.link.invited || c.done }
         if !s.guests.any({ g => g.invited_from.is_some() }) && !s.callers.any({ c => c.link.invited }) {
@@ -1293,6 +1347,23 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
     }
     desk.status.with { mut st =>
         if st.invitation != s.invitation.status { st.invitation = s.invitation.status.clone() }
+    }
+}
+
+/// Gives `hand_out` what it should take to the exchange, and takes in what it brought back.
+priv fn Server.sort_mail(mut s: Server, desk: Desk, now: u64) needs { bd.native.System } {
+    let invite = s.invitation.invite.clone()
+    let (code, reply, trouble) = desk.mail.with { mut m =>
+        if m.invite != invite { m = Mail { invite: invite.clone() } }
+        (m.code.clone(), m.reply.take(), m.trouble.clone())
+    }
+    if invite.is_empty() { return }
+    if !trouble.is_empty() { s.cancel_invite(trouble); return }
+    if !code.is_empty() { s.invitation.show(code, now, bd.p2p.now_s()) }
+    let .Some(r) = reply else { return }
+    // The owner may have closed the window by now.
+    if s.invitation.ask(name_of(r.name), r.reply) && !s.synthetic {
+        bd.native.Native.notice(bd.crypt.random_u32() ?? 1, flag(true), name_of(r.name), "wants to connect. Open BloodDesk to allow it.")
     }
 }
 
@@ -1431,7 +1502,6 @@ priv fn pump(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
             send_chunks(desk, sock, .None, frame, [], mut batch)
         } else if ev.kind == bd.native.CLIPBOARD {
             let text = std.text.from_utf8_lossy(data)
-            if bd.p2p.contains_code(text) { continue }
             desk.on_links(.None) { mut l =>
                 if l.gets & bd.wire.ALLOW_CLIPBOARD != 0 { l.tell(sock, .Clip(text.clone())) }
             }

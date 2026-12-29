@@ -19,6 +19,7 @@ static _Atomic int stopped;
     uint8_t *out;
     size_t room, have;
     int64_t refused; // 0, or what to answer instead of the length
+    BOOL posts;
     dispatch_semaphore_t done;
 }
 @end
@@ -26,7 +27,7 @@ static _Atomic int stopped;
 @implementation BdFetch
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t willPerformHTTPRedirection:(NSHTTPURLResponse *)r newRequest:(NSURLRequest *)next completionHandler:(void (^)(NSURLRequest *))go {
     (void)s, (void)t, (void)r;
-    go([next.URL.scheme isEqualToString:@"https"] ? next : nil);
+    go(!posts && [next.URL.scheme isEqualToString:@"https"] ? next : nil);
 }
 - (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveResponse:(NSURLResponse *)r completionHandler:(void (^)(NSURLSessionResponseDisposition))go {
     (void)s, (void)t;
@@ -43,7 +44,8 @@ static _Atomic int stopped;
         return;
     }
     [data getBytes:out + have length:data.length];
-    arrived = have += data.length;
+    have += data.length;
+    if (!posts) arrived = have;
 }
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
     (void)s, (void)t;
@@ -52,24 +54,41 @@ static _Atomic int stopped;
 }
 @end
 
-int64_t bd_fetch(const uint8_t *url, size_t len, uint8_t *out, size_t room) {
+// With `body` it posts that, else it gets what is there.
+static int64_t ask(const uint8_t *url, size_t len, NSData *body, uint8_t *out, size_t room) {
     @autoreleasepool {
-        arrived = 0;
         NSURL *from = [NSURL URLWithString:[[NSString alloc] initWithBytes:url length:len encoding:NSUTF8StringEncoding] ?: @""];
         if (!from || stopped) return -1;
         NSURLSessionConfiguration *how = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-        how.timeoutIntervalForRequest = 20; // without a single byte
+        how.timeoutIntervalForRequest = body ? 8 : 20; // without a single byte
         how.URLCache = nil;
         BdFetch *f = [BdFetch new];
-        f->out = out, f->room = room, f->done = dispatch_semaphore_create(0);
+        f->out = out, f->room = room, f->posts = body != nil, f->done = dispatch_semaphore_create(0);
         NSURLSession *session = [NSURLSession sessionWithConfiguration:how delegate:f delegateQueue:nil];
-        NSURLSessionDataTask *task = [session dataTaskWithURL:from];
+        NSMutableURLRequest *what = [NSMutableURLRequest requestWithURL:from];
+        if (body) {
+            what.HTTPMethod = @"POST";
+            what.HTTPBody = body;
+            [what setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+        }
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:what];
         [task resume];
         // It writes to `out` until it says that it is done, also after it was told to stop.
         while (dispatch_semaphore_wait(f->done, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)))
             if (stopped) [task cancel];
         [session finishTasksAndInvalidate];
         return f->refused ? f->refused : (int64_t)f->have;
+    }
+}
+
+int64_t bd_fetch(const uint8_t *url, size_t len, uint8_t *out, size_t room) {
+    arrived = 0;
+    return ask(url, len, nil, out, room);
+}
+
+int64_t bd_post(const uint8_t *url, size_t len, const uint8_t *body, size_t body_len, uint8_t *out, size_t room) {
+    @autoreleasepool {
+        return ask(url, len, [NSData dataWithBytes:body length:body_len], out, room);
     }
 }
 

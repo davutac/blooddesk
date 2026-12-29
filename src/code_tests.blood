@@ -1,0 +1,128 @@
+namespace bd.code
+
+/// What `exchange/src/index.ts` does, without the network.
+@derive(Eq, Show)
+pub struct Held {
+    pub id: str
+    host: Vec<u8>
+    invite: Vec<u8>
+    visitor: Vec<u8> = []
+    reply: Vec<u8> = []
+}
+
+pub struct Rooms {
+    pub all: Vec<Held> = []
+    pub down: bool = false
+    /// Everything anyone has sent.
+    pub seen: Vec<u8> = []
+}
+
+pub fn Rooms.ask(mut st: Rooms, room: str, verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
+    if st.down { return .Err(.Unreachable) }
+    assert room.len() == 64 && body.len() >= 32 && body.len() <= 32 + 512
+    for b in body { st.seen.push(b) }
+    let token = body[0..32].to_vec()
+    let message = body[32..].to_vec()
+    assert message.is_empty() != (verb == "open" || verb == "reply")
+    let at = st.all.find_index { h => h.id == room }
+    if verb == "open" {
+        if at is .Some(i) { return if st.all[i].host == token { .Ok([]) } else { .Err(.Taken) } }
+        st.all.push(Held { id: room.clone(), host: move token, invite: move message })
+        return .Ok([])
+    }
+    let .Some(i) = at else { return .Err(.Gone) }
+    if verb == "join" || verb == "reply" {
+        if !st.all[i].visitor.is_empty() && st.all[i].visitor != token { return .Err(.Taken) }
+        if verb == "join" { return .Ok(st.all[i].invite.clone()) }
+        if st.all[i].visitor.is_empty() {
+            st.all[i].visitor = move token
+            st.all[i].reply = move message
+        }
+        return .Ok([])
+    }
+    let host = st.all[i].host == token
+    if !host && st.all[i].visitor != token { return .Err(.Unreachable) }
+    if verb == "close" {
+        let _ = st.all.try_remove(i)
+        return .Ok([])
+    }
+    assert verb == "poll"
+    .Ok(if host { st.all[i].reply.clone() } else { [] })
+}
+
+pub layer Memory(move state: std.sync.Shared<std.sync.Mutex<Rooms>>): Exchange {
+    fn ask(room: [u8], verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
+        let id = std.enc.hex_str(room)
+        std.sync.Shared.with_mutex<Rooms, std.Result<Vec<u8>, Trouble>>(state, |mut st: Rooms| -> std.Result<Vec<u8>, Trouble> { st.ask(id, verb, body) })
+    }
+}
+
+/// For tests that have nothing to do with codes.
+pub layer Nowhere: Exchange {
+    fn ask(_room: [u8], _verb: str, _body: [u8]) -> std.Result<Vec<u8>, Trouble> { assert false }
+}
+
+test "a code is read the way people type it, and names of computers are not codes" {
+    provide { std.sys.Random.Live } {
+        for _i in 0..200u64 {
+            let code = generate()?
+            assert code.len() == 9 && read(code) == .Some(code)
+        }
+    }
+    for typed in ["K7QF-2MPA", "k7qf-2mpa", "k7qf2mpa", " K7QF 2MPA "] { assert read(typed) == .Some("K7QF-2MPA") }
+    for typed in ["", "K7QF-2MP", "K7QF-2MPAA", "K7Q-F2MPA", "K7QF_2MPA", "K7QF-2MP0", "K7QF-2MPO", "K7QFé2MP", "TEST-DESK", "desktop7",
+        "192.168.1.2", "server22:47800", "abcd.ef2"] {
+        assert read(typed).is_none()
+    }
+}
+
+test "two computers with one code meet, and nobody in between learns or changes anything" {
+    provide { std.sys.Random.Live } {
+        let rooms = std.sync.Shared.new_mutex<Rooms>(Rooms {})
+        defer std.sync.Shared.release_mutex<Rooms>(move rooms)
+        let handle = rooms.share()
+        provide { Memory(move handle) } {
+            let invite = std.bytes.of_str("where the host is, and its key")
+            let reply = std.bytes.of_str("where the visitor is, and theirs")
+            let host = Room.of("K7QF-2MPA")?
+            let ann = host.clone()
+            ann.token = [1; 32]
+            let eve = host.clone()
+            eve.token = [2; 32]
+            let lost = Room.of("K7QF-2MPB")?
+            assert ann.join() == .Err(.Gone)
+            assert host.open(invite).is_none() && host.open(invite).is_none()
+            assert eve.open(invite) == .Some(.Taken)
+            assert lost.join() == .Err(.Gone)
+            assert host.look() == .Ok(.None)
+            assert ann.join() == .Ok(invite.clone())
+            assert ann.answer(Reply { name: "Ann", reply: reply.clone() }).is_none()
+            assert host.look() == .Ok(.Some(Reply { name: "Ann", reply: reply.clone() }))
+            assert eve.join() == .Err(.Taken) && eve.answer(Reply { name: "Eve", reply: reply.clone() }) == .Some(.Taken)
+            assert !ann.is_gone()
+            let seen = std.sync.Shared.with_mutex<Rooms, str>(rooms, |mut st: Rooms| -> str { std.text.from_utf8_lossy(st.seen) })
+            for secret in ["where", "Ann", "K7QF", "2MPA"] { assert !seen.contains(secret) }
+            // Whoever runs the exchange can swap messages, but not make one that is accepted.
+            std.sync.Shared.with_mutex<Rooms, ()>(rooms, |mut st: Rooms| { st.all[0].reply[20] ^= 1; st.all[0].invite[20] ^= 1 })
+            assert host.look() == .Ok(.None) && ann.join() == .Err(.Gone)
+            host.close()
+            assert ann.is_gone() && host.look() == .Err(.Gone)
+            std.sync.Shared.with_mutex<Rooms, ()>(rooms, |mut st: Rooms| { st.down = true })
+            // No connection does not mean that the other one has left.
+            assert !ann.is_gone() && host.open(invite) == .Some(.Unreachable)
+        }
+    }
+}
+
+test "a name from the network is cut and cleaned" {
+    provide { std.sys.Random.Live } {
+        let r = Room.of("K7QF-2MPA")?
+        for (plain, name) in [("\u{3}Ann!", Option<str>.Some("Ann")), ("\u{9}Ann", Option<str>.None), ("", Option<str>.None)] {
+            let .Some(sealed) = seal(r.reply, std.bytes.of_str(plain)) else { assert false }
+            let got = read_reply(r, sealed)
+            assert got.is_some() == name.is_some()
+            if got is .Some(x) { assert x.name == "Ann" && x.reply == std.bytes.of_str("!") }
+        }
+        assert read_reply(r, []).is_none() && read_reply(r, [0; 12]).is_none()
+    }
+}

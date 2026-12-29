@@ -125,14 +125,30 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
     ..
 }
 
+/// The status of the code, once it is one that `wanted` takes.
+priv fn soon(desk: bd.host.Desk, wanted: bd.p2p.Status -> bool) -> bool needs { std.tasks.Tasks } {
+    within(5_000) { desk.status.with { st => wanted(st.invitation) } }
+}
+
+priv fn code_of(desk: bd.host.Desk) -> str needs { std.tasks.Tasks } {
+    desk.invite(.Start(bd.p2p.VERSION))
+    assert soon(desk, { st => st is .Ready { .. } })
+    let .Ready { code, .. } = desk.status.with({ st => st.invitation.clone() }) else { assert false }
+    assert bd.code.read(code) == .Some(code.clone())
+    code
+}
+
 @tag("video")
-test "an internet invite through two routers and a background host requires approval and a password" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+test "a code leads through two routers to a background host, whose owner only has to allow it" {
+    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
+    defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
+    let door = rooms.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
         provide { BehindRouters(move handle), NoDns } {
-            let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), open_lan: true, allow: 0 }
+            let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
             let back = bd.host.Desk.new(config.clone(), "Attic")
             defer back.close()
             let front = bd.host.Desk.new(move config, "Attic")
@@ -141,6 +157,8 @@ test "an internet invite through two routers and a background host requires appr
             defer book.close()
             let seat = Seat.new(3)
             defer seat.close()
+            let late = Seat.new(6)
+            defer late.close()
             scope {
                 let served = fork {
                     let r: Option<()> = try bd.host.run(back, bd.host.Options { port: 0, synthetic: true, quiet: true })
@@ -156,41 +174,36 @@ test "an internet invite through two routers and a background host requires appr
                 assert within(5_000) { front.status.with { st => st.background } }
                 assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.mapped.is_empty() })
 
-                front.invite(.Start(bd.p2p.VERSION))
-                assert within(5_000) { front.status.with { st => st.invitation is .Ready { .. } } }
-                let .Ready { code, .. } = front.status.with({ st => st.invitation.clone() }) else { assert false }
-                let .Some(invite) = bd.p2p.read_invite(code) else { assert false }
-                assert invite.peer.port() != port
-                let password = front.status.with { st => st.password.clone() }
-                seat.begin(Order { to: code, hidden: true, measure: true, password: .Some(password.clone()) })
+                let code = code_of(front)
+                // The exchange may restart, and then knows nothing any more.
+                std.sync.Shared.with_mutex<bd.code.Rooms, ()>(rooms, |mut st: bd.code.Rooms| { st.all.clear() })
+                assert within(5_000) { std.sync.Shared.with_mutex<bd.code.Rooms, bool>(rooms, |mut st: bd.code.Rooms| -> bool { st.all.len() == 1 }) }
+                seat.begin(Order { code: code.clone(), hidden: true, measure: true })
                 let visited = fork { seat.serve(book) }
                 defer visited.join_ok()
                 defer seat.leave()
-                assert within(5_000) { seat.look().stage is .Reply { .. } }
-                let .Reply { code: reply, .. } = seat.look().stage else { assert false }
-                front.invite(.Reply("bd-reply:wrong"))
-                assert within(3_000) { front.status.with { st => st.invitation is .Ready { wrong: true, .. } } }
-                assert seat.look().stage is .Reply { .. } && names(back).is_empty()
-                front.invite(.Reply(reply.clone()))
-                assert within(5_000) { seat.look().stage is .Asking { chosen: false, .. } }
-                assert within(3_000) { front.status.with { st => st.invitation is .Password } }
-                seat.reply("wrong")
-                assert within(5_000) { seat.look().stage is .Asking { note, .. } && note.contains("Wrong password") }
-                assert names(back).is_empty()
-                seat.reply(password)
+                assert within(5_000) { seat.look().stage is .Waiting { .. } }
+                assert soon(front, { st => st is .Asking { name: "Ann", .. } })
+                // Nothing happens until the owner decides, and nobody else can use the code.
+                late.begin(Order { code: code.clone(), hidden: true })
+                late.serve(book)
+                assert late.look().stage is .Ended { title: "That code was already used", .. }
+                assert seat.look().stage is .Waiting { .. } && names(back).is_empty()
+                front.invite(.Allow)
                 assert within(8_000) { frames(seat) >= 5 }
                 assert seat.look().stage is .Live && names(back) == ["Ann"]
                 assert within(3_000) { front.status.with { st => st.invitation is .Idle && st.viewers.len() == 1 } }
+                assert within(3_000) { std.sync.Shared.with_mutex<bd.code.Rooms, bool>(rooms, |mut st: bd.code.Rooms| -> bool { st.all.is_empty() }) }
                 assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool {
                     st.mapped.len() == 1 && !st.mapped.contains(port) && st.requests == 1 && st.opened.len() == 2
                 })
-                // Replaying the answer cannot open the next invite or interrupt the existing visit.
-                front.invite(.Start(bd.p2p.VERSION))
-                assert within(3_000) { front.status.with { st => st.invitation is .Ready { .. } } }
-                front.invite(.Reply(reply))
-                assert within(3_000) { front.status.with { st => st.invitation is .Ready { wrong: true, .. } } }
+                // The code works once, and another one does not interrupt the visit.
+                late.begin(Order { code: code.clone(), hidden: true })
+                late.serve(book)
+                assert late.look().stage is .Ended { title: "That code doesn’t work", .. }
+                assert code_of(front) != code
                 front.invite(.Cancel)
-                assert within(3_000) { front.status.with { st => st.invitation is .Idle } }
+                assert soon(front, { st => st is .Idle })
                 let before = frames(seat)
                 assert within(3_000) { frames(seat) > before + 5 }
                 front.dismiss(front.status.with({ st => st.viewers[0].session }))
@@ -204,8 +217,11 @@ test "an internet invite through two routers and a background host requires appr
 }
 
 @tag("video")
-test "either peer can cancel during login and a password change or disabling sharing revokes approval" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+test "either side can end it before the visit, and hears when the other one does" {
+    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
+    defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
+    let door = rooms.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
@@ -225,39 +241,36 @@ test "either peer can cancel during login and a password change or disabling sha
                 defer { let _ = served.join_ok() }
                 defer desk.stop.store(true, .Release)
                 assert within(5_000) { desk.status.with { st => st.port != 0 } }
-                let chosen = bd.host.choose("example password")?
-                for action in ["cancel", "leave", "rotate", "change", "off"] {
-                    if action == "change" { desk.config.with { mut c => c.use_chosen = true; c.chosen = .Some(chosen.clone()) } }
-                    desk.invite(.Start(bd.p2p.VERSION))
-                    assert within(3_000) { desk.status.with { st => st.invitation is .Ready { .. } } }
-                    let .Ready { code, .. } = desk.status.with({ st => st.invitation.clone() }) else { assert false }
-                    let password = desk.status.with { st => st.password.clone() }
-                    seat.begin(Order { to: code, hidden: true })
+                for action in ["decline", "leave", "off"] {
+                    seat.begin(Order { code: code_of(desk), hidden: true })
                     scope {
                         let visited = fork { seat.serve(book) }
                         defer visited.join_ok()
                         defer seat.leave()
-                        assert within(3_000) { seat.look().stage is .Reply { .. } }
-                        let .Reply { code: reply, .. } = seat.look().stage else { assert false }
-                        desk.invite(.Reply(reply))
-                        assert within(3_000) { seat.look().stage is .Asking { .. } }
-                        let .Asking { chosen, fingerprint, .. } = seat.look().stage else { assert false }
-                        assert chosen == (action == "change") && !fingerprint.is_empty()
-                        assert within(3_000) { desk.status.with { st => st.invitation is .Password && st.fingerprint == fingerprint } }
-                        if action == "cancel" { desk.invite(.Cancel) }
+                        assert soon(desk, { st => st is .Asking { .. } })
+                        assert within(3_000) { seat.look().stage is .Waiting { .. } }
+                        if action == "decline" { desk.invite(.Cancel) }
                         if action == "leave" { seat.leave() }
-                        if action == "rotate" { desk.rotate.store(true, .Release) }
-                        if action == "change" { desk.config.with { mut c => c.use_chosen = false } }
                         if action == "off" { desk.config.with { mut c => c.sharing = false } }
-                        assert within(3_000) { desk.status.with { st => st.invitation is .Idle || st.invitation is .Failed(_) } }
-                        assert within(3_000) { !seat.taken() }
-                        if action != "leave" { assert seat.look().stage is .Ended { title: "Invite closed", .. } }
-                        if action == "rotate" { assert within(3_000) { desk.status.with { st => st.password != password } } }
+                        assert within(6_000) { !seat.taken() }
+                        if action == "leave" {
+                            assert soon(desk, { st => st == .Failed("The visitor left.") })
+                        } else {
+                            assert soon(desk, { st => st is .Idle })
+                            assert seat.look().stage is .Ended { title: "You weren’t let in", .. }
+                        }
                         assert names(desk).is_empty()
                     }
                 }
                 desk.invite(.Start(bd.p2p.VERSION))
                 assert !within(300) { desk.status.with { st => !(st.invitation is .Idle) } }
+                desk.config.with { mut c => c.sharing = true }
+                std.sync.Shared.with_mutex<bd.code.Rooms, ()>(rooms, |mut st: bd.code.Rooms| { st.down = true })
+                desk.invite(.Start(bd.p2p.VERSION))
+                assert soon(desk, { st => st == .Failed(bd.host.NO_EXCHANGE) })
+                seat.begin(Order { code: "K7QF-2MPA", hidden: true })
+                seat.serve(book)
+                assert seat.look().stage is .Ended { title: "Couldn’t look up the code", .. }
             }
         }
     }
@@ -269,8 +282,11 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
     let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
     defer std.sync.Shared.release_mutex<Routers>(move routers)
     let handle = routers.share()
-    provide { BehindRouters(move handle), NoDns } {
-        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), open_lan: true, allow: 0 }
+    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
+    defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
+    let door = rooms.share()
+    provide { BehindRouters(move handle), NoDns, bd.code.Memory(move door) } {
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
         let desk = bd.host.Desk.new(move config, "Host")
         defer desk.close()
         let book = Book.new("Guest", .None, bd.config.ViewerConfig {}, .None)
@@ -287,13 +303,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
             defer { let _ = served.join_ok() }
             defer desk.stop.store(true, .Release)
             assert within(5_000) { desk.status.with { st => st.port != 0 } }
-            desk.invite(.Start(bd.p2p.VERSION))
-            assert within(4_000) { desk.status.with { st => st.invitation is .Ready { .. } } }
-            let .Ready { code, .. } = desk.status.with({ st => st.invitation.clone() }) else { assert false }
-            let .Some(invite) = bd.p2p.read_invite(code) else { assert false }
-            if host.ipv6 != [0; 16] { assert invite.peer is .V6 { .. } }
-            else { assert invite.peer == (bd.gateway.direct4(host, invite.peer.port()) ?? bd.p2p.OUTBOUND) }
-            seat.begin(Order { to: code, hidden: true, measure: true })
+            seat.begin(Order { code: code_of(desk), hidden: true, measure: true })
             let visited = fork {
                 provide { bd.gateway.Route(visitor) } { seat.serve(book) }
             }
@@ -304,11 +314,9 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
                 assert names(desk).is_empty()
                 desk.invite(.Cancel)
             } else {
-                assert within(4_000) { seat.look().stage is .Reply { .. } }
-                let .Reply { code: reply, .. } = seat.look().stage else { assert false }
-                desk.invite(.Reply(reply))
-                assert within(5_000) { seat.look().stage is .Asking { .. } }
-                seat.reply(desk.status.with({ st => st.password.clone() }))
+                assert soon(desk, { st => st is .Asking { name: "Guest", .. } })
+                assert seat.look().stage is .Waiting { .. } || within(3_000) { seat.look().stage is .Waiting { .. } }
+                desk.invite(.Allow)
                 assert within(8_000) { frames(seat) > 3 }
                 assert names(desk) == ["Guest"]
                 seat.leave()
@@ -324,7 +332,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
 
 @tag("video")
 test "a visitor's temporary mapping lets an outbound-only host connect" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(bd.native.Network { ipv4: 0x0A00_0002 }, WIFI, true, true)?
     }
 }
@@ -333,21 +341,21 @@ test "a visitor's temporary mapping lets an outbound-only host connect" {
 test "two IPv6 peers punch both firewalls without a mapping" {
     let a = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
     let b = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2a01:321::87")?.octets() }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(a, b, false, true)?
     }
 }
 
 @tag("video")
 test "two closed networks fail without leaking traffic to a public service" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(bd.native.Network { ipv4: 0x0A00_0002 }, bd.native.Network { ipv4: 0xAC10_0102 }, false, false)?
     }
 }
 
 @tag("video")
 test "a public IPv4 listener lets a private visitor dial out with no mapping" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(bd.native.Network { ipv4: 0x0D01_0102 }, WIFI, false, true)?
     }
 }
@@ -355,13 +363,13 @@ test "a public IPv4 listener lets a private visitor dial out with no mapping" {
 @tag("video")
 test "a visitor without IPv6 can supply an IPv4 mapping in reply to an IPv6 invite" {
     let host = bd.native.Network { ipv4: 0x0A00_0002, ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(host, WIFI, true, true)?
     }
 }
 
 test "active leases renew, closing releases them, and long leases are removed immediately" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for (pmp, excessive) in [(false, false), (true, false), (false, true)] {
             let router = std.sync.Shared.new_mutex<Routers>(Routers { pmp, excessive })
             defer std.sync.Shared.release_mutex<Routers>(move router)

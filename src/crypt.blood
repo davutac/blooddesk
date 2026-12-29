@@ -36,18 +36,18 @@ pub fn check_invite(identity: [u8; 32], details: [u8], signature: [u8]) -> bool 
 
 priv fn invite_hash(details: [u8]) -> [u8; 32] {
     let b = std.bytes.Bytes.new()
-    b.push_str("blooddesk invitation 2")
+    b.push_str("blooddesk invitation 3")
     b.push_bytes(details)
     std.crypto.sha256(b)
 }
 
 /// Proofs of possession of the two one-time keys. Independent of the visit's own fresh keys.
-pub fn invite_key(secret: [u8; 32], peer: [u8; 32], invite: str, reply: [u8]) -> Option<[u8; 32]> {
+pub fn invite_key(secret: [u8; 32], peer: [u8; 32], invite: [u8], reply: [u8]) -> Option<[u8; 32]> {
     let shared = (try std.crypto.x25519_shared(secret, peer)).ok()?
     let b = std.bytes.Bytes.new()
-    b.push_str(invite)
+    b.push_bytes(invite)
     b.push_bytes(reply)
-    .Some(expand(std.crypto.hkdf_sha256_extract(std.crypto.sha256(b), shared), "blooddesk invitation checks 2"))
+    .Some(expand(std.crypto.hkdf_sha256_extract(std.crypto.sha256(b), shared), "blooddesk invitation checks 3"))
 }
 
 /// Proves to another process with the same seed, in one session, that this one has it too.
@@ -151,7 +151,8 @@ priv fn transcript(hello: [u8], reply: [u8]) -> [u8; 32] {
     std.crypto.sha256(t)
 }
 
-priv fn expand(prk: [u8; 32], info: str) -> [u8; 32] {
+/// A key for one purpose, which `info` names.
+pub fn expand(prk: [u8; 32], info: str) -> [u8; 32] {
     let okm: [u8; 32] = [0; 32]
     std.crypto.hkdf_sha256_expand_into(prk, info, mut okm) catch {
         // 32 bytes is far below the HKDF limit.

@@ -10,15 +10,19 @@ const REPORT_US: u64 = 50_000
 const STALE_US: u64 = 100_000_000
 /// Frames per second for a screen nobody is looking at.
 const AWAY_HZ: u32 = 1
+/// Between looks whether the host still waits for this visitor.
+const LOOK_EVERY_US: u64 = 3_000_000
 
 /// Whom to visit.
 @derive(Eq, Show)
 pub struct Order {
-    /// An address, a name, either with a port, or a one-use invite.
+    /// An address or a name, either with a port.
     pub to: str = ""
+    /// Instead of that, what `bd.code.read` made of a code for a visit over the internet.
+    pub code: str = ""
     /// Tried before asking.
     pub password: Option<str> = .None
-    /// Decodes without a window. An invite still requires an explicit password reply.
+    /// Decodes without a window.
     pub hidden: bool = false
     /// Records when each frame was ready.
     pub measure: bool = false
@@ -30,8 +34,8 @@ pub struct Order {
 @derive(Eq, Show)
 pub enum Stage {
     Reaching
-    /// The visitor sends this back privately, then waits for the owner to approve it.
-    Reply { code: str, expires: u64 }
+    /// The owner over there has to let this visitor in.
+    Waiting { expires: u64 }
     /// Needs the password. `fingerprint` is empty for a computer visited before.
     Asking { chosen: bool, note: str, fingerprint: str }
     /// Another computer than last time answers at this address.
@@ -189,7 +193,7 @@ pub fn Seat.begin(seat: Seat, order: Order) {
     seat.shown.with { mut v => v.clear() }
     seat.answer.with { mut a => a.clear() }
     seat.order.with { mut o => o = order.clone() }
-    seat.face.with { mut f => f = Face { invited: bd.p2p.contains_code(order.to) } }
+    seat.face.with { mut f => f = Face { invited: !order.code.is_empty() } }
     seat.sizes.with { mut z => z = Sizes {} }
 }
 
@@ -393,7 +397,6 @@ priv fn profile_code(p: bd.wire.Profile) -> u32 {
 
 /// Splits `host[:port]` and finds the host's IPv4 address.
 pub fn resolve(to: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
-    if bd.p2p.contains_code(to) { return .None }
     let parts = to.trim().split(":")
     if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() { return .None }
     let host = parts[0].clone()
@@ -447,32 +450,39 @@ priv fn Meeting.expired(m: Meeting) -> bool needs { std.sys.Clock } {
 }
 
 priv fn matches_invite(identity: [u8; 32], answer: bd.crypt.Answer) -> bool {
-    answer.identity == identity && !(answer.lock is .Open) && answer.mem_kib == bd.crypt.KDF_MEM_KIB
+    answer.identity == identity && answer.lock is .Open
 }
 
-priv fn closed() -> Parting { Parting { title: "Invite closed", text: "Ask the host for a new invite." } }
-priv fn expired() -> Parting { Parting { title: "Invite expired", text: "Ask for a new invite and try again." } }
+priv fn expired() -> Parting { Parting { title: "The code expired", text: "Ask for a new one and try again." } }
 priv fn no_address() -> Parting { Parting { title: "Couldn’t start a direct connection", text: bd.p2p.NO_ADDRESS } }
 
+priv fn no_room(why: bd.code.Trouble) -> Parting {
+    match why {
+        .Gone => Parting { title: "That code doesn’t work", text: "Check it with the other person. A code lasts five minutes and works once." }
+        .Taken => Parting { title: "That code was already used", text: "Ask for a new one." }
+        .Unreachable => Parting { title: "Couldn’t look up the code", text: bd.host.NO_EXCHANGE }
+    }
+}
+
 /// Check the complete invite before consulting a router or sending any traffic.
-priv fn verify(book: Book, text: str) -> std.Result<bd.p2p.Invite, Parting> needs { std.sys.Clock } {
-    let .Some(invite) = bd.p2p.read_invite(text) else {
-        return .Err(Parting { title: "Invalid invite", text: "Copy the whole invite from the host and try again." })
+priv fn verify(book: Book, raw: [u8]) -> std.Result<bd.p2p.Invite, Parting> needs { std.sys.Clock } {
+    let .Some(invite) = bd.p2p.read_invite(raw) else {
+        return .Err(Parting { title: "These versions don’t match", text: "Update BloodDesk on both computers." })
     }
     let wall = bd.p2p.now_s()
     if invite.expires <= wall { return .Err(expired()) }
     if invite.expires > wall + bd.p2p.LIFETIME_S + 60 {
-        return .Err(Parting { title: "Check the clocks", text: "Set both computers to the correct time and try a fresh invite." })
+        return .Err(Parting { title: "Check the clocks", text: "Set both computers to the correct time and try a new code." })
     }
     if book.me is .Some(me) && invite.identity == me.public {
-        return .Err(Parting { title: "This is your own invite", text: "Send it to the person who wants to connect." })
+        return .Err(Parting { title: "This is your own code", text: "Type it on the other computer." })
     }
     .Ok(move invite)
 }
 
 /// Prefer a normal outbound connection. Only if the host cannot offer a route do we ask
 /// this router for a lease and wait for an authenticated probe from the host.
-priv fn meet(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, text: str, invite: bd.p2p.Invite,
+priv fn meet(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, book: Book, room: bd.code.Room, raw: [u8], invite: bd.p2p.Invite,
     n: bd.native.Network, local: std.sys.SocketAddr, mut gateway: bd.gateway.Client) -> std.Result<Meeting, Parting> needs { bd.native.System } {
     let wall = bd.p2p.now_s()
     if invite.expires <= wall { return .Err(expired()) }
@@ -492,9 +502,37 @@ priv fn meet(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, text: st
         addr = gateway.mapped() ?? bd.p2p.OUTBOUND
         if addr == bd.p2p.OUTBOUND { return .Err(no_address()) }
     }
-    let secret = bd.crypt.random32() catch { _ => return .Err(Parting { title: "Couldn’t create a reply" }) }
-    let .Some((code, path)) = invite.reply(text, addr, secret) else { return .Err(Parting { title: "Invalid invite" }) }
-    seat.at(.Reply { code, expires: invite.expires })
+    let secret = bd.crypt.random32() catch { _ => return .Err(Parting { title: "Couldn’t answer the host" }) }
+    let .Some((reply, path)) = invite.reply(raw, addr, secret) else { return .Err(no_address()) }
+    if room.answer(bd.code.Reply { name: book.name.clone(), reply }) is .Some(why) { return .Err(no_room(why)) }
+    seat.at(.Waiting { expires: invite.expires })
+    let gone = Atomic.new(false)
+    let done = Atomic.new(false)
+    let out = scope {
+        // Asking the exchange may take seconds, in which the host may already be knocking.
+        let watch = fork {
+            let look_us = bd.link.now_us() + LOOK_EVERY_US
+            while !done.load(.Acquire) {
+                if bd.link.now_us() >= look_us {
+                    if room.is_gone() { gone.store(true, .Release); break }
+                    look_us = bd.link.now_us() + LOOK_EVERY_US
+                }
+                std.tasks.sleep(std.time.millis(50)) catch { _ => break }
+            }
+        }
+        defer watch.join_ok()
+        defer done.store(true, .Release)
+        await_host(seat, sock, mut ears, path, gone, invite, until_us, mut gateway)
+    }
+    // Do not leave the owner with a question about someone who is not there any more.
+    if out.is_err() && !gone.load(.Acquire) { room.close() }
+    out
+}
+
+/// Waits for the host's first packet, which it sends once its owner has allowed the visit.
+priv fn await_host(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, way: bd.p2p.Path, gone: Atomic<bool>,
+    invite: bd.p2p.Invite, until_us: u64, mut gateway: bd.gateway.Client) -> std.Result<Meeting, Parting> needs { bd.native.System } {
+    let path = way
     let packet = std.bytes.Bytes.with_capacity(2048)
     let next_us: u64 = 0
     while !seat.stop.load(.Acquire) {
@@ -509,23 +547,28 @@ priv fn meet(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, text: st
         ears.wait(50)
         for _i in 0..64u64 {
             let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
-            if path.heard(.HostCancelled, from, packet) { return .Err(closed()) }
             if path.heard(.Host, from, packet) {
                 path.peer = from
                 return .Ok(Meeting { path, identity: invite.identity, expires: invite.expires, until_us })
             }
         }
+        if gone.load(.Acquire) { return .Err(Parting { title: "You weren’t let in", text: "The other person declined or closed the code." }) }
     }
     .Err(Parting { title: "Cancelled" })
 }
 
 /// The whole visit. Answers why it ended, or nothing when the person left.
 priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.native.System, std.sys.Dns } {
-    let request: Option<bd.p2p.Invite> = .None
+    let request: Option<(bd.code.Room, Vec<u8>, bd.p2p.Invite)> = .None
     let local = std.sys.SocketAddr.unspecified(0)
     let n = bd.native.Network {}
-    if bd.p2p.contains_code(o.to) {
-        let invite = match verify(book, o.to.trim()) {
+    if !o.code.is_empty() {
+        let room = bd.code.Room.of(o.code) catch { _ => return .Some(no_room(.Unreachable)) }
+        let raw = match room.join() {
+            .Err(why) => return .Some(no_room(why))
+            .Ok(b) => b
+        }
+        let invite = match verify(book, raw) {
             .Err(e) => return .Some(e)
             .Ok(i) => i
         }
@@ -536,7 +579,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             if n.ipv4 == 0 { return .Some(no_address()) }
             local = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.ipv4), 0)
         }
-        request = .Some(move invite)
+        request = .Some((room, move raw, move invite))
     }
     let sock = bd.link.Sockets.open(local) catch { _ => return no_socket() }
     defer sock.close()
@@ -545,8 +588,8 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     let gateway = bd.gateway.Client {}
     defer gateway.close()
     let meeting: Option<Meeting> = .None
-    let to = if request is .Some(invite) {
-        match meet(seat, sock, mut ears, o.to.trim(), invite, n, local, mut gateway) {
+    let to = if request is .Some((room, raw, invite)) {
+        match meet(seat, sock, mut ears, book, room, raw, invite, n, local, mut gateway) {
             .Err(e) => return .Some(e)
             .Ok(m) => { let peer = m.path.peer; meeting = .Some(m); peer }
         }
@@ -557,8 +600,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         addr
     }
     let note = ""
-    // A password provided for an ordinary address must never be offered to a pasted invite.
-    let given = if meeting.is_some() { Option<str>.None } else { o.password.clone() }
+    let given = o.password.clone()
     while !seat.stop.load(.Acquire) {
         seat.at(.Reaching)
         let path: Option<bd.p2p.Path> = if meeting is .Some(m) { .Some(m.path) } else { .None }
@@ -573,7 +615,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         if meeting is .Some(m) {
             if m.expired() { return .Some(expired()) }
             if !matches_invite(m.identity, answer) {
-                return .Some(Parting { title: "Host verification failed", text: "This connection doesn’t match the invite. Check with the owner." })
+                return .Some(Parting { title: "Host verification failed", text: "The computer that answered is not the one that made the code." })
             }
         }
         let greeted = bd.link.now_us()
@@ -587,31 +629,24 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         let trust: bd.config.Trust = if book.home.is_some() || meeting.is_some() { book.prefs.with { p => p.trust(address, identity) } } else { .Known }
         if trust is .Changed {
             seat.at(.Changed { fingerprint: bd.crypt.fingerprint(answer.identity) })
-            if seat.wait_reply(sock, meeting, mut gateway).is_none() { return .None }
+            if seat.wait_reply().is_none() { return .None }
         }
         let proof: Vec<u8> = []
         if !(answer.lock is .Open) {
             let typed = given.take() ?? ""
             if typed.is_empty() {
-                if o.hidden && meeting.is_none() { return .Some(Parting { title: "$host needs a password" }) }
+                if o.hidden { return .Some(Parting { title: "$host needs a password" }) }
                 seat.at(.Asking {
                     chosen: answer.lock is .Chosen, note: note.clone()
-                    fingerprint: if trust is .Known && meeting.is_none() { "" } else { bd.crypt.fingerprint(answer.identity) }
+                    fingerprint: if trust is .Known { "" } else { bd.crypt.fingerprint(answer.identity) }
                 })
-                let .Some(text) = seat.wait_reply(sock, meeting, mut gateway) else {
-                    if meeting is .Some(m) && !seat.stop.load(.Acquire) {
-                        if m.expired() { return .Some(expired()) }
-                        return .Some(closed())
-                    }
-                    return .None
-                }
-                if meeting.is_none() && bd.link.now_us() > greeted + STALE_US {
+                let .Some(text) = seat.wait_reply() else { return .None }
+                if bd.link.now_us() > greeted + STALE_US {
                     given = .Some(text)
                     continue
                 }
                 typed = text
             }
-            if meeting is .Some(m) && m.expired() { return .Some(expired()) }
             seat.at(.Checking)
             let key = bd.crypt.stretch(bd.password.canonical(typed, answer.lock), answer.salt, answer.mem_kib, answer.iterations)
             proof.push_bytes(bd.crypt.prove(key, keys.binding))
@@ -642,8 +677,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         while s.phase is .Waiting && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {}
         match s.phase {
             .Refused { why, left } => {
-                if meeting.is_some() && left == 0 && why is .WrongPassword { return .Some(refusal(.LockedOut, host)) }
-                if !(why is .WrongPassword) || o.hidden && meeting.is_none() { return .Some(refusal(why, host)) }
+                if !(why is .WrongPassword) || o.hidden { return .Some(refusal(why, host)) }
                 note = if left == 0 { "That was the last try for now. Wait half a minute." } else if left == 1 { "Wrong password. 1 try left." } else { "Wrong password. $left tries left." }
                 continue
             }
@@ -679,30 +713,12 @@ priv fn no_socket() -> Option<Parting> {
 }
 
 /// What the person answers, or nothing when they leave instead.
-priv fn Seat.wait_reply(seat: Seat, sock: bd.link.Sockets, meeting: Option<Meeting>, mut gateway: bd.gateway.Client) -> Option<str> needs { bd.native.System } {
-    let next_us: u64 = 0
-    let heard_us = bd.link.now_us()
-    let packet = std.bytes.Bytes.new()
+priv fn Seat.wait_reply(seat: Seat) -> Option<str> needs { std.tasks.Tasks } {
     while !seat.stop.load(.Acquire) {
-        if meeting is .Some(m) {
-            let now = bd.link.now_us()
-            gateway.tick(now)
-            if gateway.lost() || m.expired() || now >= heard_us + 16_000_000 { return .None }
-            if now >= next_us {
-                next_us = now + 4_000_000
-                bd.link.transmit(sock.main, m.path.peer, m.path.probe(.Viewer))
-            }
-            for _i in 0..32u64 {
-                let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
-                if m.path.heard(.HostCancelled, from, packet) { return .None }
-                if from == m.path.peer && m.path.heard(.Host, from, packet) { heard_us = now }
-            }
-        }
         let got: Option<str> = seat.answer.with { mut a => (try a.pop()).ok() }
         if got.is_some() { return got }
         std.tasks.sleep(std.time.millis(30)) catch { _ => return .None }
     }
-    if meeting is .Some(m) { bd.link.transmit(sock.main, m.path.peer, m.path.probe(.ViewerCancelled)) }
     .None
 }
 
@@ -846,7 +862,7 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
         }
         .CursorHidden => bd.native.Native.view_cursor(seat.side, 0, 0, 1, [])
         .Clip(text) => {
-            if s.allow & bd.wire.ALLOW_CLIPBOARD != 0 && seat.wants(bd.wire.ALLOW_CLIPBOARD) && text.len() <= bd.wire.CLIP_MAX && !bd.p2p.contains_code(text) { bd.native.Native.clipboard_set(seat.side, text) }
+            if s.allow & bd.wire.ALLOW_CLIPBOARD != 0 && seat.wants(bd.wire.ALLOW_CLIPBOARD) && text.len() <= bd.wire.CLIP_MAX { bd.native.Native.clipboard_set(seat.side, text) }
         }
         .Sizes { chosen, all } => {
             let some = all.slice(0, std.num.min(all.len(), SIZES_MAX))
@@ -1053,7 +1069,7 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
             seat.bad_picture.store(true, .Release)
         } else if ev.kind == bd.native.CLIPBOARD {
             let text = std.text.from_utf8_lossy(bd.native.payload(seat.side, ev))
-            if !bd.p2p.contains_code(text) && seat.wants(bd.wire.ALLOW_CLIPBOARD) { seat.on_link { mut l => l.tell(sock, .Clip(text.clone())) } }
+            if seat.wants(bd.wire.ALLOW_CLIPBOARD) { seat.on_link { mut l => l.tell(sock, .Clip(text.clone())) } }
         } else if ev.kind == bd.native.KEY && !seat.wants(bd.wire.ALLOW_KEYBOARD) {
             continue
         } else if (ev.kind == bd.native.BUTTON || ev.kind == bd.native.WHEEL) && !seat.wants(bd.wire.ALLOW_MOUSE) {

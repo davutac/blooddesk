@@ -94,7 +94,8 @@ int32_t bd_reopen(void);                              // starts this program aga
 int32_t bd_update_can(void);                          // this copy may replace itself
 int64_t bd_fetch(const uint8_t *url, size_t len, uint8_t *out, size_t room); // waits. How long it is, -404 and the like, or -1
 uint64_t bd_fetched(void);                            // how much has arrived so far
-void bd_fetch_stop(void);                             // ends that, for good
+int64_t bd_post(const uint8_t *url, size_t len, const uint8_t *body, size_t body_len, uint8_t *out, size_t room); // the same for a short message and its answer. Any thread
+void bd_fetch_stop(void);                             // ends both, for good
 uint32_t bd_update_put(const uint8_t *file, size_t len); // puts it where this program is. 0, or the system's error
 void bd_update_done(uint32_t old);                    // in the new one: waits for the old one, a process, to end and tidies up
 void bd_leave(uint32_t status);                       // ends this program right here

@@ -196,26 +196,36 @@ test "Windows gets no title bar from the toolkit, because ours is there" {
     }
 }
 
-test "paste buttons keep unrelated clipboard data away from the network and tabs" {
+test "a code opens a visit over the internet unless a computer here has that name" {
     provide { std.sys.MemFs } {
-        let desk = bd.host.Desk.new(bd.config.HostConfig {}, "One")
-        defer desk.close()
         let around = Around.new("One", .None, Start {})
         defer around.close()
-        let a = App { name: "One", sharing: .On, invitation: .Ready { code: "bd-invite:mine", expires: 500, wrong: false } }
-        for text in ["", "127.0.0.1:99", "some private text", "bd-invite:mine"] {
-            use_invite(mut a, around, text, 12)
-            use_reply(mut a, desk, text)
-            assert a.front == 0 && a.tabs.is_empty() && desk.take_orders().is_empty()
-            assert !a.trouble.is_empty()
-            if !text.is_empty() { assert !a.trouble.contains(text) }
-        }
-        use_reply(mut a, desk, "bd-reply:theirs")
-        assert desk.take_orders() == [bd.wire.Msg.Invite(.Reply("bd-reply:theirs"))]
-        use_invite(mut a, around, "bd-invite:theirs", 45)
+        let a = App { name: "One", sharing: .On }
+        a.spots.push(Spot { key: "k", name: "Test-PC22", os: 0, addr: "10.0.0.7" })
+        assert a.code_in("test-pc22").is_none() && a.code_in("10.0.0.7").is_none() && a.code_in("attic").is_none()
+        assert a.code_in("k7qf 2mpa") == .Some("K7QF-2MPA")
+        a.open(around, bd.viewer.Order { code: "K7QF-2MPA" }, "", 0)
         assert a.front == 1 && a.tabs.len() == 1 && a.tabs[0].face.invited
         assert a.tabs[0].to.is_empty() && a.tabs[0].title() == "Internet visit"
-        assert a.tabs[0].copy_reply_at == .Some(45)
         assert around.jobs.try_recv() is .Ok(0)
     }
+}
+
+test "a click on Get a code shows at once, and a host that says nothing is reported" {
+    let a = App { name: "One", invitation: .Failed("before") }
+    a.code_until_us = .Some(100)
+    a.take_invitation(.Failed("before"), 10)
+    assert a.invitation is .Finding && a.code_until_us.is_some()
+    a.take_invitation(.Failed("now"), 20)
+    assert a.invitation == .Failed("now") && a.code_until_us.is_none()
+    a.code_until_us = .Some(100)
+    a.take_invitation(.Idle, 30)
+    a.take_invitation(.Finding, 40)
+    a.take_invitation(.Ready { code: "K7QF-2MPA", expires: 400 }, 120)
+    assert a.invitation is .Ready { .. } && a.trouble.is_empty()
+    a.code_until_us = .Some(200)
+    a.take_invitation(.Idle, 150)
+    assert a.invitation is .Finding
+    a.take_invitation(.Idle, 200)
+    assert a.invitation is .Idle && !a.trouble.is_empty()
 }
