@@ -356,6 +356,8 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .Go { .. } => s.push("go")
                 .ChangeOwn => s.push("change")
                 .RevealDraft => s.push("reveal")
+                .ChangeServer => s.push("change server")
+                .SaveServer => s.push("save server")
                 .GoOn { .. } => s.push("confirm")
                 .Leave { .. } => s.push("leave")
                 .Open { page } => s.push("$page")
@@ -559,6 +561,21 @@ test "the pencil opens the password editor and revealing a draft is optional" {
     assert press(a, row.child("cancel"), .None, .None) == "Page.Settings"
 }
 
+test "the server for codes can be changed, but not to something that is none" {
+    let a = bd.app.App { name: "Study", page: .Settings, width: MIN_W, height: 1_200.0 }
+    let card = root_id().child("home").child("settings").child("all").child("list").child("online")
+    assert press(a, card.child("own").child("change"), .None, .None) == "change server"
+    a.naming = true
+    assert prompt_id(a) == card.child("name").child("server")
+    let save = card.child("name").child("save")
+    for (typed, said) in [("", "save server"), ("desk.example.com", "save server"), ("http://desk", "")] {
+        a.server_draft = typed.clone()
+        assert press(a, save, .None, .None) == said
+    }
+    assert press(a, card.child("name").child("cancel"), .None, .None) == "Page.Settings"
+    assert press(a, ui.Id.none(), .None, .Some(.Escape)) == "Page.Settings"
+}
+
 test "the network grid leaves room for a focus ring and grows with the window" {
     let list = root_id().child("home").child("connect").child("list")
     let tiles = list.child("tiles")
@@ -592,6 +609,7 @@ test "one code leads over the internet and the owner decides on Home" {
         a.viewers = guests(8)
         a.update = newer()
         a.invitation = .Ready { code: "K7QF-2MPA", expires: 310 }
+        a.server = "a-server-with-a-rather-long-name.example.com:8443"
         assert press(a, row.child("copy"), .None, .None) == "code"
         assert press(a, row.child("cancel"), .None, .None) == "cancel"
         assert press(a, row.child("allow"), .None, .None) == ""

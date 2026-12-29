@@ -40,6 +40,11 @@ and [`cf`](https://developers.cloudflare.com/cf/), which `npm ci` installs. In t
 | `npm test` and `npm run check` | test and check it |
 | `npm run dev -- --port 8787` | run it on this computer |
 | `npm run deploy` | put it online at `exchange.blooddesk.app` |
+| `docker compose up -d --build` | run it on a [server of your own](self-hosting.md) |
+
+The rules are in `src/rooms.ts` and `src/request.ts`, which both share. `src/index.ts` is only for Cloudflare.
+`server/` is only for Docker: Node without any packages, and an answer to STUN requests. `npm test` runs the
+first in Cloudflare's runtime and the second in Node.
 
 One Durable Object keeps all codes in memory, so the number of objects never grows and nothing stays
 behind. Never use its storage: Cloudflare can restore that for 30 days. If the object restarts, hosts

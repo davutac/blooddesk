@@ -41,6 +41,11 @@ const LOSSY_US: u64 = 10_000_000
 const LOOK_EVERY_US: u64 = 2_000_000
 pub const NO_EXCHANGE: str = "BloodDesk’s online service can’t be reached. Check your connection and try again."
 
+/// Why nobody gets or enters a code. `server` is the one in the settings, if any.
+pub fn no_exchange(server: str) -> str {
+    if server.is_empty() { NO_EXCHANGE.clone() } else { "$server can’t be reached. Check your connection and the server in Settings." }
+}
+
 @derive(Copy)
 pub struct Options {
     pub port: u16 = bd.wire.PORT
@@ -376,7 +381,7 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
 
 priv fn look_up(desk: Desk) needs { std.sys.Dns } {
     if !desk.lookup.with({ l => l is .Wanted }) { return }
-    let server = bd.stun.server()
+    let server = bd.stun.server(desk.config.with { c => c.server.clone() })
     desk.lookup.with { mut l => l = .Found(server) }
 }
 
@@ -385,8 +390,9 @@ priv fn look_up(desk: Desk) needs { std.sys.Dns } {
 priv fn hand_out(desk: Desk) needs { bd.native.System } {
     let invite = desk.mail.with { m => if m.trouble.is_empty() { m.invite.clone() } else { [] } }
     if invite.is_empty() { return }
-    let .Some((code, room)) = open_room(invite) else {
-        desk.mail.with { mut m => if m.invite == invite { m.trouble = NO_EXCHANGE } }
+    let server = desk.config.with { c => c.server.clone() }
+    let .Some((code, room)) = open_room(invite, server) else {
+        desk.mail.with { mut m => if m.invite == invite { m.trouble = no_exchange(server) } }
         return
     }
     defer room.close()
@@ -415,10 +421,10 @@ priv fn hand_out(desk: Desk) needs { bd.native.System } {
     }
 }
 
-priv fn open_room(invite: [u8]) -> Option<(str, bd.code.Room)> needs { bd.native.System } {
+priv fn open_room(invite: [u8], server: str) -> Option<(str, bd.code.Room)> needs { bd.native.System } {
     for _try in 0..3u64 {
         let code = (try bd.code.generate()).ok()?
-        let room = (try bd.code.Room.of(code)).ok()?
+        let room = (try bd.code.Room.of(code, server)).ok()?
         match room.open(invite) {
             .None => return .Some((code, room))
             .Some(.Taken) => {}

@@ -1,0 +1,37 @@
+# Your own server for codes. How to set it up: docs/self-hosting.md
+name: blooddesk
+
+services:
+  exchange:
+    build: .
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      # Tells computers which address and port their router shows (STUN).
+      - "3478:3478/udp"
+      # For a reverse proxy of your own on this computer.
+      - "127.0.0.1:8787:8787"
+
+  # Speaks HTTPS, and gets and renews the certificate for that by itself.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?Put DOMAIN=your.domain into the file .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+networks:
+  default:
+    # Without it, everyone who comes over IPv6 looks like one computer and shares one limit.
+    enable_ipv6: true
+
+volumes:
+  caddy:

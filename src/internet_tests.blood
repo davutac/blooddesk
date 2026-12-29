@@ -99,9 +99,9 @@ priv fn Routers.mapping(mut st: Routers, b: [u8]) -> std.bytes.Bytes {
     move reply
 }
 
-priv layer Names(known: bool): std.sys.Dns {
+priv layer Names(known: bool, server: str): std.sys.Dns {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        assert host == "stun.cloudflare.com"
+        assert host == server
         if known { [CLOUD.ip().text()] } else { [] }
     }
 }
@@ -181,7 +181,7 @@ test "a code leads through two routers to a background host, whose owner only ha
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
-        provide { BehindRouters(move handle), Names(true) } {
+        provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com") } {
             let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
             let back = bd.host.Desk.new(config.clone(), "Attic")
             defer back.close()
@@ -259,7 +259,7 @@ test "either side can end it before the visit, and hears when the other one does
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
-        provide { BehindRouters(move handle), Names(true) } {
+        provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com") } {
             let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
             let desk = bd.host.Desk.new(move config, "Attic")
             defer desk.close()
@@ -321,17 +321,17 @@ priv enum End {
 }
 
 /// Only one side can accept unsolicited IPv4 packets, or none. With IPv6 neither firewall does.
-priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: bool, end: End, move world: Routers = Routers {}, known: bool = true)
+priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: bool, end: End, move world: Routers = Routers {}, known: bool = true, server: str = "")
     needs { bd.native.System } fails { std.os.Errno } {
     let asks = known && host.ipv4 != 0 && bd.gateway.direct4(host, 1024).is_none()
     let routers = std.sync.Shared.new_mutex<Routers>(move world)
     defer std.sync.Shared.release_mutex<Routers>(move routers)
     let handle = routers.share()
-    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
+    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone() })
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { BehindRouters(move handle), Names(known), bd.code.Memory(move door) } {
-        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
+    provide { BehindRouters(move handle), Names(known, if server.is_empty() { "stun.cloudflare.com" } else { server.split(":")[0].clone() }), bd.code.Memory(move door) } {
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0, server: server.clone() }
         let desk = bd.host.Desk.new(move config, "Host")
         defer desk.close()
         let book = Book.new("Guest", .None, bd.config.ViewerConfig {}, .None)
@@ -348,7 +348,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
             defer { let _ = served.join_ok() }
             defer desk.stop.store(true, .Release)
             assert within(5_000) { desk.status.with { st => st.port != 0 } }
-            seat.begin(Order { code: code_of(desk), hidden: true, measure: true })
+            seat.begin(Order { code: code_of(desk), server: server.clone(), hidden: true, measure: true })
             let visited = fork {
                 provide { bd.gateway.Route(visitor) } { seat.serve(book) }
             }
@@ -395,6 +395,13 @@ test "two IPv6 peers punch both firewalls without a mapping" {
     let b = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2a01:321::87")?.octets() }
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(a, b, false, .Connected)?
+    }
+}
+
+@tag("video")
+test "a server of one's own is the only one that both computers ask" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_route(HOME, AWAY, false, .Connected, Routers {}, true, "desk.example.com:8443")?
     }
 }
 
