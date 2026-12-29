@@ -17,6 +17,8 @@ pub const CURSOR: u32 = 4
 pub const DISPLAYS: u32 = 5
 pub const CAPTURE_LOST: u32 = 6
 pub const AWAY: u32 = 7
+/// Like CLIPBOARD, from both sides.
+pub const PICTURE: u32 = 8
 // Events the viewer side raises.
 pub const KEY: u32 = 20
 pub const BUTTON: u32 = 21
@@ -217,6 +219,8 @@ pub shareable extern service Native {
     fn aim(socket: u64, ipv4: u32) = "bd_aim";
     fn clipboard_watch(side: u32, on: u32) = "bd_clipboard_watch";
     fn clipboard_set(side: u32, text: [u8]) = "bd_clipboard_set";
+    /// `png` as it is, and for Windows its pixels too.
+    fn clipboard_picture(side: u32, png: [u8], rgba: [u8], w: u32, h: u32) = "bd_clipboard_picture";
     fn clipboard_revision() -> u64 = "bd_clipboard_revision";
     fn clipboard_private(revision: u64, text: [u8]) -> u32 = "bd_clipboard_private";
     fn capture_start(c: Capture) -> i32 = "bd_capture_start";

@@ -280,6 +280,8 @@ priv struct Guest {
     /// They hold the button down to show something, and the colour of their pointer.
     pointing: bool = false
     color: u32
+    /// What has arrived of a picture they copied.
+    copying: bd.picture.Parts = bd.picture.Parts {}
 }
 
 /// Someone whose connection was lost, or who comes back from that. All as in `Guest`.
@@ -1256,6 +1258,18 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
                 }
             }
         }
+        .Picture { part, last } => {
+            // Parts count even without permission: it can change halfway, and the next picture starts clean.
+            let .Some(png) = s.guests[i].copying.take(part, last) else { return }
+            if s.guests[i].gets & bd.wire.ALLOW_CLIPBOARD == 0 { return }
+            bd.picture.put(bd.native.HOST, png)
+            let all = bd.picture.split(png)
+            desk.on_links(.None) { mut l =>
+                if l.session != session && l.gets & bd.wire.ALLOW_CLIPBOARD != 0 {
+                    for each in all { l.tell(sock, each) }
+                }
+            }
+        }
         .Want(asked) => {
             let want = asked
             want.display = s.real_display(want.display)
@@ -1694,10 +1708,12 @@ priv fn pump(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
             // A viewer can ask for a lost chunk before the whole frame has gone out.
             desk.history.with { mut h => h.keep(head, move data) }
             send_chunks(desk, sock, .None, frame, [], mut batch)
-        } else if ev.kind == bd.native.CLIPBOARD {
-            let text = std.text.from_utf8_lossy(data)
+        } else if ev.kind == bd.native.CLIPBOARD || ev.kind == bd.native.PICTURE {
+            let all = bd.picture.messages(ev.kind, data)
             desk.on_links(.None) { mut l =>
-                if l.gets & bd.wire.ALLOW_CLIPBOARD != 0 { l.tell(sock, .Clip(text.clone())) }
+                if l.gets & bd.wire.ALLOW_CLIPBOARD != 0 {
+                    for m in all { l.tell(sock, m) }
+                }
             }
         } else if ev.kind == bd.native.CURSOR {
             let m = cursor_message(ev, move data)

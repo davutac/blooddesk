@@ -12,9 +12,10 @@ enum {
     BD_CURSOR = 4,      // a: w << 16 | h, b: hot x << 16 | hot y, c: scale, payload: RGBA. w = 0 hides it
     BD_DISPLAYS = 5,    // displays came, went or changed
     BD_CAPTURE_LOST = 6, // capture stopped by itself
-    BD_AWAY = 7         // a: what only the helper could reach, and there is none. 1: the screen, 2: the program in front, 0: nothing
+    BD_AWAY = 7,        // a: what only the helper could reach, and there is none. 1: the screen, 2: the program in front, 0: nothing
+    BD_PICTURE = 8      // payload: PNG. Something copied is raised as this or as BD_CLIPBOARD, never as both
 };
-// Events the viewer side raises. BD_CLIPBOARD is shared.
+// Events the viewer side raises. BD_CLIPBOARD and BD_PICTURE are shared.
 enum {
     BD_KEY = 20,        // a: HID usage, b: down
     BD_BUTTON = 21,     // a: button, b: down, c: x, d: y
@@ -122,6 +123,7 @@ void bd_aim(uint64_t socket, uint32_t ipv4);         // what follows goes there.
 #define BD_CLIP_CHANGES_ONLY 2u
 void bd_clipboard_watch(uint32_t side, uint32_t on);  // a view hears of changes only while it is in front
 void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len);
+void bd_clipboard_picture(uint32_t side, const uint8_t *png, size_t len, const uint8_t *rgba, size_t size, uint32_t w, uint32_t h); // Windows needs the pixels too, macOS gets none
 uint64_t bd_clipboard_revision(void);
 uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len);
 
