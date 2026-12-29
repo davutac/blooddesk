@@ -15,5 +15,7 @@ services:
       PLAIN_HTTP: "1"
       # TCP, for codes. UDP port 3478 is always the same.
       PORT: ${PORT:-8787}
-      # Megabits a second for all relayed visits together. Empty for no cap, 0 for no relay.
+      # What the apps need to have visits relayed. Without one, no visit is.
+      RELAY_KEY: ${RELAY_KEY:-}
+      # Megabits a second for all relayed visits together. Empty for no cap.
       RELAY_MBIT: ${RELAY_MBIT:-}

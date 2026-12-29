@@ -81,7 +81,7 @@ router keeps the port open. A computer with a public IPv4 address of its own doe
 
 **Your own server.** You can [run both services yourself](self-hosting.md) and name that server in
 Settings, on both computers. BloodDesk then asks neither of the two above. It asks your server for the
-address even if this computer has a public one, because that server can also
+address even if this computer has a public one, if you also enter the server's relay key: with that, it can
 [carry the visit](self-hosting.md#the-relay) when no direct route works.
 
 Screen, sound and input never pass through `exchange.blooddesk.app` or `stun.cloudflare.com`. They travel directly between the two

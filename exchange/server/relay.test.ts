@@ -3,13 +3,15 @@ import type { Socket } from "node:dgram";
 import { once } from "node:events";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-import { JOIN, JOINED, REFUSED, Relay } from "./relay.ts";
+import { isKey, JOIN, JOINED, prove, REFUSED, Relay, WRONG_KEY } from "./relay.ts";
 import { carry, serve } from "./server.ts";
 
 const HOST = { address: "192.0.2.1", port: 40_000 };
 const ANN = { address: "198.51.100.7", port: 50_000 };
 const EVE = { address: "203.0.113.9", port: 60_000 };
 const PICTURE = Buffer.alloc(1200, 7);
+const KEY = "the key of the owner";
+const NO_COOKIE = Buffer.alloc(16);
 
 type Who = typeof HOST;
 
@@ -24,16 +26,21 @@ function secret(letter: string): Buffer {
 	return Buffer.alloc(32, letter);
 }
 
+function question(name: Buffer, cookie: Buffer, key = KEY): Buffer {
+	const start = Buffer.concat([JOIN, name, cookie]);
+	return Buffer.concat([start, prove(key, start)]);
+}
+
 /** What the relay says to the question alone: a cookie, or the byte at the end. */
-function ask(relay: Relay, who: Who, name: Buffer, cookie: Buffer): Buffer {
-	const answer = relay.take(Buffer.concat([JOIN, name, cookie]), who.address, who.port);
+function ask(relay: Relay, who: Who, name: Buffer, cookie: Buffer, key = KEY): Buffer {
+	const answer = relay.take(question(name, cookie, key), who.address, who.port);
 	expect(answer).toMatchObject(who);
 	expect(answer?.data.subarray(0, 8)).toEqual(JOIN);
 	return Buffer.from(answer?.data.subarray(8) ?? []);
 }
 
-function join(relay: Relay, who: Who, name: Buffer): number | undefined {
-	return ask(relay, who, name, ask(relay, who, name, Buffer.alloc(16)))[0];
+function join(relay: Relay, who: Who, name: Buffer, key = KEY): number | undefined {
+	return ask(relay, who, name, ask(relay, who, name, NO_COOKIE, key), key)[0];
 }
 
 async function open(): Promise<Socket> {
@@ -51,7 +58,7 @@ function carried(relay: Relay, packets: number): number {
 }
 
 it("gives each of the two what the other one sends, and nobody else anything", () => {
-	const relay = new Relay();
+	const relay = new Relay(KEY);
 	expect(relay.take(PICTURE, HOST.address, HOST.port)).toBeUndefined();
 	expect(join(relay, HOST, secret("a"))).toBe(JOINED);
 	expect(relay.take(PICTURE, HOST.address, HOST.port)).toBeUndefined();
@@ -65,19 +72,53 @@ it("gives each of the two what the other one sends, and nobody else anything", (
 });
 
 it("wants proof that an address is one's own", () => {
-	const relay = new Relay();
-	const cookie = ask(relay, HOST, secret("a"), Buffer.alloc(16));
+	const relay = new Relay(KEY);
+	const cookie = ask(relay, HOST, secret("a"), NO_COOKIE);
 	expect(cookie.length).toBe(16);
 	expect(ask(relay, ANN, secret("a"), cookie).length).toBe(16);
-	expect(ask(new Relay(), HOST, secret("a"), cookie).length).toBe(16);
+	expect(ask(new Relay(KEY), HOST, secret("a"), cookie).length).toBe(16);
 	vi.advanceTimersByTime(60_000);
 	expect(ask(relay, HOST, secret("a"), cookie)).toEqual(Buffer.of(JOINED));
 	vi.advanceTimersByTime(60_000);
 	expect(ask(relay, HOST, secret("a"), cookie).length).toBe(16);
 });
 
+it("only carries for those who know the key, and shows it to nobody", () => {
+	const relay = new Relay(KEY);
+	expect(join(relay, HOST, secret("a"))).toBe(JOINED);
+	expect(join(relay, EVE, secret("a"), "a key that is wrong")).toBe(WRONG_KEY);
+	expect(relay.take(PICTURE, HOST.address, HOST.port)).toBeUndefined();
+	expect(relay.take(PICTURE, EVE.address, EVE.port)).toBeUndefined();
+	// What Ann sends is of no use to someone who sees it: not elsewhere, for another visit, or later.
+	const cookie = ask(relay, ANN, secret("a"), NO_COOKIE);
+	const seen = question(secret("a"), cookie);
+	expect(seen.includes(KEY)).toBe(false);
+	expect(relay.take(seen, EVE.address, EVE.port)?.data.length).toBe(24);
+	const other = Buffer.concat([JOIN, secret("b"), seen.subarray(40)]);
+	expect(relay.take(other, ANN.address, ANN.port)?.data.at(-1)).toBe(WRONG_KEY);
+	vi.advanceTimersByTime(120_000);
+	expect(relay.take(seen, ANN.address, ANN.port)?.data.length).toBe(24);
+	// Nor is a question without a proof.
+	expect(relay.take(seen.subarray(0, -32), ANN.address, ANN.port)).toBeUndefined();
+});
+
+it("takes no key that could be guessed or typed in two ways", () => {
+	for (const key of [
+		"",
+		"x".repeat(15),
+		"x".repeat(129),
+		"a key with spaces",
+		"ein schl\u00fcssel-1234",
+	]) {
+		expect(isKey(key)).toBe(false);
+	}
+	for (const key of ["0123456789abcdef", "~".repeat(128)]) {
+		expect(isKey(key)).toBe(true);
+	}
+});
+
 it("leaves a visit alone while it lasts, and lets a new port take the place of a silent one", () => {
-	const relay = new Relay();
+	const relay = new Relay(KEY);
 	join(relay, HOST, secret("a"));
 	join(relay, ANN, secret("a"));
 	expect(join(relay, HOST, secret("b"))).toBe(REFUSED);
@@ -96,7 +137,7 @@ it("leaves a visit alone while it lasts, and lets a new port take the place of a
 });
 
 it("forgets those who have left", () => {
-	const relay = new Relay();
+	const relay = new Relay(KEY);
 	join(relay, HOST, secret("a"));
 	join(relay, ANN, secret("a"));
 	vi.advanceTimersByTime(20_000);
@@ -109,7 +150,7 @@ it("forgets those who have left", () => {
 });
 
 it("lets nobody take all the room", () => {
-	const relay = new Relay();
+	const relay = new Relay(KEY);
 	const results = Array.from({ length: 11 }, (_, i) =>
 		join(relay, { ...HOST, port: 40_000 + i }, Buffer.alloc(32, i)),
 	);
@@ -118,8 +159,8 @@ it("lets nobody take all the room", () => {
 });
 
 it("carries as much as there is, or as much as the owner allows", () => {
-	expect(carried(new Relay(), 100_000)).toBe(120_000_000);
-	const relay = new Relay(8);
+	expect(carried(new Relay(KEY), 100_000)).toBe(120_000_000);
+	const relay = new Relay(KEY, 8);
 	// A megabyte a second, a quarter of it at once, with what IP and UDP add.
 	expect(carried(relay, 1000)).toBe(243_600);
 	vi.advanceTimersByTime(100);
@@ -131,14 +172,14 @@ it("carries as much as there is, or as much as the owner allows", () => {
 		relay.take(Buffer.alloc(0), HOST.address, HOST.port),
 	);
 	expect(empty.filter(Boolean).length).toBe(25);
-	expect(carried(new Relay(0.01), 1000)).toBe(PICTURE.length);
+	expect(carried(new Relay(KEY, 0.01), 1000)).toBe(PICTURE.length);
 });
 
 it("survives a packet from port 0, which nobody can answer", () => {
 	const stun = Buffer.from("000100002112a442000102030405060708090a0b", "hex");
-	const relay = new Relay();
+	const relay = new Relay(KEY);
 	expect(carry(stun, ANN.address, ANN.port, relay)).toMatchObject(ANN);
-	for (const data of [stun, Buffer.concat([JOIN, secret("a"), Buffer.alloc(16)]), PICTURE]) {
+	for (const data of [stun, question(secret("a"), NO_COOKIE), PICTURE]) {
 		expect(carry(data, ANN.address, 0, relay)).toBeUndefined();
 	}
 });
@@ -146,7 +187,7 @@ it("survives a packet from port 0, which nobody can answer", () => {
 it("works next to STUN on one port, and only where there is a relay", async () => {
 	vi.useRealTimers();
 	const stun = Buffer.from("000100002112a442000102030405060708090a0b", "hex");
-	for (const relay of [new Relay(), undefined]) {
+	for (const relay of [new Relay(KEY), undefined]) {
 		const server = await serve(0, 0, relay);
 		const [a, b] = [await open(), await open()];
 		const say = async (socket: Socket, data: Buffer, hears = socket): Promise<Buffer> => {
@@ -158,8 +199,8 @@ it("works next to STUN on one port, and only where there is a relay", async () =
 		expect((await say(a, stun)).includes(Buffer.from("c0bd0000", "hex"))).toBe(relay !== undefined);
 		if (relay) {
 			for (const socket of [a, b]) {
-				const cookie = await say(socket, Buffer.concat([JOIN, secret("a"), Buffer.alloc(16)]));
-				await say(socket, Buffer.concat([JOIN, secret("a"), cookie.subarray(8)]));
+				const cookie = await say(socket, question(secret("a"), NO_COOKIE));
+				await say(socket, question(secret("a"), cookie.subarray(8)));
 			}
 			expect(await say(a, PICTURE, b)).toEqual(PICTURE);
 			// Asking for one's address does not go to the other side.

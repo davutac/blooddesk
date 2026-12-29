@@ -567,12 +567,17 @@ test "the server for codes can be changed, but not to something that is none" {
     assert press(a, card.child("own").child("change"), .None, .None) == "change server"
     a.naming = true
     assert prompt_id(a) == card.child("name").child("server")
-    let save = card.child("name").child("save")
-    for (typed, said) in [("", "save server"), ("desk.example.com", "save server"), ("http://desk:8787", "save server"), ("ftp://desk", "")] {
+    let save = card.child("key").child("save")
+    let key = "0123456789abcdef"
+    for (typed, with_key, said) in [
+        ("", "", "save server"), ("desk.example.com", "", "save server"), ("http://desk:8787", key.clone(), "save server"), ("ftp://desk", key, "")
+        ("desk.example.com", "too short", "")
+    ] {
         a.server_draft = typed.clone()
+        a.key_draft = with_key.clone()
         assert press(a, save, .None, .None) == said
     }
-    assert press(a, card.child("name").child("cancel"), .None, .None) == "Page.Settings"
+    assert press(a, card.child("key").child("cancel"), .None, .None) == "Page.Settings"
     assert press(a, ui.Id.none(), .None, .Some(.Escape)) == "Page.Settings"
 }
 

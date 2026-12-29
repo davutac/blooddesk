@@ -14,12 +14,15 @@ priv fn says(what: [u8]) -> Vec<u8> {
     out
 }
 
+priv const KEY: str = "the-key-of-the-owner"
+
 test "a place at the relay takes a cookie, and is kept until the visit starts" {
     let c = Client {}
     assert c.is_idle() && sent(mut c, 0).is_empty()
-    c.start(SERVER, [7; 32], 10)
+    c.start(SERVER, KEY, [7; 32], 10)
     let first = sent(mut c, 10)
-    assert first.len() == 56 && first[0..8] == std.bytes.of_str("bd relay") && first[8..40] == [7; 32] && first[40..] == [0; 16]
+    assert first.len() == 88 && first[0..8] == std.bytes.of_str("bd relay") && first[8..40] == [7; 32] && first[40..56] == [0; 16]
+    assert first[56..] == std.crypto.hmac_sha256(std.bytes.of_str(KEY), first[0..56])
     // Nobody else can hand out a cookie, and what the visitor sends is none.
     c.hear(SERVER.with_port(3479), says([5; 16]), 20)
     c.hear(SERVER, [5; 24], 20)
@@ -28,7 +31,9 @@ test "a place at the relay takes a cookie, and is kept until the visit starts" {
     assert sent(mut c, 20).is_empty() && sent(mut c, 500_010) == first
     c.hear(SERVER, says([5; 16]), 500_020)
     let second = sent(mut c, 500_020)
-    assert second[0..40] == first[0..40] && second[40..] == [5; 16]
+    assert second[0..40] == first[0..40] && second[40..56] == [5; 16]
+    // The proof is a new one, because it is only good for this cookie.
+    assert second[56..] == std.crypto.hmac_sha256(std.bytes.of_str(KEY), second[0..56])
     // The same one again is no reason to hurry.
     c.hear(SERVER, says([5; 16]), 500_030)
     assert sent(mut c, 500_030).is_empty()
@@ -37,6 +42,17 @@ test "a place at the relay takes a cookie, and is kept until the visit starts" {
     // Full, or the host is in another visit: that may be over soon.
     c.hear(SERVER, says([0]), 5_500_050)
     assert sent(mut c, 6_000_040) == second
+    // Its owner may change the key there, and change it back.
+    c.hear(SERVER, says([2]), 6_000_050)
+    assert c.refused && sent(mut c, 11_000_040).is_empty() && sent(mut c, 11_000_050) == second
+    c.hear(SERVER, says([1]), 11_000_060)
+    assert !c.refused
     c.stop()
     assert c.is_idle() && sent(mut c, 60_000_000).is_empty()
+}
+
+test "a key for the relay is long enough and has nothing in it that gets lost on the way" {
+    assert read_key("  0123456789abcdef\n") == .Some("0123456789abcdef")
+    assert read_key("~".repeat(128)) == .Some("~".repeat(128))
+    for bad in ["", "0123456789abcde", "~".repeat(129), "a key with some spaces", "ein-schlüssel-12345"] { assert read_key(bad).is_none() }
 }
