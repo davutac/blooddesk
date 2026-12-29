@@ -963,7 +963,7 @@ priv fn Session.heard(s: Session, seat: Seat) -> bd.stats.Sound needs { bd.nativ
     if s.allow & bd.wire.ALLOW_AUDIO == 0 { return .Refused }
     if !seat.wants(bd.wire.ALLOW_AUDIO) { return .Off }
     let h = bd.native.Heard {}
-    bd.native.Native.sound_told(mut h)
+    bd.native.Native.sound_told(seat.side, mut h)
     .On { held_us: h.held_us, gaps: h.gaps }
 }
 

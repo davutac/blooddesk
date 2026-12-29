@@ -5,7 +5,7 @@
 A small, fast remote desktop for macOS and Windows, written in [Blood](https://github.com/anomalyco/blood).
 
 Start it on two computers on the same network. Each one shares itself and lists the other. Double-click
-a computer to open it in a tab.
+a computer to open it in a tab, and drag the tab out to give it a window of its own.
 
 On different networks, [get a code](docs/usage.md#over-the-internet) on one computer, type it on the other,
 and click Allow. There’s no account and no manual port forwarding.

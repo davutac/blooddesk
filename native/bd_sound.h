@@ -3,6 +3,7 @@
 // to keep as much of that as it takes.
 #pragma once
 #include <stdint.h>
+#include <string.h>
 
 #define BD_BLOCK 240 // frames of 48 kHz stereo in a block: 5 ms
 
@@ -191,4 +192,24 @@ static inline void bd_sound_play(BdSound *s, int16_t *to, uint32_t n) {
         bd_sound_set(&s->held, have);
     }
     bd_sound_set(&s->out, out);
+}
+
+// The next `n` frames of several at once. Together they may be too loud, and are cut off there.
+static inline void bd_sound_mix(BdSound *all, uint32_t count, int16_t *to, uint32_t n) {
+    int16_t one[BD_BLOCK * 2];
+    for (uint32_t k; n; to += k * 2, n -= k) {
+        int any = 0;
+        k = n < BD_BLOCK ? n : BD_BLOCK;
+        for (uint32_t i = 0; i < count; i++) {
+            // Nothing ever came for this one.
+            if (!bd_sound_get(&all[i].in)) continue;
+            bd_sound_play(&all[i], any ? one : to, k);
+            for (uint32_t j = 0; any && j < k * 2; j++) {
+                int32_t x = to[j] + one[j];
+                to[j] = (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
+            }
+            any = 1;
+        }
+        if (!any) memset(to, 0, k * 4);
+    }
 }

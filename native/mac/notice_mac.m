@@ -15,15 +15,6 @@
 - (int)moveOn:(double)now newer:(int)newer crowded:(BOOL)crowded; // as bd_notice_step
 @end
 
-// A picture as bd_ink.h has them, that starts at the top. What it holds is freed along with it.
-static CGContextRef open_picture(double w, double h, double k) {
-    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    size_t wide = (size_t)ceil(w * k);
-    CGContextRef c = CGBitmapContextCreate(NULL, wide, (size_t)ceil(h * k), 8, wide * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(rgb);
-    return c;
-}
-
 @implementation BdPill {
     CGContextRef all, words;
     BdNoticeText text;

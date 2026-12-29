@@ -31,7 +31,13 @@ in `%APPDATA%\BloodDesk`.
 A computer with an open tab says so there, and leads back to its tab instead of connecting a second time.
 A green dot marks the tabs that are connected.
 The plus, or Command-T, goes there for the next address. Command-W closes a tab, but never Home. On
-Windows both work with Ctrl.
+Windows both work with Ctrl. Drag a tab along the band to put it somewhere else.
+
+**Windows.** Drag a tab out of the band and it hangs from the mouse, also outside the window. Let go to give
+that visit a window of its own, or go back over the band to keep it there. "Move to its own window" under
+Options does the same. The window has its own options, full screen and statistics. "Attach" puts the
+visit back among the tabs, and so does dragging its window by the band onto the tabs. Closing the window, or
+Command-W in it, ends the visit. Closing the window with the tabs closes the others too.
 
 **Connecting.** Hover over a computer on Home and click Connect, double-click the computer, or select it
 with Tab and press Enter. You can also type a computer name or IP address and press Enter. Click an
@@ -193,7 +199,8 @@ screen shows close to 0 fps. Sound says how much of it waits to be played, and h
 
 **Sound.** The computer in front of you keeps about 30 ms of it in reserve, and more on a network that
 needs it. If each of two computers visits the other, only one of them can be heard at a time, because
-otherwise both would hear themselves.
+otherwise both would hear themselves. You hear the tab in front and every visit in a window of its own, all
+at once. Turn off "Sound" under Options for those you do not want to hear.
 
 **Full screen** goes on and off with Control-Command-F on macOS and Ctrl+Alt+Enter on Windows, at home as
 well as during a visit. A button near the top right corner leaves it too. Over a remote screen it goes away

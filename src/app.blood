@@ -1,6 +1,7 @@
-/// The window: what it knows, and what each click does. `bd.face` draws it.
+/// The windows: what they know, and what each click does. `bd.face` draws them.
 ///
-/// One window with a home page and a tab for every computer being visited. This computer is shared
+/// One window with a home page and a tab for every computer being visited. A tab can be taken out into a
+/// window of its own, and put back. This computer is shared
 /// from the moment the program starts until it ends, or by a BloodDesk in the background, which goes on
 /// without the window.
 namespace bd.app
@@ -27,6 +28,9 @@ const ANSWER_NS: u64 = 10_000_000_000
 const RECENT_MAX: u64 = 12
 /// What Windows answers when its question was declined.
 const DECLINED: u32 = 1223
+/// How far a hand may move while it clicks, and how far from the band a tab gets a window of its own.
+const SHAKE: f32 = 5.0
+const AWAY: f32 = 16.0
 const LOST: str = "This change will be lost when BloodDesk closes: the settings file cannot be written."
 
 /// What the window says about sharing.
@@ -78,7 +82,42 @@ pub struct Spot {
     pub addr: str
 }
 
-/// A visit, as the window sees it.
+/// The one with the tabs, or that of a visit that was taken out of them.
+@derive(Copy, Eq, Show)
+pub enum Win {
+    Main
+    Visit { tab: u32 }
+}
+
+/// The window a visit has to itself.
+@derive(Copy)
+pub struct Own {
+    /// How large it opens, and its inside now, in points.
+    pub size: ui.Size
+    pub width: f32
+    pub height: f32
+    /// As in `App`.
+    pub under: bool = false
+    pub full: bool = false
+    pub opened: bool = false
+}
+
+/// A tab that is being pulled about.
+@derive(Copy)
+pub struct Drag {
+    pub tab: u32
+    /// Its left edge, from where the tabs start.
+    pub left: f32
+    /// Where the mouse has it, from its top left corner.
+    pub hold_x: f32
+    pub hold_y: f32
+    /// It has gone further than a hand shakes during a click.
+    pub moved: bool = false
+    /// Out of the band. It hangs from the mouse, and gets a window of its own when it is let go.
+    pub away: bool = false
+}
+
+/// A visit, as the windows see it.
 pub struct Tab {
     pub id: u32
     /// Which of the seats it has.
@@ -91,6 +130,8 @@ pub struct Tab {
     /// The password being typed: a rotating one in the open, a chosen one as dots.
     pub typed: str = ""
     pub hidden: bd.hidden.Hidden = bd.hidden.Hidden {}
+    /// It has left the band.
+    pub own: Option<Own> = .None
 }
 
 /// The next step towards a program that may do all it needs. macOS answers a running program the same
@@ -130,7 +171,7 @@ pub fn Tab.is_to(t: Tab, s: Spot) -> bool {
 @derive(Copy, Eq, Show)
 pub enum Sheet { All, Displays, Sizes }
 
-/// The options of the visit in front, while they are open.
+/// The options of a visit, while they are open.
 pub struct Drawer {
     pub tab: u32
     pub sheet: Sheet = .All
@@ -185,6 +226,11 @@ pub struct App {
     /// The tab in front, or 0 for the home page.
     pub front: u32 = 0
     pub options: Option<Drawer> = .None
+    pub drag: Option<Drag> = .None
+    /// Whose window should come forward: that of a tab, or with 0 the one with the tabs.
+    raise: Option<u32> = .None
+    /// Windows in which a prompt has come up that nobody has the cursor in yet.
+    wants: Vec<Win> = []
     /// When a computer in the list was clicked and its tab came to the front.
     pub gone_us: u64 = 0
     /// `bd.native.MONITOR_*`, `HELPER_*` and `SERVICE_*`, and when the system was last asked for them.
@@ -228,7 +274,7 @@ pub enum Extra {
 
 pub enum Msg {
     Tick
-    Resized { w: f32, h: f32 }
+    Resized { win: Win, w: f32, h: f32 }
     Copy { item: CopyItem }
     CopyShown { of: u32 }
     GetCode
@@ -255,8 +301,8 @@ pub enum Msg {
     SaveOwn
     To { text: str }
     Visit { spot: Spot }
-    /// The Return key: whatever the page is waiting for.
-    Go
+    /// The Return key: whatever the page of a tab is waiting for. 0 is home.
+    Go { tab: u32 }
     Open { page: Page }
     Allow { what: u32 }
     Reopen
@@ -265,20 +311,26 @@ pub enum Msg {
     /// Home, with the cursor where the next address goes.
     NewTab
     FocusHome { page: Page }
+    FocusPrompt { win: Win }
     Close { tab: u32 }
     /// A button on the page of a tab, which may have come up under the mouse a moment ago.
     Leave { tab: u32 }
     CloseFront
-    Typed { text: str }
-    TypedHidden { change: ui.FieldChange }
-    GoOn
-    /// Opens the options of the visit in front, or closes them.
-    Options
+    /// The mouse has a tab.
+    Pull { tab: u32, ev: ui.DragEvent }
+    /// Gives a visit a window of its own, or puts it back among the tabs.
+    Detach { tab: u32 }
+    Attach { tab: u32 }
+    Typed { tab: u32, text: str }
+    TypedHidden { tab: u32, change: ui.FieldChange }
+    GoOn { tab: u32 }
+    /// Opens the options of a visit, or closes them.
+    Options { tab: u32 }
     Unfold { sheet: Sheet }
     /// One of `bd.native.MENU_*`, and its value.
     Pick { what: u32, value: u32 }
-    /// `bd.native.MINIMIZE`, `ZOOM` or `FILL`.
-    Window { what: u32 }
+    /// `bd.native.MINIMIZE`, `ZOOM` or `FILL`, for the window of a tab, or with 0 for the one with the tabs.
+    Window { tab: u32, what: u32 }
     Quit
 }
 
@@ -400,10 +452,20 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
         a.tick(desk, around)
         if start.visit is .Some(o) { a.open(around, o, o.to, 0) }
         let live_from: u64 = 0
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
         while r.next(mut a, shell, bd.face.draw, { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) }) {
-            if r.is_open(ui.app.MAIN) { out.opened = true } else if !out.opened { break }
+            if r.is_open(.Main) { out.opened = true } else if !out.opened { break }
+            for t in mut a.tabs {
+                let .Some(own) = t.own else { continue }
+                if own.opened { continue }
+                if r.is_open(.Visit { tab: t.id }) { t.own = .Some(Own { opened: true, ..own }) } else if r.has_open_error(.Visit { tab: t.id }) { t.own = .None }
+            }
+            for win in std.mem.take(mut a.wants) {
+                if r.is_open(win) {
+                    let _ = r.send(mut a, win, .FocusPrompt { win }, { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) })
+                } else if a.is_there(win) { a.wants.push(win) }
+            }
             if start.seconds is .Some(n) && a.is_live() {
                 let now = bd.link.now_us()
                 if live_from == 0 { live_from = now }
@@ -524,11 +586,11 @@ priv fn work(around: Around) -> u64 needs { bd.native.System, std.sys.Dns } {
     done
 }
 
-priv fn window_spec(a: App) -> ui.app.WindowSpec {
+priv fn window_spec(a: App, size: ui.Size, min: ui.Size) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: a.size
-            min: .Some(ui.Size.new(bd.face.MIN_W, bd.face.MIN_H))
+            initial_size: size
+            min: .Some(min)
             // On Windows the toolkit would draw its own three buttons over ours, and take the clicks on the tabs.
             toolbar: if a.own_buttons { .None } else { .Unified {} }
             tabbed: true
@@ -538,10 +600,21 @@ priv fn window_spec(a: App) -> ui.app.WindowSpec {
     }
 }
 
-pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "BloodDesk", window_spec(a))
-    sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
-    let soon = a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking }) || a.own_buttons && !a.under && a.is_live()
+pub fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "BloodDesk", window_spec(a, a.size, ui.Size.new(bd.face.MIN_W, bd.face.MIN_H)))
+    sh.on_change { info => Msg.Resized { win: .Main, w: info.w, h: info.h } }
+    // The others do not outlive it.
+    sh.on_close(.Quit)
+    let out = false
+    for t in a.tabs {
+        let .Some(own) = t.own else { continue }
+        out = true
+        sh.window_with(.Visit { tab: t.id }, t.title(), window_spec(a, own.size, ui.Size.new(bd.face.OWN_MIN_W, bd.face.OWN_MIN_H)))
+        sh.on_change { info => Msg.Resized { win: .Visit { tab: t.id }, w: info.w, h: info.h } }
+        sh.on_close(.Close { tab: t.id })
+    }
+    // A window that is let go over the tabs should not lie there for long.
+    let soon = out || a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking }) || a.own_buttons && !a.under && a.is_live()
     sh.every(if soon { "soon" } else { "tick" }, std.time.millis(if soon { SOON_MS } else { TICK_MS }), .Tick)
 }
 
@@ -633,9 +706,9 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
         if t.is_over() && !t.hidden.text.is_empty() { t.hidden.clear() }
     }
     if a.twins() is .Some((first, second)) {
-        let front = a.front == second
+        let seen = a.front == second || a.tabs.any({ t => t.id == second && t.own.is_some() })
         a.close_tab(around, second)
-        if front { a.front = first }
+        if seen { a.bring(first) }
     }
     a.arrange(around)
 }
@@ -673,41 +746,194 @@ priv fn App.fit(mut a: App, around: Around, which: Extra, on: bool) {
     }
 }
 
-/// Tells the native side which screen is in front, and which part of the band is free. It answers what
-/// that means for the drawing.
+/// Tells the native side which screen is in front of each window, and which part of its band is free. It
+/// answers what that means for the drawing.
 priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native } {
+    for i in 0..a.tabs.len() {
+        let x = if a.tabs[i].own.is_some() { bd.native.Native.window_dropped(around.seats[a.tabs[i].seat].side) } else { -1 }
+        // One at a time: this moves the tab.
+        if x >= 0 { a.take_in(around, a.tabs[i].id, .Some(x.to_f32())); break }
+    }
+    if a.drag is .Some(d) && !a.tabs.any({ t => t.id == d.tab && t.own.is_none() }) { a.drag = .None }
+    a.carry()
+    // They belong to the button in the band, and to one visit.
+    if a.options is .Some(d) && !a.may_choose(d.tab) { a.options = .None }
+    let open = if a.options is .Some(d) { d.tab } else { 0 }
     let side: u32 = 0
     for t in a.tabs {
-        around.seats[t.seat].set_front(t.id == a.front)
-        if t.id == a.front && t.face.stage is .Live { side = around.seats[t.seat].side }
+        around.seats[t.seat].set_front(t.own.is_some() || t.id == a.front)
+        if t.own.is_none() && t.id == a.front && t.face.stage is .Live { side = around.seats[t.seat].side }
     }
-    // They belong to the button in the band, and to one visit.
-    if a.options is .Some(d) && (a.full || side == 0 || d.tab != a.front) { a.options = .None }
-    a.under = bd.native.Native.view_show(side, if a.options.is_some() { 1 } else { 0 }) != 0
+    a.under = bd.native.Native.view_show(0, side, if open != 0 && open == a.front { 1 } else { 0 }) != 0
     let (from, to) = bd.face.free_strip(a)
-    a.full = bd.native.Native.band(bd.face.BAND.to_u32(), from.to_u32(), to.to_u32()) != 0
+    a.full = bd.native.Native.band(0, bd.face.BAND.to_u32(), from.to_u32(), to.to_u32()) != 0
+    for i in 0..a.tabs.len() {
+        let .Some(own) = a.tabs[i].own else { continue }
+        let win = around.seats[a.tabs[i].seat].side
+        let under = bd.native.Native.view_show(win, if a.tabs[i].face.stage is .Live { win } else { 0 }, if open == a.tabs[i].id { 1 } else { 0 }) != 0
+        let (from, to) = bd.face.own_strip(a, i, own)
+        let full = bd.native.Native.band(win, bd.face.BAND.to_u32(), from.to_u32(), to.to_u32()) != 0
+        a.tabs[i].own = .Some(Own { under, full, ..own })
+    }
+    if a.raise.take() is .Some(tab) { bd.native.Native.window(a.number(around, tab), bd.native.RAISE) }
 }
 
-/// Opens the options of the visit in front, or closes them.
-priv fn App.toggle_options(mut a: App, around: Around) {
-    if a.options.is_some() || !a.is_live() {
-        a.options = .None
-    } else if a.front_tab() is .Some(i) {
-        a.options = .Some(Drawer { tab: a.front, now: around.seats[a.tabs[i].seat].options() })
+/// What the native side calls the window of a tab.
+priv fn App.number(a: App, around: Around, tab: u32) -> u32 {
+    if a.tabs.find_index({ t => t.id == tab && t.own.is_some() }) is .Some(i) { around.seats[a.tabs[i].seat].side } else { 0 }
+}
+
+/// Whether there is, or soon will be, such a window.
+priv fn App.is_there(a: App, win: Win) -> bool {
+    match win {
+        .Main => true
+        .Visit { tab } => a.tabs.any { t => t.id == tab && t.own.is_some() }
     }
+}
+
+pub fn App.index_of(a: App, tab: u32) -> Option<u64> { a.tabs.find_index { t => t.id == tab } }
+
+/// Whether the band shows the button for the options of this visit.
+priv fn App.may_choose(a: App, tab: u32) -> bool {
+    let .Some(i) = a.index_of(tab) else { return false }
+    let seen = if a.tabs[i].own is .Some(own) { !own.full } else { a.front == tab && !a.full }
+    seen && a.tabs[i].face.stage is .Live
+}
+
+/// The tabs in the band, from the left.
+pub fn App.docked(a: App) -> Vec<u32> { [t.id for t in a.tabs if t.own.is_none()] }
+
+/// Brings a visit to the front, wherever it is.
+pub fn App.bring(mut a: App, tab: u32) {
+    if a.tabs.any({ t => t.id == tab && t.own.is_some() }) { a.raise = .Some(tab) } else { a.front = tab }
+}
+
+/// Puts a tab in the `slot`th place of those in the band.
+pub fn App.move_tab(mut a: App, tab: u32, slot: u64) {
+    let .Some(i) = a.index_of(tab) else { return }
+    let .Some(t) = a.tabs.try_remove(i) else { return }
+    let left = a.docked()
+    // Behind the last one of the band is behind all of them.
+    let at = if slot < left.len() { a.index_of(left[slot]) ?? a.tabs.len() } else { a.tabs.len() }
+    a.tabs.insert(at, move t) catch { _ => {} }
+}
+
+/// The mouse pulls a tab along the band, or out of it. Answers whether it was let go out there.
+pub fn App.pull(mut a: App, tab: u32, ev: ui.DragEvent) -> bool {
+    if ev.kind is .Start {
+        // Whoever pulls does not click any more.
+        a.show_draft = false
+        a.front = tab
+        a.drag = .Some(Drag { tab, left: 0.0, hold_x: ev.start_x - ev.rect.x, hold_y: ev.start_y - ev.rect.y })
+        return false
+    }
+    let .Some(d) = a.drag else { return false }
+    if d.tab != tab { return false }
+    if ev.kind is .Move {
+        if !d.moved && std.f32.abs(ev.dx) < SHAKE && std.f32.abs(ev.dy) < SHAKE { return false }
+        let (from, step) = bd.face.tab_steps(a)
+        let last = (a.docked().len() - 1).to_f32() * step
+        let left = std.f32.clamp(ev.x - d.hold_x - from, 0.0, last)
+        // At the edge it does not go back and forth.
+        let far = if d.away { 0.0 } else { AWAY }
+        let away = ev.y < -far || ev.y > bd.face.BAND + far || ev.x < -far || ev.x > a.width + far
+        a.drag = .Some(Drag { left, moved: true, away, ..d })
+        if !away { a.move_tab(tab, std.f32.floor(left / step + 0.5).to_u64()) }
+        return false
+    }
+    a.drag = .None
+    d.away && ev.kind is .End
+}
+
+/// Where a tab is in the band. Nowhere without a band.
+pub fn App.tab_at(a: App, i: u64) -> bd.native.TabAt {
+    let id = a.tabs[i].id
+    let live: u32 = if a.tabs[i].face.stage is .Live { 1 } else { 0 }
+    let .Some(slot) = a.docked().find_index({ t => t == id }) else { return bd.native.TabAt { live } }
+    if a.full { return bd.native.TabAt { live } }
+    let (from, step) = bd.face.tab_steps(a)
+    let at = bd.native.TabAt { x: (from + slot.to_f32() * step).to_i32(), y: bd.face.TAB_TOP.to_i32(), w: (step - bd.face.TAB_GAP).to_i32(), live }
+    if a.drag is .Some(d) && d.tab == id {
+        at.hold_x = d.hold_x.to_i32()
+        at.hold_y = d.hold_y.to_i32()
+        if d.moved { at.x = (from + d.left).to_i32() }
+    }
+    at
+}
+
+/// Tells the native side what becomes of a tab outside the band. Answers whether it goes on.
+priv fn App.float(a: App, tab: u32, what: u32) -> bool needs { bd.native.Native } {
+    let .Some(i) = a.index_of(tab) else { return true }
+    if a.tabs[i].own.is_some() { return true }
+    bd.native.Native.tab(what, a.tab_at(i), a.tabs[i].title()) != 0
+}
+
+/// Shows the tab that is being pulled under the mouse, once it is out of the band.
+priv fn App.carry(mut a: App) needs { bd.native.Native } {
+    let .Some(d) = a.drag else { return }
+    if !a.float(d.tab, if d.away { bd.native.TAB_HANGS } else { bd.native.TAB_HOME }) { a.drag = .None }
+}
+
+/// Puts a visit back among the tabs, and shows how its window becomes one.
+priv fn App.take_in(mut a: App, around: Around, tab: u32, x: Option<f32>) needs { bd.native.Native } {
+    let window = a.number(around, tab)
+    a.attach(tab, x)
+    let _ = a.float(tab, bd.native.TAB_HOME)
+    bd.native.Native.window_fold(window)
+}
+
+/// Gives a visit a window of its own.
+priv fn App.detach(mut a: App, around: Around, tab: u32, at_mouse: bool) needs { bd.native.Native } {
+    let .Some(i) = a.index_of(tab) else { return }
+    // They open one by one, or the native side could not tell them apart.
+    if a.tabs.any({ t => if t.own is .Some(own) { t.id == tab || !own.opened } else { false } }) { return }
+    if a.front == tab { a.leave_band(tab) }
+    if a.options is .Some(d) && d.tab == tab { a.options = .None }
+    let size = if a.full { a.size } else { ui.Size.new(a.width, a.height) }
+    let _ = a.float(tab, bd.native.TAB_OPENS)
+    a.tabs[i].own = .Some(Own { size, width: size.w, height: size.h })
+    bd.native.Native.window_new(around.seats[a.tabs[i].seat].side, if at_mouse { 1 } else { 0 })
+}
+
+/// Puts a visit back among the tabs: at `x` points from the left of the window, or where it was.
+pub fn App.attach(mut a: App, tab: u32, x: Option<f32>) {
+    let .Some(i) = a.index_of(tab) else { return }
+    if a.tabs[i].own.is_none() { return }
+    a.tabs[i].own = .None
+    if a.options is .Some(d) && d.tab == tab { a.options = .None }
+    a.show_draft = false
+    a.front = tab
+    a.raise = .Some(0)
+    let .Some(at) = x else { return }
+    let (from, step) = bd.face.tab_steps(a)
+    a.move_tab(tab, std.f32.clamp((at - from) / step, 0.0, a.docked().len().to_f32() - 1.0).to_u64())
+}
+
+/// Brings up another tab, because this one leaves the band.
+pub fn App.leave_band(mut a: App, tab: u32) {
+    let ids = a.docked()
+    if ids.find_index({ id => id == tab }) is .Some(k) { a.front = next_front(ids, k) }
+}
+
+/// Opens the options of a visit, or closes them.
+priv fn App.toggle_options(mut a: App, around: Around, tab: u32) {
+    let open = a.options is .Some(d) && d.tab == tab
+    a.options = .None
+    if open || !a.may_choose(tab) { return }
+    if a.index_of(tab) is .Some(i) { a.options = .Some(Drawer { tab, now: around.seats[a.tabs[i].seat].options() }) }
 }
 
 /// Shows in the open options what has changed since.
 priv fn App.renew_options(mut a: App, around: Around) {
-    let .Some(i) = a.front_tab() else { return }
     let .Some(d) = a.options.take() else { return }
+    let .Some(i) = a.index_of(d.tab) else { return }
     a.options = .Some(Drawer { tab: d.tab, sheet: d.sheet, now: around.seats[a.tabs[i].seat].options() })
 }
 
 /// Tells the visit about a choice.
 priv fn App.pick(mut a: App, around: Around, what: u32, value: u32) needs { bd.native.Native } {
-    let .Some(i) = a.front_tab() else { return }
     let .Some(d) = a.options.take() else { return }
+    let .Some(i) = a.index_of(d.tab) else { return }
     let now = d.now.clone()
     now.pick(what, value)
     // From a list it leads back to the others.
@@ -767,6 +993,14 @@ pub fn App.is_live(a: App) -> bool {
     a.tabs[i].face.stage is .Live
 }
 
+/// Where each window wants the cursor.
+priv fn App.prompts(a: App) -> Vec<(Win, ui.Id)> {
+    let out: Vec<(Win, ui.Id)> = [(.Main, bd.face.prompt_id(a))]
+    for t in a.tabs { if t.own.is_some() { out.push((.Visit { tab: t.id }, bd.face.prompt_id(a, .Visit { tab: t.id }))) } }
+    out.retain { p => !p.1.is_none() }
+    out
+}
+
 /// How the way in over the internet stands. An older BloodDesk in the background does not know about codes
 /// and says nothing at all.
 pub fn App.take_invitation(mut a: App, status: bd.p2p.Status, now: u64) {
@@ -797,7 +1031,7 @@ priv fn Spot.is_called(s: Spot, text: str) -> bool {
 
 pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { bd.native.System } {
     let from = a.page
-    let before = bd.face.prompt_id(a)
+    let before = a.prompts()
     match move m {
         .Tick => {
             if home is .Some(dir) {
@@ -806,9 +1040,14 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             }
             a.renew_options(around)
         }
-        .Resized { w, h } => {
-            a.width = w
-            a.height = h
+        .Resized { win, w, h } => match win {
+            .Main => {
+                a.width = w
+                a.height = h
+            }
+            .Visit { tab } => {
+                if a.index_of(tab) is .Some(i) && a.tabs[i].own is .Some(own) { a.tabs[i].own = .Some(Own { width: w, height: h, ..own }) }
+            }
         }
         .Copy { item } => {
             let value = match item {
@@ -903,7 +1142,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.gone_us = bd.link.now_us()
             a.visit(around, spot)
         }
-        .Go => a.go(desk, around, home)
+        .Go { tab } => a.go(desk, around, home, tab)
         .Open { page } => {
             a.page = page
             a.cancel_draft()
@@ -924,7 +1163,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Show { tab } => {
             if tab == 0 { let _ = a.go_home() } else {
                 a.show_draft = false
-                a.front = tab
+                a.bring(tab)
             }
         }
         .NewTab => cmds.after(std.time.millis(a.go_home()), .FocusHome { page: .Connect })
@@ -938,30 +1177,43 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
                 }
             }
         }
+        .FocusPrompt { win } => {
+            let id = bd.face.prompt_id(a, win)
+            if !id.is_none() { cmds.focus(id) }
+        }
+        .Pull { tab, ev } => {
+            if a.pull(tab, ev) { a.detach(around, tab, true) }
+            if a.drag.is_some() { a.carry() } else { let _ = a.float(tab, bd.native.TAB_HOME) }
+            // Nothing but the band follows the mouse.
+            if ev.kind is .Move { return }
+        }
+        .Detach { tab } => a.detach(around, tab, false)
+        .Attach { tab } => a.take_in(around, tab, .None)
         .Close { tab } => a.close_tab(around, tab)
         .Leave { tab } => { if !a.is_stray(bd.link.now_us()) { a.close_tab(around, tab) } }
         // Home is there to stay. One press too many must not end the sharing.
         .CloseFront => { if a.front != 0 { a.close_tab(around, a.front) } }
-        .Typed { text } => { if a.front_tab() is .Some(i) { a.tabs[i].typed = move text } }
-        .TypedHidden { change } => { if a.front_tab() is .Some(i) { a.tabs[i].hidden.edit(move change) } }
-        .GoOn => { if !a.is_stray(bd.link.now_us()) && a.front_tab() is .Some(i) { around.seats[a.tabs[i].seat].reply("") } }
-        .Window { what } => {
+        .Typed { tab, text } => { if a.index_of(tab) is .Some(i) { a.tabs[i].typed = move text } }
+        .TypedHidden { tab, change } => { if a.index_of(tab) is .Some(i) { a.tabs[i].hidden.edit(move change) } }
+        .GoOn { tab } => { if !a.is_stray(bd.link.now_us()) && a.index_of(tab) is .Some(i) { around.seats[a.tabs[i].seat].reply("") } }
+        .Window { tab, what } => {
             a.options = .None
-            bd.native.Native.window(what)
+            bd.native.Native.window(a.number(around, tab), what)
         }
         .Quit => cmds.quit()
-        .Options => a.toggle_options(around)
+        .Options { tab } => a.toggle_options(around, tab)
         .Unfold { sheet } => { if a.options.take() is .Some(d) { a.options = .Some(Drawer { tab: d.tab, sheet, now: d.now.clone() }) } }
         .Pick { what, value } => a.pick(around, what, value)
     }
     a.tick(desk, around)
     // Focus each new prompt once. A tick must never steal the cursor back.
-    let after = bd.face.prompt_id(a)
-    if !after.is_none() && after != before {
-        if a.front == 0 && a.page != from && !a.calm {
+    for p in a.prompts() {
+        if before.contains(p) { continue }
+        if p.0 is .Main && a.front == 0 && a.page != from && !a.calm {
             cmds.after(std.time.millis(SETTLE_MS), .FocusHome { page: a.page })
-        } else {
-            cmds.focus(after)
+        } else if !a.wants.contains(p.0) {
+            // This message may have come from another window, and `cmds` only knows that one.
+            a.wants.push(p.0)
         }
     }
     if a.update.doing is .Placed && !a.handed_over {
@@ -990,11 +1242,10 @@ pub fn App.wants_go(a: App) -> bool {
 }
 
 /// The Return key.
-priv fn App.go(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>) needs { bd.native.System } {
-    if !a.wants_go() { return }
-    if a.front_tab() is .Some(i) {
-        a.answer(around, i)
-    } else if a.page is .Settings {
+priv fn App.go(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, tab: u32) needs { bd.native.System } {
+    if a.index_of(tab) is .Some(i) { a.answer(around, i); return }
+    if tab != 0 || a.front != 0 || !a.wants_go() { return }
+    if a.page is .Settings {
         a.save_own(desk, home)
     } else {
         let to = a.to.trim().clone()
@@ -1033,7 +1284,7 @@ priv fn App.answer(mut a: App, around: Around, i: u64) needs { bd.native.Native 
 priv fn App.again(mut a: App, around: Around, i: u64) {
     let to = a.tabs[i].to.clone()
     if a.visit_to(Spot { key: a.tabs[i].face.whom.clone(), name: "", os: 0, addr: to.clone() }) is .Some(k) {
-        a.front = a.tabs[k].id
+        a.bring(a.tabs[k].id)
         return
     }
     let at = a.tabs[i].seat
@@ -1046,9 +1297,9 @@ priv fn App.again(mut a: App, around: Around, i: u64) {
 pub fn App.visit(mut a: App, around: Around, s: Spot) {
     a.trouble = ""
     if a.visit_to(s) is .Some(i) {
-        a.front = a.tabs[i].id
+        a.bring(a.tabs[i].id)
     } else if a.tabs.find_index({ t => t.is_to(s) }) is .Some(i) {
-        a.front = a.tabs[i].id
+        a.bring(a.tabs[i].id)
         a.tabs[i].face.invited = false
         a.tabs[i].to = s.addr.clone()
         a.again(around, i)
@@ -1088,7 +1339,7 @@ pub fn App.open(mut a: App, around: Around, o: bd.viewer.Order, name: str, os: u
 priv fn App.close_tab(mut a: App, around: Around, id: u32) needs { bd.native.Native } {
     let .Some(i) = a.tabs.find_index({ t => t.id == id }) else { return }
     around.seats[a.tabs[i].seat].leave()
-    if a.front == id { a.front = next_front(a.tabs.map({ t => t.id }), i) }
+    if a.front == id { a.leave_band(id) }
     let _ = a.tabs.try_remove(i)
 }
 
