@@ -36,8 +36,8 @@ static HFONT open_font(double size) {
 // Says in `look` where the time in it starts.
 static BOOL draw_name(void) {
     if (!open_canvas(&name, look.wide - BD_TAB_TEXT_X - BD_TAB_TEXT_END, BD_TAB_H, k)) return FALSE;
-    HFONT font = open_font(BD_TAB_SIZE), small = open_font(BD_TAB_TIME_SIZE);
-    HGDIOBJ was = SelectObject(name.dc, small);
+    HFONT font = open_font(BD_TAB_SIZE), tiny = open_font(BD_TAB_TIME_SIZE);
+    HGDIOBJ was = SelectObject(name.dc, tiny);
     RECT all = {0, 0, name.w, name.h};
     SetTextColor(name.dc, 0xFFFFFF);
     SetBkMode(name.dc, TRANSPARENT);
@@ -57,7 +57,7 @@ static BOOL draw_name(void) {
     GdiFlush();
     SelectObject(name.dc, was);
     DeleteObject(font);
-    DeleteObject(small);
+    DeleteObject(tiny);
     return TRUE;
 }
 
