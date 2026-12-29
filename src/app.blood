@@ -484,7 +484,7 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
 }
 
 /// Shares this computer, unless something in the background does. Then it keeps an eye on that.
-priv fn share(desk: bd.host.Desk, around: Around, o: bd.host.Options) needs { bd.native.System } {
+priv fn share(desk: bd.host.Desk, around: Around, o: bd.host.Options) needs { bd.native.System, std.sys.Dns } {
     while !desk.stop.load(.Acquire) {
         if o.gives_way && bd.native.Native.service_on() != 0 {
             around.failed.store(false, .Release)
