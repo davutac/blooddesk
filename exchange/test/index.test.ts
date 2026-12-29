@@ -166,6 +166,13 @@ it("lets nobody take all the rooms", async () => {
 });
 
 it("stops a flood before it reaches the rooms", async () => {
+	// It counts anew every minute, which must not begin in the middle of this.
+	const left = 60_000 - (Date.now() % 60_000);
+	if (left < 10_000) {
+		await new Promise((resolve) => {
+			setTimeout(resolve, left);
+		});
+	}
 	const room = name();
 	expect(await ask(room, "open", `${HOST}x`, "192.0.2.77")).toEqual([200, ""]);
 	const poll = async (count: number): Promise<Set<number>> => {
@@ -176,7 +183,7 @@ it("stops a flood before it reaches the rooms", async () => {
 	expect(await poll(1000)).toEqual(new Set([200]));
 	expect(await poll(1000)).toEqual(new Set([200, 429]));
 	expect(await ask(room, "poll", HOST, "192.0.2.78")).toEqual([200, ""]);
-});
+}, 30_000);
 
 it("does not count a flood of one source against its neighbours", async () => {
 	const counted: Array<string> = [];

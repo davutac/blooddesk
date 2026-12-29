@@ -249,7 +249,7 @@ test "a click on Get a code shows at once, and a host that says nothing is repor
     a.code_until_us = .Some(100)
     a.take_invitation(.Idle, 30)
     a.take_invitation(.Finding, 40)
-    a.take_invitation(.Ready { code: "K7QF-2MPA", expires: 400 }, 120)
+    a.take_invitation(.Ready { code: "K7QF-2MPA", server: "", expires: 400 }, 120)
     assert a.invitation is .Ready { .. } && a.trouble.is_empty()
     a.code_until_us = .Some(200)
     a.take_invitation(.Idle, 150)

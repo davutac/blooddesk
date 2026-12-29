@@ -45,7 +45,8 @@ is no question from BloodDesk. If you get an error about the certificate or the 
 
 Once the host clicks Allow, both computers try every direct route for three seconds. Only if none works does
 the visit go through your server. It stays there until it ends, and **Statistics** says "relayed"
-next to the round trip. The server passes on encrypted packets, and cannot see or change what is in them.
+next to the round trip. The server passes on encrypted packets. It cannot see or change what is in them,
+and they do not tell it the name of your computer.
 
 A relayed visit uses your server's traffic, and once in each direction: a picture of 20 Mbit/s is 20 in and
 20 out, or about 18 GB an hour in total. There is no cap unless you set one, in megabits a second for all
@@ -55,8 +56,8 @@ relayed visits together, in the file `.env`:
 RELAY_MBIT=100
 ```
 
-Then run `docker compose up -d` again. BloodDesk makes do with what it gets and lowers the quality.
-`RELAY_MBIT=0` turns the relay off.
+Then run `docker compose up -d` again. BloodDesk makes do with what it gets and lowers the quality, but
+below about 2 Mbit/s for each visit there is no usable picture. `RELAY_MBIT=0` turns the relay off.
 
 - One computer can have one relayed visitor at a time. Others can still visit it directly.
 - Both computers need IPv4 to reach the relay, and a network that lets UDP out to port 3478.
@@ -99,7 +100,8 @@ forward that TCP port and UDP port 3478 to the server.
 
 ## Behind your own reverse proxy
 
-If something else already has ports 80 and 443, start only the exchange:
+If something else already has ports 80 and 443, put your domain into `.env` as [above](#set-it-up), but start
+only the exchange. Also name it when you [update](#update-it):
 
 ```sh
 docker compose up -d --build exchange

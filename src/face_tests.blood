@@ -608,7 +608,7 @@ test "one code leads over the internet and the owner decides on Home" {
         a.sharing = .Busy
         a.viewers = guests(8)
         a.update = newer()
-        a.invitation = .Ready { code: "K7QF-2MPA", expires: 310 }
+        a.invitation = .Ready { code: "K7QF-2MPA", server: "", expires: 310 }
         a.server = "a-server-with-a-rather-long-name.example.com:8443"
         assert press(a, row.child("copy"), .None, .None) == "code"
         assert press(a, row.child("cancel"), .None, .None) == "cancel"

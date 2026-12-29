@@ -15,7 +15,9 @@ With `--release` on macOS and `-Release` on Windows, the scripts also make the f
 Windows that needs Inno Setup 6.
 
 While you work on it: `blood test`, then `blood check`, `blood lint` and
-`blood build -o build/blooddesk`. `blood test --skip-tag video` leaves out what needs a graphics chip.
+`blood build -o build/blooddesk`. `blood test --skip-tag video` leaves out what needs a graphics chip,
+and `blood test --skip-tag node` the one test that has the server in `exchange/server/` carry a visit, which
+needs Node 26.
 
 The tests in `src/internet_tests.blood` run a host and a viewer with a synthetic picture. They
 exercise the background host, temporary UDP leases, reverse connections, several kinds of NAT, IPv6, and
@@ -32,7 +34,7 @@ license notices that every download comes with.
 
 ## The exchange
 
-`exchange/` is the Cloudflare Worker that introduces two computers with the same code. It needs Node 24
+`exchange/` is the Cloudflare Worker that introduces two computers with the same code. It needs Node 26
 and [`cf`](https://developers.cloudflare.com/cf/), which `npm ci` installs. In that folder:
 
 | Command | |

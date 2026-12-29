@@ -12,7 +12,7 @@ import type { AddressInfo } from "node:net";
 import type { Keeper } from "../src/request.ts";
 import { LONGEST, respond } from "../src/request.ts";
 import { Counter, RoomList } from "../src/rooms.ts";
-import type { Relay } from "./relay.ts";
+import type { Packet, Relay } from "./relay.ts";
 import { answerStun } from "./stun.ts";
 
 /** What SOURCE_LIMIT and NETWORK_LIMIT are in cloudflare.config.ts. */
@@ -70,8 +70,23 @@ async function toRequest(request: IncomingMessage): Promise<Request> {
 	});
 }
 
-/** A packet that does not get out is lost, like any may be. */
+/** A packet that does not get out is lost, like any may be. Nothing of that kind may end the server. */
 function ignore(): void {}
+
+/** What to send because of a packet, if anything. */
+export function carry(
+	data: Buffer,
+	address: string,
+	port: number,
+	relay?: Relay,
+): Packet | undefined {
+	// Anyone can make up a packet from port 0, but nothing can be sent there.
+	if (port === 0) {
+		return undefined;
+	}
+	const answer = answerStun(data, address, port, relay !== undefined);
+	return answer ? { data: answer, address, port } : relay?.take(data, address, port);
+}
 
 /**
  * Port 0 takes any that is free. Without a `relay`, it only introduces computers. With `plain`, computers
@@ -102,21 +117,23 @@ export async function serve(
 			response.destroy();
 		});
 	});
+	http.on("error", ignore);
 	http.listen(port);
 
 	const stun = createSocket({ type: "udp4", recvBufferSize: BUFFER, sendBufferSize: BUFFER });
+	stun.on("error", ignore);
 	stun.on("message", (message, { address, port: from }) => {
-		const answer = answerStun(message, address, from, relay !== undefined);
-		if (answer) {
-			stun.send(answer, from, address, ignore);
-			return;
-		}
-		const next = relay?.take(message, address, from);
+		const next = carry(message, address, from, relay);
 		if (next) {
 			stun.send(next.data, next.port, next.address, ignore);
 		}
 	});
-	const sweeping = setInterval(() => relay?.sweep(), SWEEP_MS);
+	// Nobody may ask for days, and it should not remember them for that long.
+	const sweeping = setInterval(() => {
+		relay?.sweep();
+		rooms.sweep();
+		all.sweep();
+	}, SWEEP_MS);
 	stun.bind(stunPort);
 
 	await Promise.all([once(http, "listening"), once(stun, "listening")]);

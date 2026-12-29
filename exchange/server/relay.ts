@@ -28,6 +28,10 @@ const ENDS_PER_SOURCE = 10;
 const ENDS_PER_NETWORK = 100;
 /** With a cap, how much of a second may come at once: a picture is many packets. */
 const BURST_MS = 250;
+/** Room for one packet, however low the cap. */
+const PACKET = 2048;
+/** What IP and UDP add to each, so that empty ones are not free. */
+const OVERHEAD = 28;
 /** One Mbit/s, in bytes per millisecond. */
 const MBIT = 125;
 
@@ -52,13 +56,15 @@ export class Relay {
 	private readonly key = randomBytes(32);
 	/** In bytes per millisecond. */
 	private readonly cap: number;
+	private readonly burst: number;
 	private budget: number;
 	private filled = Date.now();
 
 	/** Everyone together gets `mbit` megabits a second, or as much as there is. */
 	constructor(mbit = Infinity) {
 		this.cap = mbit * MBIT;
-		this.budget = this.cap * BURST_MS;
+		this.burst = Math.max(this.cap * BURST_MS, PACKET);
+		this.budget = this.burst;
 	}
 
 	/** What to send because of `data`, if anything. */
@@ -75,7 +81,7 @@ export class Relay {
 			return undefined;
 		}
 		end.seen = now;
-		if (!end.other || !this.affords(data.length, now)) {
+		if (!end.other || !this.affords(data.length + OVERHEAD, now)) {
 			return undefined;
 		}
 		return { data, address: end.other.address, port: end.other.port };
@@ -171,7 +177,7 @@ export class Relay {
 			return true;
 		}
 		const gained = Math.max(0, now - this.filled) * this.cap;
-		this.budget = Math.min(this.budget + gained, this.cap * BURST_MS);
+		this.budget = Math.min(this.budget + gained, this.burst);
 		this.filled = now;
 		if (this.budget < bytes) {
 			return false;
