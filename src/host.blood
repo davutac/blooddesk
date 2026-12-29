@@ -42,8 +42,10 @@ const LOOK_EVERY_US: u64 = 2_000_000
 pub const NO_EXCHANGE: str = "BloodDesk’s online service can’t be reached. Check your connection and try again."
 
 /// Why nobody gets or enters a code. `server` is the one in the settings, if any.
-pub fn no_exchange(server: str) -> str {
-    if server.is_empty() { NO_EXCHANGE.clone() } else { "$server can’t be reached. Check your connection and the server in Settings." }
+pub fn no_exchange(server: str, why: bd.code.Trouble = .Unreachable) -> str {
+    if server.is_empty() { return NO_EXCHANGE.clone() }
+    if why is .Refused { return "$server did not accept the key in Settings." }
+    "$server can’t be reached. Check your connection and the server in Settings."
 }
 
 @derive(Copy)
@@ -78,8 +80,9 @@ pub struct Status {
 priv struct Mail {
     /// Empty: nothing to hand out.
     invite: Vec<u8> = []
-    /// Where it goes, as `HostConfig.server` was when the owner asked for the code.
+    /// Where it goes, as `HostConfig.server` and `HostConfig.server_key` were when the owner asked for the code.
     server: str = ""
+    key: str = ""
     code: str = ""
     reply: Option<bd.code.Reply> = .None
     trouble: str = ""
@@ -300,8 +303,8 @@ priv struct Server {
     invitation: bd.p2p.Host = bd.p2p.Host {}
     /// The server of that invitation, whatever the owner changes in the meantime.
     exchange: str = ""
-    /// As `HostConfig.relay_key` was then. Always empty without a server of the owner's.
-    relay_key: str = ""
+    /// As `HostConfig.server_key` was then. Always empty without a server of the owner's.
+    server_key: str = ""
     internet: Option<Internet> = .None
     stun: bd.stun.Client = bd.stun.Client {}
     relay: bd.relay.Client = bd.relay.Client {}
@@ -405,11 +408,14 @@ priv fn look_up(desk: Desk) needs { std.sys.Dns } {
 /// Takes the invite to the exchange, if there is one, and waits there for a reply until nobody wants it
 /// any more. Each question to the exchange may take seconds, so `serve` must not ask it.
 priv fn hand_out(desk: Desk) needs { bd.native.System } {
-    let (invite, server) = desk.mail.with { m => (if m.trouble.is_empty() { m.invite.clone() } else { [] }, m.server.clone()) }
+    let (invite, server, key) = desk.mail.with { m => (if m.trouble.is_empty() { m.invite.clone() } else { [] }, m.server.clone(), m.key.clone()) }
     if invite.is_empty() { return }
-    let .Some((code, room)) = open_room(invite, server) else {
-        desk.mail.with { mut m => if m.invite == invite { m.trouble = no_exchange(server) } }
-        return
+    let (code, room) = match open_room(invite, server, key) {
+        .Ok(opened) => opened
+        .Err(why) => {
+            desk.mail.with { mut m => if m.invite == invite { m.trouble = no_exchange(server, why) } }
+            return
+        }
     }
     defer room.close()
     desk.mail.with { mut m => if m.invite == invite { m.code = code.clone() } }
@@ -437,17 +443,17 @@ priv fn hand_out(desk: Desk) needs { bd.native.System } {
     }
 }
 
-priv fn open_room(invite: [u8], server: str) -> Option<(str, bd.code.Room)> needs { bd.native.System } {
+priv fn open_room(invite: [u8], server: str, key: str) -> std.Result<(str, bd.code.Room), bd.code.Trouble> needs { bd.native.System } {
     for _try in 0..3u64 {
-        let code = (try bd.code.generate()).ok()?
-        let room = (try bd.code.Room.of(code, server)).ok()?
+        let code = bd.code.generate() catch { _ => return .Err(.Unreachable) }
+        let room = bd.code.Room.of(code, server, key) catch { _ => return .Err(.Unreachable) }
         match room.open(invite) {
-            .None => return .Some((code, room))
+            .None => return .Ok((code, room))
             .Some(.Taken) => {}
-            .Some(_) => return .None
+            .Some(why) => return .Err(why)
         }
     }
-    .None
+    .Err(.Taken)
 }
 
 /// Tells anyone on this network who asks that this computer is here.
@@ -1304,8 +1310,8 @@ priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: bd.link.Sockets) n
                 .Start(version) => {
                     if version == bd.p2p.VERSION && !s.invitation.active() && desk.config.with({ c => c.sharing }) {
                         s.invitation.start(bd.link.now_us())
-                        let (server, key) = desk.config.with { c => (c.server.clone(), c.relay_key.clone()) }
-                        s.relay_key = if server.is_empty() { "" } else { key }
+                        let (server, key) = desk.config.with { c => (c.server.clone(), c.server_key.clone()) }
+                        s.server_key = if server.is_empty() { "" } else { key }
                         s.exchange = server
                     }
                 }
@@ -1363,9 +1369,9 @@ priv fn Internet.offer(i: Internet, gateway: bd.gateway.Client, stun: bd.stun.Cl
 /// visit has started. Without a NAT there is nothing to ask, except whether the owner's server relays.
 priv fn Server.tick_stun(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: Internet, now: u64) needs { bd.native.System } {
     if !s.invitation.active() { s.stun.stop(); return }
-    if i.four < 1024 || bd.gateway.direct4(i.network, i.four).is_some() && s.relay_key.is_empty() { return }
+    if i.four < 1024 || bd.gateway.direct4(i.network, i.four).is_some() && s.server_key.is_empty() { return }
     if s.invitation.needs_invite() && s.stun.is_idle() {
-        s.stun.start(now)
+        s.stun.start(now, s.server_key)
         desk.lookup.with { mut l => l = .Wanted(s.exchange.clone()) }
     }
     let found = desk.lookup.with { mut l => if l is .Found(_) { std.mem.replace(mut l, .Idle) } else { Lookup.Idle } }
@@ -1400,10 +1406,10 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
         if (gateway.lost() || s.stun.lost()) && s.invitation.active() && i.offer(gateway, s.stun).is_empty() { s.cancel_invite(bd.p2p.MOVED) }
         if s.invitation.needs_invite() && !gateway.pending() && !s.stun.pending() {
             let routes = i.offer(gateway, s.stun)
-            // Only a server that the owner has a key for carries visits. It tells visitors apart by where their
-            // host is, so it can only carry one of them.
+            // Only a server of the owner's carries visits. It tells visitors apart by where their host is, so it can
+            // only carry one of them.
             let at = s.stun.relay()
-            if !s.relay_key.is_empty() && !s.guests.any({ g => at.is_some() && g.invited_from == at }) { routes.relay = at }
+            if !s.server_key.is_empty() && !s.guests.any({ g => at.is_some() && g.invited_from == at }) { routes.relay = at }
             s.invitation.offer(s.me, routes, now, bd.p2p.now_s())
         }
         s.internet = .Some(i)
@@ -1412,7 +1418,7 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
         s.invitation.tick(now, bd.p2p.now_s()) { to, p => sock.send(true, to, p) }
     }
     if s.invitation.relay(now) is .Some((at, secret)) {
-        if s.relay.is_idle() { s.relay.start(at, s.relay_key, secret, now) }
+        if s.relay.is_idle() { s.relay.start(at, s.server_key, secret, now) }
         s.relay.tick(now) { to, p => sock.send(true, to, p) }
         s.invitation.refused = s.relay.refused
     } else { s.relay.stop() }
@@ -1434,7 +1440,7 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
 priv fn Server.sort_mail(mut s: Server, desk: Desk, now: u64) needs { bd.native.System } {
     let invite = s.invitation.invite.clone()
     let (code, reply, trouble) = desk.mail.with { mut m =>
-        if m.invite != invite { m = Mail { invite: invite.clone(), server: s.exchange.clone() } }
+        if m.invite != invite { m = Mail { invite: invite.clone(), server: s.exchange.clone(), key: s.server_key.clone() } }
         (m.code.clone(), m.reply.take(), m.trouble.clone())
     }
     if invite.is_empty() { return }

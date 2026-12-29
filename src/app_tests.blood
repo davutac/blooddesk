@@ -201,8 +201,8 @@ test "a server of one's own is kept with its key, and codes typed here lead ther
             defer around.close()
             let a = App { name: "One", page: .Settings }
             for (typed, with_key, wanted) in [
-                ("desk example", "", Option<(str, str)>.None), ("desk.example.com", "too short", .None)
-                ("https://Desk.example.com/", " $key ", .Some(("desk.example.com", key.clone()))), ("desk.example.com", " ", .Some(("desk.example.com", "")))
+                ("desk example", "", Option<(str, str)>.None), ("desk.example.com", "too short", .None), ("desk.example.com", " ", .None)
+                ("https://Desk.example.com/", " $key ", .Some(("desk.example.com", key.clone())))
                 // The one of BloodDesk needs none.
                 (" ", key.clone(), .Some(("", ""))), ("", "too short", .Some(("", "")))
             ] {
@@ -214,13 +214,13 @@ test "a server of one's own is kept with its key, and codes typed here lead ther
                 assert a.naming == wanted.is_none()
                 if wanted is .Some((name, own)) {
                     let saved = bd.config.load_host("/home")
-                    assert saved.server == name && saved.relay_key == own && desk.config.with { c => c.server == name && c.relay_key == own }
+                    assert saved.server == name && saved.server_key == own && desk.config.with { c => c.server == name && c.server_key == own }
                 }
             }
             a.server = "desk.example.com"
-            a.relay_key = key.clone()
+            a.server_key = key.clone()
             a.open(around, bd.viewer.Order { code: "K7QF-2MPA" }, "", 0)
-            assert around.seats[0].order.with { o => o.server == "desk.example.com" && o.relay_key == key && o.code == "K7QF-2MPA" }
+            assert around.seats[0].order.with { o => o.server == "desk.example.com" && o.server_key == key && o.code == "K7QF-2MPA" }
         }
     }
 }

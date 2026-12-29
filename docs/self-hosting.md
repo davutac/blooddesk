@@ -6,7 +6,8 @@ others. You can run both yourself. Everything else about BloodDesk works without
 
 Your own server can do one thing more: if two networks block a direct connection, it
 [carries the visit](#the-relay). Otherwise screen, sound and input travel directly between the two
-computers. The smallest server you can rent is enough to begin with, and it needs no database.
+computers. It does nothing at all for anyone who does not have [its key](#the-key). The smallest server you
+can rent is enough to begin with, and it needs no database.
 
 ## Set it up
 
@@ -28,22 +29,37 @@ and a domain name.
    git clone https://github.com/davutac/blooddesk.git
    cd blooddesk/exchange
    echo "DOMAIN=desk.example.com" > .env
-   echo "RELAY_KEY=$(openssl rand -hex 16)" >> .env
+   echo "SERVER_KEY=$(openssl rand -hex 16)" >> .env
+   chmod 600 .env
    docker compose up -d --build
    cat .env
    ```
 
-   The last line shows the key that was made for [the relay](#the-relay).
+   The last line shows [the key](#the-key) that was made for your server.
 
 4. On **both** computers, with a version of BloodDesk that has this setting, open Settings, click **Change**
-   next to Server, type `desk.example.com` and the relay key, and save. To go back, save the server empty.
+   next to Server, type `desk.example.com` and the key, and save. To go back, save the server empty.
 
 From then on, those computers use neither `exchange.blooddesk.app` nor `stun.cloudflare.com` for codes.
 Both sides have to name the same server, or the code is not found.
 
-To see whether it works, run `curl -I https://desk.example.com`. The answer should be `400`, because that
-is no question from BloodDesk. If you get an error about the certificate or the connection instead,
+To see whether it works, run `curl -I https://desk.example.com`. The answer should be `403`, because that
+question comes without the key. If you get an error about the certificate or the connection instead,
 `docker compose logs caddy` says why.
+
+## The key
+
+Your server only works for computers that have its key: to leave or enter a code, to find out what a router
+shows, and for the relay. All others only hear that they may not. Give it to those you want to visit or be
+visited by with a code. It does not let anyone into a computer: that still takes the code, and the host has
+to click Allow.
+
+BloodDesk never sends the key, only a proof for each request that it has it. Use a random one like the one
+made above, because whoever can watch the connection could try short or common ones on such a proof. It has
+16 to 128 letters, digits or signs, without spaces.
+
+To lock someone out, put another `SERVER_KEY` into the file `.env`, run `docker compose up -d` again, and
+type the new one into the computers that should go on.
 
 ## The relay
 
@@ -51,12 +67,6 @@ Once the host clicks Allow, both computers try every direct route for three seco
 the visit go through your server. It stays there until it ends, and **Statistics** says "relayed"
 next to the round trip. The server passes on encrypted packets. It cannot see or change what is in them,
 and they do not tell it the name of your computer.
-
-It only does that for computers that have its key, so that nobody else uses up your traffic. Give the key to
-those you trust with that. It does not let anyone into a computer, and a visit that finds a direct route
-does not need it. BloodDesk never sends the key, only a proof that it has it. To lock someone out, put
-another `RELAY_KEY` into the file `.env`, run `docker compose up -d` again, and type the new one into the
-computers that should go on. Without a key in that file, the server relays nothing.
 
 A relayed visit uses your server's traffic, and once in each direction: a picture of 20 Mbit/s is 20 in and
 20 out, or about 18 GB an hour in total. There is no cap unless you set one, in megabits a second for all
@@ -67,7 +77,7 @@ RELAY_MBIT=100
 ```
 
 Then run `docker compose up -d` again. BloodDesk makes do with what it gets and lowers the quality, but
-below about 2 Mbit/s for each visit there is no usable picture.
+below about 2 Mbit/s for each visit there is no usable picture. With `RELAY_MBIT=0` it relays nothing.
 
 - One computer can have one relayed visitor at a time. Others can still visit it directly.
 - Both computers need IPv4 to reach the relay, and a network that lets UDP out to port 3478.
@@ -80,6 +90,10 @@ docker compose pull caddy
 docker compose up -d --build
 ```
 
+This also gets the latest Node and Caddy with their security fixes, so do it now and then even if
+BloodDesk has nothing new. Without a domain, it is the command from [below](#without-a-domain) instead of
+the last two.
+
 Codes that are waiting at that moment stay good: the host leaves them there again. Direct visits go on, but
 relayed ones end.
 
@@ -90,13 +104,14 @@ a NAS, and nothing else:
 
 ```sh
 cd blooddesk/exchange
-echo "RELAY_KEY=$(openssl rand -hex 16)" >> .env
+echo "SERVER_KEY=$(openssl rand -hex 16)" >> .env
+chmod 600 .env
 docker compose -f compose.http.yaml up -d --build
 cat .env
 ```
 
 In Settings, on **both** computers, type its address with `http://` in front, such as
-`http://192.168.178.20:8787`, and the key for [the relay](#the-relay) that the last line shows. Without
+`http://192.168.178.20:8787`, and [the key](#the-key) that the last line shows. Without
 `http://`, BloodDesk asks over HTTPS and does not find it. If something else has port 8787, put another into
 the file `.env`, as in `PORT=8788`.
 
@@ -105,15 +120,15 @@ forward that TCP port and UDP port 3478 to the server.
 
 - **What you give up.** Whoever can watch the connection sees what the [server sees](#good-to-know), and can
   disturb a code while it is in use. The code itself is never sent, and the messages and the visit stay
-  encrypted. They could only try every possible code against what they recorded, which takes an enormous
-  amount of computing.
+  encrypted. Without the key they cannot use the server either, nor find out the code from what they
+  recorded.
 - **A server in the same home as one of the computers** may see that computer's address at home instead of
   the public one. Then a visit from outside may not find a direct route.
 - Do not put a proxy in front of this one. It would take everyone for the same computer.
 
 ## Behind your own reverse proxy
 
-If something else already has ports 80 and 443, put your domain and a relay key into `.env` as
+If something else already has ports 80 and 443, put your domain and a key into `.env` as
 [above](#set-it-up), but start only the exchange. Also name it when you [update](#update-it):
 
 ```sh
@@ -133,14 +148,16 @@ location / {
 }
 ```
 
+If BloodDesk says that the server did not accept a key that is right, `X-Forwarded-Proto` is missing.
+
 If that is not on port 443, add the port in Settings, as in `desk.example.com:8443`. UDP port 3478 has to
 reach the exchange directly.
 
 ## Good to know
 
-- **Who can use it.** Anyone who knows the name. The [limits](building.md#the-exchange) are the same as at
-  `exchange.blooddesk.app`, so nobody can guess codes or take all the room. The relay is only for those who
-  have its key.
+- **Who can use it.** Only those who have [its key](#the-key). For them the
+  [limits](building.md#the-exchange) are the same as at `exchange.blooddesk.app`, so not even they can guess
+  codes or take all the room.
 - **What it sees.** The IP address of both computers and that they have the same code, but not the code or
   the messages. For a relayed visit it also sees when and how much they send. It keeps all of that in memory,
   and writes nothing to a disk or a log.

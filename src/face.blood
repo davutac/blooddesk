@@ -1904,13 +1904,11 @@ priv fn draw_server(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     v.row("own", setting_row()) { mut v =>
         icon("icon", .Globe, QUIET, mut v)
         let note = if a.naming && bd.code.read_server(a.server_draft).is_some() && a.new_server().is_none() {
-            "A relay key has at least ${bd.relay.KEY_MIN} characters and no spaces."
+            "It needs its key too, which has at least ${bd.code.KEY_MIN} characters and no spaces."
         } else if a.naming {
             "Both computers need the same one. Leave it empty to use BloodDesk’s own."
         } else if a.server.is_empty() {
             "Codes go through BloodDesk’s own server."
-        } else if a.relay_key.is_empty() {
-            "Codes go through ${a.server}."
         } else {
             "Codes and relayed visits go through ${a.server}."
         }
@@ -1926,8 +1924,8 @@ priv fn draw_server(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     }
     v.spacer("between", pt(1.0), pt(8.0))
     v.row("key", ui.Box { style: enter_style(mut v), h: pt(FIELD_H), gap: 8.0, pad: inset(28.0, 0.0, 0.0, 0.0), align: .Center }) { mut v =>
-        let spec = ui.FieldSpec { h: pt(FIELD_H), style: field_style(v.scope_id().child("relay"), a.key_draft.is_empty(), mut v, GROUND) }
-        v.field("relay", "Relay key, if it has one", a.key_draft, spec) { move text => bd.app.Msg.KeyDraft { text } }
+        let spec = ui.FieldSpec { h: pt(FIELD_H), style: field_style(v.scope_id().child("secret"), a.key_draft.is_empty(), mut v, GROUND) }
+        v.field("secret", "Its key", a.key_draft, spec) { move text => bd.app.Msg.KeyDraft { text } }
         if ready { v.on_key(.Enter, ui.Mods {}, .SaveServer) }
         quiet_button("cancel", "Cancel", .Open { page: .Settings }, mut v)
         main_button("save", "Save", 76.0, FIELD_H, ready, .SaveServer, mut v)
