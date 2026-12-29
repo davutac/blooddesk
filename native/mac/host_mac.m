@@ -683,6 +683,8 @@ int bd_shared_place(uint32_t x, uint32_t y, CGPoint *at, CGRect *screen) {
     return 1;
 }
 
+int bd_is_shared(void) { return want.fps && !want.synthetic; }
+
 static void post(CGEventRef e) {
     if (!e) return;
     CGEventSetFlags(e, mods | (CGEventGetFlags(e) & (kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn)));
@@ -711,6 +713,17 @@ static void press_key(uint32_t hid, BOOL down) {
         if (e && repeat) CGEventSetIntegerValueField(e, kCGKeyboardEventAutorepeat, 1);
         post(e);
         return;
+    }
+}
+
+// Programs take the text of a key press over the key itself.
+static void type(uint32_t c) {
+    UniChar units[2] = {(UniChar)c};
+    if (c > 0xFFFF) units[0] = (UniChar)(0xD7C0 + (c >> 10)), units[1] = (UniChar)(0xDC00 | (c & 0x3FF));
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(source, 0, down);
+        if (e) CGEventKeyboardSetUnicodeString(e, c > 0xFFFF ? 2 : 1, units);
+        post(e);
     }
 }
 
@@ -755,6 +768,7 @@ void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
         if (source) CGEventSourceSetLocalEventsSuppressionInterval(source, 0);
     }
     if (kind == BD_KEY) press_key((uint32_t)a & 0xFF, b != 0);
+    if (kind == BD_TYPED) type((uint32_t)a);
     if (kind == BD_MOVE) move_to(at_position((uint32_t)c, (uint32_t)d));
     if (kind == BD_BUTTON) {
         CGPoint p = at_position((uint32_t)c, (uint32_t)d);

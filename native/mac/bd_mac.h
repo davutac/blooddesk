@@ -29,3 +29,6 @@ void bd_open_window(void);
 
 // In host_mac.m: where 65535ths of the shared display are, and that display. 0: it is only a test picture.
 int bd_shared_place(uint32_t x, uint32_t y, CGPoint *at, CGRect *screen);
+
+// In host_mac.m: this computer's screen is being shared, and not a test picture.
+int bd_is_shared(void);

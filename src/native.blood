@@ -24,6 +24,8 @@ pub const KEY: u32 = 20
 pub const BUTTON: u32 = 21
 pub const MOVE: u32 = 22
 pub const WHEEL: u32 = 23
+/// A character to type, whatever keys the keyboard there has for it. Only for `Native.input`.
+pub const TYPED: u32 = 29
 pub const BLUR: u32 = 24
 /// A choice from the options: one of `MENU_*`, and its value.
 pub const MENU: u32 = 25
@@ -39,6 +41,11 @@ pub const MENU_SWAP: u32 = 5
 pub const MENU_STATS: u32 = 6
 pub const MENU_SIZE: u32 = 7
 pub const MENU_HDR: u32 = 8
+/// One of `bd.wire.ACT_*`, or with `ACT_OFF` no longer.
+pub const MENU_ACT: u32 = 9
+pub const ACT_OFF: u32 = 256
+/// Asks for a whole new picture.
+pub const MENU_REFRESH: u32 = 10
 
 /// What becomes of the pointer that shows what a visitor means.
 pub const POINT_GONE: u32 = 0
@@ -223,6 +230,9 @@ pub shareable extern service Native {
     fn clipboard_set(side: u32, text: [u8]) = "bd_clipboard_set";
     /// `png` as it is, and for Windows its pixels too.
     fn clipboard_picture(side: u32, png: [u8], rgba: [u8], w: u32, h: u32) = "bd_clipboard_picture";
+    /// The text on the clipboard, also what a password manager put there: only for someone who wants it typed. Answers
+    /// how long it is. If that is more than there is room for, `out` stays as it was.
+    fn clipboard_text(mut out: [u8]) -> u32 = "bd_clipboard_text";
     fn clipboard_revision() -> u64 = "bd_clipboard_revision";
     fn clipboard_private(revision: u64, text: [u8]) -> u32 = "bd_clipboard_private";
     fn capture_start(c: Capture) -> i32 = "bd_capture_start";
@@ -231,6 +241,11 @@ pub shareable extern service Native {
     fn input(kind: u32, a: i32, b: i32, c: i32, d: i32) = "bd_input";
     /// Lets go of the mouse buttons and the keys that `what`, as `bd.wire.ALLOW_*`, names.
     fn input_release(what: u32) = "bd_input_release";
+    /// What this computer would do for a visitor right now, as `bd.wire.ACT_*`. Never waits. Nothing while it shares
+    /// only a test picture.
+    fn acts() -> u32 = "bd_acts";
+    /// Does one of them, or with `on` 0 no longer.
+    fn act(what: u32, on: u32) = "bd_do";
     /// How long ago someone at this computer used its mouse, in ms.
     fn mouse_idle() -> u32 = "bd_mouse_idle";
     /// Shows what the visitor `who` means, as `POINT_*`. Once they let go it disappears by itself, or before
@@ -325,9 +340,24 @@ pub layer LocalRoutes: Routes needs { Native } {
     }
 }
 
+/// What a visitor does to this computer. Tests can substitute one that only writes it down. All as in `Native`.
+pub shareable service Hands {
+    fn acts() -> u32;
+    fn act(what: u32, on: u32);
+    fn input(kind: u32, a: i32, b: i32, c: i32, d: i32);
+    fn mouse_idle() -> u32;
+}
+
+pub layer LocalHands: Hands needs { Native } {
+    fn acts() -> u32 { Native.acts() }
+    fn act(what: u32, on: u32) { Native.act(what, on) }
+    fn input(kind: u32, a: i32, b: i32, c: i32, d: i32) { Native.input(kind, a, b, c, d) }
+    fn mouse_idle() -> u32 { Native.mouse_idle() }
+}
+
 /// Everything a session needs from this computer.
 pub bundle System = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, bd.code.Exchange
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, Hands, bd.code.Exchange
 }
 
 /// The payload of the event the last `Native.wait` returned.
@@ -348,6 +378,13 @@ pub fn sizes(display: u32) -> Vec<bd.wire.Size> needs { Native } {
     let all: [Display; 64] = [Display {}; 64]
     let n = std.num.min(Native.sizes(display, mut all), 64).to_u64()
     [bd.wire.Size { w: d.w, h: d.h } for d in all[0..n]]
+}
+
+/// The text on the clipboard here, or nothing when it is longer than `most` bytes.
+pub fn clipboard_text(most: u64) -> Option<str> needs { Native } {
+    let room: Vec<u8> = Vec.filled(most, 0)
+    let n = Native.clipboard_text(mut room).to_u64()
+    if n > most { .None } else { .Some(std.text.from_utf8_lossy(room[0..n])) }
 }
 
 pub fn screen() -> Display needs { Native } {

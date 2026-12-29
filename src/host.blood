@@ -35,6 +35,11 @@ const HELLOS_PER_S: u32 = 40
 const HAND_MS: u32 = 1_000
 /// Longest message accepted from someone who has not proved the password.
 const STRANGER_MSG_MAX: u64 = 4096
+/// Between looks at what this computer would do for a visitor.
+const ACTS_EVERY_US: u64 = 250_000
+/// How much is typed for a visitor at a time, and how long until the next bit.
+const TYPE_AT_ONCE: u64 = 16
+const TYPE_EVERY_US: u64 = 20_000
 /// Packets of one frame sent back to back; a normal frame fits. Longer ones are spread out a little
 /// so that they do not overflow a router's queue.
 const BURST: u64 = 64
@@ -282,6 +287,11 @@ priv struct Guest {
     color: u32
     /// What has arrived of a picture they copied.
     copying: bd.picture.Parts = bd.picture.Parts {}
+    /// What they were last told that this computer would do for them, as `bd.wire.ACT_*`.
+    can: u8 = 0
+    /// The characters still to be typed for them, the next one last, and when that is due.
+    typing: Vec<u32> = []
+    type_us: u64 = 0
 }
 
 /// Someone whose connection was lost, or who comes back from that. All as in `Guest`.
@@ -354,6 +364,12 @@ priv struct Server {
     callers: Vec<Caller> = []
     guests: Vec<Guest> = []
     stage: Stage = Stage {}
+    /// What this computer would do for a visitor, as `bd.wire.ACT_*`, and when that is worth another look.
+    acts: u8 = 0
+    acts_us: u64 = 0
+    /// The guest who last blocked the input of the people here, and the one who last wanted a restart.
+    blocker: Option<u32> = .None
+    restarter: Option<u32> = .None
     keepers: Vec<Keeper> = []
     /// What the system lets this program do, and when that was last asked for the owner's window.
     access: u32 = 0
@@ -561,6 +577,8 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
         name: desk.name.clone()
         rotating: new_password(desk)?
     }
+    // An error must not leave the people here without their mouse, or someone watching.
+    errdefer s.end_all(desk, sock)
     desk.status.with { mut st =>
         st.port = port
         st.fingerprint = bd.crypt.fingerprint(me.public)
@@ -1014,6 +1032,25 @@ pub fn granted(allow: u8, idle_ms: u32) -> u8 {
     (allow & ~bd.wire.ALLOW_MOUSE) | bd.wire.MOUSE_TAKEN
 }
 
+/// What a visitor gets of `acts`, which is what this computer would do. The owner decides about that along with the
+/// mouse and the keyboard, with which most of it could be done by hand. `returns`: what let them in still does later.
+pub fn acts_for(acts: u8, rights: u8, returns: bool) -> u8 {
+    if rights & bd.wire.ALLOW_CONTROL != bd.wire.ALLOW_CONTROL { return 0 }
+    if returns { acts } else { acts & ~bd.wire.ACT_RETURNS }
+}
+
+/// The characters of `text` in the order in which `Server.type_on` takes them, from the end. Only two of those that
+/// steer something have a key.
+priv fn to_type(text: str) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for c in text.chars() {
+        let n: u32 = c
+        if n >= 0x20 && n != 0x7F || n == 0x0A || n == 0x09 { all.push(n) }
+    }
+    all.reverse()
+    all
+}
+
 /// The pointers of visitors. White letters are easy to read on all of them.
 const COLORS: [u32; 8] = [0xE5391C, 0xC75C00, 0x0E8A47, 0x07858C, 0x0B7BDB, 0x5457F0, 0x9340F5, 0xD91C93]
 
@@ -1115,7 +1152,7 @@ priv fn Server.on_guest(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64
                 s.guests[i].move_seq = m.seq
                 s.guests[i].x = m.x
                 s.guests[i].y = m.y
-                if points { s.point(i, bd.native.POINT_MOVE) } else { bd.native.Native.input(bd.native.MOVE, 0, 0, m.x.to_i32(), m.y.to_i32()) }
+                if points { s.point(i, bd.native.POINT_MOVE) } else { bd.native.Hands.input(bd.native.MOVE, 0, 0, m.x.to_i32(), m.y.to_i32()) }
             }
         }
     } else if kind == bd.wire.F_SEGMENT {
@@ -1204,9 +1241,86 @@ priv fn Server.look_again(mut s: Server) needs { bd.native.Native } {
 priv fn Server.is_bright(s: Server, d: bd.native.Display) -> bool { s.synthetic || d.hdr != 0 }
 
 /// Asked for every move and click, so that a hand on the mouse here wins at once and not at the next `tick`.
-priv fn Server.may_point(s: Server, i: u64) -> bool needs { bd.native.Native } {
-    granted(s.guests[i].gets, bd.native.Native.mouse_idle()) & bd.wire.ALLOW_MOUSE != 0
+priv fn Server.may_point(s: Server, i: u64) -> bool needs { bd.native.Hands } {
+    granted(s.guests[i].gets, s.idle()) & bd.wire.ALLOW_MOUSE != 0
 }
+
+/// How long ago someone here used the mouse. While their input is blocked, that does not count.
+priv fn Server.idle(s: Server) -> u32 needs { bd.native.Hands } {
+    if s.acts & bd.wire.ACT_BLOCKED != 0 { std.u32.MAX } else { bd.native.Hands.mouse_idle() }
+}
+
+/// What this computer would do for viewer `i` now.
+priv fn Server.acts_of(s: Server, i: u64) -> u8 {
+    let g: view Guest = s.guests[i]
+    // Restarting ends the password that changes, and a code is only good for one connection.
+    acts_for(s.acts, g.allow & g.uses, g.invited_from.is_none() && !(g.lock is .Rotating))
+}
+
+/// Has this computer do one of `bd.wire.ACT_*` for viewer `i`, or no longer.
+priv fn Server.act(mut s: Server, i: u64, what: u8, on: bool) needs { bd.native.Native, bd.native.Hands } {
+    let one = what == bd.wire.ACT_SECURE || what == bd.wire.ACT_LOCK || what == bd.wire.ACT_RESTART || what == bd.wire.ACT_BLOCK
+    if !one || s.acts_of(i) & what == 0 || !on && what != bd.wire.ACT_BLOCK { return }
+    // Whatever they hold down now would be let go somewhere else, or never.
+    s.let_go(i, bd.wire.ALLOW_CONTROL)
+    s.stop_typing()
+    if what == bd.wire.ACT_BLOCK { s.blocker = if on { .Some(s.guests[i].session) } else { .None } }
+    if what == bd.wire.ACT_RESTART { s.restarter = .Some(s.guests[i].session) }
+    bd.native.Hands.act(what.to_u32(), flag(on))
+    s.acts_us = 0
+}
+
+/// Ends what viewer `i` began, once they are gone or may not do it any more: the people here get their mouse and
+/// keyboard back, and a restart that the owner has yet to allow is off.
+priv fn Server.take_back(mut s: Server, i: u64) needs { bd.native.Hands } {
+    let session = s.guests[i].session
+    if s.restarter == .Some(session) {
+        s.restarter = .None
+        bd.native.Hands.act(bd.wire.ACT_RESTART.to_u32(), 0)
+    }
+    if s.blocker != .Some(session) { return }
+    s.blocker = .None
+    bd.native.Hands.act(bd.wire.ACT_BLOCK.to_u32(), 0)
+    s.acts_us = 0
+}
+
+/// Keeps every viewer up to date about what this computer would do for them.
+priv fn Server.tell_acts(mut s: Server, desk: Desk, sock: bd.link.Sockets, now: u64) needs { bd.native.System } {
+    if now >= s.acts_us {
+        s.acts_us = now + ACTS_EVERY_US
+        s.acts = (bd.native.Hands.acts() & 0xFF).to_u8()
+    }
+    for i in 0..s.guests.len() {
+        let can = s.acts_of(i)
+        if can == 0 { s.take_back(i) }
+        if can == s.guests[i].can { continue }
+        s.guests[i].can = can
+        desk.on_link(s.guests[i].session) { mut l => l.tell(sock, .Can(can)) }
+    }
+}
+
+/// Types a little more of what viewer `i` wants typed. Programs lose some of it when everything comes at once.
+priv fn Server.type_on(mut s: Server, i: u64, now: u64) needs { bd.native.Hands } {
+    if s.guests[i].typing.is_empty() || now < s.guests[i].type_us { return }
+    if s.acts_of(i) & bd.wire.ACT_TYPE == 0 { s.guests[i].typing.clear(); return }
+    s.guests[i].type_us = now + TYPE_EVERY_US
+    for _n in 0..TYPE_AT_ONCE {
+        let c = s.guests[i].typing.pop() catch { _ => return }
+        // Enter and Tab do something, and are not only a character.
+        let key: i32 = if c == 0x0A { 0x28 } else if c == 0x09 { 0x2B } else { 0 }
+        if key == 0 { bd.native.Hands.input(bd.native.TYPED, c.to_i32(), 0, 0, 0); continue }
+        bd.native.Hands.input(bd.native.KEY, key, 1, 0, 0)
+        bd.native.Hands.input(bd.native.KEY, key, 0, 0, 0)
+    }
+}
+
+/// Whoever presses something may move on to another place, where the rest of a text does not belong.
+priv fn Server.stop_typing(mut s: Server) {
+    for g in mut s.guests { g.typing.clear() }
+}
+
+/// Whether Control and Alt are among the keys someone holds down, whichever of the two of each.
+priv fn has_both(keys: [u16]) -> bool { keys.any({ k => k == 0xE0 || k == 0xE4 }) && keys.any({ k => k == 0xE2 || k == 0xE6 }) }
 
 /// Whether viewer `i` may change what everyone looks at.
 priv fn Server.may_arrange(s: Server, i: u64) -> bool { s.guests[i].allow & bd.wire.ALLOW_MOUSE != 0 }
@@ -1216,10 +1330,18 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
     let session = s.guests[i].session
     match m {
         .Key { hid, down } => {
+            // Windows ignores these three together unless it is asked in another way.
+            if hid == 0x4C && down && has_both(s.guests[i].keys) && s.acts_of(i) & bd.wire.ACT_SECURE != 0 {
+                s.act(i, bd.wire.ACT_SECURE, true)
+                return
+            }
             if s.guests[i].gets & bd.wire.ALLOW_KEYBOARD != 0 && hid < 256 {
                 s.guests[i].keys.retain { k => k != hid }
-                if down { s.guests[i].keys.push(hid) }
-                bd.native.Native.input(bd.native.KEY, hid.to_i32(), if down { 1 } else { 0 }, 0, 0)
+                if down {
+                    s.guests[i].keys.push(hid)
+                    s.stop_typing()
+                }
+                bd.native.Hands.input(bd.native.KEY, hid.to_i32(), if down { 1 } else { 0 }, 0, 0)
             }
         }
         .Button { button, down, x, y, seq } => {
@@ -1229,13 +1351,16 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
                 s.guests[i].x = x
                 s.guests[i].y = y
                 s.guests[i].buttons.retain { b => b != button }
-                if down { s.guests[i].buttons.push(button) }
-                bd.native.Native.input(bd.native.BUTTON, button.to_i32(), if down { 1 } else { 0 }, x.to_i32(), y.to_i32())
+                if down {
+                    s.guests[i].buttons.push(button)
+                    s.stop_typing()
+                }
+                bd.native.Hands.input(bd.native.BUTTON, button.to_i32(), if down { 1 } else { 0 }, x.to_i32(), y.to_i32())
             }
         }
         .Wheel { dx, dy } => {
             if s.may_point(i) {
-                bd.native.Native.input(bd.native.WHEEL, std.num.clamp(dx, -20_000, 20_000), std.num.clamp(dy, -20_000, 20_000), 0, 0)
+                bd.native.Hands.input(bd.native.WHEEL, std.num.clamp(dx, -20_000, 20_000), std.num.clamp(dy, -20_000, 20_000), 0, 0)
             }
         }
         .Point { down, x, y, seq } => {
@@ -1314,6 +1439,13 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
             s.guests[i].uses = bits & bd.wire.ALLOW_ALL
             s.settle(desk, sock)
         }
+        .Act { what, on } => s.act(i, what, on)
+        .Type(text) => {
+            if s.acts_of(i) & bd.wire.ACT_TYPE == 0 || text.len() > bd.wire.TYPE_MAX || !s.guests[i].typing.is_empty() { return }
+            // With one of those held down it would be shortcuts.
+            s.let_go(i, bd.wire.ALLOW_KEYBOARD)
+            s.guests[i].typing = to_type(text)
+        }
         _ => {}
     }
 }
@@ -1328,14 +1460,14 @@ priv fn Server.point(s: Server, i: u64, what: u32) needs { bd.native.Native } {
 
 /// Lets go of the keys and mouse buttons that viewer `i` holds down, as far as `what`, a set of
 /// `bd.wire.ALLOW_*`, names them. What another one holds stays as it is.
-priv fn Server.let_go(mut s: Server, i: u64, what: u8) needs { bd.native.Native } {
+priv fn Server.let_go(mut s: Server, i: u64, what: u8) needs { bd.native.Native, bd.native.Hands } {
     let both: u8 = 0
     if what & bd.wire.ALLOW_KEYBOARD != 0 {
         let keys = std.mem.take(mut s.guests[i].keys)
         if s.guests.all({ g => g.keys.is_empty() }) {
             both |= bd.wire.ALLOW_KEYBOARD
         } else {
-            for k in keys { bd.native.Native.input(bd.native.KEY, k.to_i32(), 0, 0, 0) }
+            for k in keys { bd.native.Hands.input(bd.native.KEY, k.to_i32(), 0, 0, 0) }
         }
     }
     if what & bd.wire.ALLOW_MOUSE != 0 {
@@ -1348,7 +1480,7 @@ priv fn Server.let_go(mut s: Server, i: u64, what: u8) needs { bd.native.Native 
             both |= bd.wire.ALLOW_MOUSE
         } else {
             let (x, y) = (s.guests[i].x, s.guests[i].y)
-            for b in buttons { bd.native.Native.input(bd.native.BUTTON, b.to_i32(), 0, x.to_i32(), y.to_i32()) }
+            for b in buttons { bd.native.Hands.input(bd.native.BUTTON, b.to_i32(), 0, x.to_i32(), y.to_i32()) }
         }
     }
     if both != 0 { bd.native.Native.input_release(both.to_u32()) }
@@ -1358,7 +1490,7 @@ priv fn Server.let_go(mut s: Server, i: u64, what: u8) needs { bd.native.Native 
 /// changed.
 priv fn Server.review(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64) -> bool needs { bd.native.System } {
     let g: view Guest = s.guests[i]
-    let may = granted(g.allow, bd.native.Native.mouse_idle())
+    let may = granted(g.allow, s.idle())
     let gets = may & g.uses
     let (session, news, lost) = (g.session, g.may != .Some(may), g.gets & ~gets)
     if !news && gets == g.gets { return false }
@@ -1582,6 +1714,8 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
     }
     if s.guests.is_empty() { return }
     s.settle(desk, sock)
+    s.tell_acts(desk, sock, now)
+    for i in 0..s.guests.len() { s.type_on(i, now) }
     if desk.displays_changed.load(.Acquire) {
         desk.displays_changed.store(false, .Release)
         if !s.synthetic && bared(s.stage.bare, bd.native.Native.is_bare()) is .Some(bare) {
@@ -1623,6 +1757,7 @@ priv fn Server.end_all(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs {
 /// Ends the visit of viewer `i`. `why` is told to them unless they left by themselves.
 priv fn Server.end(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, why: Option<bd.wire.Ending>) needs { bd.native.System } {
     s.let_go(i, bd.wire.ALLOW_ALL)
+    s.take_back(i)
     s.point(i, bd.native.POINT_GONE)
     let .Some(g) = s.guests.try_remove(i) else { return }
     let absent = g.absent()

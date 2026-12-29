@@ -71,6 +71,7 @@ cat >"$app/Contents/Info.plist" <<EOF
             <key>githubusercontent.com</key><dict><key>NSIncludesSubdomains</key><true/></dict>
         </dict>
     </dict>
+    <key>NSAppleEventsUsageDescription</key><string>A visitor who may control this Mac asked to restart it.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>BloodDesk finds the computers on your network and connects to them.</string>
 </dict>
@@ -91,7 +92,17 @@ cat >"$app/Contents/Library/LaunchAgents/app.blooddesk.background.plist" <<EOF
 </dict>
 </plist>
 EOF
-plutil -lint -s "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/app.blooddesk.background.plist"
+# Without this, macOS does not even ask the owner whether BloodDesk may restart the Mac for a visitor.
+cat >"$work/entitlements.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.automation.apple-events</key><true/>
+</dict>
+</plist>
+EOF
+plutil -lint -s "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/app.blooddesk.background.plist" "$work/entitlements.plist"
 
 # Has Apple look over a .zip or .dmg.
 notarize() {
@@ -106,13 +117,13 @@ notarize() {
 
 stamp=--timestamp=none
 if [ -n "${BLOODDESK_NOTARY:-}" ]; then stamp=--timestamp; fi
-codesign --force --options runtime --timestamp=none --sign "$sign" "$app"
+codesign --force --options runtime --entitlements "$work/entitlements.plist" --timestamp=none --sign "$sign" "$app"
 team=$(codesign --display --verbose=2 "$app" 2>&1 | sed -n 's/^TeamIdentifier=\([A-Z0-9]*\)$/\1/p')
 if [ -n "$team" ]; then
     # By default macOS would know this program by the one certificate. By the team, it stays the same one
     # when a build of your own replaces a release, or the other way round.
     known="designated => anchor apple generic and identifier \"app.blooddesk\" and certificate leaf[subject.OU] = \"$team\""
-    codesign --force --options runtime "$stamp" -r="$known" --sign "$sign" "$app"
+    codesign --force --options runtime --entitlements "$work/entitlements.plist" "$stamp" -r="$known" --sign "$sign" "$app"
 fi
 codesign --verify --strict "$app"
 if [ -n "${BLOODDESK_NOTARY:-}" ]; then

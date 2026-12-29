@@ -147,12 +147,17 @@ window open or not. Several of them stack up, the newest at the bottom. They tak
 keyboard, and only fade when the system asks for less motion. While the computer is locked, they wait until
 someone unlocks it.
 
-**Permissions.** The computer being visited decides whether a visitor may use the mouse, the keyboard,
-the clipboard and the sound. Settings has the four switches for everyone new. While someone is connected,
-Home has the same four just for them, and BloodDesk remembers that for their next visit. A visitor can
-switch any of them off for themselves under Options, which is remembered for each computer, but nobody
-gets more than the other computer allows. Whoever sits at that computer comes first: while they use their
-mouse, and for a second after, the visitor's mouse does nothing there.
+**Permissions.** The computer being visited decides whether a visitor may control it, share the clipboard
+and hear its sound. Control is the mouse, the keyboard and the [actions](#actions) together. Settings has the
+three switches for everyone new. While someone is connected, Home has the same three just for them, and
+BloodDesk remembers that for their next visit. A visitor can switch any of them off for themselves under
+Options, which is remembered for each computer, but nobody gets more than the other computer allows. An eye in
+the tab of a visit means that you can only watch. Whoever sits at that computer comes first: while they use
+their mouse, and for a second after, the visitor's mouse does nothing there.
+
+Versions up to 0.6.2 had one switch for the mouse and one for the keyboard. Where only one of them was on,
+Control is off after the update. Where both were on, Control is on, also for visitors you decided about before,
+and they can now use the actions too, such as a restart. Switch Control off for whoever should not.
 
 While another program is in front, the click that brings BloodDesk back only does that. The remote computer
 gets the ones after it.
@@ -162,8 +167,8 @@ in text, nothing where a program hides it. Without the mouse it keeps a shape of
 pointer on a computer without a mouse, so there BloodDesk turns on Mouse Keys while a visitor uses the
 mouse, and off again afterwards. Meanwhile the number pad moves the pointer when Num Lock is off.
 
-**Pointing.** A visitor who may not use the mouse, or switched it off for themselves, can still show what
-they mean: click somewhere in the picture, or hold the button down and drag. Whoever sits at that computer
+**Pointing.** A visitor who may not control the computer, or switched that off for themselves, can still show
+what they mean: click somewhere in the picture, or hold the button down and drag. Whoever sits at that computer
 sees a pointer there with the visitor's name, in a colour that this connection got at random. It disappears
 five seconds after the visitor lets go, or when someone there clicks on it. That click also reaches what is
 under the pointer. Both computers need a BloodDesk that knows about pointing.
@@ -183,7 +188,7 @@ off under Options. The statistics say "HDR" next to the codec while it is on.
 
 **Resolution.** Options lists the sizes a Windows computer's display can take. BloodDesk remembers your
 choice for each computer, and gives the display its own size back when the visit ends. A computer without
-a monitor takes the size that suits your screen by itself. Changing it needs the mouse permission.
+a monitor takes the size that suits your screen by itself. Changing it needs the Control permission.
 
 **Virtual monitor.** Windows draws only 12 to 28 pictures a second for a computer without a monitor.
 Settings there offers a virtual one: it appears when someone visits, in the size of their screen, and
@@ -195,7 +200,7 @@ Turning it off removes the driver and the certificate. `blooddesk monitor on` an
 
 **Administrator prompts.** Windows hides these prompts and its lock screen from ordinary programs, and
 keeps programs that run as administrator out of their reach. With "Administrator prompts" on in Settings,
-visitors can see and use all of them, as far as you allow the mouse and the keyboard. Turning it on asks
+visitors can see and use all of them, as far as you allow them to control the computer. Turning it on asks
 for an administrator once. It copies BloodDesk to `Program Files` and registers a helper there, which
 Windows starts for a visit and which ends with it. The helper takes no orders from the network, only from
 a program that is identical to it, so it has to be updated along with BloodDesk. Keep in mind that whoever knows
@@ -238,6 +243,41 @@ at once. Turn off "Sound" under Options for those you do not want to hear.
 well as during a visit. A button near the top right corner leaves it too. Over a remote screen it goes away
 after a moment, and comes back when you move the mouse into that corner.
 
+### Actions
+
+The lightning bolt next to Options has the other computer do something that the mouse and the keyboard cannot
+do, or not from afar. It lists only what that computer can do right now, and takes the Control permission. Both
+computers need a version that knows about actions, except for Refresh picture, which works with older ones too.
+
+| | Windows | Mac |
+|---|---|---|
+| Ctrl+Alt+Del | with "Administrator prompts" on | |
+| Lock screen | yes | yes |
+| Type clipboard | yes | yes |
+| Block input | with "Administrator prompts" on | |
+| Refresh picture | yes | yes |
+| Restart | yes | once its owner has allowed it |
+
+- **Ctrl+Alt+Del.** The keys themselves work too where your own computer lets BloodDesk have them, which
+  Windows does not. It is missing where a policy of that computer (Software Secure Attention Sequence) keeps
+  services from it.
+- **Type clipboard** types the text you copied, up to 4 KB, for places where pasting does not work, such
+  as a sign-in screen. A click, a key or another action from a visitor stops it, so that the rest does not end
+  up somewhere else. The clipboard over there stays as it was, so this does not need its permission.
+- **Block input** keeps the mouse and the keyboard of that computer from doing anything, so that nobody there
+  gets in the way. It stays red while it is on. It ends with the visit, when its owner takes back Control or
+  switches "Administrator prompts" off, and when someone there presses Ctrl+Alt+Del.
+- **Refresh picture** has the whole picture sent again, in case something in it looks wrong. It changes nothing
+  on the other computer and needs no permission.
+- **Restart** asks you once more. On Windows, work that was not saved over there is lost. On a Mac, a program
+  with unsaved work can stop the restart. The first time, macOS asks at the Mac whether BloodDesk may control
+  "loginwindow", and someone has to allow that there within a minute, while the visit goes on.
+
+After a restart BloodDesk tries for five minutes to connect again, and may ask for the password. That takes a
+Windows computer with "Share in the background" on, visited by name or address, and either a password its owner
+chose or none at all. Otherwise someone has to be there before you can connect again. A visit with a code always
+takes a new one.
+
 `blooddesk --help` lists what it can do in a terminal, such as sharing without a window.
 `blooddesk connect CODE` visits over the internet, like typing the code on Home.
 
@@ -255,7 +295,7 @@ after a moment, and comes back when you move the mouse into that corner.
 - Some versions of Windows need the HEVC or AV1 Video Extension from the Microsoft Store.
 - Without "Share in the background", nobody can visit after a restart until someone has signed in and
   started BloodDesk. On a Mac someone always has to sign in first.
-- It cannot press Ctrl+Alt+Del, which some companies ask for at sign-in.
+- Ctrl+Alt+Del, which some companies ask for at sign-in, takes "Administrator prompts" on that computer.
 - The first start on Windows brings up a firewall question. Until an administrator allows BloodDesk on
   private networks, nobody can find or reach that computer. Home says so, and "Allow" there opens the
   firewall for this program on private networks.

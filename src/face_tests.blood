@@ -106,14 +106,14 @@ test "the password stays in sight while someone is connected" {
 test "every visitor has switches of their own, and a screen reader says whose" {
     let a = bd.app.App { name: "x", sharing: .Busy, viewers: guests(2) }
     a.viewers[1].name = "Barn"
-    a.viewers[1].allow = bd.wire.ALLOW_MOUSE
+    a.viewers[1].allow = bd.wire.ALLOW_CONTROL
     let w = ui.Scene.open<bd.app.Msg>(1_024, WIDTH, HEIGHT)
     w.prefer(.Instant)
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
     let list = me_id().child("guests")
     let barn = list.child("guest").index(2).child("do").child("may")
-    assert w.a11y.speak(barn.child("Mouse").child("switch")) == "Mouse for Barn, switch, checked"
+    assert w.a11y.speak(barn.child("Control").child("switch")) == "Control for Barn, switch, checked"
     assert w.a11y.speak(barn.child("Sound").child("switch")) == "Sound for Barn, switch"
 }
 
@@ -379,6 +379,15 @@ priv fn with_options(move now: bd.viewer.Options, height: f32) -> bd.app.App {
     a
 }
 
+/// What a screen reader says about `id`.
+priv fn said(a: bd.app.App, id: ui.Id) -> str {
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    w.a11y.speak(id)
+}
+
 /// Presses the middle of `id`, or another place, and answers what that asked for.
 priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.KeyIn>) -> str {
     let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
@@ -391,7 +400,7 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
     for ev in events {
         w.input_with(mut said, ev, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
             match m {
-                .Options { .. } => s.push("close")
+                .Options { sheet, .. } => s.push("menu $sheet")
                 .Copy { item } => match item {
                     .Address { index } => s.push("address $index")
                     .Password => s.push("password")
@@ -413,6 +422,8 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .Open { page } => s.push("$page")
                 .Pick { what, value } => s.push("$what=$value")
                 .Unfold { sheet } => s.push("$sheet")
+                .Act { what } => s.push("act $what")
+                .TypeThere => s.push("type")
                 .Window { what, .. } => s.push("window $what")
                 .Detach { tab } => s.push("detach $tab")
                 .Attach { tab } => s.push("attach $tab")
@@ -433,9 +444,9 @@ test "the options close with a click beside them, wherever that is, and with Esc
     let a = with_options(bd.viewer.Options {}, MIN_H)
     let none = ui.key("none")
     for at in [(4.0f32, 4.0f32), (4.0, MIN_H - 4.0), (MIN_W * 0.5, MIN_H * 0.5), (MIN_W - 2.0, MIN_H - 2.0), (MIN_W - 40.0, BAND * 0.5)] {
-        assert press(a, none, .Some(at), .None) == "close"
+        assert press(a, none, .Some(at), .None) == "menu ${bd.app.Sheet.All}"
     }
-    assert press(a, none, .None, .Some(.Escape)) == "close"
+    assert press(a, none, .None, .Some(.Escape)) == "menu ${bd.app.Sheet.All}"
     // The panel itself is not beside it.
     assert press(a, list_id().child("rule"), .None, .None) == ""
 }
@@ -446,7 +457,8 @@ test "each option says what it changes to" {
     let a = with_options(o.clone(), HEIGHT)
     assert press(a, list.child("quality").child("is").child("over").child("Best"), .None, .None) == "${bd.native.MENU_PROFILE}=2"
     assert press(a, list.child("size").child("is").child("over").child("Zoom"), .None, .None) == "${bd.native.MENU_SCALE}=100"
-    assert press(a, list.child("one").child("Keyboard"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_KEYBOARD}"
+    assert press(a, list.child("one").child("Control"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL}"
+    assert press(a, list.child("two").child("Sound"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO}"
     assert press(a, list.child("hdr"), .None, .None) == "${bd.native.MENU_HDR}=0"
     assert press(a, list.child("swap"), .None, .None) == "${bd.native.MENU_SWAP}=1"
     assert press(a, list.child("sizes"), .None, .None) == "${bd.app.Sheet.Sizes}"
@@ -459,17 +471,168 @@ test "each option says what it changes to" {
 }
 
 test "what the other computer does not allow cannot be switched on" {
-    let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_MOUSE }, HEIGHT)
-    assert press(a, list_id().child("one").child("Mouse"), .None, .None) == ""
+    let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL }, HEIGHT)
+    assert press(a, list_id().child("one").child("Control"), .None, .None) == ""
     assert press(a, list_id().child("two").child("Sound"), .None, .None) != ""
+}
+
+test "an older computer that allows only the mouse or only the keyboard does not promise more" {
+    for (lacks, text) in [(0u8, "Mouse, keyboard, actions"), (bd.wire.ALLOW_KEYBOARD, "Mouse only"), (bd.wire.ALLOW_MOUSE, "Keyboard only")] {
+        let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~lacks }, HEIGHT)
+        assert said(a, list_id().child("one").child("Control")).contains(text)
+        assert press(a, list_id().child("one").child("Control"), .None, .None) != ""
+    }
+}
+
+const WINDOWS_ACTS: u8 = bd.wire.ACT_SECURE | bd.wire.ACT_LOCK | bd.wire.ACT_RESTART | bd.wire.ACT_BLOCK | bd.wire.ACT_TYPE
+
+/// A visit with one part of its options open.
+priv fn on_sheet(o: bd.viewer.Options, sheet: bd.app.Sheet) -> bd.app.App {
+    let a = with_options(o.clone(), HEIGHT)
+    a.options = .Some(bd.app.Drawer { tab: 1, sheet, now: o.clone() })
+    a
+}
+
+/// Where the menu of actions has the one called `name`.
+priv fn action_id(a: bd.app.App, name: str) -> Option<ui.Id> {
+    for r in 0..3u64 {
+        let id = list_id().child("grid").child("row$r").child(name)
+        if w_has(a, id) { return .Some(id) }
+    }
+    .None
+}
+
+test "the actions fill their grid, whatever the other computer offers" {
+    for can in 0u8..32 {
+        let a = on_sheet(bd.viewer.Options { can }, .Actions)
+        let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let grid = list_id().child("grid")
+        let .Some(all) = w.rect_of(grid) else { assert false; return }
+        for r in 0..3u64 {
+            let covered: f32 = 0.0
+            for name in ["secure", "lock", "type", "block", "refresh", "restart"] {
+                let .Some(one) = w.rect_of(grid.child("row$r").child(name)) else { continue }
+                let .Some(words) = w.rect_of(grid.child("row$r").child(name).child("label")) else { assert false; return }
+                assert one.h == ACTION_H && words.y + words.h <= one.y + one.h
+                covered += one.w + PANEL_PAD
+            }
+            assert covered == 0.0 || std.f32.abs(covered - PANEL_PAD - all.w) < 1.0
+        }
+    }
+}
+
+test "the actions are those that the other computer offers, and a new picture always is one" {
+    let mac = bd.wire.ACT_LOCK | bd.wire.ACT_RESTART | bd.wire.ACT_TYPE
+    for (can, there) in [
+        (WINDOWS_ACTS, ["secure", "lock", "type", "block", "refresh", "restart"].to_vec()), (mac, ["lock", "type", "refresh", "restart"].to_vec())
+        // An older one, or one that does not let the person here control it.
+        (0u8, ["refresh"].to_vec())
+    ] {
+        let a = on_sheet(bd.viewer.Options { can }, .Actions)
+        for name in ["secure", "lock", "type", "block", "refresh", "restart"] { assert action_id(a, name).is_some() == there.contains(name) }
+    }
+}
+
+test "one click leads from either menu of a visit to the other, and one on its own button closes it" {
+    let (options, acts) = ("menu ${bd.app.Sheet.All}", "menu ${bd.app.Sheet.Actions}")
+    let band = root_id().child("band")
+    for own_buttons in [false, true] {
+        for (sheet, own) in [(bd.app.Sheet.All, options.clone()), (.Sizes, options.clone()), (.Actions, acts.clone()), (.Restart, acts.clone())] {
+            let a = on_sheet(bd.viewer.Options { can: WINDOWS_ACTS }, sheet)
+            a.own_buttons = own_buttons
+            assert press(a, band.child("Options"), .None, .None) == options
+            assert press(a, band.child("Actions"), .None, .None) == acts
+            assert press(a, ui.key("none"), .None, .Some(.Escape)) == own
+            assert press(a, ui.key("none"), .Some((4.0, 4.0)), .None) == own
+        }
+        let shut = on_sheet(bd.viewer.Options {}, .All)
+        shut.own_buttons = own_buttons
+        shut.options = .None
+        assert press(shut, band.child("Options"), .None, .None) == options
+        assert press(shut, band.child("Actions"), .None, .None) == acts
+    }
+}
+
+test "an eye says that one can only watch, in the tab or else in the window of the visit" {
+    let watching = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_CLIPBOARD }
+    for (n, front) in [(2u32, 1u32), (2, 2), (4, 1), (4, 2), (8, 1)] {
+        let a = with_tabs(n, MIN_W)
+        a.front = front
+        for t in mut a.tabs { t.name = "Attic" }
+        a.tabs[0].face = watching.clone()
+        a.tabs[1].face = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_CONTROL }
+        let w = ui.Scene.open<bd.app.Msg>(2_048, MIN_W, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        // Only the narrowest have no room for it.
+        assert w.slab.v.decl.find(tab_id(1).child("eye")).is_some() == (tab_w(a) >= 56.0)
+        assert w.slab.v.decl.find(tab_id(2).child("eye")).is_none() && w.rect_of(root_id().child("band").child("limits")).is_none()
+        assert w.a11y.speak(tab_id(1)).contains(VIEW_ONLY) && !w.a11y.speak(tab_id(2)).contains(VIEW_ONLY)
+    }
+    // Before it is connected there is nothing to watch.
+    let a = with_tabs(1, WIDTH)
+    assert !watches(a.tabs[0])
+
+    let b = outside(WIDTH, .Live)
+    b.tabs[1].face = watching.clone()
+    let w = ui.Scene.open<bd.app.Msg>(2_048, WIDTH, OWN_MIN_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(b, mut sh, ui.OutlineText {}, { a, mut v => draw(.Visit { tab: 2 }, a, mut v) })
+    assert w.a11y.speak(root_id().child("band").child("limits")).starts_with(VIEW_ONLY)
+}
+
+test "each action asks for what it says, and a restart only after a second look" {
+    let list = list_id()
+    let a = on_sheet(bd.viewer.Options { can: WINDOWS_ACTS }, .Actions)
+    assert press(a, action_id(a, "secure") ?? ui.Id.none(), .None, .None) == "act ${bd.wire.ACT_SECURE}"
+    assert press(a, action_id(a, "lock") ?? ui.Id.none(), .None, .None) == "act ${bd.wire.ACT_LOCK}"
+    assert press(a, action_id(a, "type") ?? ui.Id.none(), .None, .None) == "type"
+    assert press(a, action_id(a, "refresh") ?? ui.Id.none(), .None, .None) == "act 0"
+    assert press(a, action_id(a, "block") ?? ui.Id.none(), .None, .None) == "${bd.native.MENU_ACT}=${bd.wire.ACT_BLOCK}"
+    assert press(a, action_id(a, "restart") ?? ui.Id.none(), .None, .None) == "${bd.app.Sheet.Restart}"
+    let blocked = on_sheet(bd.viewer.Options { can: WINDOWS_ACTS | bd.wire.ACT_BLOCKED }, .Actions)
+    assert press(blocked, action_id(blocked, "block") ?? ui.Id.none(), .None, .None) == "${bd.native.MENU_ACT}=${bd.wire.ACT_BLOCK.to_u32() | bd.native.ACT_OFF}"
+    let sure = on_sheet(bd.viewer.Options { can: WINDOWS_ACTS }, .Restart)
+    let last = list.child("ask").child("do")
+    assert press(sure, last.child("cancel"), .None, .None) == "${bd.app.Sheet.Actions}"
+    assert press(sure, last.child("restart"), .None, .None) == "act ${bd.wire.ACT_RESTART}"
+    assert press(sure, list.child("back"), .None, .None) == "${bd.app.Sheet.Actions}"
+    // The other computer can take that back while one still thinks about it.
+    let late = on_sheet(bd.viewer.Options { can: WINDOWS_ACTS & ~bd.wire.ACT_RESTART }, .Restart)
+    assert press(late, last.child("restart"), .None, .None) == ""
+}
+
+test "whoever restarts a computer hears what that costs, and it fits" {
+    let list = list_id()
+    let seen: Vec<str> = []
+    for os in [bd.wire.OS_MAC, bd.wire.OS_WINDOWS] {
+        for (returns, invited) in [(0u8, false), (bd.wire.ACT_RETURNS, false), (0u8, true)] {
+            let o = bd.viewer.Options { can: bd.wire.ACT_RESTART | returns, invited, os }
+            assert !seen.contains(cost(o))
+            seen.push(cost(o))
+            let a = on_sheet(o, .Restart)
+            a.tabs[0].name = "A computer with a long name"
+            let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+            let (.Some(text), .Some(buttons)) = (w.rect_of(list.child("ask").child("text")), w.rect_of(list.child("ask").child("do"))) else { assert false; return }
+            assert text.y + text.h + 8.0 <= buttons.y
+        }
+    }
 }
 
 test "the options are as high as what is in them, and never higher than the window" {
     let sizes = [bd.wire.Size { w: 1_920, h: 1_080 } for _i in 0..40u64]
     let few = bd.viewer.Options {}
-    let many = bd.viewer.Options { scale: 150, hdr: .Some(false), displays: 3, about: "x", sizes: sizes.clone() }
+    let many = bd.viewer.Options { scale: 150, hdr: .Some(false), displays: 3, about: "x", sizes: sizes.clone(), can: WINDOWS_ACTS }
     for o in [few, many] {
-        for sheet in [bd.app.Sheet.All, .Displays, .Sizes] {
+        for sheet in [bd.app.Sheet.All, .Displays, .Sizes, .Actions, .Restart] {
             let a = with_options(o.clone(), 2_400.0)
             a.options = .Some(bd.app.Drawer { tab: 1, sheet, now: o.clone() })
             for height in [2_400.0f32, MIN_H] {
@@ -886,7 +1049,7 @@ test "a visit in its own window has its name, the way back and its options in th
         for width in [OWN_MIN_W, WIDTH] {
             let a = outside(width, .Live)
             a.own_buttons = own_buttons
-            a.options = .Some(bd.app.Drawer { tab: 2 })
+            a.options = .Some(bd.app.Drawer { tab: 2, sheet: if width == WIDTH { .All } else { .Actions } })
             let .Some(own) = a.tabs[1].own else { assert false; return }
             let (from, to) = own_strip(a, 1, own)
             assert width - from - to >= NAME_W

@@ -114,8 +114,25 @@ priv fn save<T: std.Json>(home: str, name: str, value: T) needs { std.sys.Fs } f
     std.sys.Fs.rename(next, path)?
 }
 
-pub fn load_host(home: str) -> HostConfig needs { std.sys.Fs } { load(home, "host.json", HostConfig {}) }
-pub fn load_viewer(home: str) -> ViewerConfig needs { std.sys.Fs } { load(home, "viewer.json", ViewerConfig {}) }
+pub fn load_host(home: str) -> HostConfig needs { std.sys.Fs } {
+    let c = load(home, "host.json", HostConfig {})
+    c.allow = joined(c.allow)
+    for r in mut c.visitors { r.allow = joined(r.allow) }
+    c
+}
+
+pub fn load_viewer(home: str) -> ViewerConfig needs { std.sys.Fs } {
+    let c = load(home, "viewer.json", ViewerConfig {})
+    for k in mut c.known { k.uses = k.uses.map { move u => joined(u) } }
+    c
+}
+
+/// Versions up to 0.6.2 had one switch for the mouse and one for the keyboard. Where only one of them was on, the
+/// one there is now is off: nobody gets more than what was decided for them.
+priv fn joined(allow: u8) -> u8 {
+    if allow & bd.wire.ALLOW_CONTROL == bd.wire.ALLOW_CONTROL { allow } else { allow & ~bd.wire.ALLOW_CONTROL }
+}
+
 pub fn load_window(home: str) -> WindowConfig needs { std.sys.Fs } { load(home, "window.json", WindowConfig {}) }
 pub fn load_update(home: str) -> UpdateConfig needs { std.sys.Fs } { load(home, "update.json", UpdateConfig {}) }
 

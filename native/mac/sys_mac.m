@@ -482,6 +482,17 @@ void bd_clipboard_picture(uint32_t side, const uint8_t *png, size_t len, const u
     }
 }
 
+// Whoever has it typed somewhere means what they copied, also out of a password manager.
+uint32_t bd_clipboard_text(uint8_t *out, size_t room) {
+    @autoreleasepool {
+        pthread_mutex_lock(&clip_lock);
+        NSData *text = [[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
+        pthread_mutex_unlock(&clip_lock);
+        if (text.length <= room) [text getBytes:out length:room];
+        return (uint32_t)MIN(text.length, UINT32_MAX);
+    }
+}
+
 uint64_t bd_clipboard_revision(void) { return (uint64_t)NSPasteboard.generalPasteboard.changeCount; }
 
 // An invite may have taken a few seconds. Leave anything copied in the meantime alone.

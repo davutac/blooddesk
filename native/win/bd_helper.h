@@ -9,14 +9,16 @@
 #include "../bd_queue.h"
 
 enum {
-    // To the helper, along with BD_KEY, BD_BUTTON, BD_MOVE and BD_WHEEL. Positions are pixels of the desktop.
+    // To the helper, along with BD_KEY, BD_TYPED, BD_BUTTON, BD_MOVE and BD_WHEEL. Positions are pixels of the desktop.
     HELP_RELEASE = 100, // a: let go of the mouse buttons (1), the keys (2) or both (3)
     HELP_WAKE = 101,    // the screen may be asleep
     HELP_LOOK = 102,    // a: copy the other desktop, or stop. b: display, c: draw the pointer
+    HELP_DO = 103,      // a: BD_ACT_*, b: do it, or stop
     // From the helper, along with BD_CURSOR.
     HELP_CANVAS = 110,  // a: a shared texture, as a handle of the one who asked. b: how it is turned
     HELP_PICTURE = 111, // there is a new picture in it. ts: when it was made
-    HELP_HAND = 112     // someone here is using the mouse
+    HELP_HAND = 112,    // someone here is using the mouse
+    HELP_BLOCK = 113    // a: the mouse and the keyboard here do nothing
 };
 
 typedef struct {
@@ -34,13 +36,21 @@ int bd_helper_here(void);
 extern int bd_helping;                     // this process is the helper
 void bd_helper_tell(BdEvent e, const void *data, uint32_t len);
 uint32_t bd_helper_give(HANDLE mine);      // hands a handle over, and says what it is called there
+void bd_helper_secure(void);               // has the service press Ctrl+Alt+Del
 int bd_follow(HDESK *mine);                // puts this thread on the desktop with the input. 0: cannot, 1: is there, 2: just got there
 
 // In host_win.c.
 void bd_wake(void);                        // there is something new for the capture thread
 void bd_act(const BdEvent *e);             // does to this computer what a visitor asks
 void bd_look(const BdEvent *e);            // HELP_LOOK
+int bd_is_shared(void);                    // this computer's screen is being shared, and not a test picture
 int bd_shared_place(int32_t x, int32_t y, POINT *at, RECT *screen); // where 65535ths of the shared display are, and that display. 0: it is only a test picture
+
+// In act_win.c.
+void bd_blocked(int on);                   // the helper said so, or is gone
+void bd_help_do(const BdEvent *e);         // HELP_DO. This and the next one: in the helper, on the thread that hears of the visitor's input
+DWORD bd_help_wait(void);                  // looks after what it does. For how long that thread may then wait, in ms
+uint32_t bd_press_secure(void);            // Ctrl+Alt+Del, in the service. 0, or the error
 
 // In point_win.c.
 void bd_point_clicked(POINT at);           // by someone here. Never waits
@@ -63,6 +73,7 @@ uint32_t bd_wall_door(const WCHAR *title, const WCHAR *program, int on); // sets
 
 // In service_win.c.
 int bd_is_system(void);                    // this program runs with the rights of Windows itself
+int bd_has_system(HANDLE process);         // and that one does
 int bd_service_there(void);
 int bd_service_pause(void);                // waits until it has stopped. 0: there is none
 uint32_t bd_service_resume(void);
