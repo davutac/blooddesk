@@ -213,3 +213,65 @@ test "sharing turned off without the window keeps what the window wrote down" {
         assert bd.config.load_host("/home").sharing
     }
 }
+
+/// Says hello, waits for something, and answers what the host says to a proof from before that.
+priv fn come_late(desk: Desk, port: u16, password: str, meanwhile: () -> bool) -> Option<bd.wire.Msg> needs { bd.native.System } fails { std.sys.IoError } {
+    let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?
+    defer sock.close()
+    let ears = bd.link.Ears.open(sock.main)?
+    defer ears.close()
+    let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let stop = Atomic.new(false)
+    let .Some((answer, keys)) = bd.viewer.greet(stop, sock, mut ears, to) else { return .None }
+    let key = bd.crypt.stretch(bd.password.canonical(password, answer.lock), answer.salt, answer.mem_kib, answer.iterations)
+    let proof = if answer.lock is .Open { [] } else { bd.crypt.prove(key, keys.binding).to_vec() }
+    if !meanwhile() { return .None }
+    let bd.crypt.Keys { sealer, opener, .. } = move keys
+    let link = bd.link.Link { session: answer.session, peer: to, sealer: move sealer }
+    // Someone without a codec is turned away too, but only once the password was right.
+    link.tell(sock, .Auth { proof, name: "Ann", decodes: 0, want: bd.wire.Want {} })
+    let (inbox, packet, plain) = (bd.channel.Inbox {}, std.bytes.Bytes.with_capacity(2048), std.bytes.Bytes.new())
+    let until = bd.link.now_us() + 5_000_000
+    while bd.link.now_us() < until {
+        ears.wait(20)
+        link.flush(sock)
+        while bd.link.receive(sock.main, mut packet) is .Some(_) {
+            if opener.open(packet, mut plain).is_none() || plain.is_empty() { continue }
+            if plain.view_of()[0] != bd.wire.F_SEGMENT { continue }
+            let ready: Vec<Vec<u8>> = []
+            inbox.on_segment(plain.view_of()[1..], mut ready)
+            for raw in ready { return (try bd.wire.decode(raw)).ok() }
+        }
+    }
+    .None
+}
+
+test "a password is good for nothing once there is a new one, also for someone who has said hello" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
+        defer desk.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try run(desk, Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert soon() { desk.status.with { st => st.port != 0 } }
+            let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+            // The right one gets as far as the question of what this visitor can show.
+            assert come_late(desk, port, password) { true }? is .Some(.Refused { why: .NoCodec, .. })
+            assert come_late(desk, port, password) {
+                desk.rotate.store(true, .Release)
+                soon() { desk.status.with { st => st.password != password } }
+            }? is .Some(.Refused { why: .WrongPassword, .. })
+            // Nor does an open door stay open.
+            desk.config.with { mut c => c.open_lan = true }
+            assert come_late(desk, port, "") { true }? is .Some(.Refused { why: .NoCodec, .. })
+            assert come_late(desk, port, "") {
+                desk.config.with { mut c => c.open_lan = false }
+                true
+            }? is .Some(.Refused { why: .WrongPassword, .. })
+        }
+    }
+}

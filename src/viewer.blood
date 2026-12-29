@@ -58,6 +58,8 @@ pub struct Face {
     pub host: str = ""
     /// Its identity as hex, known from then on.
     pub whom: str = ""
+    /// It was visited before, so that this is no surprise.
+    pub known: bool = false
     /// What the host lets the person here do, and what they want to.
     pub allow: u8 = 0
     pub uses: u8 = bd.wire.ALLOW_ALL
@@ -312,9 +314,14 @@ priv fn Seat.settle(seat: Seat) needs { bd.native.Native } {
         f.uses = seat.uses.load(.Acquire).to_u8()
         let now = f.allow & f.uses
         bd.native.Native.view_allow(seat.side, (if points(f) { now | bd.wire.CAN_POINT } else { now }).to_u32())
-        let clip = if now & bd.wire.ALLOW_CLIPBOARD == 0 { 0 } else if f.invited { bd.native.CLIP_CHANGES_ONLY } else { 1 }
-        bd.native.Native.clipboard_watch(seat.side, clip)
+        bd.native.Native.clipboard_watch(seat.side, clip_watch(f))
     }
+}
+
+/// How to watch the clipboard here. What was copied before the visit goes along only to a computer that is known:
+/// any other can say that it needs no password, and would have it before anyone could compare fingerprints.
+priv fn clip_watch(f: Face) -> u32 {
+    if f.allow & f.uses & bd.wire.ALLOW_CLIPBOARD == 0 { 0 } else if f.known && !f.invited { 1 } else { bd.native.CLIP_CHANGES_ONLY }
 }
 
 priv fn Seat.at(seat: Seat, move stage: Stage) { seat.face.with { mut f => f.stage = move stage } }
@@ -695,6 +702,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         }
         let address = if meeting.is_some() { "" } else { to.text() }
         let trust: bd.config.Trust = if book.home.is_some() || meeting.is_some() { book.prefs.with { p => p.trust(address, identity) } } else { .Known }
+        seat.face.with { mut f => f.known = trust is .Known }
         if trust is .Changed {
             seat.at(.Changed { fingerprint: bd.crypt.fingerprint(answer.identity) })
             if seat.wait_reply().is_none() { return .None }

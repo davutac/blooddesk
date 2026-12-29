@@ -27,4 +27,5 @@ fi
 } >"$work/list"
 openssl pkeyutl -sign -rawin -inkey <(key) -in "$work/list" -out "$work/seal"
 { cat "$work/list"; echo "seal $(hex <"$work/seal")"; } >"$folder/release.txt"
-cat "$folder/release.txt"
+# Without the seal: everyone can read what a trial run prints, and nothing it signs should leave it.
+cat "$work/list"

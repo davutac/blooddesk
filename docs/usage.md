@@ -117,7 +117,8 @@ a password. That is off until you turn it on.
 
 On a first visit, compare the fingerprint in the password prompt with the one in Settings on the other
 computer. The button next to the fingerprint in Settings copies it. If BloodDesk warns that the identity
-has changed, close the tab unless you can verify the new fingerprint.
+has changed, close the tab unless you can verify the new fingerprint. What you copied before a first visit
+stays on your computer. Only what you copy during it reaches the other one.
 
 To set a password, choose "My own" in Settings. The eye shows or hides what you type. Save applies the
 change and Escape discards it. Once you have set a password, the pencil on Home opens the editor.
@@ -185,7 +186,9 @@ visitors can see and use all of them, as far as you allow the mouse and the keyb
 for an administrator once. It copies BloodDesk to `Program Files` and registers a helper there, which
 Windows starts for a visit and which ends with it. The helper takes no orders from the network, only from
 a program that is identical to it, so it has to be updated along with BloodDesk. Keep in mind that whoever knows
-the password can then do everything an administrator can. `blooddesk helper on` and `off` do the same.
+the password can then do everything an administrator can. So can a malicious program that already runs on that
+computer under your account, because it can get into BloodDesk and answer these prompts through it.
+`blooddesk helper on` and `off` do the same.
 
 **In the background.** With "Share in the background" on in Settings, a computer can be visited without
 the window being open. While this is on, "Share this computer" stays the way you left it, also after a

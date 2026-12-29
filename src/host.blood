@@ -606,9 +606,7 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
     let client = bd.crypt.hello_client(packet) catch { _ => return }
     let now = bd.link.now_us()
     if invited && !s.invitation.hello(from, packet, now, bd.p2p.now_s()) { return }
-    let (sharing, open_lan, chosen) = desk.config.with { c =>
-        (c.sharing, c.open_lan, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
-    }
+    let sharing = desk.config.with { c => c.sharing }
     // The owner's window has to get through to turn it on again.
     if !sharing && (invited || !is_ours(from)) { return }
     // Our reply got lost: say the same again.
@@ -622,9 +620,7 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
     }
     s.hellos += 1
     if s.hellos > HELLOS_PER_S { return }
-    // The owner has let this very visitor in already.
-    let lock: bd.password.Lock = if invited || open_lan && is_local(from) { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
-    let secret = chosen ?? s.rotating
+    let (lock, secret) = s.door(desk, from, invited)
     let session = bd.crypt.random_u32() catch { _ => return }
     let a = bd.crypt.Answer {
         session, identity: s.me.public, salt: secret.salt, mem_kib: bd.crypt.KDF_MEM_KIB
@@ -644,6 +640,16 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
         reply: move reply
         until_us: now + PATIENCE_US
     })
+}
+
+/// What someone from there has to show right now, and what that is checked against.
+priv fn Server.door(s: Server, desk: Desk, from: std.sys.SocketAddr, invited: bool) -> (bd.password.Lock, Secret) needs { bd.native.Native } {
+    let (open_lan, chosen) = desk.config.with { c =>
+        (c.open_lan, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
+    }
+    // The owner has let an invited visitor in already.
+    let lock: bd.password.Lock = if invited || open_lan && is_local(from) { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
+    (lock, chosen ?? s.rotating)
 }
 
 priv fn read_secret(c: Option<bd.config.Chosen>) -> Option<Secret> {
@@ -692,7 +698,7 @@ priv fn Server.hear(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
     if m is .Auth { proof, name, decodes, want } {
         if !desk.config.with({ c => c.sharing }) { return }
         if s.callers[i].link.invited && !(s.invitation.active() && s.invitation.fresh(bd.link.now_us(), bd.p2p.now_s())) { return }
-        let why = s.judge(i, proof, decodes)
+        let why = s.judge(desk, i, proof, decodes)
         if why is .Some(refusal) {
             s.refuse(desk, sock, i, refusal)
         } else {
@@ -779,12 +785,15 @@ priv fn Server.tell_keepers(mut s: Server, desk: Desk, sock: bd.link.Sockets) ne
 }
 
 /// Why this caller may not come in, if so.
-priv fn Server.judge(s: Server, i: u64, proof: [u8], decodes: u32) -> Option<bd.wire.Refusal> needs { bd.native.System } {
+priv fn Server.judge(s: Server, desk: Desk, i: u64, proof: [u8], decodes: u32) -> Option<bd.wire.Refusal> needs { bd.native.System } {
     let c: view Caller = s.callers[i]
     if !(c.lock is .Open) {
         if s.guard.is_locked(c.link.peer.ip().text(), bd.link.now_us()) { return .Some(.LockedOut) }
         if !std.crypto.ct_eq(proof, bd.crypt.prove(c.secret.key, c.binding)) { return .Some(.WrongPassword) }
     }
+    // The password may have changed since they said hello, or now they need one. They start over and see.
+    let (lock, secret) = s.door(desk, c.link.peer, c.link.invited)
+    if lock != c.lock || !(lock is .Open) && secret.key != c.secret.key { return .Some(.WrongPassword) }
     // Only someone who may come in learns what this computer can do.
     if !s.can_show(decodes & s.common()) { return .Some(.NoCodec) }
     if s.guests.len() >= GUESTS_MAX { return .Some(.Full) }

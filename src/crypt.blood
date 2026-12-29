@@ -262,8 +262,9 @@ priv fn read_reply(o: Offer, reply: [u8]) -> (Answer, Keys) fails { HandshakeErr
     let mem_kib = r.u32_le() ?? 0
     let name_len = (r.u8() ?? 0).to_u64()
     if reply.len() != REPLY_FIXED + name_len + SIG_LEN { fail .Malformed }
-    // The host names the cost; a hostile one must not be able to ask for all our memory.
-    if mem_kib < 1024 || mem_kib > 262_144 { fail .Malformed }
+    // The host names the cost. A hostile one must not be able to ask for all our memory, nor for a cheap proof,
+    // from which it could find out the password by trying.
+    if mem_kib < KDF_MEM_KIB || mem_kib > 262_144 { fail .Malformed }
     let name = std.text.from_utf8_lossy(reply[REPLY_FIXED..REPLY_FIXED + name_len])
     let body = reply.len() - SIG_LEN
     let hash = transcript(o.packet.view_range(0, HELLO_LEN), reply[0..body])

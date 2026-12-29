@@ -69,3 +69,12 @@ test "sequence numbers compare across the wrap" {
     assert after(3, 0xFFFF_FFF0)
     assert !after(0xFFFF_FFF0, 3)
 }
+
+test "a name cannot hide anything or turn around what follows it" {
+    assert printable("Ann’s Büro 办公室 🖥") == "Ann’s Büro 办公室 🖥"
+    assert printable("a\nb\tc\u{7F}\u{9B}") == "abc"
+    assert printable("Ann\u{202E}nnA\u{2066}\u{200F}") == "AnnnnA"
+    assert printable("A\u{200B}n\u{2060}n\u{FEFF}\u{E0041}") == "Ann"
+    assert printable("\u{200B}\u{3164}") == ""
+    assert printable("é".repeat(100)).len() <= 66
+}
