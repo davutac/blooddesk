@@ -83,7 +83,7 @@ const BLUR: str = "7k4xn9pd3hw6tz8c5rm2vj"
 const HOME_W: f32 = 90.0
 const TAB_MAX: f32 = 184.0
 const TAB_MIN: f32 = 38.0
-/// Below this a tab has no room for its icon, and only the one in front has a cross.
+/// Below this a tab has no room for its icon, and only the one in front gets a cross.
 const TAB_SNUG: f32 = 96.0
 /// And below this none for how long it has been connected. The same as `BD_TAB_MIN`.
 const TAB_TIMED: f32 = 140.0
@@ -725,7 +725,7 @@ priv fn draw_mark(live: bool, on: bool, ink: u32, mut v: ui.View<bd.app.Msg>) {
 }
 
 /// A visit. The green dot says that it is connected; without room for the icon it stands before the name. For how
-/// long is at the right, before the cross.
+/// long is at the right. The cross slides in from there while the mouse is on the tab, and pushes that along.
 priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
     let key = "tab${t.id}"
     let ink = if on { TEXT } else { DIM }
@@ -734,11 +734,17 @@ priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
     let live = t.face.stage is .Live
     let side: f32 = if tiny { 6.0 } else if snug { 8.0 } else { 11.0 }
     let gap: f32 = if snug { 0.0 } else { 6.0 }
-    let tail: f32 = if snug && !on { side } else { 4.0 }
     let close: f32 = 20.0
+    // A narrow tab in the back has no cross, because a click there should only bring it to the front.
+    let closes = on || !snug
+    let near = closes && v.hover_within(v.scope_id().child(key))
+    let open = v.spring("cross${t.id}", if near { 1.0 } else { 0.0 }, even(0.24))
+    // From what comes before the cross to the right edge: only air, or the cross with a little of it.
+    let air = side - gap
+    let end = if closes { air + (close + 4.0 - air) * open } else { side }
     let time = if t.minutes is .Some(n) { clock(n) } else { "" }
     let timed = !time.is_empty() && w >= TAB_TIMED
-    v.row(key, ui.Box { style: tab_style(on, v.scope_id().child(key), mut v), w: pt(w), h: pt(TAB_H), align: .Center, gap, pad: inset(side, 0.0, tail, 0.0) }) { mut v =>
+    v.row(key, ui.Box { style: tab_style(on, v.scope_id().child(key), mut v), w: pt(w), h: pt(TAB_H), align: .Center, gap, pad: inset(side, 0.0, if closes { 0.0 } else { end }, 0.0) }) { mut v =>
         if !snug {
             draw_mark(live, on, ink, mut v)
         } else if live {
@@ -747,14 +753,12 @@ priv fn draw_tab(t: bd.app.Tab, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
         }
         let title = if !snug {
             let taken = if timed { v.measure_text(time, font(TIME_SIZE, ui.FACE_REGULAR)) + gap } else { 0.0 }
-            tab_caption(t.title(), w - side - tail - ICON - close - 2.0 * gap - taken, mut v)
-        } else if !tiny { t.title() } else if on { "" } else { initials(t.title()) }
+            tab_caption(t.title(), w - side - ICON - 2.0 * gap - end - taken, mut v)
+        } else if !tiny { t.title() } else if near { "" } else { initials(t.title()) }
         v.text_box("title", title, .Fill, pt(20.0), v.style(ui.Style { font: font(if tiny { 11.0 } else { 13.0 }, ui.FACE_REGULAR), color: .Some(rgb(ink)), text_trim: .Cap }))
         if timed { v.text_box("time", time, .Hug, .Hug, label(TIME_SIZE, FRESH, mut v)) }
-        if snug && !on { return }
-        // In the back, the cross waits for the pointer.
-        let shown = v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
-        v.row("end", ui.Box { style: shown, w: pt(close), h: pt(close) }) { mut v => icon_button("Close ${t.title()}", .Cross, close, DIM, EDGE, .Close { tab: t.id }, mut v) }
+        if !closes { return }
+        v.row("end", ui.Box { style: v.style(ui.Style { opacity: open }), w: pt(end), h: pt(close) }) { mut v => icon_button("Close ${t.title()}", .Cross, close, DIM, EDGE, .Close { tab: t.id }, mut v) }
     }
     v.on_click(.Show { tab: t.id })
     v.on_drag { ev => .Some(bd.app.Msg.Pull { tab: t.id, ev }) }

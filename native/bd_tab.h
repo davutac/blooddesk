@@ -1,4 +1,4 @@
-// The tab outside the band: how it looks, and how it moves. Flat it is the tab in front as src/face.blood draws it.
+// The tab outside the band: how it looks, and how it moves. Flat it is the tab in front as src/face.blood draws it under the mouse.
 // Lifted it has a line and a shadow around it, because anything can be under it out there. It hangs from the mouse,
 // but takes a moment to get there, and to get back to its place. All sizes are in points, times in seconds, and y
 // grows downwards.
