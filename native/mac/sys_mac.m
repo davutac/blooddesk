@@ -6,14 +6,17 @@
 #import <Security/Security.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <arpa/inet.h>
 #import <fcntl.h>
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <netinet/in.h>
 #import <netinet/ip.h>
+#import <netinet6/in6_var.h>
 #import <pthread.h>
 #import <signal.h>
 #import <sys/file.h>
+#import <sys/ioctl.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
 
@@ -281,6 +284,49 @@ int32_t bd_is_on_link(uint32_t ip) {
     return found;
 }
 
+void bd_network(BdNetwork *out) {
+    *out = (BdNetwork){0};
+    @autoreleasepool {
+        NSDictionary *v4 = CFBridgingRelease(SCDynamicStoreCopyValue(NULL, CFSTR("State:/Network/Global/IPv4")));
+        NSDictionary *v6 = CFBridgingRelease(SCDynamicStoreCopyValue(NULL, CFSTR("State:/Network/Global/IPv6")));
+        NSString *primary4 = v4[@"PrimaryInterface"], *primary6 = v6[@"PrimaryInterface"];
+        NSString *router = v4[@"Router"];
+        struct in_addr gateway = {0};
+        if (router.length) inet_pton(AF_INET, router.UTF8String, &gateway);
+        struct ifaddrs *all = NULL;
+        if (getifaddrs(&all)) return;
+        int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+        BOOL temporary = NO;
+        for (struct ifaddrs *i = all; i; i = i->ifa_next) {
+            if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & (IFF_POINTOPOINT | IFF_LOOPBACK))) continue;
+            if (i->ifa_addr->sa_family == AF_INET && primary4.length && !strcmp(primary4.UTF8String, i->ifa_name) && i->ifa_netmask) {
+                uint32_t mine = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+                uint32_t mask = ntohl(((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
+                uint32_t gw = ntohl(gateway.s_addr);
+                if (!out->ipv4) out->ipv4 = mine;
+                if (mask && (mine & mask) == (gw & mask) && mine != gw && (gw & ~mask) && (gw | mask) != UINT32_MAX) {
+                    out->ipv4 = mine;
+                    out->gateway = gw;
+                }
+            }
+            if (i->ifa_addr->sa_family != AF_INET6 || !primary6.length || strcmp(primary6.UTF8String, i->ifa_name) || temporary) continue;
+            struct sockaddr_in6 addr = *(struct sockaddr_in6 *)i->ifa_addr;
+            if ((addr.sin6_addr.s6_addr[0] & 0xe0) != 0x20) continue;
+            // Prefer a privacy address to the persistent interface identifier.
+            struct in6_ifreq req = {0};
+            strlcpy(req.ifr_name, i->ifa_name, sizeof req.ifr_name);
+            req.ifr_ifru.ifru_addr = addr;
+            if (fd < 0 || ioctl(fd, SIOCGIFAFLAG_IN6, &req)) continue;
+            int flags = req.ifr_ifru.ifru_flags6;
+            if (flags & (IN6_IFF_NOTREADY | IN6_IFF_DEPRECATED | IN6_IFF_DETACHED | IN6_IFF_ANYCAST)) continue;
+            temporary = (flags & IN6_IFF_TEMPORARY) != 0;
+            memcpy(out->ipv6, addr.sin6_addr.s6_addr, sizeof out->ipv6);
+        }
+        if (fd >= 0) close(fd);
+        freeifaddrs(all);
+    }
+}
+
 void bd_tune_socket(uint64_t s) {
     int fd = (int)s;
     // Room for a whole key frame, and Wi-Fi's low delay queue.
@@ -340,8 +386,8 @@ void bd_clipboard_watch(uint32_t side, uint32_t on) {
     pthread_mutex_lock(&clip_lock);
     BOOL running = watchers[side] != nil;
     if (on && !running) {
-        // A viewer offers what is already there, so that copying first and connecting second works.
-        seen[side] = side != BD_HOST ? -1 : NSPasteboard.generalPasteboard.changeCount;
+        // Only ordinary direct visits offer clipboard contents from before the connection.
+        seen[side] = side != BD_HOST && on != BD_CLIP_CHANGES_ONLY ? -1 : NSPasteboard.generalPasteboard.changeCount;
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, side != BD_HOST ? dispatch_get_main_queue() : dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_timer(t, DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(t, ^{
@@ -374,5 +420,28 @@ void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len) {
         // What came from this side is not news to it. To the others it is.
         seen[side] = p.changeCount;
         pthread_mutex_unlock(&clip_lock);
+    }
+}
+
+uint64_t bd_clipboard_revision(void) { return (uint64_t)NSPasteboard.generalPasteboard.changeCount; }
+
+// An invite may have taken a few seconds. Leave anything copied in the meantime alone.
+uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        if (!len || len > 512) return 0;
+        NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        if (!s || ![item setString:s forType:NSPasteboardTypeString] ||
+            ![item setData:NSData.data forType:@"org.nspasteboard.ConcealedType"] ||
+            ![item setData:NSData.data forType:@"org.nspasteboard.TransientType"]) return 0;
+        NSPasteboard *p = NSPasteboard.generalPasteboard;
+        pthread_mutex_lock(&clip_lock);
+        BOOL copied = NO;
+        if ((uint64_t)p.changeCount == revision) {
+            [p prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+            copied = [p writeObjects:@[item]];
+        }
+        pthread_mutex_unlock(&clip_lock);
+        return copied ? 1 : 0;
     }
 }

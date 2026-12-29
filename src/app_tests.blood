@@ -195,3 +195,27 @@ test "Windows gets no title bar from the toolkit, because ours is there" {
         assert unified_toolbar != own_buttons
     }
 }
+
+test "paste buttons keep unrelated clipboard data away from the network and tabs" {
+    provide { std.sys.MemFs } {
+        let desk = bd.host.Desk.new(bd.config.HostConfig {}, "One")
+        defer desk.close()
+        let around = Around.new("One", .None, Start {})
+        defer around.close()
+        let a = App { name: "One", sharing: .On, invitation: .Ready { code: "bd-invite:mine", expires: 500, wrong: false } }
+        for text in ["", "127.0.0.1:99", "some private text", "bd-invite:mine"] {
+            use_invite(mut a, around, text, 12)
+            use_reply(mut a, desk, text)
+            assert a.front == 0 && a.tabs.is_empty() && desk.take_orders().is_empty()
+            assert !a.trouble.is_empty()
+            if !text.is_empty() { assert !a.trouble.contains(text) }
+        }
+        use_reply(mut a, desk, "bd-reply:theirs")
+        assert desk.take_orders() == [bd.wire.Msg.Invite(.Reply("bd-reply:theirs"))]
+        use_invite(mut a, around, "bd-invite:theirs", 45)
+        assert a.front == 1 && a.tabs.len() == 1 && a.tabs[0].face.invited
+        assert a.tabs[0].to.is_empty() && a.tabs[0].title() == "Internet visit"
+        assert a.tabs[0].copy_reply_at == .Some(45)
+        assert around.jobs.try_recv() is .Ok(0)
+    }
+}

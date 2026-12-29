@@ -15,7 +15,7 @@ priv fn soon(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
 
 @tag("video")
 test "the owner's window sees the one in the background, and tells it what to do" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)
         let back = desk_with(seed)
         defer back.close()
@@ -54,7 +54,7 @@ test "the owner's window sees the one in the background, and tells it what to do
 
 @tag("video")
 test "someone with another seed learns nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
         let back = desk_with(std.enc.hex_str(bd.crypt.random32()?))
         defer back.close()
         let front = desk_with(std.enc.hex_str(bd.crypt.random32()?))
@@ -75,7 +75,7 @@ test "someone with another seed learns nothing" {
 
 @tag("video")
 test "the owner's window decides about visitors of the one in the background" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)
         let back = desk_with(seed)
         defer back.close()
@@ -125,7 +125,7 @@ test "the owner's window decides about visitors of the one in the background" {
 
 @tag("video")
 test "a new version waits for visitors of the one in the background, but not for one that is gone" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)
         let back = desk_with(seed)
         defer back.close()

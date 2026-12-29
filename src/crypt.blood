@@ -25,6 +25,31 @@ pub fn Identity.from_seed(seed: [u8; 32]) -> Identity {
     Identity { seed, public: std.crypto.ed25519_public(seed) }
 }
 
+/// A separate signing domain from a session transcript. Only public invitation details go here.
+pub fn Identity.sign_invite(me: Identity, details: [u8]) -> [u8; 64] {
+    std.crypto.ed25519_sign_bytes(me.seed, invite_hash(details))
+}
+
+pub fn check_invite(identity: [u8; 32], details: [u8], signature: [u8]) -> bool {
+    std.crypto.ed25519_verify_bytes(identity, invite_hash(details), signature) is .Valid
+}
+
+priv fn invite_hash(details: [u8]) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    b.push_str("blooddesk invitation 2")
+    b.push_bytes(details)
+    std.crypto.sha256(b)
+}
+
+/// Proofs of possession of the two one-time keys. Independent of the visit's own fresh keys.
+pub fn invite_key(secret: [u8; 32], peer: [u8; 32], invite: str, reply: [u8]) -> Option<[u8; 32]> {
+    let shared = (try std.crypto.x25519_shared(secret, peer)).ok()?
+    let b = std.bytes.Bytes.new()
+    b.push_str(invite)
+    b.push_bytes(reply)
+    .Some(expand(std.crypto.hkdf_sha256_extract(std.crypto.sha256(b), shared), "blooddesk invitation checks 2"))
+}
+
 /// Proves to another process with the same seed, in one session, that this one has it too.
 pub fn Identity.vouch(me: Identity, binding: [u8; 32]) -> [u8; 32] {
     prove(expand(std.crypto.hkdf_sha256_extract("blooddesk owner", me.seed), "owner's window"), binding)

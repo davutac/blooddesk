@@ -154,19 +154,20 @@ pub enum Trust {
 pub fn ViewerConfig.trust(c: ViewerConfig, addr: str, identity: str) -> Trust {
     // A known computer may move to another address.
     if c.known.any({ k => k.identity == identity }) { return .Known }
-    if c.known.any({ k => k.addr == addr }) { .Changed } else { .New }
+    if !addr.is_empty() && c.known.any({ k => k.addr == addr }) { .Changed } else { .New }
 }
 
 /// Remembers who answers at `addr`, in place of anyone who did before, and puts it first.
 pub fn ViewerConfig.pin(mut c: ViewerConfig, addr: str, identity: str, name: str, os: u8) {
     let one = c.about(identity)
-    one.addr = addr.clone()
+    // An invite says nothing about a persistent address. Keep any known LAN route.
+    if !addr.is_empty() { one.addr = addr.clone() }
     one.name = name.clone()
     one.os = os
     let known: Vec<Known> = [move one]
     for k in c.known {
         if known.len() == KNOWN_MAX { break }
-        if k.addr != addr && k.identity != identity { known.push(k.clone()) }
+        if (addr.is_empty() || k.addr != addr) && k.identity != identity { known.push(k.clone()) }
     }
     c.known = known
 }

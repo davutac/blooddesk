@@ -86,7 +86,9 @@ pub struct Tab {
     pub name: str
     pub os: u8 = 0
     pub face: bd.viewer.Face = bd.viewer.Face {}
-    /// The password being typed: a rotating one in the open, a chosen one as dots.
+    pub reply_copied: bool = false
+    copy_reply_at: Option<u64> = .None
+    /// Mask chosen passwords and all internet passwords.
     pub typed: str = ""
     pub hidden: bd.hidden.Hidden = bd.hidden.Hidden {}
 }
@@ -160,6 +162,13 @@ pub struct App {
     pub asked: u32 = 0
     pub sharing: Sharing = .Starting
     pub choices: Choices = Choices {}
+    pub invitation: bd.p2p.Status = .Idle
+    pub invite_copied: bool = false
+    pub now_s: u64 = 0
+    window: u64 = 0
+    /// The clipboard generation at the click, not its contents.
+    copy_invite_at: Option<u64> = .None
+    copy_until_us: u64 = 0
     /// The nine characters of the rotating password, those before them, and how often they changed.
     pub code: str = ""
     pub code_before: str = ""
@@ -225,6 +234,11 @@ pub enum Msg {
     Resized { w: f32, h: f32 }
     Copy { item: CopyItem }
     CopyShown { of: u32 }
+    CopyInvite
+    PasteInvite
+    CopyReply { tab: u32 }
+    PasteReply
+    CancelInvite
     NewPassword
     /// What someone new may do, or what one of those who are here may.
     ToggleAllow { bit: u8 }
@@ -393,7 +407,7 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         while r.next(mut a, shell, bd.face.draw, { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) }) {
-            if r.is_open(ui.app.MAIN) { out.opened = true } else if !out.opened { break }
+            if r.is_open(ui.app.MAIN) { out.opened = true; a.window = r.window_handle(ui.app.MAIN) } else if !out.opened { break }
             if start.seconds is .Some(n) && a.is_live() {
                 let now = bd.link.now_us()
                 if live_from == 0 { live_from = now }
@@ -531,7 +545,7 @@ priv fn window_spec(a: App) -> ui.app.WindowSpec {
 pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "BloodDesk", window_spec(a))
     sh.on_change { info => Msg.Resized { w: info.w, h: info.h } }
-    let soon = a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking }) || a.own_buttons && !a.under && a.is_live()
+    let soon = a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking }) || a.own_buttons && !a.under && a.is_live()
     sh.every(if soon { "soon" } else { "tick" }, std.time.millis(if soon { SOON_MS } else { TICK_MS }), .Tick)
 }
 
@@ -569,6 +583,8 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.calm = bd.native.Native.is_calm() != 0
     let st = desk.status.with { s => s.clone() }
     a.background = st.background
+    a.now_s = bd.p2p.now_s()
+    a.take_invitation(st.invitation, now)
     a.viewers = st.viewers.clone()
     if st.background {
         a.access = st.access
@@ -616,7 +632,13 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     }
     let known = around.book.prefs.with { p => p.known.clone() }
     a.recent = recent(known, a.spots)
-    for t in mut a.tabs { t.face = around.seats[t.seat].look() }
+    for t in mut a.tabs {
+        t.face = around.seats[t.seat].look()
+        if t.is_over() && !t.hidden.text.is_empty() { t.hidden.clear() }
+        if t.face.stage is .Reply { code, expires } && t.copy_reply_at.take() is .Some(revision) {
+            t.reply_copied = a.front == t.id && a.now_s < expires && bd.native.Native.clipboard_private(revision, code) != 0
+        }
+    }
     if a.twins() is .Some((first, second)) {
         let front = a.front == second
         a.close_tab(around, second)
@@ -714,7 +736,7 @@ pub fn recent(known: [bd.config.Known], here: [Spot]) -> Vec<Spot> {
     let out: Vec<Spot> = []
     for k in known {
         if out.len() == RECENT_MAX { break }
-        if here.any({ s => s.key == k.identity }) { continue }
+        if k.addr.is_empty() || here.any({ s => s.key == k.identity }) { continue }
         out.push(Spot { key: k.identity.clone(), name: k.name.clone(), os: k.os, addr: plain(k.addr) })
     }
     out
@@ -752,7 +774,61 @@ pub fn App.is_live(a: App) -> bool {
     a.tabs[i].face.stage is .Live
 }
 
-pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { bd.native.System } {
+/// Copy once, only for the window and the action that started the lookup. A background host may
+/// still have an outstanding invite when the owner opens another window.
+priv fn App.take_invitation(mut a: App, status: bd.p2p.Status, now: u64) needs { bd.native.Native } {
+    if a.copy_invite_at.is_some() && now >= a.copy_until_us {
+        a.copy_invite_at = .None
+        a.trouble = "No reply from the host. Restart BloodDesk and check for updates."
+    }
+    if status is .Ready { code, expires, .. } {
+        if a.copy_invite_at.take() is .Some(revision) {
+            a.invite_copied = a.front == 0 && a.page is .Connect && a.now_s < expires && bd.native.Native.clipboard_private(revision, code) != 0
+        }
+    } else {
+        a.invite_copied = false
+        if status is .Failed(_) && a.invitation is .Finding { a.copy_invite_at = .None }
+    }
+    if a.copy_invite_at.is_some() && (status is .Idle || status is .Failed(_)) {
+        a.invitation = .Finding
+    } else { a.invitation = status.clone() }
+}
+
+/// Paste is a deliberate action. Never poll for codes or try an arbitrary clipboard value as an address.
+priv fn App.pasted(a: App) -> str needs { ui.WindowHost } {
+    if a.window == 0 { return "" }
+    let bytes: [u8; 512] = [0; 512]
+    let n = ui.WindowHost.clipboard_read(a.window, mut bytes)
+    if n == 0 || n > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[0..n]).trim().clone()
+}
+
+priv fn use_reply(mut a: App, desk: bd.host.Desk, text: str) {
+    if !(a.invitation is .Ready { .. }) {
+        a.trouble = "Copy an invite first, then paste the reply here."
+    } else if !text.starts_with(bd.p2p.REPLY) || text.len() > 512 {
+        a.trouble = "Copy the visitor’s whole reply, then choose Paste reply."
+    } else {
+        a.trouble = ""
+        desk.invite(.Reply(text.clone()))
+    }
+}
+
+priv fn use_invite(mut a: App, around: Around, text: str, revision: u64) {
+    if !text.starts_with(bd.p2p.INVITE) || text.len() > 512 {
+        a.trouble = "Copy the host’s whole invite, then choose Paste invite."
+        return
+    }
+    if a.invitation is .Ready { code, .. } && text == code {
+        a.trouble = "That’s your own invite. Send it privately to the visitor."
+        return
+    }
+    a.to = ""
+    a.open(around, bd.viewer.Order { to: text.clone() }, "Internet visit", 0)
+    if a.front_tab() is .Some(i) { a.tabs[i].copy_reply_at = .Some(revision) }
+}
+
+pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { bd.native.System, ui.WindowHost } {
     let from = a.page
     let before = bd.face.prompt_id(a)
     match move m {
@@ -774,13 +850,48 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
                 .Fingerprint => a.fingerprint.clone()
             }
             if !value.is_empty() {
-                bd.native.Native.clipboard_set(bd.native.HOST, value)
+                if item is .Password {
+                    if bd.native.Native.clipboard_private(bd.native.Native.clipboard_revision(), value) == 0 {
+                        a.trouble = "Couldn’t copy the password. Try again."
+                        return
+                    }
+                } else { bd.native.Native.clipboard_set(bd.native.HOST, value) }
                 a.copy_id += 1
                 a.copied = .Some(item)
                 cmds.after(std.time.millis(COPIED_MS), .CopyShown { of: a.copy_id })
             }
         }
         .CopyShown { of } => { if a.copy_id == of { a.copied = .None } }
+        .CopyInvite => {
+            a.trouble = ""
+            if a.invitation is .Ready { code, expires, .. } {
+                a.invite_copied = bd.p2p.now_s() < expires && bd.native.Native.clipboard_private(bd.native.Native.clipboard_revision(), code) != 0
+                if !a.invite_copied { a.trouble = "Couldn’t copy the invite. Try again." }
+            } else if (a.sharing is .On || a.sharing is .Busy) && (a.invitation is .Idle || a.invitation is .Failed(_)) {
+                a.copy_invite_at = .Some(bd.native.Native.clipboard_revision())
+                a.copy_until_us = bd.link.now_us() + 18_000_000
+                desk.invite(.Start(bd.p2p.VERSION))
+            }
+        }
+        .PasteInvite => {
+            let revision = bd.native.Native.clipboard_revision()
+            let text = a.pasted()
+            use_invite(mut a, around, text, revision)
+        }
+        .CopyReply { tab } => {
+            if tab == a.front && a.front_tab() is .Some(i) && a.tabs[i].face.stage is .Reply { code, expires } {
+                a.tabs[i].reply_copied = bd.p2p.now_s() < expires && bd.native.Native.clipboard_private(bd.native.Native.clipboard_revision(), code) != 0
+            }
+        }
+        .PasteReply => {
+            let text = a.pasted()
+            use_reply(mut a, desk, text)
+        }
+        .CancelInvite => {
+            a.copy_invite_at = .None
+            a.trouble = ""
+            desk.invite(.Cancel)
+        }
         .NewPassword => desk.rotate.store(true, .Release)
         .ToggleAllow { bit } => a.change(desk, home) { mut c => c.allow ^= bit }
         .Grant { session, bit } => {
@@ -791,7 +902,10 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             }
         }
         .Dismiss { session } => desk.dismiss(session)
-        .ToggleSharing => a.change(desk, home) { mut c => c.sharing = !c.sharing }
+        .ToggleSharing => {
+            if a.choices.sharing { a.copy_invite_at = .None; desk.invite(.Cancel) }
+            a.change(desk, home) { mut c => c.sharing = !c.sharing }
+        }
         .ToggleOpenLan => a.change(desk, home) { mut c => c.open_lan = !c.open_lan }
         .ToggleExtra { which } => {
             let on = match which {
@@ -935,7 +1049,13 @@ priv fn App.go(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>
     } else {
         let to = a.to.trim().clone()
         a.to = ""
-        a.visit(around, Spot { key: "", name: to.clone(), os: 0, addr: to })
+        if to.starts_with(bd.p2p.REPLY) {
+            use_reply(mut a, desk, to)
+        } else if bd.p2p.contains_code(to) {
+            use_invite(mut a, around, to, bd.native.Native.clipboard_revision())
+        } else {
+            a.visit(around, Spot { key: "", name: to.clone(), os: 0, addr: to })
+        }
     }
 }
 
@@ -944,13 +1064,15 @@ priv fn App.answer(mut a: App, around: Around, i: u64) needs { bd.native.Native 
     let at = a.tabs[i].seat
     match a.tabs[i].face.stage {
         .Asking { chosen, .. } => {
-            let text = if chosen { a.tabs[i].hidden.text.clone() } else { a.tabs[i].typed.trim().clone() }
+            let text = if chosen || a.tabs[i].face.invited { a.tabs[i].hidden.text.clone() } else { a.tabs[i].typed.trim().clone() }
             if text.is_empty() { return }
             around.seats[at].reply(text)
             a.tabs[i].typed = ""
             a.tabs[i].hidden.clear()
         }
-        .Ended { .. } => a.again(around, i)
+        .Ended { .. } => {
+            if a.tabs[i].face.invited { a.close_tab(around, a.tabs[i].id) } else { a.again(around, i) }
+        }
         // Going on with a changed computer takes a deliberate click.
         _ => {}
     }
@@ -976,6 +1098,7 @@ pub fn App.visit(mut a: App, around: Around, s: Spot) {
         a.front = a.tabs[i].id
     } else if a.tabs.find_index({ t => t.is_to(s) }) is .Some(i) {
         a.front = a.tabs[i].id
+        a.tabs[i].face.invited = false
         a.tabs[i].to = s.addr.clone()
         a.again(around, i)
     } else {
@@ -1003,7 +1126,12 @@ priv fn App.open(mut a: App, around: Around, o: bd.viewer.Order, name: str, os: 
     let _ = around.jobs.try_send(free)
     a.serial += 1
     a.front = a.serial
-    a.tabs.push(Tab { id: a.serial, seat: free, to: o.to.clone(), name: name.clone(), os })
+    let invited = bd.p2p.contains_code(o.to)
+    a.tabs.push(Tab {
+        id: a.serial, seat: free, face: bd.viewer.Face { invited }, os
+        to: if invited { "" } else { o.to.clone() }
+        name: if invited { "Internet visit" } else { name.clone() }
+    })
 }
 
 priv fn App.close_tab(mut a: App, around: Around, id: u32) needs { bd.native.Native } {

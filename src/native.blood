@@ -5,6 +5,8 @@ namespace bd.native
 /// its own.
 pub const HOST: u32 = 0
 pub const VIEWS: u32 = 8
+/// Enable clipboard sharing without offering whatever was there when the visit started.
+pub const CLIP_CHANGES_ONLY: u32 = 2
 pub const SOUND: u32 = 9
 
 // Events the host side raises.
@@ -146,6 +148,14 @@ pub struct Heard {
     pub gaps: u32 = 0
 }
 
+/// Addresses of the primary routes. Reading them must not send a discovery packet.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Network {
+    pub ipv4: u32 = 0
+    pub gateway: u32 = 0
+    pub ipv6: [u8; 16] = [0; 16]
+}
+
 pub shareable extern service Native {
     fn wait(side: u32, mut ev: Event, timeout_ms: u32) -> i32 = "bd_wait";
     fn take(side: u32, mut buf: [u8]) = "bd_take";
@@ -180,11 +190,14 @@ pub shareable extern service Native {
     fn displays(mut out: [Display]) -> u32 = "bd_displays";
     fn screen(mut out: Display) = "bd_screen";
     fn is_on_link(ipv4: u32) -> i32 = "bd_is_on_link";
+    fn network(mut out: Network) = "bd_network";
     fn tune_socket(socket: u64) = "bd_tune_socket";
     fn multicast_from(socket: u64, ipv4: u32) = "bd_multicast_from";
     fn aim(socket: u64, ipv4: u32) = "bd_aim";
     fn clipboard_watch(side: u32, on: u32) = "bd_clipboard_watch";
     fn clipboard_set(side: u32, text: [u8]) = "bd_clipboard_set";
+    fn clipboard_revision() -> u64 = "bd_clipboard_revision";
+    fn clipboard_private(revision: u64, text: [u8]) -> u32 = "bd_clipboard_private";
     fn capture_start(c: Capture) -> i32 = "bd_capture_start";
     fn capture_stop() = "bd_capture_stop";
     fn key_frame() = "bd_key_frame";
@@ -262,9 +275,22 @@ pub shareable extern service Native {
     fn window(what: u32) = "bd_window";
 }
 
+/// Tests can substitute the two endpoints' own routes without consulting the test machine.
+pub shareable service Routes {
+    fn primary() -> Network;
+}
+
+pub layer LocalRoutes: Routes needs { Native } {
+    fn primary() -> Network {
+        let n = Network {}
+        Native.network(mut n)
+        n
+    }
+}
+
 /// Everything a session needs from this computer.
 pub bundle System = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes
 }
 
 /// The payload of the event the last `Native.wait` returned.

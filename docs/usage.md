@@ -37,6 +37,63 @@ Windows both work with Ctrl.
 with Tab and press Enter. You can also type a computer name or IP address and press Enter. Click an
 address under your own computer's name to copy it. If two addresses are shown, each copies separately.
 
+### Over the internet
+
+Use the same version on both computers, including any copy running in the background. Restart an
+older background host after upgrading. Invites from earlier builds that used public address lookup
+are incompatible. Share the codes privately with someone you know. A code can include the sender’s
+public IP address and port, and each computer can see the other’s address when connected. Keep
+both computers online through the exchange.
+
+1. **Host** — Click **Copy invite** on the computer to be visited. Once it says **Invite copied**,
+   paste the invite into your private conversation and send it.
+2. **Visitor** — Copy the invite from the conversation and click **Paste invite** in BloodDesk.
+   When it says **Reply copied**, paste that reply back into the conversation and send it. Leave the tab open.
+3. **Host** — Copy the visitor’s reply and click **Paste reply** to approve that visitor.
+   Give them the password separately, for example by voice.
+
+**Visitor** — Compare the fingerprint in the password prompt with the one on the host’s Home tab
+through a trusted channel, then type the password and press Enter. Internet visits always require a
+password, even when the host allows password-free visits on the local network.
+
+An invite lasts five minutes and admits one visitor. **Cancel** on the host stops a pending invite.
+After connection, use **Disconnect** on Home. A new visit needs a new exchange, including when
+the host runs in the background. For unattended access, use a direct address through a VPN.
+
+If you copy something else while the connection starts, BloodDesk leaves it alone. Choose **Copy invite**
+or **Copy reply** again. You can also paste a code in the address field and press Enter. BloodDesk keeps
+codes out of clipboard sharing and recent connections. An internet visit shares only text copied
+after clipboard sharing starts. BloodDesk remembers the computer’s identity and preferences after a
+successful visit. Keep codes and passwords out of public chats and logs.
+
+**How it connects.** BloodDesk reads the network settings on each computer. It can use a public
+IPv4 address, ask the local IPv4 router for a temporary port, or use global IPv6 addresses on both
+computers. If the host can only connect out, the visitor can offer a reachable IPv4 address in
+the reply. The host then starts the connection when you approve it. The controls and password
+step are the same in either direction.
+
+The invite flow uses no public STUN server, directory, relay or DNS lookup. You choose how to
+exchange the codes. Screen, sound and input travel directly between the two computers. The
+separate GitHub update check can be disabled in **Settings → Look for updates**.
+
+**Temporary ports.** Creating or accepting an invite can ask your own router for a UDP mapping
+using [PCP](https://www.rfc-editor.org/rfc/rfc6887.html) or [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html).
+BloodDesk requests two minutes at a time and accepts leases from 30 seconds to five minutes.
+It renews a lease as needed and requests removal when the last invite or visit using that port
+ends. If the app quits unexpectedly or the removal packet gets lost, the router’s lease expires
+on its own. BloodDesk never requests a permanent rule or maps the ordinary LAN port.
+
+The host signs the invite. Both computers use one-time keys to check the reply and the direct
+connection. BloodDesk checks the host’s identity against the invite before asking for the password.
+The host listens on a separate temporary UDP port for these visits. An invite alone cannot start a login.
+
+**If it fails.** A router may lack PCP and NAT-PMP, block inbound UDP, or sit behind another router
+or your provider’s NAT. If neither computer can offer a reachable IPv4 address and the two cannot
+connect over IPv6, try a different network or use a direct address through a VPN. There’s no
+automatic relay. If either computer changes networks, start again with a fresh invite.
+
+### Passwords and permissions
+
 **Getting in.** A computer lets a visitor in with its password. The password is new at every start and
 after every visit, unless you set your own. You can also let everybody on your own network in without
 a password. That is off until you turn it on.
@@ -148,13 +205,16 @@ well as during a visit. A button near the top right corner leaves it too. Over a
 after a moment, and comes back when you move the mouse into that corner.
 
 `blooddesk --help` lists what it can do in a terminal, such as sharing without a window.
+`blooddesk connect INVITE` opens the reply tab and always asks for the password. Pasting an invite
+on Home keeps it out of your shell history.
 
 ## Limits
 
-- It connects directly over IPv4. There is no relay and no way through a router, so across the
-  internet you need a VPN or an open UDP port 47800.
-- Everything is encrypted, and a computer's identity is remembered from the first visit on. The
-  cryptography comes from Blood's standard library, which **has not been audited**.
+- Ordinary connections by name or address need an IPv4 route to the host, normally on UDP 47800.
+  [Internet invites](#over-the-internet) can also use IPv6 and use separate UDP ports.
+- Desktop traffic and password proofs are encrypted. The public information in an invite or reply
+  is visible to anyone who has the code. Blood’s cryptography and the
+  invitation protocol **have not been independently audited**.
 - The clipboard carries text only.
 - What you decide for one visitor is a convenience, not a lock. BloodDesk knows them again by their
   settings, so after deleting those they count as new. Keep someone out with the password.

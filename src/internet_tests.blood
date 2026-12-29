@@ -1,0 +1,396 @@
+/// Only loopback traffic. A synthetic router grants an explicit lease to one high port and
+/// accepts replies to outbound datagrams. DNS and all other destinations fail the test.
+namespace bd.viewer
+
+priv const ROUTER: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xC0A8_0101), 5351)
+priv const WIFI: bd.native.Network = bd.native.Network { ipv4: 0xC0A8_0123, gateway: 0xC0A8_0101 }
+
+priv fn outside(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0000 | port.to_u32()), port)
+}
+
+priv struct Routers {
+    pmp: bool = false
+    excessive: bool = false
+    mapped: Vec<u16> = []
+    // The source of a datagram already on the wire survives the deletion of its lease.
+    assigned: Vec<u16> = []
+    opened: Vec<(u16, u16)> = []
+    direct: Vec<std.sys.SocketAddr> = []
+    removed: u64 = 0
+    requests: u64 = 0
+}
+
+priv fn Routers.external(st: Routers, port: u16) -> std.sys.SocketAddr {
+    for addr in st.direct { if addr.port() == port { return addr } }
+    let peer = outside(port)
+    if st.assigned.contains(port) { peer.with_port(port ^ 0x2000) } else { peer }
+}
+
+priv fn Routers.mapping(mut st: Routers, b: [u8]) -> std.bytes.Bytes {
+    let reply = std.bytes.Bytes.new()
+    if b.len() == 60 {
+        assert std.bytes.load_u32_be(b, 0) == 0x0201_0000 && b[36] == 17
+        assert std.bytes.load_u32_be(b, 20) == WIFI.ipv4
+        if st.pmp {
+            reply.push_u32_be(0x0081_0001)
+            reply.push_u32_be(3)
+            return move reply
+        }
+    } else if b.len() == 2 && st.pmp {
+        assert std.bytes.load_u16_be(b, 0) == 0
+        reply.push_u32_be(0x0080_0000)
+        reply.push_u32_be(3)
+        reply.push_u32_be(0x0B02_0001)
+        return move reply
+    } else { assert st.pmp && b.len() == 12 && std.bytes.load_u32_be(b, 0) == 0x0001_0000 }
+    let seconds = std.bytes.load_u32_be(b, if st.pmp { 8 } else { 4 })
+    let port = std.bytes.load_u16_be(b, if st.pmp { 4 } else { 40 })
+    assert port >= 1024 && (seconds == 120 || seconds == 0)
+    if seconds == 0 {
+        assert st.mapped.contains(port)
+        st.mapped.retain { p => p != port }
+        st.removed += 1
+        return move reply
+    }
+    st.requests += 1
+    if !st.mapped.contains(port) { st.mapped.push(port) }
+    if !st.assigned.contains(port) { st.assigned.push(port) }
+    let external = st.external(port)
+    if st.pmp {
+        reply.push_u32_be(0x0081_0000)
+        reply.push_u32_be(3)
+        reply.push_u16_be(port)
+        reply.push_u16_be(external.port())
+        reply.push_u32_be(seconds)
+        return move reply
+    }
+    reply.push_u32_be(0x0281_0000)
+    reply.push_u32_be(if st.excessive { 7200 } else { seconds })
+    reply.push_bytes([0; 16])
+    reply.push_bytes(b[24..42])
+    reply.push_u16_be(external.port())
+    reply.push_u64_be(0)
+    reply.push_u32_be(0xFFFF)
+    reply.push_u32_be(0x0B01_0000 | port.to_u32())
+    move reply
+}
+
+priv layer NoDns: std.sys.Dns {
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { assert false }
+}
+
+priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): std.sys.Net needs { std.sys.Net } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        let local = if addr is .V6 { .. } { std.sys.SocketAddr.localhost_v6(addr.port()) } else { std.sys.SocketAddr.localhost(addr.port()) }
+        std.sys.Net.bind(fd, local)?
+        let here = addr.with_port(std.sys.Net.local_port(fd)?)
+        if bd.p2p.usable(here) {
+            std.sync.Shared.with_mutex<Routers, ()>(state, |mut st: Routers| { st.direct.push(here) })
+        }
+    }
+
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let src = std.sys.Net.local_port(fd)?
+        if addr == ROUTER {
+            let response = std.sync.Shared.with_mutex<Routers, std.bytes.Bytes>(state, |mut st: Routers| -> std.bytes.Bytes { st.mapping(bytes) })
+            if !response.is_empty() { let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(src), response)? }
+            return bytes.len()
+        }
+        if addr == std.sys.SocketAddr.localhost(addr.port()) { return std.sys.Net.send_to(fd, addr, bytes)? }
+        let to = std.sync.Shared.with_mutex<Routers, u16>(state, |mut st: Routers| -> u16 {
+            let dst = if addr is .V4 { ip, .. } && ip.bits() >> 16 == 0x0B01 { (ip.bits() & 65535).to_u16() } else { addr.port() }
+            assert bd.p2p.usable(addr) && addr == st.external(dst)
+            if !st.opened.contains((src, dst)) { st.opened.push((src, dst)) }
+            if st.mapped.contains(dst) || st.opened.contains((dst, src)) || addr is .V4 { .. } && st.direct.contains(addr) { dst } else { 0 }
+        })
+        if to == 0 { return bytes.len() }
+        let local = if addr is .V6 { .. } { std.sys.SocketAddr.localhost_v6(to) } else { std.sys.SocketAddr.localhost(to) }
+        std.sys.Net.send_to(fd, local, bytes)?
+    }
+
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let got = std.sys.Net.recv_from(fd, mut into, max)?
+        let src = got.addr.port()
+        let dst = std.sys.Net.local_port(fd)?
+        if src == dst {
+            got.addr = ROUTER
+        } else {
+            got.addr = std.sync.Shared.with_mutex<Routers, std.sys.SocketAddr>(state, |mut st: Routers| -> std.sys.SocketAddr {
+                if st.opened.contains((src, dst)) { st.external(src) } else { std.sys.SocketAddr.localhost(src) }
+            })
+        }
+        got
+    }
+    ..
+}
+
+@tag("video")
+test "an internet invite through two routers and a background host requires approval and a password" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+        let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
+        defer std.sync.Shared.release_mutex<Routers>(move routers)
+        let handle = routers.share()
+        provide { BehindRouters(move handle), NoDns } {
+            let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), open_lan: true, allow: 0 }
+            let back = bd.host.Desk.new(config.clone(), "Attic")
+            defer back.close()
+            let front = bd.host.Desk.new(move config, "Attic")
+            defer front.close()
+            let book = Book.new("Ann", .None, bd.config.ViewerConfig {}, .None)
+            defer book.close()
+            let seat = Seat.new(3)
+            defer seat.close()
+            scope {
+                let served = fork {
+                    let r: Option<()> = try bd.host.run(back, bd.host.Options { port: 0, synthetic: true, quiet: true })
+                    r.is_some()
+                }
+                defer { let _ = served.join_ok() }
+                defer back.stop.store(true, .Release)
+                assert within(5_000) { back.status.with { st => st.port != 0 } }
+                let port = back.status.with { st => st.port }
+                let watched = fork { bd.keeper.attend(front, port) }
+                defer watched.join_ok()
+                defer front.stop.store(true, .Release)
+                assert within(5_000) { front.status.with { st => st.background } }
+                assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.mapped.is_empty() })
+
+                front.invite(.Start(bd.p2p.VERSION))
+                assert within(5_000) { front.status.with { st => st.invitation is .Ready { .. } } }
+                let .Ready { code, .. } = front.status.with({ st => st.invitation.clone() }) else { assert false }
+                let .Some(invite) = bd.p2p.read_invite(code) else { assert false }
+                assert invite.peer.port() != port
+                let password = front.status.with { st => st.password.clone() }
+                seat.begin(Order { to: code, hidden: true, measure: true, password: .Some(password.clone()) })
+                let visited = fork { seat.serve(book) }
+                defer visited.join_ok()
+                defer seat.leave()
+                assert within(5_000) { seat.look().stage is .Reply { .. } }
+                let .Reply { code: reply, .. } = seat.look().stage else { assert false }
+                front.invite(.Reply("bd-reply:wrong"))
+                assert within(3_000) { front.status.with { st => st.invitation is .Ready { wrong: true, .. } } }
+                assert seat.look().stage is .Reply { .. } && names(back).is_empty()
+                front.invite(.Reply(reply.clone()))
+                assert within(5_000) { seat.look().stage is .Asking { chosen: false, .. } }
+                assert within(3_000) { front.status.with { st => st.invitation is .Password } }
+                seat.reply("wrong")
+                assert within(5_000) { seat.look().stage is .Asking { note, .. } && note.contains("Wrong password") }
+                assert names(back).is_empty()
+                seat.reply(password)
+                assert within(8_000) { frames(seat) >= 5 }
+                assert seat.look().stage is .Live && names(back) == ["Ann"]
+                assert within(3_000) { front.status.with { st => st.invitation is .Idle && st.viewers.len() == 1 } }
+                assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool {
+                    st.mapped.len() == 1 && !st.mapped.contains(port) && st.requests == 1 && st.opened.len() == 2
+                })
+                // Replaying the answer cannot open the next invite or interrupt the existing visit.
+                front.invite(.Start(bd.p2p.VERSION))
+                assert within(3_000) { front.status.with { st => st.invitation is .Ready { .. } } }
+                front.invite(.Reply(reply))
+                assert within(3_000) { front.status.with { st => st.invitation is .Ready { wrong: true, .. } } }
+                front.invite(.Cancel)
+                assert within(3_000) { front.status.with { st => st.invitation is .Idle } }
+                let before = frames(seat)
+                assert within(3_000) { frames(seat) > before + 5 }
+                front.dismiss(front.status.with({ st => st.viewers[0].session }))
+                assert within(3_000) { !seat.taken() && names(back).is_empty() }
+                assert within(3_000) { std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool {
+                    st.removed == 1 && st.mapped.is_empty()
+                }) }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "either peer can cancel during login and a password change or disabling sharing revokes approval" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+        let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
+        defer std.sync.Shared.release_mutex<Routers>(move routers)
+        let handle = routers.share()
+        provide { BehindRouters(move handle), NoDns } {
+            let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
+            let desk = bd.host.Desk.new(move config, "Attic")
+            defer desk.close()
+            let book = Book.new("Ann", .None, bd.config.ViewerConfig {}, .None)
+            defer book.close()
+            let seat = Seat.new(4)
+            defer seat.close()
+            scope {
+                let served = fork {
+                    let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, synthetic: true, quiet: true })
+                    r.is_some()
+                }
+                defer { let _ = served.join_ok() }
+                defer desk.stop.store(true, .Release)
+                assert within(5_000) { desk.status.with { st => st.port != 0 } }
+                let chosen = bd.host.choose("example password")?
+                for action in ["cancel", "leave", "rotate", "change", "off"] {
+                    if action == "change" { desk.config.with { mut c => c.use_chosen = true; c.chosen = .Some(chosen.clone()) } }
+                    desk.invite(.Start(bd.p2p.VERSION))
+                    assert within(3_000) { desk.status.with { st => st.invitation is .Ready { .. } } }
+                    let .Ready { code, .. } = desk.status.with({ st => st.invitation.clone() }) else { assert false }
+                    let password = desk.status.with { st => st.password.clone() }
+                    seat.begin(Order { to: code, hidden: true })
+                    scope {
+                        let visited = fork { seat.serve(book) }
+                        defer visited.join_ok()
+                        defer seat.leave()
+                        assert within(3_000) { seat.look().stage is .Reply { .. } }
+                        let .Reply { code: reply, .. } = seat.look().stage else { assert false }
+                        desk.invite(.Reply(reply))
+                        assert within(3_000) { seat.look().stage is .Asking { .. } }
+                        let .Asking { chosen, fingerprint, .. } = seat.look().stage else { assert false }
+                        assert chosen == (action == "change") && !fingerprint.is_empty()
+                        assert within(3_000) { desk.status.with { st => st.invitation is .Password && st.fingerprint == fingerprint } }
+                        if action == "cancel" { desk.invite(.Cancel) }
+                        if action == "leave" { seat.leave() }
+                        if action == "rotate" { desk.rotate.store(true, .Release) }
+                        if action == "change" { desk.config.with { mut c => c.use_chosen = false } }
+                        if action == "off" { desk.config.with { mut c => c.sharing = false } }
+                        assert within(3_000) { desk.status.with { st => st.invitation is .Idle || st.invitation is .Failed(_) } }
+                        assert within(3_000) { !seat.taken() }
+                        if action != "leave" { assert seat.look().stage is .Ended { title: "Invite closed", .. } }
+                        if action == "rotate" { assert within(3_000) { desk.status.with { st => st.password != password } } }
+                        assert names(desk).is_empty()
+                    }
+                }
+                desk.invite(.Start(bd.p2p.VERSION))
+                assert !within(300) { desk.status.with { st => !(st.invitation is .Idle) } }
+            }
+        }
+    }
+}
+
+/// Only one side can accept unsolicited IPv4 packets. In the IPv6 case neither firewall does.
+priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: bool, connected: bool)
+    needs { bd.native.System } fails { std.os.Errno } {
+    let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
+    defer std.sync.Shared.release_mutex<Routers>(move routers)
+    let handle = routers.share()
+    provide { BehindRouters(move handle), NoDns } {
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), open_lan: true, allow: 0 }
+        let desk = bd.host.Desk.new(move config, "Host")
+        defer desk.close()
+        let book = Book.new("Guest", .None, bd.config.ViewerConfig {}, .None)
+        defer book.close()
+        let seat = Seat.new(5)
+        defer seat.close()
+        scope {
+            let served = fork {
+                provide { bd.gateway.Route(host) } {
+                    let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, synthetic: true, quiet: true })
+                    r.is_some()
+                }
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert within(5_000) { desk.status.with { st => st.port != 0 } }
+            desk.invite(.Start(bd.p2p.VERSION))
+            assert within(4_000) { desk.status.with { st => st.invitation is .Ready { .. } } }
+            let .Ready { code, .. } = desk.status.with({ st => st.invitation.clone() }) else { assert false }
+            let .Some(invite) = bd.p2p.read_invite(code) else { assert false }
+            if host.ipv6 != [0; 16] { assert invite.peer is .V6 { .. } }
+            else { assert invite.peer == (bd.gateway.direct4(host, invite.peer.port()) ?? bd.p2p.OUTBOUND) }
+            seat.begin(Order { to: code, hidden: true, measure: true })
+            let visited = fork {
+                provide { bd.gateway.Route(visitor) } { seat.serve(book) }
+            }
+            defer visited.join_ok()
+            defer seat.leave()
+            if !connected {
+                assert within(4_000) { seat.look().stage is .Ended { text, .. } && text == bd.p2p.NO_ADDRESS }
+                assert names(desk).is_empty()
+                desk.invite(.Cancel)
+            } else {
+                assert within(4_000) { seat.look().stage is .Reply { .. } }
+                let .Reply { code: reply, .. } = seat.look().stage else { assert false }
+                desk.invite(.Reply(reply))
+                assert within(5_000) { seat.look().stage is .Asking { .. } }
+                seat.reply(desk.status.with({ st => st.password.clone() }))
+                assert within(8_000) { frames(seat) > 3 }
+                assert names(desk) == ["Guest"]
+                seat.leave()
+                assert within(3_000) { !seat.taken() && names(desk).is_empty() }
+            }
+            assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool {
+                st.mapped.is_empty() && st.removed == (if mapped { 1 } else { 0 }) && st.requests == st.removed &&
+                    st.opened.len() == (if connected { 2 } else { 0 })
+            })
+        }
+    }
+}
+
+@tag("video")
+test "a visitor's temporary mapping lets an outbound-only host connect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+        try_route(bd.native.Network { ipv4: 0x0A00_0002 }, WIFI, true, true)?
+    }
+}
+
+@tag("video")
+test "two IPv6 peers punch both firewalls without a mapping" {
+    let a = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
+    let b = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2a01:321::87")?.octets() }
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+        try_route(a, b, false, true)?
+    }
+}
+
+@tag("video")
+test "two closed networks fail without leaking traffic to a public service" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+        try_route(bd.native.Network { ipv4: 0x0A00_0002 }, bd.native.Network { ipv4: 0xAC10_0102 }, false, false)?
+    }
+}
+
+@tag("video")
+test "a public IPv4 listener lets a private visitor dial out with no mapping" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+        try_route(bd.native.Network { ipv4: 0x0D01_0102 }, WIFI, false, true)?
+    }
+}
+
+@tag("video")
+test "a visitor without IPv6 can supply an IPv4 mapping in reply to an IPv6 invite" {
+    let host = bd.native.Network { ipv4: 0x0A00_0002, ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+        try_route(host, WIFI, true, true)?
+    }
+}
+
+test "active leases renew, closing releases them, and long leases are removed immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI) } {
+        for (pmp, excessive) in [(false, false), (true, false), (false, true)] {
+            let router = std.sync.Shared.new_mutex<Routers>(Routers { pmp, excessive })
+            defer std.sync.Shared.release_mutex<Routers>(move router)
+            let handle = router.share()
+            provide { BehindRouters(move handle) } {
+                let c = bd.gateway.Client {}
+                defer c.close()
+                c.start(WIFI, 51000)
+                assert c.pending()
+                assert within(1_000) { c.tick(0); !c.pending() }
+                assert !c.pending() && c.mapped().is_some() != excessive
+                if excessive {
+                    assert std.sync.Shared.with_mutex<Routers, bool>(router, |mut st: Routers| -> bool {
+                        st.removed == 1 && st.mapped.is_empty()
+                    })
+                } else {
+                    let before = c.mapped()
+                    assert within(1_000) {
+                        c.tick(61_000_000)
+                        std.sync.Shared.with_mutex<Routers, bool>(router, |mut st: Routers| -> bool { st.requests == 2 })
+                    }
+                    c.tick(61_100_000)
+                    assert !c.lost() && c.mapped() == before
+                }
+                c.stop()
+                assert std.sync.Shared.with_mutex<Routers, bool>(router, |mut st: Routers| -> bool {
+                    st.removed == 1 && st.mapped.is_empty() && st.opened.is_empty()
+                })
+            }
+        }
+    }
+}

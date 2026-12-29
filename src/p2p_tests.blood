@@ -1,0 +1,197 @@
+namespace bd.p2p
+
+const HOME: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0101), 41000)
+const AWAY: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0C01_0101), 42000)
+
+test "only public unicast endpoints with high ports are candidates" {
+    assert usable(HOME) && usable(AWAY)
+    assert !usable(HOME.with_port(0)) && !usable(HOME.with_port(53)) && !usable(std.sys.SocketAddr.localhost_v6(4000))
+    for ip in ["0.0.0.0", "127.1.1.1", "10.1.1.1", "100.64.0.0", "100.127.255.255", "172.16.0.1",
+        "172.31.0.1", "192.168.1.1", "169.254.169.254", "192.0.2.1", "198.18.1.1", "203.0.113.1",
+        "224.0.0.1", "239.255.255.255", "240.0.0.1", "255.255.255.255"] {
+        assert !usable(std.sys.SocketAddr.parse_ip(ip, 47800)?)
+    }
+}
+
+priv fn changed(s: str, i: u64) -> str {
+    let b = std.bytes.of_str(s)
+    b[i] = if b[i] == 'A' { 'B' } else { 'A' }
+    std.text.from_utf8_lossy(b)
+}
+
+test "an invite binds address, expiry and identity and a reply fits only that invite" {
+    let me = bd.crypt.Identity.from_seed([4; 32])
+    let text = signed(me, [8; 32], HOME, 500)
+    let .Some(invite) = read_invite(text) else { assert false }
+    assert invite.identity == me.public && invite.peer == HOME && invite.expires == 500
+    assert contains_code("Here it is\n$text") && !contains_code("desk.local:47800")
+    for n in 0..text.len() { assert read_invite(text[0..n]).is_none() }
+    for n in [0u64, 12, 24, 50, 95, 155, 190] { assert read_invite(changed(text, n)).is_none() }
+    assert read_invite("${text}!").is_none()
+    assert read_invite(signed(me, [8; 32], std.sys.SocketAddr.localhost(50_002), 500)).is_none()
+
+    let .Some((reply, viewer)) = invite.reply(text, AWAY, [6; 32]) else { assert false }
+    assert contains_code(reply) && read_invite(reply).is_none()
+    for n in 0..reply.len() { assert accept(text, [8; 32], reply[0..n]).is_none() }
+    for n in [0u64, 11, 25, 45, 70] { assert accept(text, [8; 32], changed(reply, n)).is_none() }
+    assert accept(text, [9; 32], reply).is_none()
+    assert accept(signed(me, [8; 32], HOME, 501), [8; 32], reply).is_none()
+    let .Some(host) = accept(text, [8; 32], reply) else { assert false }
+    assert host.peer == AWAY && viewer.peer == HOME
+    assert viewer.heard(.Host, HOME, host.probe(.Host))
+    assert host.heard(.Viewer, AWAY.with_port(50000), viewer.probe(.Viewer))
+    assert !host.heard(.Viewer, HOME, viewer.probe(.Viewer))
+    assert !host.heard(.Viewer, AWAY, host.probe(.Host))
+    assert !host.heard(.Viewer, AWAY, [0; 32])
+    assert host.heard(.ViewerCancelled, AWAY, viewer.probe(.ViewerCancelled))
+    assert !host.heard(.ViewerCancelled, AWAY.with_port(50000), viewer.probe(.ViewerCancelled))
+    assert !host.heard(.ViewerCancelled, AWAY, viewer.probe(.HostCancelled))
+    let altered = viewer.probe(.Viewer)
+    altered[0] = 0x58
+    assert !host.heard(.ViewerCancelled, AWAY, altered)
+}
+
+test "each hello proves possession of the agreed key" {
+    provide { std.sys.Random.Live } {
+        let p = Path { peer: AWAY, key: [2; 32] }
+        let o = bd.crypt.offer()?
+        assert !p.valid_hello(AWAY, o.packet)
+        p.stamp(mut o)
+        assert p.valid_hello(AWAY, o.packet)
+        assert !p.valid_hello(HOME, o.packet)
+        assert !p.valid_hello(AWAY, o.packet.view_range(0, 100))
+        let wrong = Path { peer: AWAY, key: [4; 32] }
+        assert !wrong.valid_hello(AWAY, o.packet)
+        o.packet.set(18, o.packet.byte(18) ^ 1)
+        assert !p.valid_hello(AWAY, o.packet)
+    }
+}
+
+priv fn ready(me: bd.crypt.Identity) -> Host needs { std.sys.Random } {
+    let h = Host {}
+    h.start(1)
+    h.offer(me, HOME, 10, 100)
+    assert h.status is .Ready { expires: 400, wrong: false, .. }
+    h
+}
+
+test "the owner chooses the visitor and cancelling revokes all proofs" {
+    provide { std.sys.Random.Live } {
+        let me = bd.crypt.Identity.from_seed([4; 32])
+        let h = ready(me)
+        let .Ready { code, .. } = h.status else { assert false }
+        let .Some(invite) = read_invite(code) else { assert false }
+        let .Some((reply, p)) = invite.reply(code, AWAY, [6; 32]) else { assert false }
+        let .Some((other, q)) = invite.reply(code, AWAY, [7; 32]) else { assert false }
+        let hello = bd.crypt.offer()?
+        p.stamp(mut hello)
+        let sent: u64 = 0
+        h.hear(AWAY, p.probe(.Viewer), 20, 100) { _a, _b => sent += 1 }
+        assert sent == 0 && !h.hello(AWAY, hello.packet, 25, 100)
+        h.use_reply(changed(reply, 30), 30, 100)
+        assert h.status is .Ready { wrong: true, .. }
+        h.use_reply(reply, 40, 100)
+        assert h.status is .Connecting && h.secret == [0; 32]
+        h.use_reply(other, 50, 100)
+        h.hear(AWAY, q.probe(.Viewer), 60, 100) { _a, _b => sent += 1 }
+        assert sent == 0
+        let actual = AWAY.with_port(60000)
+        h.hear(actual, p.probe(.Viewer), 70, 100) { to, b => assert to == actual && p.heard(.Host, HOME, b); sent += 1 }
+        h.hear(AWAY, p.probe(.Viewer), 80, 100) { _a, _b => sent += 1 }
+        assert sent == 1
+        let another = bd.crypt.offer()?
+        assert !h.hello(actual, another.packet, 90, 100)
+        q.stamp(mut another)
+        assert !h.hello(actual, another.packet, 100, 100)
+        assert h.hello(actual, hello.packet, 110, 100) && h.status is .Password
+        assert !h.hello(AWAY, hello.packet, 120, 100)
+        h.stop()
+        assert h.status is .Idle && h.path.is_none() && !h.active()
+        h.use_reply(reply, 130, 100)
+        assert !h.hello(actual, hello.packet, 140, 100)
+        h.hear(actual, p.probe(.Viewer), 1_000_000, 101) { _a, _b => sent += 1 }
+        assert sent == 1
+    }
+}
+
+test "clock changes and a blocked path cannot extend an invitation" {
+    provide { std.sys.Random.Live } {
+        let me = bd.crypt.Identity.from_seed([4; 32])
+        for (now, wall) in [(300_000_010u64, 99u64), (20, 400)] {
+            let h = ready(me)
+            assert h.fresh(299_999_999, 399) && !h.fresh(now, wall)
+            h.use_reply("x", now, wall)
+            assert !h.active() && h.status is .Failed(_) && h.secret == [0; 32]
+        }
+        let h = ready(me)
+        let .Ready { code, .. } = h.status else { assert false }
+        let .Some(invite) = read_invite(code) else { assert false }
+        let .Some((reply, path)) = invite.reply(code, AWAY, [7; 32]) else { assert false }
+        h.use_reply(reply, 100, 100)
+        let sent: u32 = 0
+        for now in [100u64, 299_999, 300_100, 20_000_100] {
+            h.tick(now, 100) { to, b => assert to == AWAY && path.heard(.Host, HOME, b); sent += 1 }
+        }
+        assert sent == 2 && h.status == .Failed(UNREACHABLE) && h.path.is_none()
+        h.start(100)
+        h.tick(15_000_100, 101) { _a, _b => sent += 1 }
+        assert h.status == .Failed(NO_ADDRESS) && sent == 2
+        h.start(200)
+        h.offer(me, std.sys.SocketAddr.localhost(5351), 201, 101)
+        assert h.status == .Failed(NO_ADDRESS)
+    }
+}
+
+test "only unscoped public IPv6 peers may be reached from an invite" {
+    for ip in ["::", "::1", "::ffff:11.2.3.4", "fc00::17", "fd12::a", "fe80::a", "fec0::a", "ff02::1",
+        "64:ff9b::a00:1", "2001::a", "2001:2::1", "2001:db8::1", "2002:b01:101::1", "3fff:fff::1"] {
+        assert !usable(std.sys.SocketAddr.parse_ip(ip, 47800)?)
+    }
+    let ip = std.sys.Ipv6Addr.parse("2601:123::2345")?
+    assert usable(std.sys.SocketAddr.v6(ip, 47800))
+    assert !usable(std.sys.SocketAddr.v6(ip, 443))
+    assert !usable(std.sys.SocketAddr.V6 { ip, port: 47800, scope_id: 1 })
+    let host = std.sys.SocketAddr.v6(ip, 48900)
+    let away = std.sys.SocketAddr.parse_ip("2a01:321::87", 48901)?
+    let me = bd.crypt.Identity.from_seed([4; 32])
+    let code = signed(me, [8; 32], host, 500)
+    let .Some(invite) = read_invite(code) else { assert false }
+    assert invite.peer == host
+    let .Some((reply, path)) = invite.reply(code, away, [6; 32]) else { assert false }
+    let .Some(peer) = accept(code, [8; 32], reply) else { assert false }
+    assert path.peer == host && peer.peer == away
+    assert path.heard(.Host, host, peer.probe(.Host))
+    assert !path.heard(.Host, HOME, peer.probe(.Host))
+    assert invite.reply(code, OUTBOUND, [6; 32]).is_none()
+    let .Some((back, waiting)) = invite.reply(code, AWAY, [6; 32]) else { assert false }
+    let .Some(returning) = accept(code, [8; 32], back) else { assert false }
+    assert waiting.peer == OUTBOUND && returning.peer == AWAY
+}
+
+test "an outbound peer is learned only through the approved key and never from a LAN packet" {
+    provide { std.sys.Random.Live } {
+        let me = bd.crypt.Identity.from_seed([4; 32])
+        for (host, visitor) in [(HOME, OUTBOUND), (OUTBOUND, AWAY)] {
+            let code = signed(me, [8; 32], host, 500)
+            let .Some(i) = read_invite(code) else { assert false }
+            let .Some((reply, v)) = i.reply(code, visitor, [6; 32]) else { assert false }
+            let .Some(h) = accept(code, [8; 32], reply) else { assert false }
+            assert h.peer == visitor && v.peer == host
+            let sig = v.probe(.Viewer)
+            assert h.heard(.Viewer, AWAY, sig) && v.heard(.Host, HOME, h.probe(.Host))
+            assert !h.heard(.Viewer, std.sys.SocketAddr.localhost(4096), sig)
+            assert !h.heard(.Viewer, AWAY, h.probe(.Host))
+            assert !h.heard(.Viewer, AWAY, [0; 33])
+            assert !h.heard(.Viewer, OUTBOUND, sig)
+            let o = bd.crypt.offer()?
+            v.stamp(mut o)
+            assert h.valid_hello(AWAY, o.packet)
+            assert !h.valid_hello(std.sys.SocketAddr.localhost(4096), o.packet)
+            assert !h.valid_hello(std.sys.SocketAddr.parse_ip("2a01:321::87", 48901)?, o.packet)
+        }
+        let code = signed(me, [8; 32], OUTBOUND, 500)
+        let .Some(i) = read_invite(code) else { assert false }
+        assert i.reply(code, OUTBOUND, [6; 32]).is_none()
+        assert i.reply(code, std.sys.SocketAddr.unspecified(50000), [6; 32]).is_none()
+    }
+}

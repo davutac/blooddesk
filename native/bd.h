@@ -103,11 +103,18 @@ int32_t bd_is_calm(void);                             // the system asks for les
 uint32_t bd_displays(BdDisplay *out, size_t max);
 void bd_screen(BdDisplay *out);                       // the screen this program is on
 int32_t bd_is_on_link(uint32_t ipv4);                 // in a subnet of one of our interfaces
+// The primary interfaces, from local OS tables only. IPv4 fields are in host order, IPv6 in
+// network order. A gateway must be on the same subnet. Zero means unavailable.
+typedef struct { uint32_t ipv4, gateway; uint8_t ipv6[16]; } BdNetwork;
+void bd_network(BdNetwork *out);
 void bd_tune_socket(uint64_t socket);
 void bd_multicast_from(uint64_t socket, uint32_t ipv4); // send multicast through this interface
 void bd_aim(uint64_t socket, uint32_t ipv4);         // what follows goes there. 0: nowhere yet, for a new socket
+#define BD_CLIP_CHANGES_ONLY 2u
 void bd_clipboard_watch(uint32_t side, uint32_t on);  // a view hears of changes only while it is in front
 void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len);
+uint64_t bd_clipboard_revision(void);
+uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len);
 
 // Host.
 int32_t bd_capture_start(const BdCapture *c);         // again to change a running capture

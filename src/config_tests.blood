@@ -107,3 +107,18 @@ test "settings of another version are kept" {
         assert load_host("/").seed == "ab"
     }
 }
+
+test "invites remember identities and preferences without replacing known LAN addresses" {
+    let c = ViewerConfig {}
+    c.pin("10.0.0.2:47800", "aa", "Attic", 1)
+    c.use_only("aa", 0)
+    c.pin("", "aa", "Attic", 1)
+    c.pin("", "bb", "Barn", 2)
+    c.pin("", "cc", "Cellar", 1)
+    assert c.known.len() == 3 && c.uses_of("aa") == 0
+    assert c.about("aa").addr == "10.0.0.2:47800" && c.about("bb").addr.is_empty()
+    assert c.trust("", "bb") == .Known && c.trust("", "dd") == .New
+    assert bd.app.recent(c.known, []).map({ s => s.addr.clone() }) == ["10.0.0.2"]
+    c.pin("10.0.0.3:47800", "bb", "Barn", 2)
+    assert c.known.len() == 3 && c.about("bb").addr == "10.0.0.3:47800"
+}

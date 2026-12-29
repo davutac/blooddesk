@@ -17,6 +17,13 @@ Windows that needs Inno Setup 6.
 While you work on it: `blood test`, then `blood check`, `blood lint` and
 `blood build -o build/blooddesk`. `blood test --skip-tag video` leaves out what needs a graphics chip.
 
+The tests in `src/internet_tests.blood` run a host and a viewer with a synthetic picture. They
+exercise the background host, temporary UDP leases, reverse connections and IPv6 over loopback.
+They reject DNS requests and never contact your router. `src/gateway_tests.blood` checks the
+router protocol, expiry, renewal and removal. To check a real router pair, use two computers on different networks
+and follow [Over the internet](usage.md#over-the-internet). Confirm that cancelling before the
+password prevents admission, then start over with a fresh invite and verify video and disconnect.
+
 After changing `LICENSE` or moving to another version of Blood, run `scripts/notices.sh`. It renews the
 license notices that every download comes with.
 
