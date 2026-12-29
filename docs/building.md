@@ -19,6 +19,9 @@ While you work on it: `blood test`, then `blood check`, `blood lint` and
 and `blood test --skip-tag node` the one test that has the server in `exchange/server/` pass on a code and
 carry a visit, which needs Node 26.
 
+GitHub tests and builds every pull request on both systems, without the tests that need a graphics chip, and
+tests the exchange (`.github/workflows/check.yml`).
+
 The tests in `src/internet_tests.blood` run a host and a viewer with a synthetic picture. They
 exercise the background host, temporary UDP leases, reverse connections, several kinds of NAT, IPv6, and
 what happens when IPv4 or IPv6 is blocked, over loopback. They make up the address server, exchange

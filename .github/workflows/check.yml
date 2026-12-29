@@ -1,0 +1,133 @@
+name: Check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+# This also runs what strangers propose, so nothing here may see a secret.
+jobs:
+  macos:
+    name: Test and build for macOS
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take the Blood that releases are made with
+        run: sed -n 's/^  \(BLOOD_[A-Z0-9_]*\): /\1=/p' .github/workflows/release.yml | tee -a "$GITHUB_ENV"
+
+      - name: Set up Blood
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl --fail --location --silent --show-error --output "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          echo "$BLOOD_MACOS_SHA256  $archive" | shasum -a 256 --check
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Fetch the packages
+        run: blood pkg fetch
+
+      - name: Check that the license notices are those of this Blood
+        run: |
+          scripts/notices.sh
+          git diff --exit-code
+
+      # The other tests need a graphics chip that can encode video, which these machines may not have.
+      - name: Test
+        run: blood test --skip-tag video
+
+      - name: Check and lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Build
+        env:
+          BLOODDESK_SIGN: "-"
+        run: |
+          scripts/package-mac.sh
+          dist/BloodDesk.app/Contents/MacOS/blooddesk --version
+
+  windows:
+    name: Test and build for Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take the Blood that releases are made with
+        shell: bash
+        run: sed -n 's/^  \(BLOOD_[A-Z0-9_]*\): /\1=/p' .github/workflows/release.yml | tee -a "$GITHUB_ENV"
+
+      - name: Set up Blood
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          curl.exe --fail --location --silent --show-error --output $archive `
+            "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          if ($LASTEXITCODE) { throw "cannot download Blood ($LASTEXITCODE)" }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:BLOOD_WINDOWS_SHA256) { throw 'this is not the Blood it should be' }
+          $folder = Join-Path $env:RUNNER_TEMP 'blood'
+          Expand-Archive $archive $folder
+          Join-Path $folder 'bin' | Add-Content $env:GITHUB_PATH
+
+      - name: Fetch the packages
+        run: blood pkg fetch
+
+      - name: Test
+        run: blood test --skip-tag video
+
+      # Also when a test fails, so that one run says everything.
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/package-windows.ps1 -Release
+          # PowerShell does not wait for a program with a window by itself.
+          $started = Start-Process dist\BloodDesk.exe --version -Wait -PassThru
+          if ($started.ExitCode) { throw "the program does not start ($($started.ExitCode))" }
+
+  exchange:
+    name: Test the exchange
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: exchange
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Install the packages
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Check
+        run: npm run check
