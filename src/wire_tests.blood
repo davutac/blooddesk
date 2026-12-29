@@ -16,7 +16,7 @@ test "messages survive a round trip" {
         .Cursor { w: 1, h: 1, hot_x: 0, hot_y: 0, scale: 2, rgba: [255, 0, 0, 255] },
         .CursorHidden,
         .Clip("héllo"),
-        .Bye(.Replaced),
+        .Bye(.Replaced), .Bye(.Lost),
         .Sizes { chosen: Size {}, all: [Size { w: 2560, h: 1440 }, Size { w: 1024, h: 768 }] },
         .Resize(Size { w: 2560, h: 1440 }),
         .Away(AWAY_INPUT),

@@ -19,6 +19,7 @@ test "a handshake gives both sides matching keys" {
         assert a.identity == me.public
         assert a.lock is .Rotating
         assert host.binding == viewer.binding
+        assert host.again == viewer.again && host.again != host.binding
 
         let wire = std.bytes.Bytes.new()
         let plain = std.bytes.Bytes.new()

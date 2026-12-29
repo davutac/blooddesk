@@ -48,6 +48,9 @@ pub const ALLOW_ALL: u8 = 15
 pub const MOUSE_TAKEN: u8 = 16
 /// Only there too: this host shows where someone without the mouse points. One from before that exists does not.
 pub const CAN_POINT: u8 = 32
+/// Only there too: whoever loses the connection to this host can go on with what the two agreed on. Without it
+/// nobody tries, because an older host could not tell them from someone its owner has just sent away.
+pub const CAN_RETURN: u8 = 64
 
 // What the owner's window asks of the BloodDesk in the background, as a bit set in `Msg.Order`: a new
 // rotating password, the settings file is new, start over. The background says the second one too.
@@ -113,6 +116,8 @@ pub enum Ending {
     ViewerLeft
     HostEnded
     Replaced
+    /// The host has not heard from the viewer for a while. It may come back.
+    Lost
 }
 
 /// Of a display, in pixels. Without a width it stands for the display's own size.

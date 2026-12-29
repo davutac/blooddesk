@@ -12,6 +12,10 @@ const STALE_US: u64 = 100_000_000
 const AWAY_HZ: u32 = 1
 /// Between looks whether the host still waits for this visitor.
 const LOOK_EVERY_US: u64 = 3_000_000
+/// How long to try to reach a host again after the connection to it was lost.
+const RETURN_US: u64 = 60_000_000
+/// Said with the question for a password that a visit needs to go on.
+const ASK_AGAIN: str = "The connection was lost, and going on takes the password there is now."
 
 /// Whom to visit.
 @derive(Eq, Show)
@@ -32,6 +36,8 @@ pub struct Order {
     pub measure: bool = false
     /// Takes HDR, whether or not a screen here can show it.
     pub hdr: bool = false
+    /// Ends when the connection is lost, instead of trying to go on.
+    pub once: bool = false
 }
 
 /// How a visit is going.
@@ -46,8 +52,13 @@ pub enum Stage {
     Changed { fingerprint: str }
     Checking
     Live
+    /// The connection was lost, and this tries to go on. The last picture is still there.
+    Reconnecting
     Ended { title: str, text: str }
 }
+
+/// Whether there is a picture from over there to show.
+pub fn Stage.has_picture(s: Stage) -> bool { s is .Live || s is .Reconnecting }
 
 /// What a tab shows of its visit.
 @derive(Eq, Show)
@@ -373,6 +384,8 @@ priv struct Session {
     host: str
     os: u8 = 0
     allow: u8 = 0
+    /// The host lets this visitor go on after the connection was lost.
+    takes_back: bool = false
     heard_us: u64
     reported_us: u64 = 0
     bytes: u64 = 0
@@ -677,11 +690,26 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     }
     let note = ""
     let given = o.password.clone()
+    let way: Option<Return> = .None
+    // The computer this visit is to, once it was live, and whether that one was known before.
+    let met: Option<([u8; 32], bool)> = .None
+    // While trying to go on after the connection was lost: until when, and how often that was tried.
+    let until: Option<u64> = .None
+    let tries: u64 = 0
+    // That has happened, so there may be something from back then to forget.
+    let cut = false
     while !seat.stop.load(.Acquire) {
-        seat.at(.Reaching)
-        let .Some((answer, keys)) = (if meeting.is_some() { greeting.take() } else { greet(seat.stop, sock, mut ears, to) }) else {
+        seat.at(if until.is_some() { .Reconnecting } else { .Reaching })
+        let .Some((answer, keys)) = (if meeting.is_some() { greeting.take() } else { greet(seat.stop, sock, mut ears, to, until ?? std.u64.MAX) }) else {
             if seat.stop.load(.Acquire) { return .None }
             if meeting.is_some() { return .Some(Parting { title: "No answer from the host", text: bd.p2p.UNREACHABLE }) }
+            if until is .Some(end) {
+                if !seat.rest(tries, end) { return if seat.stop.load(.Acquire) { .None } else { .Some(gave_up(seat.look().host)) } }
+                tries += 1
+                // It may have another address by now, or this computer another network.
+                to = resolve(o.to) ?? to
+                continue
+            }
             return .Some(Parting {
                 title: "No answer from ${o.to}"
                 text: "Check that BloodDesk is open there, and that no firewall blocks UDP port ${to.port()}."
@@ -702,13 +730,31 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         }
         let address = if meeting.is_some() { "" } else { to.text() }
         let trust: bd.config.Trust = if book.home.is_some() || meeting.is_some() { book.prefs.with { p => p.trust(address, identity) } } else { .Known }
-        seat.face.with { mut f => f.known = trust is .Known }
-        if trust is .Changed {
+        // The visit was to one computer. Another one at its address is news, even if it was visited before.
+        let (other, known) = if met is .Some((whom, before)) { (whom != answer.identity, before) } else { (false, trust is .Known) }
+        // It does not become known by losing the connection.
+        seat.face.with { mut f => f.known = known && !other }
+        if trust is .Changed || other {
             seat.at(.Changed { fingerprint: bd.crypt.fingerprint(answer.identity) })
             if seat.wait_reply().is_none() { return .None }
+            until = .None
+            way = .None
+            met = .None
         }
         let proof: Vec<u8> = []
-        if !(answer.lock is .Open) {
+        let kept = until.is_some() && way is .Some(w) && still_fits(w, answer)
+        if way is .Some(w) && kept {
+            // Also where nobody needs a password: its owner may have sent this visitor away in the meantime.
+            proof.push_bytes(bd.crypt.prove(w.key, keys.binding))
+        } else if answer.lock is .Open {
+            // Starting over is for the person here to decide.
+            if until.is_some() { return .Some(not_back(host)) }
+        } else {
+            if until.is_some() {
+                note = ASK_AGAIN
+                until = .None
+                way = .None
+            }
             let typed = given.take() ?? ""
             if typed.is_empty() {
                 if o.hidden { return .Some(Parting { title: "$host needs a password" }) }
@@ -727,14 +773,21 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             let key = bd.crypt.stretch(bd.password.canonical(typed, answer.lock), answer.salt, answer.mem_kib, answer.iterations)
             proof.push_bytes(bd.crypt.prove(key, keys.binding))
         }
-        let bd.crypt.Keys { sealer, opener, .. } = move keys
-        let (last, uses) = book.prefs.with { p => (p.about(identity), p.uses_of(identity)) }
-        seat.whom.with { mut w => w = identity.clone() }
-        seat.uses.store(uses.to_u32(), .Release)
-        seat.want.with { mut w =>
-            w.now.display = last.display
-            w.now.audio = uses & bd.wire.ALLOW_AUDIO != 0
+        let bd.crypt.Keys { sealer, opener, again, .. } = move keys
+        let last = book.prefs.with { p => p.about(identity) }
+        // Whoever goes on wants what they wanted a moment ago.
+        if met.is_none() {
+            let wanted = book.prefs.with { p => p.uses_of(identity) }
+            seat.whom.with { mut w => w = identity.clone() }
+            seat.uses.store(wanted.to_u32(), .Release)
+            seat.want.with { mut w =>
+                w.now.display = last.display
+                w.now.audio = wanted & bd.wire.ALLOW_AUDIO != 0
+            }
         }
+        // What was done here while there was no connection was meant for the picture of back then.
+        if cut { let _ = seat.drain() }
+        let uses = seat.uses.load(.Acquire).to_u8()
         let _ = seat.wish()
         let asked = seat.want.with { w => w.asked }
         let decodes = seat.decodes()
@@ -747,18 +800,38 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         }
         seat.sizes.with { mut z => z = Sizes {} }
         // That size was chosen for the first display.
-        let recall = if last.display == 0 { last.size } else { bd.wire.Size {} }
+        let recall = if asked.display == 0 { last.size } else { bd.wire.Size {} }
         let invited_from: Option<std.sys.SocketAddr> = if meeting.is_some() { .Some(to) } else { .None }
         let relayed = if meeting is .Some(m) { m.path.routes.relay == .Some(m.peer) } else { false }
-        let s = Session { session: answer.session, relayed, invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall }
-        while s.phase is .Waiting && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {}
+        let s = Session { session: answer.session, relayed, invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall, takes_back: kept }
+        let end_us = until ?? std.u64.MAX
+        while s.phase is .Waiting && !seat.stop.load(.Acquire) && bd.link.now_us() < end_us && s.step(seat, book, sock, mut ears) {}
         match s.phase {
             .Refused { why, left } => {
+                // One of those who are in may be this visit, whose loss the host has not noticed yet.
+                if why is .Full && until is .Some(end) && seat.rest(tries, end) {
+                    tries += 1
+                    continue
+                }
+                // Nobody asks for a password there.
+                if why is .WrongPassword && answer.lock is .Open && until.is_some() { return .Some(not_back(host)) }
                 if !(why is .WrongPassword) || o.hidden { return .Some(refusal(why, host)) }
-                note = if left == 0 { "That was the last try for now. Wait half a minute." } else if left == 1 { "Wrong password. 1 try left." } else { "Wrong password. $left tries left." }
+                note = if left == 0 { "That was the last try for now. Wait half a minute." } else if until.is_some() { ASK_AGAIN } else if left == 1 { "Wrong password. 1 try left." } else { "Wrong password. $left tries left." }
+                until = .None
+                way = .None
                 continue
             }
-            .Waiting => return if seat.stop.load(.Acquire) { .None } else { .Some(Parting { title: "$host stopped answering" }) }
+            .Waiting => {
+                if until is .Some(end) && seat.rest(tries, end) {
+                    tries += 1
+                    continue
+                }
+                // The host may have let this visitor in without this side hearing of it.
+                s.goodbye(seat, book, sock, mut ears)
+                bd.native.Native.clipboard_watch(seat.side, 0)
+                if seat.stop.load(.Acquire) { return .None }
+                return .Some(if until.is_some() { gave_up(host) } else { Parting { title: "$host stopped answering" } })
+            }
             _ => {}
         }
         if book.home is .Some(home) {
@@ -768,6 +841,17 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
                 let _ = try bd.config.save_viewer(home, p)
             }
         }
+        // The same goes for what was done since, except for something copied.
+        if cut && seat.drain() is .Some(text) && seat.wants(bd.wire.ALLOW_CLIPBOARD) {
+            seat.on_link { mut l => l.tell(sock, .Clip(text.clone())) }
+        }
+        met = .Some((answer.identity, known && !other))
+        if !kept { way = .Some(Return { identity: answer.identity, lock: answer.lock, salt: answer.salt, key: again }) }
+        // A password that was not needed is not for later.
+        given = .None
+        until = .None
+        tries = 0
+        note = ""
         seat.over.store(false, .Release)
         seat.at(.Live)
         scope {
@@ -780,6 +864,13 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             bd.native.Native.poke(seat.side)
         }
         bd.native.Native.clipboard_watch(seat.side, 0)
+        // A code is only good for one connection.
+        if s.is_lost() && s.takes_back && !seat.stop.load(.Acquire) && meeting.is_none() && !o.once {
+            seat.hold()
+            cut = true
+            until = .Some(bd.link.now_us() + RETURN_US)
+            continue
+        }
         return s.leave(seat, book, sock, mut ears)
     }
     .None
@@ -799,13 +890,70 @@ priv fn Seat.wait_reply(seat: Seat) -> Option<str> needs { std.tasks.Tasks } {
     .None
 }
 
-/// Exchanges hellos. Nothing when nobody answers for five seconds, or after `stop`.
-pub fn greet(stop: Atomic<bool>, sock: bd.link.Sockets, mut ears: bd.link.Ears, to: std.sys.SocketAddr) -> Option<(bd.crypt.Answer, bd.crypt.Keys)>
+/// How to go on with a visit after its connection was lost.
+priv struct Return {
+    identity: [u8; 32]
+    lock: bd.password.Lock
+    salt: [u8; 16]
+    /// What to prove instead of a password: `bd.crypt.Keys.again` of the first session. It is good for this
+    /// visit only, and only for as long as the host remembers it.
+    key: [u8; 32]
+}
+
+/// Whether what was good for the last session is what `a` asks for now.
+priv fn still_fits(r: Return, a: bd.crypt.Answer) -> bool {
+    r.identity == a.identity && r.lock == a.lock && (!(a.lock is .Chosen) || r.salt == a.salt)
+}
+
+/// How long to wait before the next try, after `tries` of them.
+priv fn pause_us(tries: u64) -> u64 { 1_000_000 << std.num.min(tries, 2) }
+
+/// Waits before the next try. Answers whether there should be one.
+priv fn Seat.rest(seat: Seat, tries: u64, until_us: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let next_us = bd.link.now_us() + pause_us(tries)
+    if next_us >= until_us { return false }
+    while bd.link.now_us() < next_us {
+        if seat.stop.load(.Acquire) { return false }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => return false }
+    }
+    !seat.stop.load(.Acquire)
+}
+
+/// Leaves the last picture there, and nothing that still acts on the other computer.
+priv fn Seat.hold(seat: Seat) needs { bd.native.Native } {
+    seat.link.with { mut l => l.clear() }
+    seat.face.with { mut f =>
+        f.stage = .Reconnecting
+        f.allow = 0
+        f.can_point = false
+        f.stats = ""
+    }
+    seat.settle()
+    bd.native.Native.view_stats(seat.side, "")
+}
+
+/// Forgets what was done here. Answers what was copied last, if anything was.
+priv fn Seat.drain(seat: Seat) -> Option<str> needs { bd.native.Native } {
+    let ev = bd.native.Event {}
+    let copied: Option<str> = .None
+    while bd.native.Native.wait(seat.side, mut ev, 0) != 0 {
+        if ev.kind == bd.native.DECODE_FAILED { seat.bad_picture.store(true, .Release) }
+        if ev.kind == bd.native.CLIPBOARD { copied = .Some(std.text.from_utf8_lossy(bd.native.payload(seat.side, ev))) }
+    }
+    copied
+}
+
+priv fn lost(host: str, text: str = "") -> Parting { Parting { title: "The connection to $host was lost", text: text.clone() } }
+priv fn gave_up(host: str) -> Parting { lost(host, "It did not come back within a minute.") }
+priv fn not_back(host: str) -> Parting { lost(host, "$host does not go on with this visit. You can start a new one.") }
+
+/// Exchanges hellos. Nothing when nobody answers for five seconds or until `end_us`, or after `stop`.
+pub fn greet(stop: Atomic<bool>, sock: bd.link.Sockets, mut ears: bd.link.Ears, to: std.sys.SocketAddr, end_us: u64 = std.u64.MAX) -> Option<(bd.crypt.Answer, bd.crypt.Keys)>
     needs { bd.native.System } {
     let offer = bd.crypt.offer() catch { _ => return .None }
     let packet = std.bytes.Bytes.new()
     for _try in 0..20u64 {
-        if stop.load(.Acquire) { return .None }
+        if stop.load(.Acquire) || bd.link.now_us() >= end_us { return .None }
         bd.link.transmit(sock.main, to, offer.packet)
         let until = bd.link.now_us() + 250_000
         while bd.link.now_us() < until {
@@ -919,8 +1067,9 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
         }
         .Allowed(bits) => {
             s.allow = bits
+            s.takes_back = bits & bd.wire.CAN_RETURN != 0
             seat.face.with { mut f =>
-                f.allow = bits & ~bd.wire.CAN_POINT
+                f.allow = bits & ~(bd.wire.CAN_POINT | bd.wire.CAN_RETURN)
                 f.can_point = bits & bd.wire.CAN_POINT != 0
             }
             seat.settle()
@@ -1063,15 +1212,31 @@ priv fn Session.report(mut s: Session, seat: Seat, now: u64) -> Vec<u8> {
     b.view_of().to_vec()
 }
 
+/// Whether a visit that has stopped only lost its connection, so that the host may well take it back.
+priv fn Session.is_lost(s: Session) -> bool {
+    match s.phase {
+        .In => !s.inbox.broken
+        .Over(.Lost) => true
+        _ => false
+    }
+}
+
 /// Says goodbye if this side is the one leaving. Answers what the person should be told.
 priv fn Session.leave(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, mut ears: bd.link.Ears) -> Option<Parting>
     needs { bd.native.System } {
     match s.phase {
         .Over(.Replaced) => return .Some(Parting { title: "Another connection to ${s.host} took over" })
+        .Over(.Lost) => return .Some(lost(s.host))
         .Over(_) => return .Some(Parting { title: "${s.host} ended the session" })
         _ => {}
     }
-    if !seat.stop.load(.Acquire) { return .Some(Parting { title: "The connection to ${s.host} was lost" }) }
+    if !seat.stop.load(.Acquire) { return .Some(lost(s.host)) }
+    s.goodbye(seat, book, sock, mut ears)
+    .None
+}
+
+/// Tells the host that this visitor leaves, and waits a moment for it to say that it heard.
+priv fn Session.goodbye(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, mut ears: bd.link.Ears) needs { bd.native.System } {
     seat.on_link { mut l =>
         l.tell(sock, .ReleaseAll)
         l.tell(sock, .Bye(.ViewerLeft))
@@ -1080,7 +1245,6 @@ priv fn Session.leave(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sock
     while bd.link.now_us() < until && seat.link.with({ l => l.any({ x => !x.outbox.is_idle() }) }) {
         let _ = s.step(seat, book, sock, mut ears)
     }
-    .None
 }
 
 /// Sends what the person at this computer does, the moment they do it. The host knows already that they

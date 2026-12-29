@@ -29,7 +29,7 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
     let .Some((answer, keys)) = bd.viewer.greet(desk.stop, sock, mut ears, to) else { return }
     // Whoever else has that port learns nothing from us.
     if answer.identity != me.public { return }
-    let bd.crypt.Keys { sealer, opener, binding } = move keys
+    let bd.crypt.Keys { sealer, opener, binding, .. } = move keys
     let link = bd.link.Link { session: answer.session, peer: to, rtt_us: 1_000, sealer: move sealer }
     link.tell(sock, .Keep(me.vouch(binding).to_vec()))
     defer desk.status.with { mut st => st = bd.host.Status {} }

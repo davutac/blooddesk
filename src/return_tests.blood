@@ -1,0 +1,317 @@
+/// What becomes of a visit whose connection is lost, by way of a cable between the two that can be cut.
+namespace bd.viewer
+
+@derive(Copy)
+priv enum Cut {
+    No
+    /// Nothing gets through.
+    All
+    /// The host greets, and nothing else it says gets through. It hears everything, so it does not notice.
+    Deaf
+}
+
+priv layer Cable(move cut: std.sync.Shared<std.sync.Mutex<Cut>>): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let now = std.sync.Shared.with_mutex<Cut, Cut>(cut, |mut c: Cut| -> Cut { c })
+        let gone = match now {
+            .No => false
+            .All => true
+            .Deaf => addr.port() != HOST_PORT && !bytes.is_empty() && bytes[0] != bd.wire.P_REPLY
+        }
+        if gone { return bytes.len() }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+/// Tells the two directions apart. Only the tests that need this use it.
+const HOST_PORT: u16 = 47_931
+
+priv fn pull(cut: std.sync.Shared<std.sync.Mutex<Cut>>, how: Cut) {
+    std.sync.Shared.with_mutex<Cut, ()>(cut, |mut c: Cut| { c = how })
+}
+
+/// Pulls the cable until both have given up on the connection. The host may be a moment later than the viewer.
+priv fn lose(cut: std.sync.Shared<std.sync.Mutex<Cut>>, desk: bd.host.Desk, seat: Seat) -> bool needs { std.tasks.Tasks } {
+    pull(cut, .All)
+    both_lost(desk, seat)
+}
+
+priv fn both_lost(desk: bd.host.Desk, seat: Seat) -> bool needs { std.tasks.Tasks } {
+    within(12_000) { seat.look().stage is .Reconnecting } && within(4_000) { names(desk).is_empty() } && seat.look().allow == 0
+}
+
+/// Has Ann, whom the computer does not know, visit it, and goes on once she is in. `go` answers what went
+/// wrong, if anything did: a task cannot fail a test.
+priv fn visiting(move config: bd.config.HostConfig, given: Option<str>, at: u16, go: (bd.host.Desk, Seat) -> str) needs { bd.native.System, std.sys.Dns } {
+    let desk = bd.host.Desk.new(move config, "Attic")
+    defer desk.close()
+    let ann = bd.crypt.Identity.from_seed([7; 32])
+    let book = Book.new("Ann", .Some(ann), bd.config.ViewerConfig {}, .Some("home"))
+    defer book.close()
+    let seat = Seat.new(1)
+    defer seat.close()
+    scope {
+        let served = fork {
+            let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: at, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+            r.is_some()
+        }
+        defer { let _ = served.join_ok() }
+        defer desk.stop.store(true, .Release)
+        assert within(8_000) { desk.status.with { st => st.port != 0 } }
+        let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+        seat.begin(Order { to: "127.0.0.1:$port", password: .Some((given ?? password).clone()), hidden: true, measure: true })
+        let visit = fork { seat.serve(book) }
+        defer visit.join_ok()
+        defer seat.leave()
+        assert within(8_000) { seat.look().stage is .Live && frames(seat) > 5 }
+        assert go(desk, seat) == ""
+    }
+}
+
+priv fn settings() -> bd.config.HostConfig needs { std.sys.Random } fails { std.os.Errno } {
+    bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
+}
+
+priv fn choosing() -> bd.config.HostConfig needs { std.sys.Random } fails { std.os.Errno } {
+    let config = settings()?
+    config.chosen = .Some(bd.host.choose("correct horse")?)
+    config.use_chosen = true
+    config
+}
+
+/// How the owner knows whoever came first.
+priv fn first(desk: bd.host.Desk) -> u32 { desk.status.with { st => if st.viewers.is_empty() { 0 } else { st.viewers[0].session } } }
+
+/// Whether the visit ended like this, and nobody got in.
+priv fn kept_out(desk: bd.host.Desk, seat: Seat, title: str) -> bool needs { std.tasks.Tasks } {
+    let ended = within(12_000) { seat.look().stage is .Ended { .. } }
+    if seat.look().stage is .Ended { title: said, .. } { ended && said == title && names(desk).is_empty() } else { false }
+}
+
+@tag("video")
+test "a visit goes on after the connection was lost, as often as that happens, though the password has changed" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            visiting(settings()?, .None, 0) { desk, seat =>
+                let visit = first(desk)
+                // This is for those who come later, and she does not become one of them.
+                desk.config.with { mut c => c.allow = bd.wire.ALLOW_ALL }
+                for _i in 0..2u64 {
+                    let password = desk.status.with { st => st.password.clone() }
+                    if !lose(cut, desk, seat) { return "nobody noticed" }
+                    if !(within(2_000) { desk.status.with { st => st.password != password } }) { return "the password is the same" }
+                    // Meant for what she saw before.
+                    bd.native.Native.view_pick(seat.side, bd.native.MENU_STATS, 1)
+                    let before = frames(seat)
+                    pull(cut, .No)
+                    if !(within(10_000) { seat.look().stage is .Live && names(desk) == ["Ann"] && frames(seat) > before + 5 }) { return "she did not come back" }
+                    // Long enough for everything she says at the start.
+                    if (within(300) { seat.look().allow != 0 || desk.status.with({ st => st.viewers.any({ v => v.allow != 0 }) }) }) { return "she may do more than before" }
+                    if seat.look().known { return "what she copied before this first visit would go along" }
+                    if (within(300) { seat.options().stats }) { return "what she did in the meantime counted" }
+                    if first(desk) != visit { return "the owner would not know that it is the same visit" }
+                }
+                // An order from before the connection was lost still finds her.
+                desk.dismiss(visit)
+                if (within(3_000) { seat.look().stage is .Ended { .. } && names(desk).is_empty() }) { "" } else { "she is still in" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "a new password from the owner also keeps out whoever lost the connection" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            visiting(settings()?, .None, 0) { desk, seat =>
+                if !lose(cut, desk, seat) { return "nobody noticed" }
+                desk.rotate.store(true, .Release)
+                if !(within(2_000) { !desk.rotate.load(.Acquire) }) { return "there is no new password" }
+                pull(cut, .No)
+                if kept_out(desk, seat, "Wrong password") { "" } else { "she was not turned away" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "a new password counts even before the computer notices that someone lost the connection" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            visiting(settings()?, .None, 0) { desk, seat =>
+                pull(cut, .All)
+                desk.rotate.store(true, .Release)
+                if !(within(2_000) { !desk.rotate.load(.Acquire) }) { return "there is no new password" }
+                if names(desk).is_empty() { return "it has noticed" }
+                if !both_lost(desk, seat) { return "nobody noticed" }
+                pull(cut, .No)
+                if kept_out(desk, seat, "Wrong password") { "" } else { "she was not turned away" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "whoever is sent away while the connection is lost stays away, though the password is still good" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            visiting(choosing()?, .Some("correct horse"), 0) { desk, seat =>
+                pull(cut, .All)
+                desk.dismiss(first(desk))
+                if !both_lost(desk, seat) { return "nobody noticed" }
+                pull(cut, .No)
+                if kept_out(desk, seat, "Wrong password") { "" } else { "she was not turned away" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "whoever is sent away just after the connection was lost stays away, though nobody needs a password" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            visiting(bd.config.HostConfig { open_lan: true, ..settings()? }, .None, 0) { desk, seat =>
+                let visit = first(desk)
+                if !lose(cut, desk, seat) { return "nobody noticed" }
+                desk.dismiss(visit)
+                if !(within(2_000) { desk.orders.with { o => o.is_empty() } }) { return "nobody listens" }
+                pull(cut, .No)
+                if kept_out(desk, seat, "The connection to Attic was lost") { "" } else { "she was not turned away" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "where nobody needs a password a visit goes on by itself too" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            visiting(bd.config.HostConfig { open_lan: true, ..settings()? }, .None, 0) { desk, seat =>
+                if !lose(cut, desk, seat) { return "nobody noticed" }
+                let before = frames(seat)
+                pull(cut, .No)
+                if (within(10_000) { seat.look().stage is .Live && frames(seat) > before + 5 }) { "" } else { "she did not come back" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "whoever loses only one direction never visits twice, and leaves at once" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            visiting(choosing()?, .Some("correct horse"), HOST_PORT) { desk, seat =>
+                let visit = first(desk)
+                pull(cut, .Deaf)
+                if !(within(12_000) { seat.look().stage is .Reconnecting }) { return "she did not notice" }
+                // She gets in again each time, without hearing of it.
+                let twice = within(4_000) { names(desk) != ["Ann"] }
+                if twice || first(desk) != visit { return "there is not one of her" }
+                let before = frames(seat)
+                pull(cut, .No)
+                if !(within(14_000) { seat.look().stage is .Live && frames(seat) > before + 5 }) { return "she did not come back" }
+                if names(desk) != ["Ann"] || first(desk) != visit { return "it is not the same visit" }
+                pull(cut, .Deaf)
+                if !(within(12_000) { seat.look().stage is .Reconnecting }) { return "she did not notice the second time" }
+                // The computer has let her in again, and she waits to hear of it.
+                if (within(2_500) { names(desk) != ["Ann"] }) { return "there is not one of her any more" }
+                seat.leave()
+                if !(within(1_500) { !seat.taken() }) { return "she had to wait" }
+                if !(seat.look().stage is .Ended { title: "Disconnected", .. }) { return "she did not leave" }
+                if (within(2_000) { names(desk).is_empty() }) { "" } else { "the computer still shows her" }
+            }
+        }
+    }
+}
+
+/// Shares another computer at a port, once there is one to share it at.
+priv fn take_over(desk: bd.host.Desk, port: Atomic<u32>) needs { bd.native.System, std.sys.Dns } {
+    while port.load(.Acquire) == 0 { std.tasks.sleep(std.time.millis(20)) catch { _ => return } }
+    // The one that had it may need a moment to let go.
+    while !desk.stop.load(.Acquire) {
+        let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: port.load(.Acquire).to_u16(), ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+        if r.is_some() { return }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => return }
+    }
+}
+
+@tag("video")
+test "another computer at that address is a question, and hears nothing of what was done before the answer" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            let barn = bd.host.Desk.new(bd.config.HostConfig { open_lan: true, ..settings()? }, "Barn")
+            defer barn.close()
+            scope {
+                let later = Atomic.new(0u32)
+                let served = fork { take_over(barn, later) }
+                defer served.join_ok()
+                defer later.store(1, .Release)
+                defer barn.stop.store(true, .Release)
+                visiting(bd.config.HostConfig { open_lan: true, ..settings()? }, .None, 0) { desk, seat =>
+                    let port = desk.status.with { st => st.port }
+                    if !lose(cut, desk, seat) { return "nobody noticed" }
+                    desk.stop.store(true, .Release)
+                    if !(within(3_000) { desk.status.with { st => st.port == 0 } }) { return "the first one is still there" }
+                    later.store(port.to_u32(), .Release)
+                    if !(within(8_000) { barn.status.with { st => st.port != 0 } }) { return "the second one is not there" }
+                    pull(cut, .No)
+                    if !(within(12_000) { seat.look().stage is .Changed { .. } }) { return "she was not asked" }
+                    bd.native.Native.view_pick(seat.side, bd.native.MENU_STATS, 1)
+                    seat.reply("")
+                    if !(within(8_000) { seat.look().stage is .Live && names(barn) == ["Ann"] }) { return "she did not get in" }
+                    if (within(300) { seat.options().stats }) { "what she did before the answer counted" } else { "" }
+                }
+            }
+        }
+    }
+}
+
+test "only the same computer that asks for the same thing gets what was good for the last session" {
+    let a = bd.crypt.Answer { session: 1, identity: [1; 32], salt: [2; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Rotating, name: "Attic" }
+    let r = Return { identity: [1; 32], lock: .Rotating, salt: [9; 16], key: [3; 32] }
+    // The rotating password has another salt each time, and this does not depend on it.
+    assert still_fits(r, a)
+    a.lock = .Chosen
+    assert !still_fits(r, a)
+    r.lock = .Chosen
+    // The owner chose another one.
+    assert !still_fits(r, a)
+    r.salt = [2; 16]
+    assert still_fits(r, a)
+    // Where nobody needs a password there is none to compare.
+    r.lock = .Open
+    a.lock = .Open
+    r.salt = [9; 16]
+    assert still_fits(r, a)
+    a.identity = [4; 32]
+    assert !still_fits(r, a)
+}
+
+test "the tries to go on get further apart, but not much" {
+    assert [pause_us(n) for n in [0u64, 1, 2, 3, 60]] == [1_000_000, 2_000_000, 4_000_000, 4_000_000, 4_000_000]
+}
