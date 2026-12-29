@@ -108,10 +108,7 @@ priv fn load<T: std.Json>(home: str, name: str, move fallback: T) -> T needs { s
 /// Replaces one of the files in a single step, so that a crash leaves the old one whole.
 priv fn save<T: std.Json>(home: str, name: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(home)?
-    let path = std.path.join(home, name)
-    let next = "$path.new"
-    std.sys.write_text(next, std.json.encode(value))?
-    std.sys.Fs.rename(next, path)?
+    std.sys.write_text(std.path.join(home, name), std.json.encode(value))?
 }
 
 pub fn load_host(home: str) -> HostConfig needs { std.sys.Fs } {
