@@ -7,7 +7,7 @@ namespace bd.p2p
 pub const LIFETIME_S: u64 = 300
 pub const VERSION: u8 = 4
 pub const UNREACHABLE: str = "These networks may block direct UDP. Try another network or a VPN."
-pub const WRONG_KEY: str = "These networks block a direct connection, and your server did not accept the relay key in Settings."
+pub const WRONG_KEY: str = "These networks block a direct connection, and your server did not accept the key in Settings."
 pub const NO_ADDRESS: str = "Neither side has a direct route. Try another network or a VPN."
 pub const MOVED: str = "The network changed. Start again with a new code."
 const DETAILS: u64 = 72

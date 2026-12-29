@@ -2,25 +2,15 @@
 /// `exchange/server/relay.ts` is the other end. Both computers tell it the same secret, and from then on
 /// each gets what the other one sends there. It cannot read any of that.
 ///
-/// It only does so for those who know its owner's key. That key never goes there: what does is a proof that
-/// is only good for this address and the next two minutes.
+/// It only does so for those who know its key. That key never goes there: what does is a proof that is only
+/// good for this address and the next two minutes.
 namespace bd.relay
 
 const JOIN: str = "bd relay"
 const COOKIE: u64 = 16
-pub const KEY_MIN: u64 = 16
-const KEY_MAX: u64 = 128
 /// Until the server answers, and then to keep the place, also in front of a NAT.
 const RETRY_US: u64 = 500_000
 const RENEW_US: u64 = 5_000_000
-
-/// The owner's key in what someone typed or pasted. `exchange/server/relay.ts` takes the same ones.
-pub fn read_key(typed: str) -> Option<str> {
-    let key = typed.trim()
-    if key.len() < KEY_MIN || key.len() > KEY_MAX { return .None }
-    for i in 0..key.len() { if key.byte(i) <= ' ' || key.byte(i) > '~' { return .None } }
-    .Some(key.clone())
-}
 
 pub struct Client {
     server: Option<std.sys.SocketAddr> = .None

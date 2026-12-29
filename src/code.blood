@@ -3,6 +3,9 @@
 ///
 /// The code itself never goes there. The name of the room and the keys of both messages come from it
 /// through Argon2id, so the exchange can neither read them nor put itself between the two computers.
+///
+/// A server of someone's own does nothing for those who do not have its key. The key never goes there:
+/// what does is a proof that is only good for one request.
 namespace bd.code
 
 /// Where rooms are, unless the settings name a server of someone's own.
@@ -14,6 +17,8 @@ const LETTERS: u64 = 8
 const SALT: [u8; 16] = b"blooddesk code 1"
 const NONCE_LEN: u64 = 12
 const NAME_MAX: u64 = 64
+pub const KEY_MIN: u64 = 16
+const KEY_MAX: u64 = 128
 /// More than the exchange ever sends.
 const ANSWER_MAX: u64 = 1_024
 
@@ -55,6 +60,8 @@ pub enum Trouble {
     Gone
     /// Someone else has it.
     Taken
+    /// The server has another key.
+    Refused
     Unreachable
 }
 
@@ -97,26 +104,46 @@ pub fn host_of(server: str) -> str {
     name.split(":")[0].clone()
 }
 
+/// The key of a server in what someone typed or pasted. `exchange/server/key.ts` takes the same ones.
+pub fn read_key(typed: str) -> Option<str> {
+    let key = typed.trim()
+    if key.len() < KEY_MIN || key.len() > KEY_MAX { return .None }
+    for i in 0..key.len() { if key.byte(i) <= ' ' || key.byte(i) > '~' { return .None } }
+    .Some(key.clone())
+}
+
+/// Shows a server that whoever says `said` has its key.
+priv fn prove(key: str, verb: str, said: [u8]) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bd exchange /v1/$verb\n")
+    b.push_bytes(said)
+    std.crypto.hmac_sha256(std.bytes.of_str(key), b)
+}
+
 /// Where to ask `server`, which is empty for `EXCHANGE`.
 priv fn address(server: str, verb: str) -> str {
     if server.is_empty() { return "https://$EXCHANGE/v1/$verb" }
     if server.starts_with(PLAIN) { "$server/v1/$verb" } else { "https://$server/v1/$verb" }
 }
 
-/// Tests can stand in for the network. `server` is empty for `EXCHANGE`.
+/// Tests can stand in for the network.
 pub shareable service Exchange {
-    fn ask(server: str, room: [u8], verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble>;
+    fn ask(r: Room, verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble>;
 }
 
 pub layer Online: Exchange needs { bd.native.Native } {
-    fn ask(server: str, room: [u8], verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
+    fn ask(r: Room, verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
         let out: Vec<u8> = Vec.filled(ANSWER_MAX, 0)
         // Not in the address, because those end up in logs, next to who asked.
+        let said = std.bytes.Bytes.new()
+        said.push_bytes(r.id)
+        said.push_bytes(body)
         let all = std.bytes.Bytes.new()
-        all.push_bytes(room)
-        all.push_bytes(body)
-        let n = bd.native.Native.post(address(server, verb), all, mut out)
+        if !r.server.is_empty() { all.push_bytes(prove(r.key, verb, said)) }
+        all.push_bytes(said)
+        let n = bd.native.Native.post(address(r.server, verb), all, mut out)
         if n >= 0 { return .Ok(out[0..n.to_u64()].to_vec()) }
+        if n == -403 && !r.server.is_empty() { return .Err(.Refused) }
         .Err(if n == -404 { .Gone } else if n == -409 { .Taken } else { .Unreachable })
     }
 }
@@ -131,7 +158,10 @@ pub struct Reply {
 
 /// One side of a room.
 pub struct Room {
+    /// Empty for `EXCHANGE`.
     pub server: str
+    /// What that server wants to know. Always empty for `EXCHANGE`.
+    pub key: str
     id: [u8; 32]
     invite: [u8; 32]
     reply: [u8; 32]
@@ -140,10 +170,12 @@ pub struct Room {
 }
 
 /// The room at `server` that a code opens. Takes about as long as checking a password.
-pub fn Room.of(code: str, server: str = "") -> Room needs { std.sys.Random } fails { std.os.Errno } {
+pub fn Room.of(code: str, server: str = "", key: str = "") -> Room needs { std.sys.Random } fails { std.os.Errno } {
     let root = bd.crypt.stretch(code, SALT, bd.crypt.KDF_MEM_KIB, bd.crypt.KDF_ITERATIONS)
+    // So that nobody without the key can try all codes on what they saw on the way to such a server.
+    if !server.is_empty() { root = std.crypto.hmac_sha256(std.bytes.of_str(key), root) }
     Room {
-        server: server.clone()
+        server: server.clone(), key: if server.is_empty() { "" } else { key.clone() }
         id: bd.crypt.expand(root, "blooddesk room"), invite: bd.crypt.expand(root, "blooddesk room invite")
         reply: bd.crypt.expand(root, "blooddesk room reply"), token: bd.crypt.random32()?
     }
@@ -173,7 +205,7 @@ priv fn Room.ask(r: Room, verb: str, message: [u8]) -> std.Result<Vec<u8>, Troub
     let body = std.bytes.Bytes.new()
     body.push_bytes(r.token)
     body.push_bytes(message)
-    Exchange.ask(r.server, r.id, verb, body)
+    Exchange.ask(r, verb, body)
 }
 
 /// The host leaves its invitation. Again, if the answer got lost.

@@ -35,6 +35,8 @@ priv struct Routers {
     sent: Vec<(u16, std.sys.SocketAddr)> = []
     /// The server carries visits too: between which ports, and how many packets it did.
     relay: bool = false
+    /// Whether it is one of someone's own, which only answers those who know `KEY`.
+    own: bool = false
     /// What the two computers have as its key.
     host_key: str = KEY
     guest_key: str = KEY
@@ -168,7 +170,7 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
         }
         if addr == CLOUD {
             let real = std.sync.Shared.with_mutex<Routers, u16>(state, |mut st: Routers| -> u16 {
-                if st.real == 0 || bytes.len() == 20 { return 0 }
+                if st.real == 0 || bd.stun.is_question(bytes) { return 0 }
                 for part in st.hidden { assert !holds(bytes, part) }
                 if bytes.len() == 88 && bytes[0..8] == std.bytes.of_str("bd relay") {
                     if !st.joined.contains(src) { st.joined.push(src) }
@@ -177,11 +179,11 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
             })
             if real != 0 { return std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(real), bytes)? }
             let (to, packet) = std.sync.Shared.with_mutex<Routers, (u16, Vec<u8>)>(state, |mut st: Routers| -> (u16, Vec<u8>) {
-                if bytes.len() != 20 { return st.pass(src, bytes) }
+                if !bd.stun.is_question(bytes) { return st.pass(src, bytes) }
                 st.asked.push(src)
-                (src, std.bytes.Bytes.into_vec(bd.stun.answer(bytes, outside(src), st.relay)))
+                (src, std.bytes.Bytes.into_vec(bd.stun.answer(bytes, outside(src), st.relay, if st.own { KEY } else { "" })))
             })
-            if to != 0 { let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(to), packet)? }
+            if to != 0 && !packet.is_empty() { let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(to), packet)? }
             return bytes.len()
         }
         if addr == std.sys.SocketAddr.localhost(addr.port()) { return std.sys.Net.send_to(fd, addr, bytes)? }
@@ -400,14 +402,15 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
     let seed = bd.crypt.random32()?
     world.hidden = [bd.crypt.Identity.from_seed(seed).public.to_vec(), std.bytes.of_str(ATTIC), std.bytes.of_str(KEY)]
     let (host_key, guest_key) = (world.host_key.clone(), world.guest_key.clone())
+    world.own = !server.is_empty()
     let routers = std.sync.Shared.new_mutex<Routers>(move world)
     defer std.sync.Shared.release_mutex<Routers>(move routers)
     let handle = routers.share()
-    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone() })
+    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone(), key: if server.is_empty() { "" } else { KEY.clone() } })
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
     provide { BehindRouters(move handle), Names(known, if server.is_empty() { "stun.cloudflare.com" } else { bd.code.host_of(server) }), bd.code.Memory(move door) } {
-        let config = bd.config.HostConfig { seed: std.enc.hex_str(seed), allow: 0, server: server.clone(), relay_key: host_key }
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(seed), allow: 0, server: server.clone(), server_key: host_key.clone() }
         let desk = bd.host.Desk.new(move config, ATTIC)
         defer desk.close()
         let book = Book.new("Guest", .None, bd.config.ViewerConfig {}, .None)
@@ -424,16 +427,27 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
             defer { let _ = served.join_ok() }
             defer desk.stop.store(true, .Release)
             assert within(5_000) { desk.status.with { st => st.port != 0 } }
+            let refused = "$server did not accept the key in Settings."
+            if host_key != KEY {
+                desk.invite(.Start(bd.p2p.VERSION))
+                assert soon(desk, { st => st == .Failed(refused.clone()) })
+                return
+            }
             let code = code_of(desk)
             // The code still leads through the server that it was made with.
             desk.config.with { mut c => c.server = "elsewhere.example.com" }
             assert desk.status.with { st => if st.invitation is .Ready { server: named, .. } { named == server } else { false } }
-            seat.begin(Order { code, server: server.clone(), relay_key: guest_key.clone(), hidden: true, measure: true })
+            seat.begin(Order { code, server: server.clone(), server_key: guest_key.clone(), hidden: true, measure: true })
             let visited = fork {
                 provide { bd.gateway.Route(visitor) } { seat.serve(book) }
             }
             defer visited.join_ok()
             defer seat.leave()
+            if guest_key != KEY {
+                assert within(4_000) { seat.look().stage is .Ended { title: "Couldn’t look up the code", text, .. } && text == refused }
+                desk.invite(.Cancel)
+                return
+            }
             if end is .NoRoute {
                 assert within(4_000) { seat.look().stage is .Ended { text, .. } && text == bd.p2p.NO_ADDRESS }
                 assert names(desk).is_empty()
@@ -447,7 +461,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
                     assert desk.status.with { st => st.invitation is .Connecting } && names(desk).is_empty()
                     assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.joined.is_empty() })
                     desk.invite(.Cancel)
-                    assert within(5_000) { seat.look().stage is .Ended { title: "The visit didn’t start", text, .. } && (text == bd.p2p.WRONG_KEY) == (guest_key != KEY && !guest_key.is_empty()) }
+                    assert within(5_000) { seat.look().stage is .Ended { title: "The visit didn’t start", text, .. } && text != bd.p2p.WRONG_KEY }
                     return
                 }
                 assert within(8_000) { frames(seat) > 3 }
@@ -500,18 +514,12 @@ test "a server of one's own carries the visit where no NAT opens" {
 }
 
 @tag("video")
-test "a server of one's own carries nothing if only one of the two has its key" {
+test "a server of one's own does nothing for a host or a visitor without its key, and they hear why" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
-        let closed = Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true }
-        try_route(HOME, AWAY, false, .Stuck, Routers { host_key: "", ..closed.clone() }, true, "desk.example.com")?
-        try_route(HOME, AWAY, false, .Stuck, Routers { guest_key: "", ..closed.clone() }, true, "desk.example.com")?
-    }
-}
-
-@tag("video")
-test "a visitor with a wrong key for the server hears that this was the reason" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
-        try_route(HOME, AWAY, false, .Stuck, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true, guest_key: "another-key-than-that" }, true, "desk.example.com")?
+        for wrong in ["another-key-than-that", ""] {
+            try_route(HOME, AWAY, false, .NoRoute, Routers { host_key: wrong.clone() }, true, "desk.example.com")?
+            try_route(HOME, AWAY, false, .NoRoute, Routers { guest_key: wrong.clone() }, true, "desk.example.com")?
+        }
     }
 }
 
@@ -522,16 +530,16 @@ test "a direct route for small packets alone does not keep the visit from the se
     }
 }
 
-/// `exchange/server`, for as long as its input is open. It says which port it has.
+/// `exchange/server`, for as long as its input is open. It says which ports it has.
 priv const NODE: str = """
-import { Relay } from "./exchange/server/relay.ts"
 import { serve } from "./exchange/server/server.ts"
-console.log((await serve(0, 0, new Relay(process.argv.at(-1)))).stunPort)
+const { port, stunPort } = await serve(0, 0, process.argv.at(-1), Infinity, true)
+console.log(port, stunPort)
 process.stdin.on("end", () => process.exit()).resume()
 """
 
 @tag("video", "node")
-test "the real server of one's own carries a visit, and learns nothing about the host" {
+test "the real server of one's own passes on codes and visits, but only with its key, and learns nothing about the host" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         let node = std.sys.command("node")
         node.args = ["--input-type=module", "--eval", NODE.clone(), KEY.clone()]
@@ -539,7 +547,23 @@ test "the real server of one's own carries a visit, and learns nothing about the
         defer child.abort()
         let said = std.bytes.Bytes.new()
         while !said.to_str()?.contains("\n") { assert child.read_stdout_within(mut said, 20_000_000_000)? > 0 }
-        let real = std.num.parse_u64(said.to_str()?.trim())?.to_u16()
+        let ports = said.to_str()?.trim().split(" ")
+        provide { bd.code.Online } {
+            let server = "http://127.0.0.1:${ports[0]}"
+            let host = bd.code.Room.of("K7QF-2MPA", server, KEY)?
+            let guest = bd.code.Room.of("K7QF-2MPA", server, KEY)?
+            let (invite, reply) = (std.bytes.of_str("invite"), std.bytes.of_str("reply"))
+            assert host.open(invite).is_none() && guest.join() == .Ok(invite.clone())
+            for wrong in ["another-key-than-that", ""] {
+                let eve = bd.code.Room.of("K7QF-2MPA", server, wrong)?
+                assert eve.join() == .Err(.Refused) && eve.open(invite) == .Some(.Refused)
+            }
+            assert guest.answer(bd.code.Reply { name: "Ann", reply: reply.clone() }).is_none()
+            assert host.look() == .Ok(.Some(bd.code.Reply { name: "Ann", reply: reply.clone() }))
+            host.close()
+            assert guest.is_gone()
+        }
+        let real = std.num.parse_u64(ports[1])?.to_u16()
         for world in [Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true, real }, Routers { narrow: true, relay: true, real }] {
             try_route(HOME, AWAY, false, .Connected, world.clone(), true, "desk.example.com")?
         }

@@ -22,8 +22,8 @@ pub struct Order {
     pub code: str = ""
     /// Where that code leads, as `HostConfig.server`.
     pub server: str = ""
-    /// As `HostConfig.relay_key`.
-    pub relay_key: str = ""
+    /// As `HostConfig.server_key`.
+    pub server_key: str = ""
     /// Tried before asking.
     pub password: Option<str> = .None
     /// Decodes without a window.
@@ -475,7 +475,7 @@ priv fn no_room(why: bd.code.Trouble, server: str) -> Parting {
         .Gone if !server.is_empty() => Parting { title: "That code doesn’t work", text: "A code lasts five minutes and works once. Both computers need the same server in Settings, and this one uses $server." }
         .Gone => Parting { title: "That code doesn’t work", text: "Check it with the other person. A code lasts five minutes and works once." }
         .Taken => Parting { title: "That code was already used", text: "Ask for a new one." }
-        .Unreachable => Parting { title: "Couldn’t look up the code", text: bd.host.no_exchange(server) }
+        .Refused | .Unreachable => Parting { title: "Couldn’t look up the code", text: bd.host.no_exchange(server, why) }
     }
 }
 
@@ -497,7 +497,7 @@ priv fn verify(book: Book, raw: [u8]) -> std.Result<bd.p2p.Invite, Parting> need
 
 /// Prefer a normal outbound connection. Only if the host cannot take one over IPv4 do we ask
 /// this router for a lease, for the host to connect to. Both NATs may also open for each other.
-priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book: Book, room: bd.code.Room, key: str, raw: [u8], invite: bd.p2p.Invite,
+priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book: Book, room: bd.code.Room, raw: [u8], invite: bd.p2p.Invite,
     n: bd.native.Network, local: std.sys.SocketAddr, mut gateway: bd.gateway.Client) -> std.Result<(Meeting, bd.crypt.Answer, bd.crypt.Keys), Parting> needs { bd.native.System, std.sys.Dns } {
     let wall = bd.p2p.now_s()
     if invite.expires <= wall { return .Err(expired()) }
@@ -509,8 +509,8 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
         mine.six = .Some(local.with_port(port))
     } else {
         mine.four = bd.gateway.direct4(n, port)
-        // Ours carries nothing, whatever the invite says, and others only do for those with a key.
-        if !room.server.is_empty() && !key.is_empty() { mine.relay = invite.routes.relay }
+        // Ours carries nothing, whatever the invite says.
+        if !room.server.is_empty() { mine.relay = invite.routes.relay }
         if invite.routes.six.is_some() && bd.gateway.direct6(n, 1024) is .Some(addr) {
             mine.six = bd.gateway.direct6(n, sock.listen(mut ears, addr) ?? 0)
         }
@@ -519,7 +519,7 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
             // Two NATs only open for each other if both sides know what the other one shows. A host without one
             // may still have a firewall, which opens in the same way.
             if invite.routes.nat.is_some() || invite.routes.four.is_some() {
-                stun.start(bd.link.now_us())
+                stun.start(bd.link.now_us(), room.key)
                 stun.found(bd.stun.server(room.server), bd.link.now_us())
             }
             let packet = std.bytes.Bytes.with_capacity(2048)
@@ -559,7 +559,7 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
         }
         defer watch.join_ok()
         defer done.store(true, .Release)
-        await_host(seat, sock, mut ears, path, key, gone, invite, until_us, mut gateway, mut stun)
+        await_host(seat, sock, mut ears, path, room.key, gone, invite, until_us, mut gateway, mut stun)
     }
     // Do not leave the owner with a question about someone who is not there any more.
     if out.is_err() && !gone.load(.Acquire) { room.close() }
@@ -631,7 +631,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     let local = std.sys.SocketAddr.unspecified(0)
     let n = bd.native.Network {}
     if !o.code.is_empty() {
-        let room = bd.code.Room.of(o.code, o.server) catch { _ => return .Some(no_room(.Unreachable, o.server)) }
+        let room = bd.code.Room.of(o.code, o.server, o.server_key) catch { _ => return .Some(no_room(.Unreachable, o.server)) }
         let raw = match room.join() {
             .Err(why) => return .Some(no_room(why, o.server))
             .Ok(b) => b
@@ -660,7 +660,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     let meeting: Option<Meeting> = .None
     let greeting: Option<(bd.crypt.Answer, bd.crypt.Keys)> = .None
     let to = if request is .Some((room, raw, invite)) {
-        match meet(seat, mut sock, mut ears, book, room, o.relay_key, raw, invite, n, local, mut gateway) {
+        match meet(seat, mut sock, mut ears, book, room, raw, invite, n, local, mut gateway) {
             .Err(e) => return .Some(e)
             .Ok((m, answer, keys)) => {
                 let peer = m.peer

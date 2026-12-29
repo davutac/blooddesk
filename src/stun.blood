@@ -11,6 +11,9 @@ pub const SERVER: str = "stun.cloudflare.com"
 const PORT: u64 = 3478
 const COOKIE: u32 = 0x2112_A442
 const HEADER: u64 = 20
+/// MESSAGE-INTEGRITY-SHA256 with its value, which shows a server of someone's own that we have its key.
+const PROOF: u32 = 0x001C_0020
+const PROOF_LEN: u32 = 36
 /// Without a value. Only a server of someone's own says so: it also carries visits.
 const RELAYS: u16 = 0xC0BD
 const TRIES: u64 = 3
@@ -38,6 +41,8 @@ priv enum Phase {
 pub struct Client {
     phase: Phase = .Idle
     server: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0)
+    /// Empty for ours, which answers everyone.
+    key: str = ""
     /// Only an answer to the outstanding request has it.
     id: [u8; 12] = [0; 12]
     tries: u64 = 0
@@ -63,8 +68,8 @@ pub fn Client.relay(c: Client) -> Option<std.sys.SocketAddr> {
 /// The network has another public address now.
 pub fn Client.lost(c: Client) -> bool { c.moved }
 
-/// From here it waits for `found`.
-pub fn Client.start(mut c: Client, now: u64) { c = Client { phase: .Looking, due_us: now + LOOKUP_US } }
+/// From here it waits for `found`. `key` is as `bd.code.Room.key`.
+pub fn Client.start(mut c: Client, now: u64, key: str = "") { c = Client { phase: .Looking, key: key.clone(), due_us: now + LOOKUP_US } }
 
 pub fn Client.found(mut c: Client, server: Option<std.sys.SocketAddr>, now: u64) needs { std.sys.Random } {
     if !(c.phase is .Looking) { return }
@@ -99,10 +104,15 @@ pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> 
     if c.phase is .Known { c.ask(now) }
     if !(c.phase is .Asking) { return }
     if c.tries >= TRIES { c.give_up(now); return }
-    let b = std.bytes.Bytes.with_capacity(HEADER)
-    b.push_u32_be(0x0001_0000)
+    let b = std.bytes.Bytes.with_capacity(HEADER + PROOF_LEN.to_u64())
+    b.push_u32_be(0x0001_0000 | (if c.key.is_empty() { 0 } else { PROOF_LEN }))
     b.push_u32_be(COOKIE)
     b.push_bytes(c.id)
+    if !c.key.is_empty() {
+        let proof = std.crypto.hmac_sha256(std.bytes.of_str(c.key), b)
+        b.push_u32_be(PROOF)
+        b.push_bytes(proof)
+    }
     c.due_us = now + (250_000u64 << c.tries)
     c.tries += 1
     send(c.server, b)

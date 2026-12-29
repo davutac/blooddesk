@@ -3,16 +3,22 @@ name: blooddesk
 
 services:
   exchange:
-    build: .
+    build:
+      context: .
+      # Otherwise Node stays as old as the first build, without the fixes since then.
+      pull: true
     init: true
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # Whatever happens to it, the rest of the computer goes on.
+    mem_limit: 512m
+    pids_limit: 100
     environment:
-      # What the apps need to have visits relayed. Without one, no visit is.
-      RELAY_KEY: ${RELAY_KEY:-}
-      # Megabits a second for all relayed visits together. Empty for no cap.
+      # What the apps need to use the server. It does nothing for anyone else.
+      SERVER_KEY: ${SERVER_KEY:?Put SERVER_KEY=your-key into the file .env}
+      # Megabits a second for all relayed visits together. Empty for no cap, 0 to relay none.
       RELAY_MBIT: ${RELAY_MBIT:-}
     ports:
       # Tells computers which address and port their router shows (STUN), and carries visits that find no
@@ -25,6 +31,12 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 200
     environment:
       DOMAIN: ${DOMAIN:?Put DOMAIN=your.domain into the file .env}
     ports:

@@ -166,8 +166,9 @@ it("lets nobody take all the rooms", async () => {
 });
 
 it("stops a flood before it reaches the rooms", async () => {
-	// It counts anew every minute, which must not begin in the middle of this.
-	const left = 60_000 - (Date.now() % 60_000);
+	// It counts anew every minute, which must not begin in the middle of this. It goes by the real time,
+	// and `Date.now` stands still here.
+	const left = 60_000 - (new Date().getTime() % 60_000);
 	if (left < 10_000) {
 		await new Promise((resolve) => {
 			setTimeout(resolve, left);

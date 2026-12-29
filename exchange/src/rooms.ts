@@ -20,6 +20,10 @@ const ROOMS_PER_NETWORK = 200;
 const STRANGE_PER_SOURCE = 60;
 const STRANGE_PER_NETWORK = 600;
 const MINUTE_MS = 60_000;
+/** How many sources and networks to count in a minute, which takes about 50 MB. */
+const COUNTED = 500_000;
+/** Going through all rooms takes a while, so not for every question. */
+const SWEEP_MS = 1000;
 
 export const VERBS = ["open", "join", "reply", "poll", "close"] as const;
 export type Verb = (typeof VERBS)[number];
@@ -63,6 +67,12 @@ export class Counter {
 	/** Counts one more, and answers whether that was not too many. */
 	allows({ source, network }: Origin): boolean {
 		this.sweep();
+		// A network may have more sources than there is memory for, so one that is over its limit adds no
+		// more. In a flood from everywhere, those who were here before it go on.
+		const isFull = this.counts.size >= COUNTED && !this.counts.has(`source ${source}`);
+		if (isFull || (this.counts.get(`network ${network}`) ?? 0) >= this.perNetwork) {
+			return false;
+		}
 		const isWithin = (limit: number, key: string): boolean => {
 			const count = (this.counts.get(key) ?? 0) + 1;
 			this.counts.set(key, count);
@@ -85,9 +95,53 @@ export class Counter {
 	}
 }
 
+/** A number of places, of which no source and no network can take all. */
+export class Places {
+	private readonly taken = new Map<string, number>();
+	private readonly limits: Record<"all" | "source" | "network", number>;
+
+	constructor(all: number, source: number, network: number) {
+		this.limits = { all, source, network };
+	}
+
+	/** Takes one, if there is one left. */
+	take(origin: Origin): boolean {
+		const wanted = this.of(origin);
+		if (wanted.some(([key, limit]) => (this.taken.get(key) ?? 0) >= limit)) {
+			return false;
+		}
+		for (const [key] of wanted) {
+			this.taken.set(key, (this.taken.get(key) ?? 0) + 1);
+		}
+		return true;
+	}
+
+	/** Gives back one that was taken. */
+	leave(origin: Origin): void {
+		for (const [key] of this.of(origin)) {
+			const left = (this.taken.get(key) ?? 0) - 1;
+			if (left > 0) {
+				this.taken.set(key, left);
+			} else {
+				this.taken.delete(key);
+			}
+		}
+	}
+
+	private of({ source, network }: Origin): Array<[string, number]> {
+		return [
+			["all", this.limits.all],
+			[`source ${source}`, this.limits.source],
+			[`network ${network}`, this.limits.network],
+		];
+	}
+}
+
 /** Keeps rooms in memory only. After a restart, a host that still waits for a reply opens its room again. */
 export class RoomList {
 	private readonly rooms = new Map<string, Room>();
+	private readonly places = new Places(ROOMS, ROOMS_PER_SOURCE, ROOMS_PER_NETWORK);
+	private swept = 0;
 	private readonly strangers = new Counter(STRANGE_PER_SOURCE, STRANGE_PER_NETWORK);
 	private readonly isEqual: (a: Uint8Array, b: Uint8Array) => boolean;
 
@@ -99,7 +153,10 @@ export class RoomList {
 	/** Repeating a request whose answer got lost has the same result. */
 	ask({ verb, room: id, token, message, origin }: Question): Answer {
 		const now = Date.now();
-		this.sweep();
+		if (Math.abs(now - this.swept) >= SWEEP_MS) {
+			this.sweep();
+		}
+		this.removeIfOver(id, now);
 		const room = this.rooms.get(id);
 		const isHost = this.isOf(room?.host, token);
 		const isVisitor = this.isOf(room?.visitor, token);
@@ -112,7 +169,7 @@ export class RoomList {
 			if (room) {
 				return { status: isHost ? 200 : 409 };
 			}
-			if (!this.hasSpace(origin)) {
+			if (!this.places.take(origin)) {
 				return { status: 503 };
 			}
 			this.rooms.set(id, {
@@ -144,7 +201,7 @@ export class RoomList {
 			return { status: 404 };
 		}
 		if (verb === "close") {
-			this.rooms.delete(id);
+			this.remove(id);
 			return { status: 200 };
 		}
 		if (!isHost) {
@@ -156,22 +213,26 @@ export class RoomList {
 
 	/** Forgets the rooms whose time is over or whose host is gone. */
 	sweep(): void {
-		const now = Date.now();
+		this.swept = Date.now();
 		this.strangers.sweep();
-		for (const [id, { ends, seen }] of this.rooms) {
-			if (ends <= now || seen + SILENCE_MS <= now) {
-				this.rooms.delete(id);
-			}
+		for (const id of this.rooms.keys()) {
+			this.removeIfOver(id, this.swept);
 		}
 	}
 
-	private hasSpace({ source, network }: Origin): boolean {
-		const origins = Array.from(this.rooms.values(), ({ origin }) => origin);
-		return (
-			origins.length < ROOMS &&
-			origins.filter((other) => other.source === source).length < ROOMS_PER_SOURCE &&
-			origins.filter((other) => other.network === network).length < ROOMS_PER_NETWORK
-		);
+	private removeIfOver(id: string, now: number): void {
+		const room = this.rooms.get(id);
+		if (room && (room.ends <= now || room.seen + SILENCE_MS <= now)) {
+			this.remove(id);
+		}
+	}
+
+	private remove(id: string): void {
+		const room = this.rooms.get(id);
+		if (room) {
+			this.rooms.delete(id);
+			this.places.leave(room.origin);
+		}
 	}
 
 	private isOf(owner: Uint8Array | undefined, token: Uint8Array): boolean {

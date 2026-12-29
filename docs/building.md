@@ -16,8 +16,8 @@ Windows that needs Inno Setup 6.
 
 While you work on it: `blood test`, then `blood check`, `blood lint` and
 `blood build -o build/blooddesk`. `blood test --skip-tag video` leaves out what needs a graphics chip,
-and `blood test --skip-tag node` the one test that has the server in `exchange/server/` carry a visit, which
-needs Node 26.
+and `blood test --skip-tag node` the one test that has the server in `exchange/server/` pass on a code and
+carry a visit, which needs Node 26.
 
 The tests in `src/internet_tests.blood` run a host and a viewer with a synthetic picture. They
 exercise the background host, temporary UDP leases, reverse connections, several kinds of NAT, IPv6, and
@@ -64,6 +64,10 @@ It only answers over HTTPS, unless the owner of a server [wants otherwise](self-
 
 An address is an IPv4 address or an IPv6 /64, a network an IPv4 /24 or an IPv6 /48. A visit needs about
 four requests of the first kind. The two computers in a room are only subject to the last row.
+
+A server of your own turns down everyone without [its key](self-hosting.md#the-key) before any of this. It
+also closes connections that take longer than 10 seconds for a request. Without HTTPS, it keeps at most 200
+open for one address, 1,000 for its network and 5,000 in all.
 
 The address is `EXCHANGE` in `src/code.blood`. Every released version looks there, so keep it working,
 and put it online before releasing a version that needs it.

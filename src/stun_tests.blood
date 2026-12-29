@@ -3,11 +3,22 @@ namespace bd.stun
 priv const CLOUD: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xA29F_CF00), 3478)
 priv const SEEN: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0102), 50001)
 
-/// What a server answers to someone at `addr`. For tests of whole visits too.
-pub fn answer(request: [u8], addr: std.sys.SocketAddr, relays: bool = false) -> std.bytes.Bytes {
-    assert request.len() == HEADER && std.bytes.load_u32_be(request, 0) == 0x0001_0000 && std.bytes.load_u32_be(request, 4) == COOKIE
-    let .V4 { ip, .. } = addr else { assert false }
+/// Whether `packet` asks a server for an address.
+pub fn is_question(packet: [u8]) -> bool { packet.len() >= HEADER && packet[0..2] == [0, 1] && std.bytes.load_u32_be(packet, 4) == COOKIE }
+
+/// What a server answers to someone at `addr`: nothing without the proof that they know its key, if it has
+/// one. For tests of whole visits too.
+pub fn answer(request: [u8], addr: std.sys.SocketAddr, relays: bool = false, key: str = "") -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
+    if key.is_empty() {
+        assert request.len() == HEADER && std.bytes.load_u32_be(request, 0) == 0x0001_0000
+    } else {
+        if request.len() == HEADER { return move b }
+        assert request.len() == 56 && std.bytes.load_u32_be(request, 0) == 0x0001_0024 && std.bytes.load_u32_be(request, 20) == PROOF
+        if request[24..] != std.crypto.hmac_sha256(std.bytes.of_str(key), request[0..20]) { return move b }
+    }
+    assert is_question(request)
+    let .V4 { ip, .. } = addr else { assert false }
     b.push_u32_be(if relays { 0x0101_0018 } else { 0x0101_0014 })
     b.push_bytes(request[4..20])
     // Something else comes first, with padding.
@@ -62,6 +73,25 @@ test "the answer of the server is read, and a forged or broken one is not" {
         let again = sent(mut c, 50)
         c.hear(CLOUD, answer(again, SEEN, true), 60)
         assert c.address() == .Some(SEEN) && c.relay() == .Some(CLOUD)
+    }
+}
+
+test "a server of one's own only hears questions with a proof of its key" {
+    provide { std.sys.Random.Live } {
+        let c = Client {}
+        c.start(0, "0123456789abcdef")
+        c.found(.Some(CLOUD), 0)
+        c.id = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        let q = sent(mut c, 0)
+        // The same as in exchange/server/server.test.ts.
+        assert std.enc.hex_str(q) == "000100242112a442000102030405060708090a0b001c0020c89acfc116127c533a110c28dbcf214658a116ce767a17be28ddeb6b268ec3cd"
+        assert answer(q, SEEN, true, "another-key-than-that").is_empty()
+        c.hear(CLOUD, answer(q, SEEN, true, "0123456789abcdef"), 10)
+        assert c.address() == .Some(SEEN) && c.relay() == .Some(CLOUD)
+        // Another code may lead to ours.
+        c.start(20)
+        c.found(.Some(CLOUD), 20)
+        assert sent(mut c, 20).len() == 20
     }
 }
 

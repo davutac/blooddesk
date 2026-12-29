@@ -40,8 +40,8 @@ pub struct HostConfig {
     pub use_chosen: bool = false
     /// Where codes lead, here and when visiting others. Empty for the one of BloodDesk.
     pub server: str = ""
-    /// What that server wants to know before it relays a visit. Empty: it does not.
-    pub relay_key: str = ""
+    /// What that server wants to know before it does anything. Empty for the one of BloodDesk.
+    pub server_key: str = ""
 }
 
 @derive(std.Json, Eq, Show)

@@ -3,7 +3,8 @@ import type { Socket } from "node:dgram";
 import { once } from "node:events";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-import { isKey, JOIN, JOINED, prove, REFUSED, Relay, WRONG_KEY } from "./relay.ts";
+import { isKey, prove } from "./key.ts";
+import { JOIN, JOINED, REFUSED, Relay, WRONG_KEY } from "./relay.ts";
 import { carry, serve } from "./server.ts";
 
 const HOST = { address: "192.0.2.1", port: 40_000 };
@@ -12,6 +13,8 @@ const EVE = { address: "203.0.113.9", port: 60_000 };
 const PICTURE = Buffer.alloc(1200, 7);
 const KEY = "the key of the owner";
 const NO_COOKIE = Buffer.alloc(16);
+const HEADER = Buffer.from("000100242112a442000102030405060708090a0b", "hex");
+const STUN = Buffer.concat([HEADER, Buffer.from("001c0020", "hex"), prove(KEY, HEADER)]);
 
 type Who = typeof HOST;
 
@@ -176,19 +179,17 @@ it("carries as much as there is, or as much as the owner allows", () => {
 });
 
 it("survives a packet from port 0, which nobody can answer", () => {
-	const stun = Buffer.from("000100002112a442000102030405060708090a0b", "hex");
 	const relay = new Relay(KEY);
-	expect(carry(stun, ANN.address, ANN.port, relay)).toMatchObject(ANN);
-	for (const data of [stun, question(secret("a"), NO_COOKIE), PICTURE]) {
-		expect(carry(data, ANN.address, 0, relay)).toBeUndefined();
+	expect(carry(STUN, ANN.address, ANN.port, KEY, relay)).toMatchObject(ANN);
+	for (const data of [STUN, question(secret("a"), NO_COOKIE), PICTURE]) {
+		expect(carry(data, ANN.address, 0, KEY, relay)).toBeUndefined();
 	}
 });
 
-it("works next to STUN on one port, and only where there is a relay", async () => {
+it("works next to STUN on one port, unless the owner wants no relay", async () => {
 	vi.useRealTimers();
-	const stun = Buffer.from("000100002112a442000102030405060708090a0b", "hex");
-	for (const relay of [new Relay(KEY), undefined]) {
-		const server = await serve(0, 0, relay);
+	for (const mbit of [Infinity, 0]) {
+		const server = await serve(0, 0, KEY, mbit);
 		const [a, b] = [await open(), await open()];
 		const say = async (socket: Socket, data: Buffer, hears = socket): Promise<Buffer> => {
 			const heard = once(hears, "message");
@@ -196,15 +197,15 @@ it("works next to STUN on one port, and only where there is a relay", async () =
 			const [answer]: Array<unknown> = await heard;
 			return Buffer.isBuffer(answer) ? answer : Buffer.alloc(0);
 		};
-		expect((await say(a, stun)).includes(Buffer.from("c0bd0000", "hex"))).toBe(relay !== undefined);
-		if (relay) {
+		expect((await say(a, STUN)).includes(Buffer.from("c0bd0000", "hex"))).toBe(mbit > 0);
+		if (mbit > 0) {
 			for (const socket of [a, b]) {
 				const cookie = await say(socket, question(secret("a"), NO_COOKIE));
 				await say(socket, question(secret("a"), cookie.subarray(8)));
 			}
 			expect(await say(a, PICTURE, b)).toEqual(PICTURE);
 			// Asking for one's address does not go to the other side.
-			expect((await say(b, stun)).readUInt16BE(0)).toBe(0x01_01);
+			expect((await say(b, STUN)).readUInt16BE(0)).toBe(0x01_01);
 		}
 		a.close();
 		b.close();

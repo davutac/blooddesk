@@ -1,4 +1,4 @@
-# Only what the Dockerfile copies. The .env next to it has the key of the relay.
+# Only what the Dockerfile copies. The .env next to it has the key of the server.
 *
 !package.json
 !src

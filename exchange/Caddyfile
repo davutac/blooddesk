@@ -1,4 +1,15 @@
 {
+	# Nothing here changes while it runs.
+	admin off
+	persist_config off
+	servers {
+		# A request is one small packet. Do not wait long for the rest of one.
+		timeouts {
+			read_header 10s
+			read_body 10s
+			idle 30s
+		}
+	}
 	log {
 		# It would record who asked whenever something goes wrong.
 		exclude http.log.error http.handlers.reverse_proxy

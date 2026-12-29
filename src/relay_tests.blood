@@ -50,9 +50,3 @@ test "a place at the relay takes a cookie, and is kept until the visit starts" {
     c.stop()
     assert c.is_idle() && sent(mut c, 60_000_000).is_empty()
 }
-
-test "a key for the relay is long enough and has nothing in it that gets lost on the way" {
-    assert read_key("  0123456789abcdef\n") == .Some("0123456789abcdef")
-    assert read_key("~".repeat(128)) == .Some("~".repeat(128))
-    for bad in ["", "0123456789abcde", "~".repeat(129), "a key with some spaces", "ein-schlüssel-12345"] { assert read_key(bad).is_none() }
-}

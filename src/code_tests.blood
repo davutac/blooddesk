@@ -13,6 +13,7 @@ pub struct Held {
 pub struct Rooms {
     /// Who runs it. Anyone else is not there.
     pub server: str = ""
+    pub key: str = ""
     pub all: Vec<Held> = []
     pub down: bool = false
     /// Everything anyone has sent.
@@ -53,15 +54,19 @@ pub fn Rooms.ask(mut st: Rooms, room: str, verb: str, body: [u8]) -> std.Result<
 }
 
 pub layer Memory(move state: std.sync.Shared<std.sync.Mutex<Rooms>>): Exchange {
-    fn ask(server: str, room: [u8], verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
-        let id = std.enc.hex_str(room)
-        std.sync.Shared.with_mutex<Rooms, std.Result<Vec<u8>, Trouble>>(state, |mut st: Rooms| -> std.Result<Vec<u8>, Trouble> { if st.server == server { st.ask(id, verb, body) } else { .Err(.Unreachable) } })
+    fn ask(r: Room, verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
+        let id = std.enc.hex_str(r.id)
+        std.sync.Shared.with_mutex<Rooms, std.Result<Vec<u8>, Trouble>>(state, |mut st: Rooms| -> std.Result<Vec<u8>, Trouble> {
+            if st.server != r.server { return .Err(.Unreachable) }
+            if st.key != r.key { return .Err(.Refused) }
+            st.ask(id, verb, body)
+        })
     }
 }
 
 /// For tests that have nothing to do with codes.
 pub layer Nowhere: Exchange {
-    fn ask(_server: str, _room: [u8], _verb: str, _body: [u8]) -> std.Result<Vec<u8>, Trouble> { assert false }
+    fn ask(_r: Room, _verb: str, _body: [u8]) -> std.Result<Vec<u8>, Trouble> { assert false }
 }
 
 test "a code is read the way people type it, and names of computers are not codes" {
@@ -94,6 +99,30 @@ test "only a server that says so is asked without HTTPS" {
         ("http://192.0.2.7:8787", "http://192.0.2.7:8787/v1/join", "192.0.2.7"), ("http://attic", "http://attic/v1/join", "attic")] {
         assert address(server, "join") == url
         assert host_of(server) == host
+    }
+}
+
+test "the key of a server is long enough and has nothing in it that gets lost on the way" {
+    assert read_key("  0123456789abcdef\n") == .Some("0123456789abcdef")
+    assert read_key("~".repeat(128)) == .Some("~".repeat(128))
+    for bad in ["", "0123456789abcde", "~".repeat(129), "a key with some spaces", "ein-schlüssel-12345"] { assert read_key(bad).is_none() }
+}
+
+test "a server of one's own gets a proof of its key for each request, and rooms that nobody finds without it" {
+    provide { std.sys.Random.Live } {
+        let key = "0123456789abcdef"
+        let mine = Room.of("K7QF-2MPA", "desk.example.com", key)?
+        // The same as in exchange/server/server.test.ts.
+        let said = std.bytes.of_str("${"r".repeat(32)}${"t".repeat(32)}")
+        assert std.enc.hex_str(prove(key, "join", said)) == "f7b008116e6675b4c6adcebd0d00e599eadc4f5d0f63b3bc774c8674cfc82931"
+        assert prove(key, "join", said) != prove(key, "open", said)
+        let again = Room.of("K7QF-2MPA", "desk.example.com", key)?
+        assert again.id == mine.id && again.invite == mine.invite && again.reply == mine.reply
+        let other = Room.of("K7QF-2MPA", "desk.example.com", "another-key-than-that")?
+        // Ours has no key, whatever the settings say, and its rooms stay where released versions look for them.
+        let ours = Room.of("K7QF-2MPA", "", key)?
+        assert ours.key.is_empty() && ours.id == Room.of("K7QF-2MPA")?.id
+        for r in [other, ours] { assert r.id != mine.id && r.invite != mine.invite && r.reply != mine.reply }
     }
 }
 
