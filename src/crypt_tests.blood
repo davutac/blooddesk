@@ -122,6 +122,33 @@ test "replayed, forged and ancient packets are dropped" {
     }
 }
 
+/// Lets packets come in some order, and answers whether each was taken once.
+priv fn taken_once(key: std.crypto.AesGcmKey, mut t: std.Tape) -> bool {
+    let from = Sealer { key: key.clone() }
+    let to = Opener { key: key.clone() }
+    let wire = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let taken = Set.new<u64>()
+    let highest: u64 = 0
+    for _i in 0..t.uint_span(1, 40) {
+        // Some way back, or a little or a lot further on.
+        let pn = if t.bool() { highest - std.num.min(t.uint_span(0, 1_100), highest) } else { highest + t.uint_span(1, if t.bool() { 2_000 } else { 70 }) }
+        t.show("packet", pn)
+        from.next = pn
+        from.seal(1, "", mut wire)
+        if to.open(wire, mut plain).is_some() {
+            if !taken.insert(pn) { return false }
+            highest = std.num.max(highest, pn)
+        } else if !taken.contains(pn) && highest - pn < 1024 { return false }
+    }
+    true
+}
+
+test "no packet is taken twice, and none that is only a little late is lost" {
+    let key = std.crypto.AesGcmKey.new([7; 32])?
+    verify.property(trials: 500) { mut t => taken_once(key, mut t) }
+}
+
 test "a proof needs the right password, salt and session" {
     let k = stretch("correct horse", [1; 16], 1024, 1)
     assert prove(k, [2; 32]) == prove(stretch("correct horse", [1; 16], 1024, 1), [2; 32])

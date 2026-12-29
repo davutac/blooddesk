@@ -99,7 +99,8 @@ pub struct Sealer {
 pub struct Opener {
     key: std.crypto.AesGcmKey
     highest: u64 = 0
-    seen: [u64; 16] = [0; 16]
+    /// The last 1024. One word more than they fill, because `mark` clears the one it moves into all at once.
+    seen: [u64; 17] = [0; 17]
 }
 
 pub struct Keys {
@@ -326,7 +327,7 @@ priv fn Opener.is_fresh(o: Opener, pn: u64) -> bool {
     if pn > o.highest { return true }
     let age = o.highest - pn
     if age >= 1024 { return false }
-    (o.seen[(pn / 64) % 16] >> (pn % 64)) & 1 == 0
+    (o.seen[(pn / 64) % 17] >> (pn % 64)) & 1 == 0
 }
 
 priv fn Opener.mark(mut o: Opener, pn: u64) {
@@ -334,11 +335,11 @@ priv fn Opener.mark(mut o: Opener, pn: u64) {
         // Clear the words the window moves over.
         let from = o.highest / 64
         let to = pn / 64
-        let steps = std.num.min(to - from, 16)
-        for i in 0..steps { o.seen[(from + 1 + i) % 16] = 0 }
+        let steps = std.num.min(to - from, 17)
+        for i in 0..steps { o.seen[(from + 1 + i) % 17] = 0 }
         o.highest = pn
     }
-    o.seen[(pn / 64) % 16] |= 1u64 << (pn % 64)
+    o.seen[(pn / 64) % 17] |= 1u64 << (pn % 64)
 }
 
 /// Decrypts `packet` into `out`. Answers the packet number, or nothing when the packet is forged,

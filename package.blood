@@ -25,5 +25,5 @@ Package {
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }
-    test_deps: [Dep { name: "ui.doc", source: .Blood }]
+    test_deps: [Dep { name: "ui.doc", source: .Blood }, Dep { name: "verify", source: .Blood }]
 }
