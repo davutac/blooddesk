@@ -9,10 +9,11 @@ Remove BloodDesk from the list with the minus button and allow it again. Builds 
 of the same team keep their permissions, and so do releases. `scripts/package-mac.sh` uses your "Apple
 Development" one if you have it.
 
-**Updates.** BloodDesk looks for a newer version on GitHub when it starts and every six hours, and says so
-on Home. "Update" there gets it, puts it in the place of this one and starts it. Nothing happens without
-that click. It ends open connections, so BloodDesk says when there are any. Every release is signed, and
-one with a wrong signature is turned down. "Look for updates" in Settings turns the looking off, and
+**Updates.** BloodDesk looks for a newer version on GitHub when it starts and every six hours. When there is
+one, "Update" appears in the title bar, next to Settings. It gets the new version, puts it in the place of
+this one and starts it. Nothing happens without that click. It ends open connections, so BloodDesk asks once
+more when there are any. With many tabs open there is a red dot on Settings instead, and the button is in
+there. Every release is signed, and one with a wrong signature is turned down. "Look for updates" in Settings turns the looking off, and
 `blooddesk update` does it all in a terminal. BloodDesk has to be in a folder it may write to, so not in
 the disk image it came in.
 
@@ -27,7 +28,8 @@ the disk image it came in.
 helper and the virtual monitor. Windows asks for an administrator if any of them is there. Your settings stay
 in `%APPDATA%\BloodDesk`.
 
-**Tabs.** Home is always the first one. It shows this computer with its password, and all the others.
+**Tabs.** Home is always the first one. It shows this computer with its password at the left,
+and all the others beside it.
 A computer with an open tab says so there, and leads back to its tab instead of connecting a second time.
 A green dot marks the tabs that are connected.
 The plus, or Command-T, goes there for the next address. Command-W closes a tab, but never Home. On
@@ -41,7 +43,7 @@ Command-W in it, ends the visit. Closing the window with the tabs closes the oth
 
 **Connecting.** Hover over a computer on Home and click Connect, double-click the computer, or select it
 with Tab and press Enter. You can also type a computer name or IP address and press Enter. Click an
-address under your own computer's name to copy it. If two addresses are shown, each copies separately.
+address under your own computer's name to copy it. If several are shown, each copies separately.
 
 ### Over the internet
 

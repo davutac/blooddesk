@@ -245,6 +245,8 @@ pub struct App {
     pub looks: bool = true
     pub looked_us: u64 = 0
     pub update: bd.update.State = bd.update.State {}
+    /// What the update would end is on show, with the question whether to go on.
+    pub offer: bool = false
     /// How many bytes of a newer version are here.
     pub loaded: u64 = 0
     /// When to see whether what runs in the background is from an older version.
@@ -297,6 +299,8 @@ pub enum Msg {
     ToggleExtra { which: Extra }
     ToggleLooks
     Look
+    /// Shows what an update would end, or hides that.
+    Offer
     Update
     UseRotating
     UseOwn
@@ -770,6 +774,7 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native } {
     a.carry()
     // They belong to the button in the band, and to one visit.
     if a.options is .Some(d) && !a.may_choose(d.tab) { a.options = .None }
+    if a.front != 0 { a.offer = false }
     let open = if a.options is .Some(d) { d.tab } else { 0 }
     let side: u32 = 0
     for t in a.tabs {
@@ -1124,7 +1129,9 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             if home is .Some(dir) { bd.config.save_update(dir, bd.config.UpdateConfig { looks: a.looks }) catch { _ => a.trouble = LOST } }
         }
         .Look => a.look(around, bd.link.now_us())
+        .Offer => a.offer = !a.offer
         .Update => {
+            a.offer = false
             a.trouble = ""
             a.loaded = 0
             if a.update.news is .Newer { release } && a.update.doing is .Nothing { let _ = around.chores.try_send(.Some(release.clone())) }

@@ -89,7 +89,7 @@ test "the plus finds the address field, and home has no cross" {
 /// Visitors with the sessions 1 to `n`, who may use everything.
 priv fn guests(n: u32) -> Vec<bd.wire.Visitor> { [bd.wire.Visitor { session: i, name: "Attic", allow: bd.wire.ALLOW_ALL } for i in 1..=n] }
 
-priv fn me_id() -> ui.Id { root_id().child("home").child("connect").child("this").child("me") }
+priv fn me_id() -> ui.Id { root_id().child("home").child("connect").child("split").child("this").child("all").child("me") }
 
 test "the password stays in sight while someone is connected" {
     for n in 1..=5u32 {
@@ -98,7 +98,7 @@ test "the password stays in sight while someone is connected" {
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-        assert w.slab.v.decl.find(me_id().child("top").child("lock").child("code")).is_some()
+        assert w.slab.v.decl.find(me_id().child("lock").child("code")).is_some()
         assert w.slab.v.decl.find(me_id().child("guests")).is_some()
     }
 }
@@ -112,7 +112,7 @@ test "every visitor has switches of their own, and a screen reader says whose" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
     let list = me_id().child("guests")
-    let barn = list.child("guest").index(2).child("may")
+    let barn = list.child("guest").index(2).child("do").child("may")
     assert w.a11y.speak(barn.child("Mouse").child("switch")) == "Mouse for Barn, switch, checked"
     assert w.a11y.speak(barn.child("Sound").child("switch")) == "Sound for Barn, switch"
 }
@@ -147,21 +147,52 @@ priv fn newer() -> bd.update.State {
     bd.update.State { news: .Newer { release: bd.update.Release { version: "9.1.0", file: "x", size: 200, sum: "" } } }
 }
 
-test "home offers a newer version once nothing else is in the way" {
-    let fine = bd.native.CAN_CAPTURE | bd.native.CAN_CONTROL
-    for (access, doing, line, button) in [
-        (fine, bd.update.Doing.Nothing, true, true), (fine, bd.update.Doing.Loading, true, false), (fine, bd.update.Doing.Placed, true, false)
-        (fine | bd.native.WALLED, bd.update.Doing.Nothing, false, false)
-    ] {
-        let a = bd.app.App { name: "x", width: MIN_W, sharing: .On, access, update: newer() }
+test "the band offers a newer version, and says first what that ends" {
+    let button = root_id().child("band").child("update")
+    for doing in [bd.update.Doing.Nothing, .Loading, .Placed] {
+        let a = bd.app.App { name: "x", width: MIN_W, height: MIN_H, sharing: .On, update: newer() }
         a.update.doing = doing
-        let w = ui.Scene.open<bd.app.Msg>(1_024, MIN_W, HEIGHT)
+        assert press(a, button, .None, .None) == (if doing is .Nothing { "update" } else { "" })
+        a.viewers = guests(1)
+        assert press(a, button, .None, .None) == (if doing is .Nothing { "offer" } else { "" })
+    }
+    let a = bd.app.App { name: "x", width: MIN_W, height: MIN_H, sharing: .Busy, viewers: guests(1), update: newer(), offer: true }
+    let panel = ui.key("window").child("offer").child("place").child("panel")
+    let ask = panel.child("do")
+    for own_buttons in [false, true] {
+        a.own_buttons = own_buttons
+        let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-        let row = me_id().child("news")
-        assert w.slab.v.decl.find(row).is_some() == line
-        assert w.slab.v.decl.find(row.child("update")).is_some() == button
+        let (.Some(under), .Some(over)) = (w.rect_of(panel), w.rect_of(button)) else { assert false; return }
+        assert under.x + under.w == over.x + over.w && under.x >= 0.0
+    }
+    for page in [bd.app.Page.Connect, .Settings] {
+        a.page = page
+        assert press(a, ask.child("update"), .None, .None) == "update"
+        assert press(a, ask.child("later"), .None, .None) == "offer"
+        assert press(a, ui.Id.none(), .Some((4.0, MIN_H - 4.0)), .None) == "offer"
+        assert press(a, ui.Id.none(), .None, .Some(.Escape)) == "offer"
+    }
+}
+
+test "a newer version never takes room from the tabs" {
+    for own_buttons in [false, true] {
+        for n in 0..=8u32 {
+            for width in [MIN_W, WIDTH, 2_400.0] {
+                let a = with_tabs(n, width)
+                a.own_buttons = own_buttons
+                let before = tab_w(a)
+                a.update = newer()
+                assert offers(a) != .Nothing && tab_w(a) == before
+                let (from, to) = free_strip(a)
+                assert width - from - to >= 24.0
+                // The settings have the button too, so the dot leads there.
+                a.front = n
+                if n > 0 { assert offers(a) == .Nothing }
+            }
+        }
     }
 }
 
@@ -204,7 +235,7 @@ test "the settings say which version this is only where it can change" {
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-        let card = root_id().child("home").child("settings").child("all").child("list").child("card")
+        let card = cards_id().child("card")
         assert w.slab.v.decl.find(card.child("version").child("update")).is_some() == can
         assert w.slab.v.decl.find(card.child("looks")).is_some() == can
     }
@@ -212,7 +243,7 @@ test "the settings say which version this is only where it can change" {
 
 test "a computer with an open tab says so, and its button leads there" {
     let spot = bd.app.Spot { key: "aa", name: "Attic", os: bd.wire.OS_MAC, addr: "10.0.0.2" }
-    let list = root_id().child("home").child("connect").child("list")
+    let list = others_id().child("list")
     let asking: bd.viewer.Stage = .Asking { chosen: false, note: "", fingerprint: "" }
     let ended: bd.viewer.Stage = .Ended { title: "Disconnected", text: "" }
     for near in [true, false] {
@@ -267,7 +298,7 @@ priv fn give(mut w: ui.Scene<bd.app.Msg>, mut a: bd.app.App, mut sh: ui.FakeShel
 }
 
 test "the button of a computer comes with the mouse, and one press on it is enough" {
-    let list = root_id().child("home").child("connect").child("list")
+    let list = others_id().child("list")
     for near in [true, false] {
         let a = with_tabs(0, WIDTH)
         let spots: Vec<bd.app.Spot> = [bd.app.Spot { key: "aa", name: "Attic", os: bd.wire.OS_MAC, addr: "10.0.0.2" }, bd.app.Spot { key: "bb", name: "Barn", os: bd.wire.OS_MAC, addr: "10.0.0.3" }]
@@ -351,6 +382,8 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                     .Fingerprint => s.push("fingerprint")
                 }
                 .GetCode => s.push("get code")
+                .Offer => s.push("offer")
+                .Update => s.push("update")
                 .LetIn => s.push("allow")
                 .DropCode => s.push("cancel")
                 .Go { .. } => s.push("go")
@@ -439,18 +472,17 @@ test "the options are as high as what is in them, and never higher than the wind
 test "copy controls stay separate at the smallest window size" {
     let a = bd.app.App { name: "Study", sharing: .On, width: MIN_W, height: MIN_H, addrs: ["192.168.201.123", "192.168.202.123"] }
     a.take_code("abc-def-ghj")
-    let top = me_id().child("top")
-    let addresses = top.child("who").child("addresses")
+    let addresses = me_id().child("addresses")
     for i in 0..2u64 {
         assert press(a, addresses.child("ip").index(i), .None, .None) == "address $i"
     }
-    let copy = top.child("lock").child("code").child("Copy password")
+    let copy = me_id().child("lock").child("code").child("Copy password")
     assert press(a, copy, .None, .None) == "password"
     a.copied = .Some(.Password)
     assert press(a, copy, .None, .None) == "password"
     a.page = .Settings
     a.fingerprint = "K7QF-2MPA-9XTR"
-    let card = root_id().child("home").child("settings").child("all").child("list").child("card")
+    let card = cards_id().child("card")
     a.height = 960.0
     assert press(a, card.child("identity").child("Copy fingerprint"), .None, .None) == "fingerprint"
 }
@@ -461,7 +493,7 @@ test "typing an address leaves the field and the Connect button in place" {
     w.prefer(.Instant)
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-    let go = root_id().child("home").child("connect").child("head").child("go").child("connect")
+    let go = others_id().child("go").child("connect")
     let .Some(field) = w.rect_of(address_id()) else { assert false; return }
     let .Some(button) = w.rect_of(go) else { assert false; return }
     assert field.x + field.w < button.x && button.x + button.w <= MIN_W
@@ -528,31 +560,49 @@ test "a changed fingerprint needs a deliberate choice" {
     assert press(a, row.child("anyway"), .None, .None) == "confirm"
 }
 
-test "the guest list opens on whole rows and leaves space to connect" {
-    let a = bd.app.App { name: "Study", sharing: .Busy, width: MIN_W, height: MIN_H, viewers: guests(8), update: newer() }
+test "every visitor can be reached, and none of them is in the way of the next visit" {
+    let a = bd.app.App { name: "Study", sharing: .Busy, width: MIN_W, height: MIN_H, viewers: guests(8) }
     let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
     w.prefer(.Instant)
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-    let list = me_id().child("guests")
-    let .Some(box) = w.rect_of(list) else { assert false; return }
+    let guest = me_id().child("guests").child("guest")
     let .Some(field) = w.rect_of(address_id()) else { assert false; return }
-    assert std.f32.floor(box.h / GUEST_H) * GUEST_H == box.h
-    assert box.y + box.h < field.y && field.y + field.h < MIN_H
-    give(mut w, mut a, mut sh, .Wheel { x: box.x + 8.0, y: box.y + 8.0, dy: 800.0 })
-    let .Some(last) = w.rect_of(list.child("guest").index(8).child("act")) else { assert false; return }
-    assert last.y >= box.y && last.y + last.h <= box.y + box.h
+    let .Some(first) = w.rect_of(guest.index(1).child("do").child("act")) else { assert false; return }
+    // The first one is there without scrolling, and all of them stay beside the field.
+    assert first.y + first.h <= MIN_H && first.x + first.w < field.x && field.y + field.h < MIN_H
+    give(mut w, mut a, mut sh, .Wheel { x: 100.0, y: MIN_H * 0.5, dy: 4_000.0 })
+    let .Some(last) = w.rect_of(guest.index(8).child("do").child("act")) else { assert false; return }
+    assert last.y >= BAND && last.y + last.h <= MIN_H
+    assert w.rect_of(address_id()) == .Some(field)
+}
+
+test "the settings are one column in the middle, however wide the window is" {
+    for width in [MIN_W, WIDTH, 1_440.0, 2_400.0] {
+        let a = bd.app.App { name: "Study", page: .Settings, sharing: .On, width, height: HEIGHT, can_update: true, fingerprint: "K7QF-2MPA-9XTR", service: bd.native.SERVICE_READY }
+        let w = ui.Scene.open<bd.app.Msg>(2_048, width, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let under: f32 = 0.0
+        for name in ["sharing", "visitors", "online", "card"] {
+            let .Some(card) = w.rect_of(cards_id().child(name)) else { assert false; return }
+            assert card.w == LIST_W && card.x == (width - LIST_W) / 2.0
+            if under > 0.0 { assert card.y - under == INSIDE }
+            under = card.y + card.h
+        }
+    }
 }
 
 test "the pencil opens the password editor and revealing a draft is optional" {
     let a = bd.app.App { name: "Study", sharing: .On, width: MIN_W, height: MIN_H }
     a.choices.own = true
-    let edit = me_id().child("top").child("lock").child("code").child("Change password")
+    let edit = me_id().child("lock").child("code").child("Change password")
     assert press(a, edit, .None, .None) == "change"
     a.page = .Settings
     a.choosing = true
     a.draft.set("example draft")
-    let row = root_id().child("home").child("settings").child("all").child("list").child("sharing").child("choose")
+    let row = cards_id().child("sharing").child("choose")
     assert prompt_id(a) == row.child("draft")
     assert press(a, row.child("show"), .None, .None) == "reveal"
     a.show_draft = true
@@ -563,7 +613,7 @@ test "the pencil opens the password editor and revealing a draft is optional" {
 
 test "the server for codes can be changed, but not to something that is none" {
     let a = bd.app.App { name: "Study", page: .Settings, width: MIN_W, height: 1_200.0 }
-    let card = root_id().child("home").child("settings").child("all").child("list").child("online")
+    let card = cards_id().child("online")
     assert press(a, card.child("own").child("change"), .None, .None) == "change server"
     a.naming = true
     assert prompt_id(a) == card.child("name").child("server")
@@ -582,9 +632,9 @@ test "the server for codes can be changed, but not to something that is none" {
 }
 
 test "the network grid leaves room for a focus ring and grows with the window" {
-    let list = root_id().child("home").child("connect").child("list")
+    let list = others_id().child("list")
     let tiles = list.child("tiles")
-    for (width, columns) in [(MIN_W, 4u64), (WIDTH, 4), (1_340.0, 5)] {
+    for (width, columns) in [(MIN_W, 2u64), (WIDTH, 3), (1_340.0, 5)] {
         let a = with_tabs(0, width)
         for i in 0..6u64 {
             a.spots.push(bd.app.Spot { key: "pc$i", name: "Study $i", os: bd.wire.OS_MAC, addr: "192.168.201.23" })
@@ -598,12 +648,16 @@ test "the network grid leaves room for a focus ring and grows with the window" {
         let .Some(last) = w.rect_of(tiles.child("line").index(0).child("pc${columns - 1}")) else { assert false; return }
         assert first.x >= box.x + RING && first.y >= box.y + RING
         assert last.x + last.w <= box.x + box.w - RING
+        // The grid ends where the field above it does.
+        let .Some(button) = w.rect_of(others_id().child("go").child("connect")) else { assert false; return }
+        let .Some(field) = w.rect_of(address_id()) else { assert false; return }
+        assert last.x + last.w - REACH == button.x + button.w && first.x + REACH == field.x
         assert w.rect_of(tiles.child("line").index(1).child("pc$columns")).is_some()
     }
 }
 
 test "one code leads over the internet and the owner decides on Home" {
-    let row = me_id().child("internet")
+    let row = me_id().child("internet").child("do")
     for width in [MIN_W, WIDTH] {
         let a = bd.app.App { name: "Study", sharing: .Off, width, height: MIN_H, now_s: 10 }
         assert press(a, row.child("code"), .None, .None) == ""
@@ -615,7 +669,7 @@ test "one code leads over the internet and the owner decides on Home" {
         a.update = newer()
         a.invitation = .Ready { code: "K7QF-2MPA", server: "", expires: 310 }
         a.server = "a-server-with-a-rather-long-name.example.com:8443"
-        assert press(a, row.child("copy"), .None, .None) == "code"
+        assert press(a, me_id().child("internet").child("code").child("Copy code"), .None, .None) == "code"
         assert press(a, row.child("cancel"), .None, .None) == "cancel"
         assert press(a, row.child("allow"), .None, .None) == ""
         for name in ["Ann", "A visitor with a name that is much longer than the row has room for"] {
@@ -823,4 +877,11 @@ priv fn w_has(a: bd.app.App, id: ui.Id) -> bool {
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
     w.rect_of(id).is_some()
+}
+
+test "the level in the small screen only rises on the way in, and is gone when the visit is over" {
+    let way: Vec<bd.viewer.Stage> = [.Reaching, .Asking { chosen: false, note: "", fingerprint: "" }, .Checking, .Live]
+    for i in 1..way.len() { assert level(way[i]) > level(way[i - 1]) }
+    assert level(way[0]) > 0.0 && level(.Live) == 1.0
+    assert level(.Ended { title: "", text: "" }) == 0.0
 }

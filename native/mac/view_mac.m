@@ -744,7 +744,7 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
     self.needsDisplay = YES;
 }
 - (void)drawRect:(NSRect)dirty {
-    [grey(0x0F, 0.82) setFill];
+    [color_of(0x110E0F, 0.82) setFill];
     [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:8 yRadius:8] fill];
     [[self lines] drawWithRect:NSInsetRect(self.bounds, 12, 9) options:NSStringDrawingUsesLineFragmentOrigin];
 }
