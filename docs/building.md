@@ -40,8 +40,21 @@ and [`cf`](https://developers.cloudflare.com/cf/), which `npm ci` installs. In t
 | `npm run deploy` | put it online at `exchange.blooddesk.app` |
 
 One Durable Object keeps all codes in memory, so the number of objects never grows and nothing stays
-behind. Never use its storage: Cloudflare can restore that for 30 days. If the object restarts, the
-hosts open their codes again. Logs and traces are off, because they would record who used it.
+behind. Never use its storage: Cloudflare can restore that for 30 days. If the object restarts, hosts
+that still wait for a reply open their codes again. Logs and traces are off, because they would record
+who used it.
+
+It only answers over HTTPS, and it limits everyone who asks:
+
+| Who | At most |
+|---|---|
+| Someone without a place in a room, who may be guessing codes | 60 requests a minute, and 600 for their network |
+| One address | 20 open codes, and 200 for its network |
+| Everyone together | 20,000 open codes |
+| Any address, before it reaches the object | about 1,200 requests a minute, and 12,000 for its network |
+
+An address is an IPv4 address or an IPv6 /64, a network an IPv4 /24 or an IPv6 /48. A visit needs about
+four requests of the first kind. The two computers in a room are only subject to the last row.
 
 The address is `EXCHANGE` in `src/code.blood`. Every released version looks there, so keep it working,
 and put it online before releasing a version that needs it.

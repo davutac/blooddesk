@@ -8,7 +8,10 @@ export default defineConfig({
 		entrypoint,
 		// EXCHANGE in src/code.blood. Released versions look for it there, so it has to stay.
 		domains: ["exchange.blooddesk.app"],
-		// Nothing may record who asked for what. `enabled` alone would only stand for the logs.
+		// No second way in, around the rules of that domain.
+		workersDev: false,
+		previewUrls: false,
+		// Nothing here may record who asked for what. `enabled` alone would only stand for the logs.
 		observability: {
 			logs: { enabled: false },
 			traces: { enabled: false },
@@ -20,8 +23,16 @@ export default defineConfig({
 			Rooms: exports.durableObject({ storage: "sqlite" }),
 		},
 		env: {
-			// One computer asks about once every two seconds. Several may share an address.
-			LIMIT: bindings.rateLimit({ namespace: "4780", simple: { limit: 300, period: 60 } }),
+			// Enough for every room that one source or network may have in src/index.ts: per minute, a
+			// host asks 30 times and a visitor 20 times.
+			SOURCE_LIMIT: bindings.rateLimit({
+				namespace: "4780",
+				simple: { limit: 1200, period: 60 },
+			}),
+			NETWORK_LIMIT: bindings.rateLimit({
+				namespace: "4781",
+				simple: { limit: 12_000, period: 60 },
+			}),
 		},
 	},
 });
