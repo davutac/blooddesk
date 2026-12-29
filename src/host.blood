@@ -1290,12 +1290,16 @@ priv fn open_internet(sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys
             gateway.start(n, internet.four)
         }
     }
-    if internet.four == 0 && (ip != std.sys.Ipv4Addr.UNSPECIFIED || bd.gateway.direct6(n, 1024).is_none()) { return .None }
+    if ip == std.sys.Ipv4Addr.UNSPECIFIED && bd.gateway.direct6(n, 1024) is .Some(addr) {
+        internet.six = sock.listen(mut ears, addr) ?? 0
+    }
+    if internet.four == 0 && internet.six == 0 { return .None }
     .Some(move internet)
 }
 
-priv fn Internet.offer(i: Internet, gateway: bd.gateway.Client) -> std.sys.SocketAddr {
-    bd.gateway.direct4(i.network, i.four) ?? gateway.mapped() ?? bd.gateway.direct6(i.network, i.six) ?? bd.p2p.OUTBOUND
+priv fn Internet.offer(i: Internet, gateway: bd.gateway.Client) -> bd.p2p.Routes {
+    let four = bd.gateway.direct4(i.network, i.four)
+    bd.p2p.Routes { four: if four.is_some() { four } else { gateway.mapped() }, six: bd.gateway.direct6(i.network, i.six) }
 }
 
 /// Keep the internet listener open only for an outstanding invite or its visitors. The main
@@ -1313,23 +1317,15 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
         if s.invitation.active() && now >= i.check_us {
             i.check_us = now + 5_000_000
             let current = bd.native.Routes.primary()
+            let offered = i.offer(gateway)
+            // Computers change their IPv6 address now and then. That matters only if nothing else is left.
             let changed = current.ipv4 != i.network.ipv4 || current.gateway != i.network.gateway ||
-                i.offer(gateway) is .V6 { .. } && current.ipv6 != i.network.ipv6
+                offered.six.is_some() && offered.four.is_none() && current.ipv6 != i.network.ipv6
             if changed { s.cancel_invite(bd.p2p.MOVED) }
         }
-        if gateway.lost() && s.invitation.active() { s.cancel_invite(bd.p2p.MOVED) }
+        if gateway.lost() && s.invitation.active() && i.offer(gateway).is_empty() { s.cancel_invite(bd.p2p.MOVED) }
         if s.invitation.needs_invite() && !gateway.pending() {
-            // Only bind a globally addressed IPv6 socket when we need it. Keep the private
-            // IPv4 socket for a reverse connection if the other computer lacks IPv6.
-            if i.six == 0 && ip == std.sys.Ipv4Addr.UNSPECIFIED && i.offer(gateway) == bd.p2p.OUTBOUND &&
-                bd.gateway.direct6(i.network, 1024) is .Some(addr) {
-                i.six = sock.listen(mut ears, addr) ?? 0
-            }
-            if i.four == 0 && i.six == 0 {
-                s.invitation.stop("Couldn’t open the internet connection.")
-            } else {
-                s.invitation.offer(s.me, i.offer(gateway), now, bd.p2p.now_s())
-            }
+            s.invitation.offer(s.me, i.offer(gateway), now, bd.p2p.now_s())
         }
         s.internet = .Some(i)
     }

@@ -18,7 +18,8 @@ While you work on it: `blood test`, then `blood check`, `blood lint` and
 `blood build -o build/blooddesk`. `blood test --skip-tag video` leaves out what needs a graphics chip.
 
 The tests in `src/internet_tests.blood` run a host and a viewer with a synthetic picture. They
-exercise the background host, temporary UDP leases, reverse connections and IPv6 over loopback.
+exercise the background host, temporary UDP leases, reverse connections, IPv6, and what happens when
+IPv4 or IPv6 is blocked, over loopback.
 They reject DNS requests, exchange codes in memory, and never contact your router.
 `src/gateway_tests.blood` checks the router protocol, expiry, renewal and removal. To check a real
 router pair, use two computers on different networks and follow
