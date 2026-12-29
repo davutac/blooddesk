@@ -4,8 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  # A trial run: builds and signs everything, but publishes nothing.
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,7 +28,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check that the tag is BloodDesk's version
-        if: github.ref_type == 'tag'
         run: |
           version="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/update.blood)"
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -198,7 +195,6 @@ jobs:
 
       # It becomes the latest release only once every file is there.
       - name: Publish
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

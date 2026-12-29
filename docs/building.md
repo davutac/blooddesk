@@ -78,8 +78,7 @@ and put it online before releasing a version that needs it.
 2. Tag the commit with the same number and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 
 GitHub then builds for both systems, has Apple look the Mac version over, and publishes the release. It
-becomes the latest one only when every file is there. To try all of that without publishing, start the
-Release workflow by hand on a branch.
+becomes the latest one only when every file is there.
 
 It needs these secrets, in the repository's environment "Prod":
 
