@@ -1,0 +1,49 @@
+/// Has a server of someone's own carry a visit, if the two computers cannot reach each other directly.
+/// `exchange/server/relay.ts` is the other end. Both computers tell it the same secret, and from then on
+/// each gets what the other one sends there. It cannot read any of that.
+namespace bd.relay
+
+const JOIN: str = "bd relay"
+const COOKIE: u64 = 16
+/// Until the server answers, and then to keep the place, also in front of a NAT.
+const RETRY_US: u64 = 500_000
+const RENEW_US: u64 = 5_000_000
+
+pub struct Client {
+    server: Option<std.sys.SocketAddr> = .None
+    secret: [u8; 32] = [0; 32]
+    /// Shows the server that this address is really ours.
+    cookie: [u8; 16] = [0; 16]
+    due_us: u64 = 0
+}
+
+pub fn Client.is_idle(c: Client) -> bool { c.server.is_none() }
+
+pub fn Client.start(mut c: Client, server: std.sys.SocketAddr, secret: [u8; 32], now: u64) {
+    c = Client { server: .Some(server), secret, due_us: now }
+}
+
+pub fn Client.stop(mut c: Client) { c = Client {} }
+
+pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> ()) {
+    let .Some(server) = c.server else { return }
+    if now < c.due_us { return }
+    c.due_us = now + RETRY_US
+    let b = std.bytes.Bytes.with_capacity(JOIN.len() + 32 + COOKIE)
+    b.push_str(JOIN)
+    b.push_bytes(c.secret)
+    b.push_bytes(c.cookie)
+    send(server, b)
+}
+
+/// Either a cookie to ask again with, or whether we are in.
+pub fn Client.hear(mut c: Client, from: std.sys.SocketAddr, packet: [u8], now: u64) {
+    let at = JOIN.len()
+    if c.server != .Some(from) || packet.len() <= at || packet[0..at] != std.bytes.of_str(JOIN) { return }
+    if packet.len() == at + 1 {
+        if packet[at] == 1 { c.due_us = now + RENEW_US }
+    } else if packet.len() == at + COOKIE && packet[at..] != c.cookie {
+        let _ = std.slice.copy_bytes(mut c.cookie, packet[at..])
+        c.due_us = now
+    }
+}

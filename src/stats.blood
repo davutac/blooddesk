@@ -38,6 +38,8 @@ pub struct Known {
     pub fps: u32 = 0
     pub rtt_us: u32 = 0
     pub queue_us: u32 = 0
+    /// A server carries the visit.
+    pub relayed: bool = false
     /// Packets that came, and those of them that had to be sent again, since the visit began.
     pub received: u64 = 0
     pub repaired: u64 = 0
@@ -103,7 +105,7 @@ pub fn Meter.tell(mut m: Meter, now_us: u64, k: Known, shown: [Shown]) -> str {
         ("Bitrate", if begun { "${tenths(m.bytes * 8_000 / spent)} Mbit/s" } else { NOTHING })
         ("Delay", delay)
         ("Decoding", middle(move decoding))
-        ("Round trip", ms(k.rtt_us))
+        ("Round trip", if k.relayed { "${ms(k.rtt_us)}, through your server" } else { ms(k.rtt_us) })
         ("Network queue", ms(k.queue_us))
         ("Packet loss", if got == 0 { NOTHING } else { "${tenths(lost * 100_000 / got)}%" })
         ("Sound", m.sound(k.sound, begun))

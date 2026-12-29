@@ -43,7 +43,7 @@ and [`cf`](https://developers.cloudflare.com/cf/), which `npm ci` installs. In t
 | `docker compose up -d --build` | run it on a [server of your own](self-hosting.md) |
 
 The rules are in `src/rooms.ts` and `src/request.ts`, which both share. `src/index.ts` is only for Cloudflare.
-`server/` is only for Docker: Node without any packages, and an answer to STUN requests. `npm test` runs the
+`server/` is only for Docker: Node without any packages, an answer to STUN requests, and the relay, which `src/relay.blood` talks to. `npm test` runs the
 first in Cloudflare's runtime and the second in Node.
 
 One Durable Object keeps all codes in memory, so the number of objects never grows and nothing stays

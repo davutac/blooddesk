@@ -354,6 +354,7 @@ priv enum Phase {
 priv struct Session {
     session: u32
     invited_from: Option<std.sys.SocketAddr> = .None
+    relayed: bool = false
     opener: bd.crypt.Opener
     inbox: bd.channel.Inbox = bd.channel.Inbox {}
     frames: bd.video.Assembler = bd.video.Assembler {}
@@ -499,6 +500,7 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
         mine.six = .Some(local.with_port(port))
     } else {
         mine.four = bd.gateway.direct4(n, port)
+        mine.relay = invite.routes.relay
         if invite.routes.six.is_some() && bd.gateway.direct6(n, 1024) is .Some(addr) {
             mine.six = bd.gateway.direct6(n, sock.listen(mut ears, addr) ?? 0)
         }
@@ -561,13 +563,17 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
 priv fn await_host(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, path: bd.p2p.Path, gone: Atomic<bool>,
     invite: bd.p2p.Invite, until_us: u64, mut gateway: bd.gateway.Client, mut stun: bd.stun.Client) -> std.Result<Meeting, Parting> needs { bd.native.System } {
     let packet = std.bytes.Bytes.with_capacity(2048)
+    // The host decides when to give up on a direct route. Until then nothing but this goes there.
+    let relay = bd.relay.Client {}
+    if path.routes.relay is .Some(at) { relay.start(at, path.secret(), bd.link.now_us()) }
     let next_us: u64 = 0
     while !seat.stop.load(.Acquire) {
         let now = bd.link.now_us()
         if now >= until_us || bd.p2p.now_s() >= invite.expires { return .Err(expired()) }
         gateway.tick(now)
         stun.tick(now) { to, p => bd.link.transmit(sock.main, to, p) }
-        let only_nat = path.routes.four.is_none() && path.routes.six.is_none() && gateway.mapped().is_none()
+        relay.tick(now) { to, p => bd.link.transmit(sock.main, to, p) }
+        let only_nat = path.routes.four.is_none() && path.routes.six.is_none() && path.routes.relay.is_none() && gateway.mapped().is_none()
         if gateway.lost() && path.routes.is_empty() || stun.lost() && only_nat { return .Err(Parting { title: "Connection lost", text: bd.p2p.MOVED }) }
         if now >= next_us {
             next_us = now + 1_000_000
@@ -578,6 +584,7 @@ priv fn await_host(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, pa
             let got = if i < 64 { bd.link.receive(sock.main, mut packet) } else { sock.receive_invited(true, mut packet) }
             let .Some(from) = got else { continue }
             stun.hear(from, packet, now)
+            relay.hear(from, packet, now)
             if path.heard(.Host, from, packet) {
                 return .Ok(Meeting { path: path.clone(), peer: from, identity: invite.identity, expires: invite.expires, until_us })
             }
@@ -705,7 +712,8 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         // That size was chosen for the first display.
         let recall = if last.display == 0 { last.size } else { bd.wire.Size {} }
         let invited_from: Option<std.sys.SocketAddr> = if meeting.is_some() { .Some(to) } else { .None }
-        let s = Session { session: answer.session, invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall }
+        let relayed = if meeting is .Some(m) { m.path.routes.relay == .Some(m.peer) } else { false }
+        let s = Session { session: answer.session, relayed, invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall }
         while s.phase is .Waiting && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {}
         match s.phase {
             .Refused { why, left } => {
@@ -980,7 +988,7 @@ priv fn Session.tell_stats(mut s: Session, seat: Seat, now: u64) needs { bd.nati
     let text = if on {
         let k = bd.stats.Known {
             picture: s.picture.clone(), fps: s.fps, rtt_us: s.pulse.rtt_us, queue_us: s.pulse.queue_us()
-            received: s.frames.received, repaired: s.frames.repaired, sound: s.heard(seat)
+            relayed: s.relayed, received: s.frames.received, repaired: s.frames.repaired, sound: s.heard(seat)
         }
         s.meter.tell(now, k, fresh)
     } else { "" }

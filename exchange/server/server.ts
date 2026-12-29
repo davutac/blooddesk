@@ -12,6 +12,7 @@ import type { AddressInfo } from "node:net";
 import type { Keeper } from "../src/request.ts";
 import { LONGEST, respond } from "../src/request.ts";
 import { Counter, RoomList } from "../src/rooms.ts";
+import type { Relay } from "./relay.ts";
 import { answerStun } from "./stun.ts";
 
 /** What SOURCE_LIMIT and NETWORK_LIMIT are in cloudflare.config.ts. */
@@ -19,6 +20,9 @@ const PER_SOURCE = 1200;
 const PER_NETWORK = 12_000;
 /** A request is one small packet. */
 const TIMEOUT_MS = 10_000;
+const SWEEP_MS = 5000;
+/** Room for the many packets of one picture. The system may give less. */
+const BUFFER = 4 * 1024 * 1024;
 
 export interface Running {
 	port: number;
@@ -65,8 +69,11 @@ async function toRequest(request: IncomingMessage): Promise<Request> {
 	});
 }
 
-/** Port 0 takes any that is free. */
-export async function serve(port: number, stunPort: number): Promise<Running> {
+/** A packet that does not get out is lost, like any may be. */
+function ignore(): void {}
+
+/** Port 0 takes any that is free. Without a `relay`, it only introduces computers. */
+export async function serve(port: number, stunPort: number, relay?: Relay): Promise<Running> {
 	const rooms = new RoomList(timingSafeEqual);
 	const all = new Counter(PER_SOURCE, PER_NETWORK);
 	const keeper: Keeper = {
@@ -87,14 +94,19 @@ export async function serve(port: number, stunPort: number): Promise<Running> {
 	});
 	http.listen(port);
 
-	const stun = createSocket("udp4");
-	stun.on("message", (message, from) => {
-		const answer = answerStun(message, from.address, from.port);
+	const stun = createSocket({ type: "udp4", recvBufferSize: BUFFER, sendBufferSize: BUFFER });
+	stun.on("message", (message, { address, port: from }) => {
+		const answer = answerStun(message, address, from, relay !== undefined);
 		if (answer) {
-			// Lost, like any packet may be. The other side asks again.
-			stun.send(answer, from.port, from.address, () => {});
+			stun.send(answer, from, address, ignore);
+			return;
+		}
+		const next = relay?.take(message, address, from);
+		if (next) {
+			stun.send(next.data, next.port, next.address, ignore);
 		}
 	});
+	const sweeping = setInterval(() => relay?.sweep(), SWEEP_MS);
 	stun.bind(stunPort);
 
 	await Promise.all([once(http, "listening"), once(stun, "listening")]);
@@ -103,6 +115,7 @@ export async function serve(port: number, stunPort: number): Promise<Running> {
 		port: (http.address() as AddressInfo).port,
 		stunPort: stun.address().port,
 		stop: async () => {
+			clearInterval(sweeping);
 			stun.close();
 			http.close();
 			http.closeAllConnections();

@@ -1,0 +1,42 @@
+namespace bd.relay
+
+priv const SERVER: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0D01_0101), 3478)
+
+priv fn sent(mut c: Client, now: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.tick(now) { to, b => assert to == SERVER && out.is_empty(); out = b.to_vec() }
+    out
+}
+
+priv fn says(what: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("bd relay")
+    for b in what { out.push(b) }
+    out
+}
+
+test "a place at the relay takes a cookie, and is kept until the visit starts" {
+    let c = Client {}
+    assert c.is_idle() && sent(mut c, 0).is_empty()
+    c.start(SERVER, [7; 32], 10)
+    let first = sent(mut c, 10)
+    assert first.len() == 56 && first[0..8] == std.bytes.of_str("bd relay") && first[8..40] == [7; 32] && first[40..] == [0; 16]
+    // Nobody else can hand out a cookie, and what the visitor sends is none.
+    c.hear(SERVER.with_port(3479), says([5; 16]), 20)
+    c.hear(SERVER, [5; 24], 20)
+    c.hear(SERVER, says([5; 15]), 20)
+    c.hear(SERVER, says([]), 20)
+    assert sent(mut c, 20).is_empty() && sent(mut c, 500_010) == first
+    c.hear(SERVER, says([5; 16]), 500_020)
+    let second = sent(mut c, 500_020)
+    assert second[0..40] == first[0..40] && second[40..] == [5; 16]
+    // The same one again is no reason to hurry.
+    c.hear(SERVER, says([5; 16]), 500_030)
+    assert sent(mut c, 500_030).is_empty()
+    c.hear(SERVER, says([1]), 500_040)
+    assert sent(mut c, 5_500_039).is_empty() && sent(mut c, 5_500_040) == second
+    // Full, or the host is in another visit: that may be over soon.
+    c.hear(SERVER, says([0]), 5_500_050)
+    assert sent(mut c, 6_000_040) == second
+    c.stop()
+    assert c.is_idle() && sent(mut c, 60_000_000).is_empty()
+}

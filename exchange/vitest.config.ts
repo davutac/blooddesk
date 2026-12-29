@@ -1,7 +1,7 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vite-plus";
 
-const ON_NODE = "server/server.test.ts";
+const ON_NODE = "server/*.test.ts";
 
 export default defineConfig({
 	test: {

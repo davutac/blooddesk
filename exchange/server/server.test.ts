@@ -115,12 +115,15 @@ it("tells a computer its own address, and says nothing to anything else", async 
 	socket.send(Buffer.from("nonsense"), server.stunPort, "127.0.0.1");
 	socket.send(question, server.stunPort, "127.0.0.1");
 	const [answer] = await once(socket, "message");
-	expect(answer).toEqual(answerStun(question, "127.0.0.1", socket.address().port));
+	expect(answer).toEqual(answerStun(question, "127.0.0.1", socket.address().port, false));
 	socket.close();
 	// The example of RFC 5769, section 2.2.
 	const example = Buffer.from("000100002112a442b7e7a701bc34d686fa87dfae", "hex");
-	expect(answerStun(example, "192.0.2.1", 32_853)?.toString("hex")).toBe(
+	expect(answerStun(example, "192.0.2.1", 32_853, false)?.toString("hex")).toBe(
 		"0101000c2112a442b7e7a701bc34d686fa87dfae002000080001a147e112a643",
+	);
+	expect(answerStun(example, "192.0.2.1", 32_853, true)?.toString("hex")).toBe(
+		"010100102112a442b7e7a701bc34d686fa87dfaec0bd0000002000080001a147e112a643",
 	);
 	for (const other of [
 		"",
@@ -128,6 +131,6 @@ it("tells a computer its own address, and says nothing to anything else", async 
 		"0101" + example.toString("hex", 2),
 		example.toString("hex") + "00000000",
 	]) {
-		expect(answerStun(Buffer.from(other, "hex"), "192.0.2.1", 1)).toBeUndefined();
+		expect(answerStun(Buffer.from(other, "hex"), "192.0.2.1", 1, true)).toBeUndefined();
 	}
 });
