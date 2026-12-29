@@ -282,6 +282,23 @@ test "the tab of a connected computer carries a dot, however narrow it is" {
     }
 }
 
+test "a tab says for how long it has been connected, where there is room" {
+    assert clock(0) == "00:00" && clock(65) == "01:05" && clock(6_000) == "100:00"
+    for n in [1u32, 8] {
+        let a = with_tabs(n, MIN_W)
+        a.tabs[0].name = "Attic"
+        a.tabs[0].take(bd.viewer.Face { stage: .Live, live_us: .Some(1_000_000) }, 3_901_000_000)
+        let w = ui.Scene.open<bd.app.Msg>(1_024, MIN_W, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        assert w.a11y.speak(tab_id(1)).contains("Attic, Connected 01:05")
+        let time = w.rect_of(tab_id(1).child("time"))
+        assert time.is_some() == (tab_w(a) >= TAB_TIMED)
+        if time is .Some(r) && w.rect_of(tab_id(1).child("end")) is .Some(end) { assert r.x + r.w <= end.x }
+    }
+}
+
 /// How much of `id` is to be seen, from 0 to 1.
 priv fn seen(w: ui.Scene<bd.app.Msg>, id: ui.Id) -> f32 {
     let .Some(i) = w.slab.shown.find(id) else { return -1.0 }
@@ -805,6 +822,44 @@ test "the picture of a tab leaves from where the band shows it" {
         a.tabs[0].own = .Some(bd.app.Own { size: ui.Size.new(WIDTH, HEIGHT), width: WIDTH, height: HEIGHT })
         assert a.tab_at(0).w == 0 && a.tab_at(1).w > 0
     }
+}
+
+test "the cross slides in with the mouse, and pushes the time to the left" {
+    let a = with_tabs(1, WIDTH)
+    a.front = 1
+    a.tabs[0].take(bd.viewer.Face { stage: .Live, live_us: .Some(0) }, 0)
+    let w = ui.Scene.open<bd.app.Msg>(2_048, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let (time, end) = (tab_id(1).child("time"), tab_id(1).child("end"))
+    let cross = end.child("Close ")
+    let (.Some(tab), .Some(before)) = (w.rect_of(tab_id(1)), w.rect_of(time)) else { assert false; return }
+    let edge = tab.x + tab.w
+    assert before.x + before.w == edge - 11.0 && seen(w, end) == 0.0
+    give(mut w, mut a, mut sh, .Move { x: tab.x + 20.0, y: tab.y + 10.0 })
+    // It takes a few pictures to get there, always with the same distance between the two.
+    let last = before.x
+    let between: u32 = 0
+    let now: u64 = 0
+    for _n in 0..120u32 {
+        now += 8_333_333
+        give(mut w, mut a, mut sh, .Tick { now_ns: now })
+        let (.Some(t), .Some(c)) = (w.rect_of(time), w.rect_of(cross)) else { assert false; return }
+        assert t.x <= last && c.w == 20.0 && std.f32.abs(c.x - t.x - t.w - 6.0) < 0.01
+        if t.x < before.x && t.x > before.x - 19.0 { between += 1 }
+        last = t.x
+    }
+    assert between > 5 && last == before.x - 19.0 && seen(w, end) == 1.0
+    let .Some(c) = w.rect_of(cross) else { assert false; return }
+    assert c.x + c.w == edge - 4.0
+    // And it leaves the same way.
+    give(mut w, mut a, mut sh, .Move { x: 4.0, y: HEIGHT - 4.0 })
+    for _n in 0..120u32 {
+        now += 8_333_333
+        give(mut w, mut a, mut sh, .Tick { now_ns: now })
+    }
+    let .Some(after) = w.rect_of(time) else { assert false; return }
+    assert after.x == before.x && seen(w, end) == 0.0
 }
 
 test "the cross of a tab still closes it" {

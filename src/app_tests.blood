@@ -164,6 +164,19 @@ test "a tab only says that it is connected while it is" {
     assert a.tab_at(0).live == 1 && a.tab_at(1).live == 0
 }
 
+test "the time in a tab counts whole minutes, and only while it is connected" {
+    let t = visit(1, "attic", "aa", .Reaching)
+    t.take(bd.viewer.Face {}, 90_000_000)
+    assert t.minutes.is_none()
+    let live = bd.viewer.Face { stage: .Live, live_us: .Some(30_000_000) }
+    t.take(live.clone(), 89_999_999)
+    assert t.minutes == .Some(0)
+    t.take(live.clone(), 90_000_000)
+    assert t.minutes == .Some(1)
+    t.take(bd.viewer.Face { stage: .Reconnecting, live_us: .Some(30_000_000) }, 95_000_000)
+    assert t.minutes.is_none()
+}
+
 priv fn free(s: bd.viewer.Seat) { s.busy.store(false, .Release) }
 
 test "opening a computer twice stays with one tab, and starts over once the visit has ended" {

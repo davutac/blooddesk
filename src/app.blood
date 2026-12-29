@@ -127,6 +127,8 @@ pub struct Tab {
     pub name: str
     pub os: u8 = 0
     pub face: bd.viewer.Face = bd.viewer.Face {}
+    /// For how many whole minutes it has been connected, while it is.
+    pub minutes: Option<u64> = .None
     /// The password being typed: a rotating one in the open, a chosen one as dots.
     pub typed: str = ""
     pub hidden: bd.hidden.Hidden = bd.hidden.Hidden {}
@@ -157,6 +159,12 @@ pub fn next_step(access: u32, asked: u32) -> Step {
 }
 
 pub fn Tab.title(t: Tab) -> str { if t.face.host.is_empty() { t.name.clone() } else { t.face.host.clone() } }
+
+/// Takes in how its visit is going.
+pub fn Tab.take(mut t: Tab, move face: bd.viewer.Face, now: u64) {
+    t.minutes = if face.stage is .Live && face.live_us is .Some(since) { .Some((std.num.max(now, since) - since) / 60_000_000) } else { .None }
+    t.face = move face
+}
 
 pub fn Tab.is_over(t: Tab) -> bool { t.face.stage is .Ended { .. } }
 
@@ -718,7 +726,7 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     let known = around.book.prefs.with { p => p.known.clone() }
     a.recent = recent(known, a.spots)
     for t in mut a.tabs {
-        t.face = around.seats[t.seat].look()
+        t.take(around.seats[t.seat].look(), now)
         if t.is_over() && !t.hidden.text.is_empty() { t.hidden.clear() }
     }
     if a.twins() is .Some((first, second)) {
@@ -872,10 +880,11 @@ pub fn App.pull(mut a: App, tab: u32, ev: ui.DragEvent) -> bool {
 pub fn App.tab_at(a: App, i: u64) -> bd.native.TabAt {
     let id = a.tabs[i].id
     let live: u32 = if a.tabs[i].face.stage is .Live { 1 } else { 0 }
-    let .Some(slot) = a.docked().find_index({ t => t == id }) else { return bd.native.TabAt { live } }
-    if a.full { return bd.native.TabAt { live } }
+    let minutes: i32 = if a.tabs[i].minutes is .Some(n) { std.num.min(n, 1_000_000).to_i32() } else { -1 }
+    let .Some(slot) = a.docked().find_index({ t => t == id }) else { return bd.native.TabAt { live, minutes } }
+    if a.full { return bd.native.TabAt { live, minutes } }
     let (from, step) = bd.face.tab_steps(a)
-    let at = bd.native.TabAt { x: (from + slot.to_f32() * step).to_i32(), y: bd.face.TAB_TOP.to_i32(), w: (step - bd.face.TAB_GAP).to_i32(), live }
+    let at = bd.native.TabAt { x: (from + slot.to_f32() * step).to_i32(), y: bd.face.TAB_TOP.to_i32(), w: (step - bd.face.TAB_GAP).to_i32(), live, minutes }
     if a.drag is .Some(d) && d.tab == id {
         at.hold_x = d.hold_x.to_i32()
         at.hold_y = d.hold_y.to_i32()

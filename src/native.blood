@@ -140,6 +140,8 @@ pub struct TabAt {
     pub hold_x: i32 = 0
     pub hold_y: i32 = 0
     pub live: u32 = 0
+    /// For how long it has been connected. -1: it is not.
+    pub minutes: i32 = -1
 }
 
 @repr(C) @derive(Copy, Eq, Show)

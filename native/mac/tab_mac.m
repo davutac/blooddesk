@@ -50,18 +50,28 @@ static NSPanel *open_panel(void) {
 
 // ---------------------------------------------------------------- the picture
 
+// Says in `look` where the time in it starts.
 static CGContextRef open_name(double w, double k) {
     CGContextRef c = open_picture(w, BD_TAB_H, k);
     if (!c) return NULL;
     NSMutableParagraphStyle *cut = [NSMutableParagraphStyle new];
     cut.lineBreakMode = NSLineBreakByTruncatingTail;
     NSAttributedString *text = [[NSAttributedString alloc] initWithString:title attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:BD_TAB_SIZE], NSForegroundColorAttributeName : NSColor.whiteColor, NSParagraphStyleAttributeName : cut}];
-    double high = ceil(text.size.height);
+    double high = ceil(text.size.height), room = w;
+    NSAttributedString *time = nil;
+    look.time_x = (int)CGBitmapContextGetWidth(c);
+    if (look.minutes >= 0) {
+        time = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%02d:%02d", look.minutes / 60, look.minutes % 60] attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:BD_TAB_TIME_SIZE], NSForegroundColorAttributeName : NSColor.whiteColor}];
+        double from = w - ceil(time.size.width);
+        look.time_x = (int)floor(from * k);
+        room = from - BD_TAB_TIME_GAP;
+    }
     CGContextTranslateCTM(c, 0, CGBitmapContextGetHeight(c));
     CGContextScaleCTM(c, k, -k);
     [NSGraphicsContext saveGraphicsState];
     NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
-    [text drawWithRect:NSMakeRect(0, floor((BD_TAB_H - high) / 2 * k) / k, w, high) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine];
+    [text drawWithRect:NSMakeRect(0, floor((BD_TAB_H - high) / 2 * k) / k, room, high) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine];
+    [time drawAtPoint:NSMakePoint(w - ceil(time.size.width), floor((BD_TAB_H - ceil(time.size.height)) / 2 * k) / k)];
     [NSGraphicsContext restoreGraphicsState];
     return c;
 }
@@ -175,8 +185,8 @@ uint32_t bd_tab(uint32_t what, const BdTabAt *to, const uint8_t *text, size_t le
         frames = [NSScreen.mainScreen displayLinkWithTarget:[BdTabMover new] selector:@selector(frame:)];
         [frames addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
-    if (![title isEqual:called] || look.wide != wide || look.live != (to->live != 0)) scale = 0;
-    title = called, look.wide = wide, look.live = to->live != 0, at = *to;
+    if (![title isEqual:called] || look.wide != wide || look.live != (to->live != 0) || look.minutes != to->minutes) scale = 0;
+    title = called, look.wide = wide, look.live = to->live != 0, look.minutes = to->minutes, at = *to;
     if (what == BD_TAB_OPENS) since = now;
     if (what != doing) turn_to(what);
     if (frames && !panel.visible) {

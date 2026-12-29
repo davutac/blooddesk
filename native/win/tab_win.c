@@ -29,17 +29,35 @@ static double now(void) {
 
 // ---------------------------------------------------------------- the picture
 
+static HFONT open_font(double size) {
+    return CreateFontW(-(int)lround(size * k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+}
+
+// Says in `look` where the time in it starts.
 static BOOL draw_name(void) {
     if (!open_canvas(&name, look.wide - BD_TAB_TEXT_X - BD_TAB_TEXT_END, BD_TAB_H, k)) return FALSE;
-    HFONT font = CreateFontW(-(int)lround(BD_TAB_SIZE * k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
-    HGDIOBJ was = SelectObject(name.dc, font);
+    HFONT font = open_font(BD_TAB_SIZE), small = open_font(BD_TAB_TIME_SIZE);
+    HGDIOBJ was = SelectObject(name.dc, small);
     RECT all = {0, 0, name.w, name.h};
     SetTextColor(name.dc, 0xFFFFFF);
     SetBkMode(name.dc, TRANSPARENT);
+    look.time_x = name.w;
+    if (look.minutes >= 0) {
+        WCHAR time[16];
+        SIZE size = {0};
+        int len = wsprintfW(time, L"%02d:%02d", look.minutes / 60, look.minutes % 60);
+        GetTextExtentPoint32W(name.dc, time, len, &size);
+        look.time_x = name.w - size.cx;
+        RECT end = {look.time_x, 0, name.w, name.h};
+        DrawTextW(name.dc, time, len, &end, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        all.right = look.time_x - (int)lround(BD_TAB_TIME_GAP * k);
+    }
+    SelectObject(name.dc, font);
     DrawTextW(name.dc, title, -1, &all, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     GdiFlush();
     SelectObject(name.dc, was);
     DeleteObject(font);
+    DeleteObject(small);
     return TRUE;
 }
 
@@ -155,9 +173,9 @@ uint32_t bd_tab(uint32_t what, const BdTabAt *to, const uint8_t *text, size_t le
         }
         scale = 0;
     }
-    if (wcscmp(title, called) || look.wide != wide || look.live != (to->live != 0)) scale = 0;
+    if (wcscmp(title, called) || look.wide != wide || look.live != (to->live != 0) || look.minutes != to->minutes) scale = 0;
     wcscpy(title, called);
-    look.wide = wide, look.live = to->live != 0, at = *to;
+    look.wide = wide, look.live = to->live != 0, look.minutes = to->minutes, at = *to;
     if (what != doing) turn_to(what);
     if (comes) {
         shows = TRUE;

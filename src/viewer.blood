@@ -64,6 +64,9 @@ pub fn Stage.has_picture(s: Stage) -> bool { s is .Live || s is .Reconnecting }
 @derive(Eq, Show)
 pub struct Face {
     pub stage: Stage = .Reaching
+    /// Since when this visit is connected, as `bd.link.now_us` counts. A lost connection that comes back does not
+    /// start it over.
+    pub live_us: Option<u64> = .None
     pub invited: bool = false
     /// What the other computer calls itself, once it has answered.
     pub host: str = ""
@@ -335,7 +338,16 @@ priv fn clip_watch(f: Face) -> u32 {
     if f.allow & f.uses & bd.wire.ALLOW_CLIPBOARD == 0 { 0 } else if f.known && !f.invited { 1 } else { bd.native.CLIP_CHANGES_ONLY }
 }
 
-priv fn Seat.at(seat: Seat, move stage: Stage) { seat.face.with { mut f => f.stage = move stage } }
+priv fn Seat.at(seat: Seat, move stage: Stage) needs { std.sys.Clock } {
+    let now = bd.link.now_us()
+    seat.face.with { mut f => f.enter(move stage, now) }
+}
+
+/// Goes to another stage, and keeps the time while the visit lasts.
+pub fn Face.enter(mut f: Face, move stage: Stage, now: u64) {
+    f.live_us = if stage.has_picture() { .Some(f.live_us ?? now) } else { .None }
+    f.stage = move stage
+}
 
 priv fn Seat.on_link(seat: Seat, f: |mut bd.link.Link| -> ()) {
     seat.link.with { mut l =>

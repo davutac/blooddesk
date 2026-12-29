@@ -160,3 +160,15 @@ test "a computer that is not known gets nothing that was copied before the visit
         assert clip_watch(Face { allow: all, uses: without, known }) == 0
     }
 }
+
+test "the time of a visit goes on after the connection was lost, and starts over with the next one" {
+    let f = Face {}
+    f.enter(.Live, 5)
+    f.enter(.Reconnecting, 7)
+    f.enter(.Live, 9)
+    assert f.live_us == .Some(5)
+    f.enter(.Reaching, 11)
+    assert f.live_us.is_none()
+    f.enter(.Live, 13)
+    assert f.live_us == .Some(13)
+}
