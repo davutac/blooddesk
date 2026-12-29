@@ -1,27 +1,26 @@
-/// Two people exchange an invite and a reply in a conversation they trust. Each carries a public
-/// key. Either side can supply the reachable endpoint. Both owners must participate before
-/// the ordinary signed handshake and password check can start.
+/// How two computers that share a code (`bd.code`) find a direct way to each other. The host makes an
+/// invite and the visitor a reply, each with a public key. Either side can supply the reachable
+/// endpoint. Nothing is sent to the visitor before the owner of the host has let them in, and that
+/// takes the place of the password.
 namespace bd.p2p
 
-pub const INVITE: str = "bd-invite:"
-pub const REPLY: str = "bd-reply:"
 pub const LIFETIME_S: u64 = 300
-pub const VERSION: u8 = 2
+pub const VERSION: u8 = 3
 pub const UNREACHABLE: str = "These networks may block direct UDP. Try another network or a VPN."
 pub const NO_ADDRESS: str = "Neither side has a direct route. Try another network or a VPN."
-pub const MOVED: str = "The network changed. Start again with a new invite."
+pub const MOVED: str = "The network changed. Start again with a new code."
 /// On IPv4 the side behind a closed router can initiate the connection. Never send to this
 /// marker. Learn its address only from a packet that proves possession of the approved key.
 pub const OUTBOUND: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0)
 const DETAILS: u64 = 72
 const RETURN_DETAILS: u64 = 32
+/// How long it may take to find a route and leave the invite at the exchange.
+const FINDING_US: u64 = 30_000_000
+const EXPIRED: str = "The code expired. Get a new one."
 
 pub fn now_s() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 }
 
-/// Keep codes out of clipboard sync, including the first copy when connecting.
-pub fn contains_code(s: str) -> bool { s.contains(INVITE) || s.contains(REPLY) }
-
-/// A pasted code must never turn into a request to a local service, a multicast or a broadcast.
+/// An invite must never turn into a request to a local service, a multicast or a broadcast.
 pub fn usable(addr: std.sys.SocketAddr) -> bool {
     if addr.port() < 1024 { return false }
     if addr is .V6 { ip, scope_id, .. } {
@@ -63,12 +62,10 @@ priv fn read_address(b: [u8]) -> Option<std.sys.SocketAddr> {
     if usable(addr) { .Some(addr) } else { .None }
 }
 
-priv fn unpack(text: str, prefix: str, tail: u64) -> Option<(Vec<u8>, std.sys.SocketAddr)> {
-    if !text.starts_with(prefix) || text.len() > prefix.len() + std.enc.base64_encoded_len(19 + tail, .UrlNoPad) { return .None }
-    let raw = (try std.enc.base64_decode_vec_with(text[prefix.len()..], .UrlNoPad, .Strict)).ok()?
-    if raw.len() <= tail { return .None }
-    let addr = read_address(raw[0..raw.len() - tail])?
-    .Some((move raw, addr))
+/// The address in front of the last `tail` bytes.
+priv fn address_of(b: [u8], tail: u64) -> Option<std.sys.SocketAddr> {
+    if b.len() <= tail { return .None }
+    read_address(b[0..b.len() - tail])
 }
 
 pub struct Invite {
@@ -78,7 +75,7 @@ pub struct Invite {
     public_key: [u8; 32]
 }
 
-priv fn signed(me: bd.crypt.Identity, secret: [u8; 32], addr: std.sys.SocketAddr, expires: u64) -> str {
+priv fn signed(me: bd.crypt.Identity, secret: [u8; 32], addr: std.sys.SocketAddr, expires: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     write_address(mut b, addr)
     b.push_u64_be(expires)
@@ -86,33 +83,34 @@ priv fn signed(me: bd.crypt.Identity, secret: [u8; 32], addr: std.sys.SocketAddr
     b.push_bytes(std.crypto.x25519_public(secret))
     let sig = me.sign_invite(b)
     b.push_bytes(sig)
-    "$INVITE${std.enc.base64_str(b, .UrlNoPad)}"
+    std.bytes.Bytes.into_vec(move b)
 }
 
-pub fn read_invite(text: str) -> Option<Invite> {
-    let (b, peer) = unpack(text, INVITE, DETAILS + 64)?
+pub fn read_invite(b: [u8]) -> Option<Invite> {
+    let peer = address_of(b, DETAILS + 64)?
     let end = b.len() - 64
     let identity = bd.crypt.array32(b[end - 64..end - 32])
     if !bd.crypt.check_invite(identity, b[0..end], b[end..]) { return .None }
     .Some(Invite { peer, expires: std.bytes.load_u64_be(b, end - DETAILS), identity, public_key: bd.crypt.array32(b[end - 32..end]) })
 }
 
-/// What each side expects from the other. The pair of codes alone cannot produce these proofs.
+/// What each side expects from the other. The invite and the reply alone cannot produce these proofs.
 @derive(Copy)
 pub struct Path {
     pub peer: std.sys.SocketAddr
     key: [u8; 32]
 }
 
-pub fn Invite.reply(i: Invite, text: str, addr: std.sys.SocketAddr, secret: [u8; 32]) -> Option<(str, Path)> {
+/// `raw` is what the invite was read from.
+pub fn Invite.reply(i: Invite, raw: [u8], addr: std.sys.SocketAddr, secret: [u8; 32]) -> Option<(Vec<u8>, Path)> {
     if addr != OUTBOUND && !usable(addr) { return .None }
     let target = destination(i.peer, addr)?
     let b = std.bytes.Bytes.new()
     write_address(mut b, addr)
     b.push_bytes(std.crypto.x25519_public(secret))
-    let key = bd.crypt.invite_key(secret, i.public_key, text, b)?
+    let key = bd.crypt.invite_key(secret, i.public_key, raw, b)?
     b.push_bytes(std.crypto.hmac_sha256(key, "reply"))
-    .Some(("$REPLY${std.enc.base64_str(b, .UrlNoPad)}", Path { peer: target, key }))
+    .Some((std.bytes.Bytes.into_vec(move b), Path { peer: target, key }))
 }
 
 /// Both sides can punch IPv6 firewalls. If the visitor lacks IPv6, the host may instead
@@ -125,45 +123,39 @@ priv fn destination(host: std.sys.SocketAddr, visitor: std.sys.SocketAddr) -> Op
     .Some(host)
 }
 
-priv fn accept(text: str, secret: [u8; 32], reply: str) -> Option<Path> {
-    let (b, peer) = unpack(reply, REPLY, RETURN_DETAILS + 32)?
+priv fn accept(invite: [u8], secret: [u8; 32], b: [u8]) -> Option<Path> {
+    let peer = address_of(b, RETURN_DETAILS + 32)?
     let end = b.len() - 32
-    let key = bd.crypt.invite_key(secret, bd.crypt.array32(b[end - RETURN_DETAILS..end]), text, b[0..end])?
+    let key = bd.crypt.invite_key(secret, bd.crypt.array32(b[end - RETURN_DETAILS..end]), invite, b[0..end])?
     if !std.crypto.ct_eq(std.crypto.hmac_sha256(key, "reply"), b[end..]) { return .None }
-    let _ = destination(read_invite(text)?.peer, peer)?
+    let _ = destination(read_invite(invite)?.peer, peer)?
     .Some(Path { peer, key })
 }
 
 @derive(Copy)
-pub enum Signal { Host, Viewer, HostCancelled, ViewerCancelled }
+pub enum Signal { Host, Viewer }
 
-priv fn Signal.tag(s: Signal) -> u8 { if s is .HostCancelled || s is .ViewerCancelled { 0x58 } else { 0x50 } }
+const PROBE: u8 = 0x50
 
 /// Small, directional checks until both routers let packets through. Keep them distinct from
 /// hello and encrypted packets, regardless of the MAC.
 pub fn Path.probe(p: Path, signal: Signal) -> [u8; 33] {
     let packet: [u8; 33] = [0; 33]
-    packet[0] = signal.tag()
-    let label = match signal {
-        .Host => "host"
-        .Viewer => "viewer"
-        .HostCancelled => "host cancelled"
-        .ViewerCancelled => "viewer cancelled"
-    }
+    packet[0] = PROBE
+    let label = match signal { .Host => "host", .Viewer => "viewer" }
     let mac = std.crypto.hmac_sha256(p.key, label)
     for i in 0..32u64 { packet[i + 1] = mac[i] }
     packet
 }
 
 /// An outbound peer has no advertised address. A known peer must keep its IP. Only a valid
-/// check may supply the source port. A cancellation must come from the established endpoint.
+/// check may supply the source port.
 priv fn Path.candidate(p: Path, from: std.sys.SocketAddr) -> bool {
     usable(from) && (if p.peer == OUTBOUND { from is .V4 { .. } } else { from.ip() == p.peer.ip() })
 }
 
 pub fn Path.heard(p: Path, signal: Signal, from: std.sys.SocketAddr, data: [u8]) -> bool {
-    if data.len() != 33 || data[0] != signal.tag() || !p.candidate(from) { return false }
-    if (signal is .HostCancelled || signal is .ViewerCancelled) && from != p.peer { return false }
+    if data.len() != 33 || data[0] != PROBE || !p.candidate(from) { return false }
     std.crypto.ct_eq(p.probe(signal), data)
 }
 
@@ -183,12 +175,13 @@ pub fn Path.valid_hello(p: Path, from: std.sys.SocketAddr, packet: [u8]) -> bool
 
 /// The window and the host may be in different processes. Only the authenticated owner can send
 /// these commands. The private key and the UDP socket stay with the host.
-@derive(Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Request {
-    // The local background host must understand direct-only invites. An older host that
-    // expects a zero-payload Start rejects this request instead of doing an external lookup.
+    // The host in the background must speak the same version. An older one ignores this, and the
+    // window says so.
     Start(u8)
-    Reply(str)
+    /// Lets in whoever is asking.
+    Allow
     Cancel
 }
 
@@ -196,16 +189,24 @@ pub enum Request {
 pub enum Status {
     Idle
     Finding
-    Ready { code: str, expires: u64, wrong: bool }
+    /// The code that opens the way to this computer.
+    Ready { code: str, expires: u64 }
+    /// Someone has used the code, and calls themselves `name`.
+    Asking { name: str, expires: u64 }
     Connecting
-    Password
     Failed(str)
 }
 
 pub struct Host {
     pub status: Status = .Idle
+    /// What the visitor gets for the code. Empty when there is nothing to hand out.
+    pub invite: Vec<u8> = []
     secret: [u8; 32] = [0; 32]
+    /// The way to whoever is asking, and once the owner allows it, to the visitor.
+    asking: Option<Path> = .None
     path: Option<Path> = .None
+    /// The visitor has said hello, and from then on keeps their address.
+    met: bool = false
     until_us: u64 = 0
     expires: u64 = 0
     give_up_us: u64 = 0
@@ -219,23 +220,26 @@ pub fn Host.stop(mut h: Host, why: str = "") {
     h = Host { status: if why.is_empty() { .Idle } else { .Failed(why.clone()) } }
 }
 
-/// Tell only the approved peer, if there is one. Revocation itself is local and immediate.
-pub fn Host.cancel(mut h: Host, why: str, send: |std.sys.SocketAddr, [u8]| -> ()) {
-    if h.path is .Some(p) && p.peer != OUTBOUND { send(p.peer, p.probe(.HostCancelled)) }
-    h.stop(why)
+pub fn Host.start(mut h: Host, now: u64) {
+    h = Host { status: .Finding, until_us: now + FINDING_US }
 }
 
-pub fn Host.start(mut h: Host, now: u64) {
-    h = Host { status: .Finding, until_us: now + 15_000_000 }
-}
+/// Whether the invite still has to be made.
+pub fn Host.needs_invite(h: Host) -> bool { h.status is .Finding && h.invite.is_empty() }
 
 pub fn Host.offer(mut h: Host, me: bd.crypt.Identity, at: std.sys.SocketAddr, now: u64, wall: u64) needs { std.sys.Random } {
-    if !(h.status is .Finding) { return }
+    if !h.needs_invite() { return }
     if now >= h.until_us || at != OUTBOUND && !usable(at) { h.stop(NO_ADDRESS); return }
-    h.secret = bd.crypt.random32() catch { _ => { h.stop("Couldn’t create an invite."); return } }
-    h.until_us = now + LIFETIME_S * 1_000_000
+    h.secret = bd.crypt.random32() catch { _ => { h.stop("Couldn’t create a code."); return } }
     h.expires = wall + LIFETIME_S
-    h.status = .Ready { code: signed(me, h.secret, at, h.expires), expires: h.expires, wrong: false }
+    h.invite = signed(me, h.secret, at, h.expires)
+}
+
+/// The invite is where `code` leads.
+pub fn Host.show(mut h: Host, code: str, now: u64, wall: u64) {
+    if !(h.status is .Finding) || h.invite.is_empty() || wall >= h.expires { return }
+    h.until_us = now + (h.expires - wall) * 1_000_000
+    h.status = .Ready { code: code.clone(), expires: h.expires }
 }
 
 /// Wall time catches sleep. Monotonic time prevents a clock adjustment from extending an invitation.
@@ -243,40 +247,47 @@ pub fn Host.fresh(h: Host, now: u64, wall: u64) -> bool {
     now < h.until_us && wall < h.expires && (!(h.status is .Connecting) || now < h.give_up_us)
 }
 
-pub fn Host.use_reply(mut h: Host, reply: str, now: u64, wall: u64) {
-    let .Ready { code, expires, .. } = h.status else { return }
-    if !h.fresh(now, wall) { h.stop("Invite expired. Copy a new one."); return }
-    let .Some(path) = accept(code, h.secret, reply) else {
-        h.status = .Ready { code: code.clone(), expires, wrong: true }
-        return
+/// Someone answers the invite. Whether they had the code was checked before. Answers whether the owner
+/// has something to decide now.
+pub fn Host.ask(mut h: Host, name: str, reply: [u8]) -> bool {
+    if !(h.status is .Ready { .. }) { return false }
+    let .Some(path) = accept(h.invite, h.secret, reply) else {
+        h.stop("The visitor’s BloodDesk did not understand the code. Update both.")
+        return false
     }
     h.secret = [0; 32]
-    h.path = .Some(path)
+    h.asking = .Some(path)
+    h.status = .Asking { name: name.clone(), expires: h.expires }
+    true
+}
+
+/// The owner lets them in.
+pub fn Host.allow(mut h: Host, now: u64, wall: u64) {
+    if !(h.status is .Asking { .. }) || !h.fresh(now, wall) { return }
+    h.path = h.asking.take()
     h.status = .Connecting
     h.give_up_us = now + 20_000_000
 }
 
-/// After a reply is accepted, check the path for up to twenty seconds. Once the hello arrives,
-/// only the visitor's occasional keepalives while typing a password need an answer.
+/// After the owner has allowed the visit, check the path for up to twenty seconds.
 pub fn Host.tick(mut h: Host, now: u64, wall: u64, send: |std.sys.SocketAddr, [u8]| -> ()) {
     if !h.active() { return }
     if h.status is .Finding {
-        if now >= h.until_us { h.stop(NO_ADDRESS) }
+        if now >= h.until_us { h.stop(if h.invite.is_empty() { NO_ADDRESS } else { bd.host.NO_EXCHANGE }) }
         return
     }
     if h.status is .Connecting && now >= h.give_up_us { h.stop(UNREACHABLE); return }
-    if !h.fresh(now, wall) { h.stop("Invite expired. Copy a new one."); return }
-    if h.status is .Connecting && now >= h.next_us && h.path is .Some(p) && p.peer != OUTBOUND {
+    if !h.fresh(now, wall) { h.stop(EXPIRED); return }
+    if h.status is .Connecting && !h.met && now >= h.next_us && h.path is .Some(p) && p.peer != OUTBOUND {
         h.next_us = now + 300_000
         send(p.peer, p.probe(.Host))
     }
 }
 
-/// Do not send anything to a claimed peer until the owner has pasted its matching reply.
+/// Do not send anything to a claimed peer until the owner has let them in.
 pub fn Host.hear(mut h: Host, from: std.sys.SocketAddr, packet: [u8], now: u64, wall: u64, send: |std.sys.SocketAddr, [u8]| -> ()) {
     if h.path is .Some(p) && h.fresh(now, wall) {
-        if p.heard(.ViewerCancelled, from, packet) { h.stop(); return }
-        if now >= h.echo_us && (h.status is .Connecting || from == p.peer) && p.heard(.Viewer, from, packet) {
+        if now >= h.echo_us && (!h.met || from == p.peer) && p.heard(.Viewer, from, packet) {
             h.echo_us = now + 250_000
             send(from, p.probe(.Host))
         }
@@ -286,9 +297,9 @@ pub fn Host.hear(mut h: Host, from: std.sys.SocketAddr, packet: [u8], now: u64, 
 pub fn Host.hello(mut h: Host, from: std.sys.SocketAddr, packet: [u8], now: u64, wall: u64) -> bool {
     let .Some(path) = h.path else { return false }
     if !h.fresh(now, wall) || !path.valid_hello(from, packet) { return false }
-    if h.status is .Password && from != path.peer { return false }
+    if h.met && from != path.peer { return false }
     path.peer = from
     h.path = .Some(path)
-    h.status = .Password
+    h.met = true
     true
 }

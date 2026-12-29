@@ -13,10 +13,10 @@ test "only public unicast endpoints with high ports are candidates" {
     }
 }
 
-priv fn changed(s: str, i: u64) -> str {
-    let b = std.bytes.of_str(s)
-    b[i] = if b[i] == 'A' { 'B' } else { 'A' }
-    std.text.from_utf8_lossy(b)
+priv fn changed(b: [u8], i: u64) -> Vec<u8> {
+    let out = b.to_vec()
+    out[i] ^= 1
+    out
 }
 
 test "an invite binds address, expiry and identity and a reply fits only that invite" {
@@ -24,14 +24,12 @@ test "an invite binds address, expiry and identity and a reply fits only that in
     let text = signed(me, [8; 32], HOME, 500)
     let .Some(invite) = read_invite(text) else { assert false }
     assert invite.identity == me.public && invite.peer == HOME && invite.expires == 500
-    assert contains_code("Here it is\n$text") && !contains_code("desk.local:47800")
     for n in 0..text.len() { assert read_invite(text[0..n]).is_none() }
-    for n in [0u64, 12, 24, 50, 95, 155, 190] { assert read_invite(changed(text, n)).is_none() }
-    assert read_invite("${text}!").is_none()
+    for n in 0..text.len() { assert read_invite(changed(text, n)).is_none() }
     assert read_invite(signed(me, [8; 32], std.sys.SocketAddr.localhost(50_002), 500)).is_none()
 
     let .Some((reply, viewer)) = invite.reply(text, AWAY, [6; 32]) else { assert false }
-    assert contains_code(reply) && read_invite(reply).is_none()
+    assert read_invite(reply).is_none()
     for n in 0..reply.len() { assert accept(text, [8; 32], reply[0..n]).is_none() }
     for n in [0u64, 11, 25, 45, 70] { assert accept(text, [8; 32], changed(reply, n)).is_none() }
     assert accept(text, [9; 32], reply).is_none()
@@ -43,12 +41,9 @@ test "an invite binds address, expiry and identity and a reply fits only that in
     assert !host.heard(.Viewer, HOME, viewer.probe(.Viewer))
     assert !host.heard(.Viewer, AWAY, host.probe(.Host))
     assert !host.heard(.Viewer, AWAY, [0; 32])
-    assert host.heard(.ViewerCancelled, AWAY, viewer.probe(.ViewerCancelled))
-    assert !host.heard(.ViewerCancelled, AWAY.with_port(50000), viewer.probe(.ViewerCancelled))
-    assert !host.heard(.ViewerCancelled, AWAY, viewer.probe(.HostCancelled))
     let altered = viewer.probe(.Viewer)
     altered[0] = 0x58
-    assert !host.heard(.ViewerCancelled, AWAY, altered)
+    assert !host.heard(.Viewer, AWAY, altered)
 }
 
 test "each hello proves possession of the agreed key" {
@@ -70,29 +65,37 @@ test "each hello proves possession of the agreed key" {
 priv fn ready(me: bd.crypt.Identity) -> Host needs { std.sys.Random } {
     let h = Host {}
     h.start(1)
+    assert h.needs_invite()
     h.offer(me, HOME, 10, 100)
-    assert h.status is .Ready { expires: 400, wrong: false, .. }
+    assert h.status is .Finding && !h.needs_invite() && !h.invite.is_empty()
+    h.show("K7QF-2MPA", 10, 100)
+    assert h.status == .Ready { code: "K7QF-2MPA", expires: 400 }
     h
 }
 
-test "the owner chooses the visitor and cancelling revokes all proofs" {
+test "the owner lets the visitor in and cancelling revokes all proofs" {
     provide { std.sys.Random.Live } {
         let me = bd.crypt.Identity.from_seed([4; 32])
         let h = ready(me)
-        let .Ready { code, .. } = h.status else { assert false }
+        let code = h.invite.clone()
         let .Some(invite) = read_invite(code) else { assert false }
         let .Some((reply, p)) = invite.reply(code, AWAY, [6; 32]) else { assert false }
         let .Some((other, q)) = invite.reply(code, AWAY, [7; 32]) else { assert false }
         let hello = bd.crypt.offer()?
         p.stamp(mut hello)
         let sent: u64 = 0
-        h.hear(AWAY, p.probe(.Viewer), 20, 100) { _a, _b => sent += 1 }
-        assert sent == 0 && !h.hello(AWAY, hello.packet, 25, 100)
-        h.use_reply(changed(reply, 30), 30, 100)
-        assert h.status is .Ready { wrong: true, .. }
-        h.use_reply(reply, 40, 100)
-        assert h.status is .Connecting && h.secret == [0; 32]
-        h.use_reply(other, 50, 100)
+        h.allow(20, 100)
+        assert h.status is .Ready { .. }
+        assert h.ask("Ann", reply) && h.secret == [0; 32]
+        assert h.status == .Asking { name: "Ann", expires: 400 }
+        // Nobody else can take her place, and nothing goes out before the owner has decided.
+        assert !h.ask("Eve", other)
+        h.hear(AWAY, p.probe(.Viewer), 25, 100) { _a, _b => sent += 1 }
+        h.tick(26, 100) { _a, _b => sent += 1 }
+        assert sent == 0 && !h.hello(AWAY, hello.packet, 30, 100)
+        assert h.status is .Asking { name: "Ann", .. }
+        h.allow(40, 100)
+        assert h.status is .Connecting
         h.hear(AWAY, q.probe(.Viewer), 60, 100) { _a, _b => sent += 1 }
         assert sent == 0
         let actual = AWAY.with_port(60000)
@@ -103,14 +106,22 @@ test "the owner chooses the visitor and cancelling revokes all proofs" {
         assert !h.hello(actual, another.packet, 90, 100)
         q.stamp(mut another)
         assert !h.hello(actual, another.packet, 100, 100)
-        assert h.hello(actual, hello.packet, 110, 100) && h.status is .Password
+        assert h.hello(actual, hello.packet, 110, 100) && h.met
         assert !h.hello(AWAY, hello.packet, 120, 100)
         h.stop()
-        assert h.status is .Idle && h.path.is_none() && !h.active()
-        h.use_reply(reply, 130, 100)
+        assert h.status is .Idle && h.path.is_none() && h.invite.is_empty() && !h.active()
+        assert !h.ask("Ann", reply)
+        h.allow(130, 100)
         assert !h.hello(actual, hello.packet, 140, 100)
         h.hear(actual, p.probe(.Viewer), 1_000_000, 101) { _a, _b => sent += 1 }
         assert sent == 1
+    }
+}
+
+test "a reply to something else ends the invitation" {
+    provide { std.sys.Random.Live } {
+        let h = ready(bd.crypt.Identity.from_seed([4; 32]))
+        assert !h.ask("Ann", [1, 2, 3]) && h.status is .Failed(_) && h.invite.is_empty()
     }
 }
 
@@ -119,26 +130,40 @@ test "clock changes and a blocked path cannot extend an invitation" {
         let me = bd.crypt.Identity.from_seed([4; 32])
         for (now, wall) in [(300_000_010u64, 99u64), (20, 400)] {
             let h = ready(me)
+            let .Some(invite) = read_invite(h.invite) else { assert false }
+            let .Some((reply, _p)) = invite.reply(h.invite, AWAY, [7; 32]) else { assert false }
+            assert h.ask("Ann", reply)
             assert h.fresh(299_999_999, 399) && !h.fresh(now, wall)
-            h.use_reply("x", now, wall)
-            assert !h.active() && h.status is .Failed(_) && h.secret == [0; 32]
+            h.allow(now, wall)
+            assert h.status is .Asking { .. } && h.path.is_none()
+            h.tick(now, wall) { _a, _b => assert false }
+            assert !h.active() && h.status is .Failed(_) && h.asking.is_none()
         }
         let h = ready(me)
-        let .Ready { code, .. } = h.status else { assert false }
-        let .Some(invite) = read_invite(code) else { assert false }
-        let .Some((reply, path)) = invite.reply(code, AWAY, [7; 32]) else { assert false }
-        h.use_reply(reply, 100, 100)
+        let .Some(invite) = read_invite(h.invite) else { assert false }
+        let .Some((reply, path)) = invite.reply(h.invite, AWAY, [7; 32]) else { assert false }
+        assert h.ask("Ann", reply)
+        h.allow(100, 100)
         let sent: u32 = 0
         for now in [100u64, 299_999, 300_100, 20_000_100] {
             h.tick(now, 100) { to, b => assert to == AWAY && path.heard(.Host, HOME, b); sent += 1 }
         }
         assert sent == 2 && h.status == .Failed(UNREACHABLE) && h.path.is_none()
         h.start(100)
-        h.tick(15_000_100, 101) { _a, _b => sent += 1 }
+        h.tick(30_000_100, 101) { _a, _b => sent += 1 }
         assert h.status == .Failed(NO_ADDRESS) && sent == 2
         h.start(200)
         h.offer(me, std.sys.SocketAddr.localhost(5351), 201, 101)
         assert h.status == .Failed(NO_ADDRESS)
+        h.start(300)
+        h.offer(me, HOME, 301, 100)
+        h.tick(30_000_300, 101) { _a, _b => sent += 1 }
+        assert h.status == .Failed(bd.host.NO_EXCHANGE)
+        // It took so long to hand out that nobody could use it any more.
+        h.start(400)
+        h.offer(me, HOME, 401, 100)
+        h.show("K7QF-2MPA", 402, 400)
+        assert h.status is .Finding
     }
 }
 

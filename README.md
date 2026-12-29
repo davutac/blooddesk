@@ -7,8 +7,8 @@ A small, fast remote desktop for macOS and Windows, written in [Blood](https://g
 Start it on two computers on the same network. Each one shares itself and lists the other. Double-click
 a computer to open it in a tab.
 
-On different networks, [exchange an invite and a reply](docs/usage.md#over-the-internet) on Home,
-then enter the password. There’s no account, public connection service or manual port forwarding.
+On different networks, [get a code](docs/usage.md#over-the-internet) on one computer, type it on the other,
+and click Allow. There’s no account and no manual port forwarding.
 
 - Hardware-encoded video in AV1 or HEVC, up to 120 pictures a second, with HDR
 - Sound, a shared text clipboard, and up to eight visitors at once
@@ -29,9 +29,11 @@ control, allow Screen Recording and Accessibility when BloodDesk asks.
 
 ## Good to know
 
-- Internet invites use direct IPv4 or IPv6. BloodDesk can ask your own router for a temporary
+- Visits over the internet use direct IPv4 or IPv6. BloodDesk can ask your own router for a temporary
   UDP port using PCP or NAT-PMP. Either computer can supply the reachable address. If neither
-  can, or a firewall blocks direct UDP, the visit cannot start. There is no public relay.
+  can, or a firewall blocks direct UDP, the visit cannot start. There is no relay.
+- A [small online service](docs/usage.md#over-the-internet) introduces two computers that share a code. It
+  sees their IP addresses, but never the code, the screen or a password.
 - The cryptography comes from Blood's standard library, which **has not been audited**.
 
 [Using BloodDesk](docs/usage.md) explains every feature and limit, and [Building BloodDesk](docs/building.md)

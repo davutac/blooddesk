@@ -82,7 +82,7 @@ priv fn names(desk: bd.host.Desk) -> Vec<str> { desk.status.with { st => st.view
 
 @tag("video")
 test "two people see the same computer at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
         // A test must leave this computer's clipboard alone. Without the mouse they could not choose a display.
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE }
         let desk = bd.host.Desk.new(move config, "Attic")
@@ -135,22 +135,15 @@ test "two people see the same computer at once" {
     }
 }
 
-test "internet passwords are offered only to the identity and password mode agreed for the invite" {
+test "a code leads only to the computer that made it, and never to a question for a password" {
     let me = bd.crypt.Identity.from_seed([4; 32])
-    provide { std.sys.Dns.Memory } {
-        std.sys.DnsTable.set("bd-invite", ["127.0.0.1"])
-        assert resolve("bd-invite:47800").is_none()
-        assert resolve("bd-reply:47800").is_none()
-        let a = bd.crypt.Answer { session: 1, identity: me.public, salt: [0; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Rotating, name: "Attic" }
-        assert matches_invite(me.public, a)
-        a.lock = .Open
-        assert !matches_invite(me.public, a)
-        a.lock = .Chosen
-        assert matches_invite(me.public, a)
-        a.mem_kib = 1024
-        assert !matches_invite(me.public, a)
-        a.mem_kib = bd.crypt.KDF_MEM_KIB
-        a.identity = [1; 32]
+    let a = bd.crypt.Answer { session: 1, identity: me.public, salt: [0; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Open, name: "Attic" }
+    assert matches_invite(me.public, a)
+    for lock in [bd.password.Lock.Chosen, .Rotating] {
+        a.lock = lock
         assert !matches_invite(me.public, a)
     }
+    a.lock = .Open
+    a.identity = [1; 32]
+    assert !matches_invite(me.public, a)
 }

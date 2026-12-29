@@ -346,13 +346,12 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .Copy { item } => match item {
                     .Address { index } => s.push("address $index")
                     .Password => s.push("password")
+                    .Code => s.push("code")
                     .Fingerprint => s.push("fingerprint")
                 }
-                .CopyInvite => s.push("invite")
-                .PasteInvite => s.push("join")
-                .CopyReply { tab } => s.push("reply $tab")
-                .PasteReply => s.push("approve")
-                .CancelInvite => s.push("cancel")
+                .GetCode => s.push("get code")
+                .LetIn => s.push("allow")
+                .DropCode => s.push("cancel")
                 .Go => s.push("go")
                 .ChangeOwn => s.push("change")
                 .RevealDraft => s.push("reveal")
@@ -577,46 +576,42 @@ test "the network grid leaves room for a focus ring and grows with the window" {
     }
 }
 
-test "the three internet actions are on Home and the password takes Return" {
+test "one code leads over the internet and the owner decides on Home" {
     let row = me_id().child("internet")
     for width in [MIN_W, WIDTH] {
         let a = bd.app.App { name: "Study", sharing: .Off, width, height: MIN_H, now_s: 10 }
-        assert press(a, row.child("join"), .None, .None) == "join"
-        assert press(a, row.child("invite"), .None, .None) == ""
+        assert press(a, row.child("code"), .None, .None) == ""
         a.sharing = .On
-        assert press(a, row.child("invite"), .None, .None) == "invite"
-        assert press(a, row.child("approve"), .None, .None) == ""
-        a.invite_copied = true
+        assert press(a, row.child("code"), .None, .None) == "get code"
+        assert press(a, row.child("allow"), .None, .None) == ""
         a.sharing = .Busy
         a.viewers = guests(8)
         a.update = newer()
-        for wrong in [false, true] {
-            a.invitation = .Ready { code: "bd-invite:private", expires: 310, wrong }
-            assert press(a, row.child("approve"), .None, .None) == "approve"
-            assert press(a, row.child("copy"), .None, .None) == "invite"
+        a.invitation = .Ready { code: "K7QF-2MPA", expires: 310 }
+        assert press(a, row.child("copy"), .None, .None) == "code"
+        assert press(a, row.child("cancel"), .None, .None) == "cancel"
+        assert press(a, row.child("allow"), .None, .None) == ""
+        for name in ["Ann", "A visitor with a name that is much longer than the row has room for"] {
+            a.invitation = .Asking { name: name.clone(), expires: 310 }
+            assert press(a, row.child("allow"), .None, .None) == "allow"
             assert press(a, row.child("cancel"), .None, .None) == "cancel"
         }
-        for state in [bd.p2p.Status.Finding, .Connecting, .Password] {
+        for state in [bd.p2p.Status.Finding, .Connecting] {
             a.invitation = state.clone()
             assert press(a, row.child("cancel"), .None, .None) == "cancel"
-            assert press(a, row.child("approve"), .None, .None) == ""
+            assert press(a, row.child("allow"), .None, .None) == ""
         }
         a.invitation = .Failed(bd.p2p.UNREACHABLE)
-        assert press(a, row.child("invite"), .None, .None) == "invite"
+        assert press(a, row.child("code"), .None, .None) == "get code"
         let t = with_tabs(1, width)
         t.height = MIN_H
         t.front = 1
         t.tabs[0].face.invited = true
-        t.tabs[0].face.stage = .Reply { code: "bd-reply:private", expires: 300 }
-        let buttons = root_id().child("page1").child("words").child("do")
-        assert press(t, buttons.child("copy"), .None, .None) == "reply 1"
-        assert press(t, buttons.child("cancel"), .None, .None) == "leave"
-        t.tabs[0].face.stage = .Asking { chosen: false, note: "", fingerprint: "ABCD-EFGH-JKMN" }
-        t.tabs[0].hidden.set("abc-def-ghj")
-        assert prompt_id(t) == root_id().child("page1").child("words").child("password").child("hidden")
-        assert submit(mut t) == "go"
+        t.tabs[0].face.stage = .Waiting { expires: 300 }
+        let page = root_id().child("page1").child("words")
+        assert press(t, page.child("cancel"), .None, .None) == "leave"
         t.tabs[0].face.stage = .Ended { title: "Disconnected", text: "" }
-        assert press(t, buttons.child("again"), .None, .None) == "leave"
+        assert press(t, page.child("do").child("again"), .None, .None) == "leave"
     }
     assert remaining(310, 10) == "5:00 left" && remaining(12, 10) == "0:02 left" && remaining(0, 10) == "0:00 left"
 }

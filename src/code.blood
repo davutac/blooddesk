@@ -1,0 +1,177 @@
+/// A short code that one person reads to another, and what it opens: a room at the exchange, where
+/// the host leaves an invitation and the visitor a reply. `exchange/` is the other end.
+///
+/// The code itself never goes there. The name of the room and the keys of both messages come from it
+/// through Argon2id, so the exchange can neither read them nor put itself between the two computers.
+namespace bd.code
+
+/// Where rooms are.
+pub const EXCHANGE: str = "https://exchange.blooddesk.app/v1"
+/// Without 0/O and 1/I. Forty bits: far too many to try within the five minutes a code lasts.
+const ALPHABET: str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+const LETTERS: u64 = 8
+const SALT: [u8; 16] = b"blooddesk code 1"
+const NONCE_LEN: u64 = 12
+const NAME_MAX: u64 = 64
+/// More than the exchange ever sends.
+const ANSWER_MAX: u64 = 1_024
+
+/// A fresh code such as `K7QF-2MPA`. It has a digit, so that few names of computers look like one.
+pub fn generate() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let raw = std.sys.Random.bytes(LETTERS)?
+        let text = ""
+        for i in 0..LETTERS {
+            let at = (raw[i] & 31).to_u64()
+            text.push(ALPHABET[at..at + 1])
+        }
+        if read(text) is .Some(code) { return code }
+    }
+}
+
+/// The code in what someone typed, which may have small letters and any or no separator.
+pub fn read(typed: str) -> Option<str> {
+    let text = typed.trim()
+    let split = text.len() == LETTERS + 1 && (text.byte(4) == '-' || text.byte(4) == ' ')
+    if !split && text.len() != LETTERS { return .None }
+    let out = std.bytes.Bytes.new()
+    let digit = false
+    for i in 0..text.len() {
+        if split && i == 4 { continue }
+        let c = text.byte(i)
+        if c >= 'a' && c <= 'z' { c -= 32 }
+        if !std.bytes.of_str(ALPHABET).contains(c) { return .None }
+        if c <= '9' { digit = true }
+        if out.len() == 4 { out.push_byte('-') }
+        out.push_byte(c)
+    }
+    if digit { .Some(out.into_str_lossy()) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// There is no such room, or no longer.
+    Gone
+    /// Someone else has it.
+    Taken
+    Unreachable
+}
+
+/// Tests can stand in for the network.
+pub shareable service Exchange {
+    fn ask(room: [u8], verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble>;
+}
+
+/// The one at `base`.
+pub layer Online(move base: str): Exchange needs { bd.native.Native } {
+    fn ask(room: [u8], verb: str, body: [u8]) -> std.Result<Vec<u8>, Trouble> {
+        let out: Vec<u8> = Vec.filled(ANSWER_MAX, 0)
+        // Not in the address, because those end up in logs, next to who asked.
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(room)
+        all.push_bytes(body)
+        let n = bd.native.Native.post("$base/$verb", all, mut out)
+        if n >= 0 { return .Ok(out[0..n.to_u64()].to_vec()) }
+        .Err(if n == -404 { .Gone } else if n == -409 { .Taken } else { .Unreachable })
+    }
+}
+
+/// What a visitor leaves for the host.
+@derive(Eq, Show)
+pub struct Reply {
+    /// What they call themselves.
+    pub name: str
+    pub reply: Vec<u8>
+}
+
+/// One side of a room.
+pub struct Room {
+    id: [u8; 32]
+    invite: [u8; 32]
+    reply: [u8; 32]
+    /// Tells the exchange which of the two asks.
+    token: [u8; 32]
+}
+
+/// The room a code opens. Takes about as long as checking a password.
+pub fn Room.of(code: str) -> Room needs { std.sys.Random } fails { std.os.Errno } {
+    let root = bd.crypt.stretch(code, SALT, bd.crypt.KDF_MEM_KIB, bd.crypt.KDF_ITERATIONS)
+    Room {
+        id: bd.crypt.expand(root, "blooddesk room"), invite: bd.crypt.expand(root, "blooddesk room invite")
+        reply: bd.crypt.expand(root, "blooddesk room reply"), token: bd.crypt.random32()?
+    }
+}
+
+/// With a random nonce, because two visitors may use the same code.
+priv fn seal(key: [u8; 32], plain: [u8]) -> Option<Vec<u8>> needs { std.sys.Random } {
+    let aes = (try std.crypto.AesGcmKey.new(key)).ok()?
+    let nonce = (try std.sys.Random.bytes(NONCE_LEN)).ok()?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(nonce)
+    let sealed = std.bytes.Bytes.new()
+    if (try aes.seal(nonce, "", plain, mut sealed)).is_err() { return .None }
+    out.push_bytes(sealed)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn unseal(key: [u8; 32], sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() < NONCE_LEN { return .None }
+    let aes = (try std.crypto.AesGcmKey.new(key)).ok()?
+    let out = std.bytes.Bytes.new()
+    if (try aes.open(sealed[0..NONCE_LEN], "", sealed[NONCE_LEN..], mut out)).is_err() { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn Room.ask(r: Room, verb: str, message: [u8]) -> std.Result<Vec<u8>, Trouble> needs { Exchange } {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(r.token)
+    body.push_bytes(message)
+    Exchange.ask(r.id, verb, body)
+}
+
+/// The host leaves its invitation. Again, if the answer got lost.
+pub fn Room.open(r: Room, invite: [u8]) -> Option<Trouble> needs { Exchange, std.sys.Random } {
+    let .Some(sealed) = seal(r.invite, invite) else { return .Some(.Unreachable) }
+    r.ask("open", sealed).err()
+}
+
+/// The visitor takes the invitation.
+pub fn Room.join(r: Room) -> std.Result<Vec<u8>, Trouble> needs { Exchange } {
+    match r.ask("join", []) {
+        .Err(e) => .Err(e)
+        .Ok(sealed) => if unseal(r.invite, sealed) is .Some(invite) { .Ok(invite) } else { .Err(.Gone) }
+    }
+}
+
+/// The visitor leaves a reply. From then on nobody else can use the code.
+pub fn Room.answer(r: Room, a: Reply) -> Option<Trouble> needs { Exchange, std.sys.Random } {
+    let plain = std.bytes.Bytes.new()
+    let name: view str = bd.crypt.clip_text(a.name, NAME_MAX)
+    plain.push_byte(name.len().to_u8())
+    plain.push_str(name)
+    plain.push_bytes(a.reply)
+    let .Some(sealed) = seal(r.reply, plain) else { return .Some(.Unreachable) }
+    r.ask("reply", sealed).err()
+}
+
+/// The host looks for a reply. One that was not made with the code counts as none.
+pub fn Room.look(r: Room) -> std.Result<Option<Reply>, Trouble> needs { Exchange } {
+    match r.ask("poll", []) {
+        .Err(e) => .Err(e)
+        .Ok(sealed) => .Ok(read_reply(r, sealed))
+    }
+}
+
+priv fn read_reply(r: Room, sealed: [u8]) -> Option<Reply> {
+    let plain = unseal(r.reply, sealed)?
+    if plain.is_empty() { return .None }
+    let end = 1 + plain[0].to_u64()
+    if end > plain.len() { return .None }
+    .Some(Reply { name: bd.wire.printable(std.text.from_utf8_lossy(plain[1..end])), reply: plain[end..].to_vec() })
+}
+
+/// Whether the other side is still there, for the visitor.
+pub fn Room.is_gone(r: Room) -> bool needs { Exchange } { r.ask("poll", []).err() == .Some(.Gone) }
+
+/// Either side is done with it. If this gets lost, the room ends by itself soon after the code.
+pub fn Room.close(r: Room) needs { Exchange } { let _ = r.ask("close", []) }

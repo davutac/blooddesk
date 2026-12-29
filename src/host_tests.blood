@@ -85,7 +85,7 @@ const HERE: Options = Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthet
 
 @tag("video")
 test "what one visitor may do is nothing to the others" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
         let (home, ann) = (bd.crypt.random32()?, bd.crypt.Identity.from_seed(bd.crypt.random32()?))
         let known = std.enc.hex_str(ann.known_to(bd.crypt.Identity.from_seed(home).public))
         let config = bd.config.HostConfig { seed: std.enc.hex_str(home), allow: bd.wire.ALLOW_KEYBOARD }
@@ -141,7 +141,7 @@ test "what one visitor may do is nothing to the others" {
 
 @tag("video")
 test "what a visitor does not want stays off, also the next time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.code.Nowhere } {
         let home = std.test.TempDir.with_prefix("blooddesk")?
         defer home.close_quiet()
         let me = bd.crypt.Identity.from_seed(bd.crypt.random32()?)
