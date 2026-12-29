@@ -62,11 +62,7 @@ export class Counter {
 
 	/** Counts one more, and answers whether that was not too many. */
 	allows({ source, network }: Origin): boolean {
-		const minute = Math.floor(Date.now() / MINUTE_MS);
-		if (minute !== this.minute) {
-			this.minute = minute;
-			this.counts.clear();
-		}
+		this.sweep();
 		const isWithin = (limit: number, key: string): boolean => {
 			const count = (this.counts.get(key) ?? 0) + 1;
 			this.counts.set(key, count);
@@ -77,6 +73,15 @@ export class Counter {
 			isWithin(this.perSource, `source ${source}`) &&
 			isWithin(this.perNetwork, `network ${network}`)
 		);
+	}
+
+	/** Forgets who asked in a minute that is over. */
+	sweep(): void {
+		const minute = Math.floor(Date.now() / MINUTE_MS);
+		if (minute !== this.minute) {
+			this.minute = minute;
+			this.counts.clear();
+		}
 	}
 }
 
@@ -94,7 +99,7 @@ export class RoomList {
 	/** Repeating a request whose answer got lost has the same result. */
 	ask({ verb, room: id, token, message, origin }: Question): Answer {
 		const now = Date.now();
-		this.sweep(now);
+		this.sweep();
 		const room = this.rooms.get(id);
 		const isHost = this.isOf(room?.host, token);
 		const isVisitor = this.isOf(room?.visitor, token);
@@ -150,7 +155,9 @@ export class RoomList {
 	}
 
 	/** Forgets the rooms whose time is over or whose host is gone. */
-	private sweep(now: number): void {
+	sweep(): void {
+		const now = Date.now();
+		this.strangers.sweep();
 		for (const [id, { ends, seen }] of this.rooms) {
 			if (ends <= now || seen + SILENCE_MS <= now) {
 				this.rooms.delete(id);

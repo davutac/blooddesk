@@ -780,7 +780,7 @@ priv fn draw_internet(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let (title, hint) = match a.invitation {
         .Idle => ("Over the internet", if sharing { "Get a code for someone on another network." } else { "Share this computer to get a code." })
         .Finding => ("Getting a code…", "Looking for a direct way to this computer.")
-        .Ready { code, expires } => (code.clone(), "They type it into Connect${if a.server.is_empty() { "" } else { ", with ${a.server} as the server in Settings" }}  ·  ${remaining(expires, a.now_s)}")
+        .Ready { code, server, expires } => (code.clone(), "They type it into Connect${if server.is_empty() { "" } else { ", with $server as the server in Settings" }}  ·  ${remaining(expires, a.now_s)}")
         .Asking { name, expires } => ("$name wants to connect", "Is that who you gave the code?  ·  ${remaining(expires, a.now_s)}")
         .Connecting => ("Connecting…", "Keep BloodDesk open on both computers.")
         .Failed(why) => ("That didn’t work", why.clone())

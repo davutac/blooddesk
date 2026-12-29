@@ -1,8 +1,9 @@
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { request } from "node:http";
-import { afterEach, beforeEach, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { RoomList } from "../src/rooms.ts";
 import type { Running } from "./server.ts";
 import { serve } from "./server.ts";
 import { answerStun } from "./stun.ts";
@@ -13,9 +14,12 @@ const EVE = "e".repeat(32);
 
 let server: Running;
 beforeEach(async () => {
+	// It counts anew every minute, which must not begin in the middle of a test.
+	vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ["Date"] });
 	server = await serve(0, 0);
 });
 afterEach(async () => {
+	vi.useRealTimers();
 	await server.stop();
 });
 
@@ -151,4 +155,16 @@ it("tells a computer its own address, and says nothing to anything else", async 
 	]) {
 		expect(answerStun(Buffer.from(other, "hex"), "192.0.2.1", 1, true)).toBeUndefined();
 	}
+});
+
+it("remembers nobody for long, even if nobody asks again", () => {
+	const rooms = new RoomList(() => true);
+	const token = Buffer.from(HOST);
+	const origin = { source: "a", network: "b" };
+	rooms.ask({ verb: "open", room: "r", token, message: new ArrayBuffer(1), origin });
+	const nothing = { rooms: new Map(), strangers: { counts: new Map() } };
+	expect(rooms).not.toMatchObject(nothing);
+	vi.advanceTimersByTime(86_400_000);
+	rooms.sweep();
+	expect(rooms).toMatchObject(nothing);
 });

@@ -77,11 +77,11 @@ the service once you get or enter a code. The [source](../exchange) is part of t
 computer behind one also asks `stun.cloudflare.com`, a public server of Cloudflare, which answers with
 just that. It sees the public IP address and port, but not the code or the other computer. BloodDesk
 only asks it once you get or enter a code, and every 15 seconds until the visit starts, so that the
-router keeps the port open. If the host has a public IPv4 address, neither computer asks.
+router keeps the port open. A computer with a public IPv4 address of its own does not ask.
 
 **Your own server.** You can [run both services yourself](self-hosting.md) and name that server in
 Settings, on both computers. BloodDesk then asks neither of the two above. It asks your server for the
-address even if the host has a public one, because that server can also
+address even if this computer has a public one, because that server can also
 [carry the visit](self-hosting.md#the-relay) when no direct route works.
 
 Screen, sound and input never pass through `exchange.blooddesk.app` or `stun.cloudflare.com`. They travel directly between the two

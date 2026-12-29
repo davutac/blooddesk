@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { JOIN, JOINED, REFUSED, Relay } from "./relay.ts";
-import { serve } from "./server.ts";
+import { carry, serve } from "./server.ts";
 
 const HOST = { address: "192.0.2.1", port: 40_000 };
 const ANN = { address: "198.51.100.7", port: 50_000 };
@@ -120,12 +120,27 @@ it("lets nobody take all the room", () => {
 it("carries as much as there is, or as much as the owner allows", () => {
 	expect(carried(new Relay(), 100_000)).toBe(120_000_000);
 	const relay = new Relay(8);
-	// A megabyte a second, a quarter of it at once.
-	expect(carried(relay, 1000)).toBe(249_600);
+	// A megabyte a second, a quarter of it at once, with what IP and UDP add.
+	expect(carried(relay, 1000)).toBe(243_600);
 	vi.advanceTimersByTime(100);
-	expect(carried(relay, 1000)).toBeGreaterThan(99_000);
+	expect(carried(relay, 1000)).toBeGreaterThan(96_000);
 	vi.advanceTimersByTime(5000);
-	expect(carried(relay, 1000)).toBe(249_600);
+	expect(carried(relay, 1000)).toBe(243_600);
+	// Empty packets do not get around it, and even the lowest cap lets one through.
+	const empty = Array.from({ length: 1000 }, () =>
+		relay.take(Buffer.alloc(0), HOST.address, HOST.port),
+	);
+	expect(empty.filter(Boolean).length).toBe(25);
+	expect(carried(new Relay(0.01), 1000)).toBe(PICTURE.length);
+});
+
+it("survives a packet from port 0, which nobody can answer", () => {
+	const stun = Buffer.from("000100002112a442000102030405060708090a0b", "hex");
+	const relay = new Relay();
+	expect(carry(stun, ANN.address, ANN.port, relay)).toMatchObject(ANN);
+	for (const data of [stun, Buffer.concat([JOIN, secret("a"), Buffer.alloc(16)]), PICTURE]) {
+		expect(carry(data, ANN.address, 0, relay)).toBeUndefined();
+	}
 });
 
 it("works next to STUN on one port, and only where there is a relay", async () => {

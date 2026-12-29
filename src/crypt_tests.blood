@@ -50,6 +50,36 @@ test "a tampered reply is refused" {
     }
 }
 
+priv fn holds(b: [u8], part: [u8]) -> bool {
+    for i in 0..b.len() { if i + part.len() <= b.len() && b[i..i + part.len()] == part { return true } }
+    false
+}
+
+test "behind a veil, nobody else learns from the reply who the host is" {
+    provide { std.sys.Random.Live } {
+        let me = Identity.from_seed(random32()?)
+        let o = offer()?
+        let (bare, _k) = accept(o.packet, me, answer("Studio"))?
+        assert holds(bare, me.public) && holds(bare, "Studio")
+        let veil = random32()?
+        let (reply, host) = accept(o.packet, me, answer("Studio"), .Some(veil))?
+        assert reply.len() < HELLO_PADDED
+        for part in [me.public.to_vec(), std.bytes.of_str("Studio"), answer("Studio").salt.to_vec()] { assert !holds(reply, part) }
+        // The same question again gets nothing that could be compared.
+        let (again, _l) = accept(o.packet, me, answer("Studio"), .Some(veil))?
+        assert again.view_range(REPLY_OPEN, again.len()) != reply.view_range(REPLY_OPEN, reply.len())
+        let (a, viewer) = finish(o, reply, .Some(veil))?
+        assert a.name == "Studio" && a.identity == me.public && host.binding == viewer.binding
+        assert (try finish(o, reply)).is_err() && (try finish(o, bare, .Some(veil))).is_err()
+        assert (try finish(o, reply, .Some(random32()?))).is_err()
+        for n in 0..reply.len() {
+            let bad = reply.clone()
+            bad.set(n, bad.byte(n) ^ 1)
+            assert (try finish(o, bad, .Some(veil))).is_err() && (try finish(o, reply.view_range(0, n), .Some(veil))).is_err()
+        }
+    }
+}
+
 test "replayed, forged and ancient packets are dropped" {
     provide { std.sys.Random.Live } {
         let me = Identity.from_seed(random32()?)

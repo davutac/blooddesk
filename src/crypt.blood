@@ -8,6 +8,8 @@ pub const HELLO_LEN: u64 = 42
 /// Hellos are padded past the largest reply, so a host never sends more than it was sent.
 pub const HELLO_PADDED: u64 = 1200
 const REPLY_FIXED: u64 = 95
+/// What a veil leaves open: random numbers and a key for this session only.
+const REPLY_OPEN: u64 = 41
 const NAME_MAX: u64 = 64
 const SIG_LEN: u64 = 64
 
@@ -36,7 +38,7 @@ pub fn check_invite(identity: [u8; 32], details: [u8], signature: [u8]) -> bool 
 
 priv fn invite_hash(details: [u8]) -> [u8; 32] {
     let b = std.bytes.Bytes.new()
-    b.push_str("blooddesk invitation 3")
+    b.push_str("blooddesk invitation 4")
     b.push_bytes(details)
     std.crypto.sha256(b)
 }
@@ -47,7 +49,7 @@ pub fn invite_key(secret: [u8; 32], peer: [u8; 32], invite: [u8], reply: [u8]) -
     let b = std.bytes.Bytes.new()
     b.push_bytes(invite)
     b.push_bytes(reply)
-    .Some(expand(std.crypto.hkdf_sha256_extract(std.crypto.sha256(b), shared), "blooddesk invitation checks 3"))
+    .Some(expand(std.crypto.hkdf_sha256_extract(std.crypto.sha256(b), shared), "blooddesk invitation checks 4"))
 }
 
 /// Proves to another process with the same seed, in one session, that this one has it too.
@@ -196,8 +198,15 @@ pub fn hello_client(packet: [u8]) -> u32 fails { HandshakeError } {
     std.bytes.load_u32_le(packet, 6)
 }
 
-/// The host's reply to `hello`, and the session it opens.
-pub fn accept(hello: [u8], me: Identity, a: Answer) -> (std.bytes.Bytes, Keys)
+/// Hides who the host is from everyone between the two, such as a relay. The host's fresh key is part of
+/// `open`, so no two replies are encrypted with the same one.
+priv fn veiled(veil: [u8; 32], hello: [u8], open: [u8]) -> std.crypto.AesGcmKey fails { HandshakeError } {
+    aes(expand(std.crypto.hkdf_sha256_extract(transcript(hello, open), veil), "reply"))?
+}
+
+/// The host's reply to `hello`, and the session it opens. Only someone who knows the `veil` can tell
+/// from it which computer this is.
+pub fn accept(hello: [u8], me: Identity, a: Answer, veil: Option<[u8; 32]> = .None) -> (std.bytes.Bytes, Keys)
     needs { std.sys.Random } fails { HandshakeError, std.os.Errno } {
     let client = hello_client(hello)?
     let secret = random32()?
@@ -217,12 +226,30 @@ pub fn accept(hello: [u8], me: Identity, a: Answer) -> (std.bytes.Bytes, Keys)
     let sig = std.crypto.ed25519_sign_bytes(me.seed, hash)
     out.push_bytes(sig)
     let keys = derive(secret, array32(hello[10..HELLO_LEN]), hash, true)?
+    if veil is .Some(v) {
+        let open = out.view_range(0, REPLY_OPEN).to_vec()
+        let packet = std.bytes.Bytes.with_capacity(256)
+        packet.push_bytes(open)
+        veiled(v, hello[0..HELLO_LEN], open)?.seal(nonce(0), open, out.view_range(REPLY_OPEN, out.len()), mut packet) catch { _ => fail HandshakeError.Malformed }
+        return (move packet, move keys)
+    }
     (move out, move keys)
 }
 
 /// Checks the host's reply and opens the viewer's side of the session. The caller still has to decide
 /// whether it trusts `Answer.identity`.
-pub fn finish(o: Offer, reply: [u8]) -> (Answer, Keys) fails { HandshakeError } {
+pub fn finish(o: Offer, packet: [u8], veil: Option<[u8; 32]> = .None) -> (Answer, Keys) fails { HandshakeError } {
+    let reply = std.bytes.Bytes.with_capacity(256)
+    if veil is .Some(v) {
+        if packet.len() < REPLY_OPEN { fail .Malformed }
+        let open = packet[0..REPLY_OPEN]
+        reply.push_bytes(open)
+        veiled(v, o.packet.view_range(0, HELLO_LEN), open)?.open(nonce(0), open, packet[REPLY_OPEN..], mut reply) catch { _ => fail HandshakeError.Malformed }
+    } else { reply.push_bytes(packet) }
+    read_reply(o, reply)?
+}
+
+priv fn read_reply(o: Offer, reply: [u8]) -> (Answer, Keys) fails { HandshakeError } {
     if reply.len() < REPLY_FIXED + SIG_LEN || reply[0] != bd.wire.P_REPLY { fail .Malformed }
     let r = std.bytes.Reader.new(reply[1..])
     if r.u32_le() != .Some(o.client) { fail .Malformed }

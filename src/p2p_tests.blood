@@ -71,8 +71,8 @@ priv fn ready(me: bd.crypt.Identity) -> Host needs { std.sys.Random } {
     assert h.needs_invite()
     h.offer(me, at(HOME), 10, 100)
     assert h.status is .Finding && !h.needs_invite() && !h.invite.is_empty()
-    h.show("K7QF-2MPA", 10, 100)
-    assert h.status == .Ready { code: "K7QF-2MPA", expires: 400 }
+    h.show("K7QF-2MPA", "", 10, 100)
+    assert h.status == .Ready { code: "K7QF-2MPA", server: "", expires: 400 }
     h
 }
 
@@ -109,10 +109,11 @@ test "the owner lets the visitor in and cancelling revokes all proofs" {
         assert !h.hello(actual, another.packet, 90, 100)
         q.stamp(mut another)
         assert !h.hello(actual, another.packet, 100, 100)
-        assert h.hello(actual, hello.packet, 110, 100) && h.met == .Some(actual)
-        assert !h.hello(AWAY, hello.packet, 120, 100)
+        assert h.hello(actual, hello.packet, 110, 100)
+        // Only one of the routes may work both ways, so she may try them all.
+        assert h.hello(AWAY, hello.packet, 120, 100) && h.veil() == .Some(p.veil())
         h.stop()
-        assert h.status is .Idle && h.path.is_none() && h.invite.is_empty() && !h.active()
+        assert h.status is .Idle && h.path.is_none() && h.veil().is_none() && h.invite.is_empty() && !h.active()
         assert !h.ask("Ann", reply)
         h.allow(130, 100)
         assert !h.hello(actual, hello.packet, 140, 100)
@@ -165,7 +166,7 @@ test "clock changes and a blocked path cannot extend an invitation" {
         // It took so long to hand out that nobody could use it any more.
         h.start(400)
         h.offer(me, at(HOME), 401, 100)
-        h.show("K7QF-2MPA", 402, 400)
+        h.show("K7QF-2MPA", "", 402, 400)
         assert h.status is .Finding
     }
 }
@@ -196,7 +197,7 @@ test "only unscoped public IPv6 peers may be reached from an invite" {
     assert waiting.routes.is_empty() && returning.routes == at(AWAY)
 }
 
-test "both sides try every route they have in common, and the visit stays on the first that works" {
+test "both sides try every route they have in common until the visitor is in" {
     provide { std.sys.Random.Live } {
         let me = bd.crypt.Identity.from_seed([4; 32])
         let six = std.sys.SocketAddr.parse_ip("2601:123::2345", 48900)?
@@ -222,7 +223,7 @@ test "both sides try every route they have in common, and the visit stays on the
         let h = Host {}
         h.start(1)
         h.offer(me, host, 10, 100)
-        h.show("K7QF-2MPA", 10, 100)
+        h.show("K7QF-2MPA", "", 10, 100)
         let .Some(own) = read_invite(h.invite) else { assert false }
         let .Some((reply, p)) = own.reply(h.invite, visitor, [6; 32]) else { assert false }
         assert p.routes == host && h.ask("Ann", reply)
@@ -237,11 +238,15 @@ test "both sides try every route they have in common, and the visit stays on the
         let hello = bd.crypt.offer()?
         p.stamp(mut hello)
         assert !h.hello(HOME, hello.packet, 310_000, 100)
-        assert h.hello(six_away, hello.packet, 320_000, 100) && !h.hello(AWAY, hello.packet, 330_000, 100)
+        assert h.hello(six_away, hello.packet, 320_000, 100) && h.hello(AWAY, hello.packet, 330_000, 100)
         tried.clear()
         h.tick(900_000, 100) { to, _b => tried.push(to) }
-        h.hear(AWAY, p.probe(.Viewer), 900_000, 100) { to, _b => tried.push(to) }
-        assert tried.is_empty()
+        assert tried == [AWAY, nat_away, six_away]
+        tried.clear()
+        h.stop()
+        h.tick(1_900_000, 100) { to, _b => tried.push(to) }
+        h.hear(AWAY, p.probe(.Viewer), 1_900_000, 100) { to, _b => tried.push(to) }
+        assert tried.is_empty() && !h.hello(AWAY, hello.packet, 1_900_000, 100)
     }
 }
 
@@ -263,12 +268,14 @@ test "a relay comes last, and only if both sides know the same one" {
         let h = Host {}
         h.start(1)
         h.offer(me, host, 10, 100)
-        h.show("K7QF-2MPA", 10, 100)
+        h.show("K7QF-2MPA", "", 10, 100)
         let .Some(own) = read_invite(h.invite) else { assert false }
         let .Some((reply, p)) = own.reply(h.invite, Routes { relay: .Some(server) }, [6; 32]) else { assert false }
-        assert h.ask("Ann", reply) && h.relay().is_none()
+        assert h.ask("Ann", reply) && h.relay(20).is_none()
         h.allow(20, 100)
-        assert h.relay() == .Some((server, p.secret())) && p.secret() != Path { routes: Routes {}, key: [1; 32] }.secret()
+        // A place there is only taken once it may be needed.
+        assert h.relay(DIRECT_US).is_none()
+        assert h.relay(DIRECT_US + 20) == .Some((server, p.secret())) && p.secret() != Path { routes: Routes {}, key: [1; 32] }.secret()
         h.tick(30, 100) { _to, _b => assert false }
         h.tick(DIRECT_US, 100) { _to, _b => assert false }
         let tried: u64 = 0
