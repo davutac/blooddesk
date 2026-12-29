@@ -30,7 +30,7 @@ test "full screen has a way out next to what else is in the band" {
         assert right_w(a) == before + TAB_H + TAB_GAP
         // Windows has its three buttons there all the time.
         a.own_buttons = true
-        assert buttons_w(a) == 3.0 * BUTTON_W
+        assert buttons_w(a, true) == 3.0 * BUTTON_W
     }
 }
 
@@ -64,7 +64,9 @@ test "wheels start at the old password and stop at the new one" {
     assert glyph(a, 0, to) == "•"
 }
 
-priv fn paint(a: bd.app.App, mut v: ui.View<bd.app.Msg>) { draw(ui.app.MAIN, a, mut v) }
+priv fn tab_id(tab: u32) -> ui.Id { root_id().child("band").child("tabs").child("place$tab").child("tab$tab") }
+
+priv fn paint(a: bd.app.App, mut v: ui.View<bd.app.Msg>) { draw(.Main, a, mut v) }
 
 test "the plus finds the address field, and home has no cross" {
     let a = with_tabs(1, WIDTH)
@@ -80,7 +82,7 @@ test "the plus finds the address field, and home has no cross" {
     let _ = w.step_with(a, mut sh, text, paint)
     assert w.focused() == address_id()
     let band = root_id().child("band")
-    assert w.slab.v.decl.find(band.child("tab1").child("end")).is_some()
+    assert w.slab.v.decl.find(tab_id(1).child("end")).is_some()
     assert w.slab.v.decl.find(band.child("home")).is_some() && w.slab.v.decl.find(band.child("home").child("end")).is_none()
 }
 
@@ -232,7 +234,6 @@ test "a computer with an open tab says so, and its button leads there" {
 }
 
 test "the tab of a connected computer carries a dot, however narrow it is" {
-    let band = root_id().child("band")
     for n in [2u32, 8] {
         let a = with_tabs(n, MIN_W)
         for t in mut a.tabs { t.name = "Attic" }
@@ -241,8 +242,8 @@ test "the tab of a connected computer carries a dot, however narrow it is" {
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-        for (tab, live) in [("tab1", true), ("tab2", false)] {
-            let at = band.child(tab)
+        for (tab, live) in [(1u32, true), (2, false)] {
+            let at = tab_id(tab)
             let dot = if tab_w(a) < TAB_SNUG { at.child("dot") } else { at.child("mark").child("badge") }
             assert w.slab.v.decl.find(dot).is_some() == live
             assert w.a11y.speak(at).contains("Attic, Connected") == live
@@ -342,7 +343,7 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
     for ev in events {
         w.input_with(mut said, ev, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
             match m {
-                .Options => s.push("close")
+                .Options { .. } => s.push("close")
                 .Copy { item } => match item {
                     .Address { index } => s.push("address $index")
                     .Password => s.push("password")
@@ -352,15 +353,18 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .GetCode => s.push("get code")
                 .LetIn => s.push("allow")
                 .DropCode => s.push("cancel")
-                .Go => s.push("go")
+                .Go { .. } => s.push("go")
                 .ChangeOwn => s.push("change")
                 .RevealDraft => s.push("reveal")
-                .GoOn => s.push("confirm")
+                .GoOn { .. } => s.push("confirm")
                 .Leave { .. } => s.push("leave")
                 .Open { page } => s.push("$page")
                 .Pick { what, value } => s.push("$what=$value")
                 .Unfold { sheet } => s.push("$sheet")
-                .Window { what } => s.push("window $what")
+                .Window { what, .. } => s.push("window $what")
+                .Detach { tab } => s.push("detach $tab")
+                .Attach { tab } => s.push("attach $tab")
+                .Close { tab } => s.push("end $tab")
                 _ => s.push("else")
             }
             c
@@ -483,7 +487,7 @@ priv fn submit(mut a: bd.app.App) -> str {
     let said = ""
     w.input_with(mut said, .Key { key: .Enter }, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
         match m {
-            .Go => s.push("go")
+            .Go { .. } => s.push("go")
             .SaveOwn => s.push("save")
             _ => s.push("else")
         }
@@ -614,4 +618,186 @@ test "one code leads over the internet and the owner decides on Home" {
         assert press(t, page.child("do").child("again"), .None, .None) == "leave"
     }
     assert remaining(310, 10) == "5:00 left" && remaining(12, 10) == "0:02 left" && remaining(0, 10) == "0:00 left"
+}
+
+priv struct Hand {
+    a: bd.app.App
+    said: str = ""
+}
+
+/// Hands inputs to the window with the tabs, as the program would.
+priv fn pull(move a: bd.app.App, events: [ui.Input]) -> Hand {
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let h = Hand { a: move a }
+    for ev in events {
+        let _ = w.step_with(h.a, mut sh, ui.OutlineText {}, paint)
+        w.input_with(mut h, ev, { h, mut v => paint(h.a, mut v) }, { mut h, move m, move c =>
+            match m {
+                .Pull { tab, ev } => { if h.a.pull(tab, ev) { h.said.push("detach $tab") } }
+                .Close { tab } => h.said.push("end $tab")
+                .Show { tab } => h.said.push("show $tab")
+                _ => h.said.push("else")
+            }
+            c
+        })
+    }
+    move h
+}
+
+test "tabs change places while one is pulled past the others" {
+    let a = with_tabs(3, WIDTH)
+    let (from, step) = tab_steps(a)
+    let x = from + 20.0
+    let y = BAND * 0.5
+    // A press brings it to the front, and a hand that shakes pulls nothing.
+    let h = pull(move a, [.Move { x, y }, .Down { x, y }, .Move { x: x + 3.0, y }])
+    assert h.said == "" && h.a.front == 1 && h.a.drag is .Some(d) && !d.moved
+    let h = pull(with_tabs(3, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x: x + step * 0.4, y }, .Up { x: x + step * 0.4, y }])
+    assert h.said == "" && h.a.docked() == [1, 2, 3] && h.a.drag.is_none()
+    let h = pull(with_tabs(3, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x: x + step * 0.7, y }, .Move { x: x + step * 1.8, y }, .Up { x: x + step * 1.8, y }])
+    assert h.a.docked() == [2, 3, 1] && h.a.front == 1
+    // It stays among the others, however far the mouse goes along the band.
+    let last = x + 2.0 * step
+    let h = pull(with_tabs(3, WIDTH), [.Move { x: last, y }, .Down { x: last, y }, .Move { x: 1.0, y }, .Up { x: 1.0, y }])
+    assert h.a.docked() == [3, 1, 2]
+}
+
+test "a tab that is let go away from the band gets its own window" {
+    let y = BAND * 0.5
+    for (to, out) in [(BAND + 100.0, true), (-60.0, true), (BAND + 8.0, false)] {
+        let (from, _step) = tab_steps(with_tabs(2, WIDTH))
+        let x = from + 20.0
+        let h = pull(with_tabs(2, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: to }, .Up { x, y: to }])
+        assert h.said == (if out { "detach 1" } else { "" }) && h.a.drag.is_none()
+        // Back over the band it is only a tab again.
+        assert pull(with_tabs(2, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: to }, .Move { x, y }, .Up { x, y }]).said == ""
+        assert pull(with_tabs(2, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: to }, .Cancel]).said == ""
+    }
+}
+
+test "a tab out of the band leaves its place to the others, and has it again when it comes back" {
+    let y = BAND * 0.5
+    let (from, step) = tab_steps(with_tabs(3, WIDTH))
+    let x = from + 20.0
+    let there: [ui.Input] = [.Move { x, y }, .Down { x, y }, .Move { x, y: BAND + 100.0 }]
+    let h = pull(with_tabs(3, WIDTH), there)
+    let .Some(d) = h.a.drag else { assert false; return }
+    assert d.away && d.hold_x == 20.0 && d.hold_y > 0.0 && d.hold_y < TAB_H
+    for (away, second, third) in [(true, 0.0f32, 1.0f32), (false, 1.0f32, 2.0f32)] {
+        h.a.drag = .Some(bd.app.Drag { away, ..d })
+        let w = ui.Scene.open<bd.app.Msg>(2_048, WIDTH, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(h.a, mut sh, ui.OutlineText {}, paint)
+        let (.Some(b), .Some(c)) = (w.rect_of(tab_id(2)), w.rect_of(tab_id(3))) else { assert false; return }
+        assert b.x == from + second * step && c.x == from + third * step
+    }
+    // Just outside the band it is not taken out, but once it is out it stays so until it is back in.
+    let near = BAND + 8.0
+    assert pull(with_tabs(3, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: near }]).a.drag is .Some(d) && !d.away
+    assert pull(with_tabs(3, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: BAND + 100.0 }, .Move { x, y: near }]).a.drag is .Some(d) && d.away
+    assert pull(with_tabs(3, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: BAND + 100.0 }, .Move { x, y }]).a.drag is .Some(d) && !d.away
+}
+
+test "the picture of a tab leaves from where the band shows it" {
+    for own_buttons in [false, true] {
+        let a = with_tabs(3, WIDTH)
+        a.own_buttons = own_buttons
+        a.front = 2
+        let w = ui.Scene.open<bd.app.Msg>(2_048, WIDTH, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        for i in 0..3u64 {
+            let .Some(r) = w.rect_of(tab_id(a.tabs[i].id)) else { assert false; return }
+            let at = a.tab_at(i)
+            assert at.x.to_f32() == r.x && at.y.to_f32() == r.y && at.w.to_f32() == r.w && r.h == TAB_H
+        }
+        // One that is pulled leaves from under the mouse, which keeps it where it took it.
+        a.drag = .Some(bd.app.Drag { tab: 2, left: 57.0, hold_x: 20.0, hold_y: 6.0, moved: true })
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let .Some(r) = w.rect_of(tab_id(2)) else { assert false; return }
+        assert a.tab_at(1).x.to_f32() == r.x && a.tab_at(1).hold_x == 20 && a.tab_at(1).hold_y == 6
+        // In full screen there is no band, and a visit in its own window has no place in it.
+        a.full = true
+        assert a.tab_at(0).w == 0
+        a.full = false
+        a.tabs[0].own = .Some(bd.app.Own { size: ui.Size.new(WIDTH, HEIGHT), width: WIDTH, height: HEIGHT })
+        assert a.tab_at(0).w == 0 && a.tab_at(1).w > 0
+    }
+}
+
+test "the cross of a tab still closes it" {
+    let a = with_tabs(1, WIDTH)
+    a.front = 1
+    let (from, _step) = tab_steps(a)
+    let x = from + tab_w(a) - 14.0
+    let y = BAND * 0.5
+    let h = pull(move a, [.Move { x, y }, .Down { x, y }, .Up { x, y }])
+    assert h.said == "end 1" && h.a.drag.is_none()
+}
+
+/// A visit in its own window, of that width.
+priv fn outside(width: f32, move stage: bd.viewer.Stage) -> bd.app.App {
+    let a = with_tabs(2, WIDTH)
+    a.tabs[1].name = "Attic"
+    a.tabs[1].face = bd.viewer.Face { stage: move stage, allow: 0 }
+    a.tabs[1].own = .Some(bd.app.Own { size: ui.Size.new(width, OWN_MIN_H), width, height: OWN_MIN_H })
+    a
+}
+
+test "a visit in its own window has its name, the way back and its options in the band" {
+    for own_buttons in [false, true] {
+        for width in [OWN_MIN_W, WIDTH] {
+            let a = outside(width, .Live)
+            a.own_buttons = own_buttons
+            a.options = .Some(bd.app.Drawer { tab: 2 })
+            let .Some(own) = a.tabs[1].own else { assert false; return }
+            let (from, to) = own_strip(a, 1, own)
+            assert width - from - to >= NAME_W
+            let w = ui.Scene.open<bd.app.Msg>(2_048, width, OWN_MIN_H)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(.Visit { tab: 2 }, a, mut v) })
+            let band = root_id().child("band")
+            let .Some(name) = w.rect_of(band.child("name")) else { assert false; return }
+            let .Some(back) = w.rect_of(band.child("Attach")) else { assert false; return }
+            // What the system moves the window by must not cover a button.
+            assert w.rect_of(band.child("name").child("title")).is_some() && name.x == from && back.x >= width - to && name.w >= NAME_W
+            let .Some(panel) = w.rect_of(options_id().child("place").child("panel")) else { assert false; return }
+            assert panel.x >= 0.0 && panel.x + panel.w <= width && panel.y + panel.h <= OWN_MIN_H
+            // The other window shows neither the tab nor its options.
+            let m = ui.Scene.open<bd.app.Msg>(2_048, WIDTH, HEIGHT)
+            m.prefer(.Instant)
+            let _ = m.step_with(a, mut sh, ui.OutlineText {}, paint)
+            assert m.rect_of(tab_id(1)).is_some() && m.rect_of(tab_id(2)).is_none() && m.rect_of(options_id()).is_none()
+        }
+    }
+}
+
+test "a password can be asked for in either window" {
+    let a = outside(OWN_MIN_W, .Asking { chosen: false, note: "", fingerprint: "" })
+    assert prompt_id(a).is_none() && !prompt_id(a, .Visit { tab: 2 }).is_none()
+    let w = ui.Scene.open<bd.app.Msg>(2_048, OWN_MIN_W, OWN_MIN_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(.Visit { tab: 2 }, a, mut v) })
+    assert w.rect_of(prompt_id(a, .Visit { tab: 2 })).is_some()
+}
+
+test "the options lead out of the tabs and back" {
+    let a = with_options(bd.viewer.Options {}, HEIGHT)
+    assert press(a, list_id().child("detach"), .None, .None) == "detach 1"
+    assert w_has(a, list_id().child("attach")) == false
+}
+
+priv fn w_has(a: bd.app.App, id: ui.Id) -> bool {
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    w.rect_of(id).is_some()
 }

@@ -35,7 +35,8 @@ enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };
 enum { BD_HEVC = 1, BD_HEVC_422 = 2, BD_AV1 = 4, BD_HEVC_HDR = 8, BD_AV1_HDR = 16, BD_HDR = BD_HEVC_HDR | BD_AV1_HDR };
 #define BD_WHITE 203
 enum { BD_CAN_CAPTURE = 1, BD_CAN_CONTROL = 2, BD_WALLED = 4, BD_PUBLIC = 8 }; // the last two: the firewall keeps others out, or does so because this network counts as public
-enum { BD_MINIMIZE = 1, BD_ZOOM = 2, BD_FILL = 3 };
+enum { BD_TAB_HOME = 0, BD_TAB_HANGS = 1, BD_TAB_OPENS = 2 }; // it goes to its place in the band, hangs from the mouse, or becomes the next window to open
+enum { BD_MINIMIZE = 1, BD_ZOOM = 2, BD_FILL = 3, BD_RAISE = 4 };
 enum { BD_MONITOR_NONE = 0, BD_MONITOR_OFFERED = 1, BD_MONITOR_READY = 2, BD_MONITOR_OLD = 3 }; // OLD: it has to be set up again
 enum { BD_HELPER_NONE = 0, BD_HELPER_OFFERED = 1, BD_HELPER_READY = 2, BD_HELPER_OLD = 3 }; // OLD: of another version
 enum { BD_SERVICE_NONE = 0, BD_SERVICE_OFFERED = 1, BD_SERVICE_READY = 2, BD_SERVICE_OLD = 3, BD_SERVICE_BLOCKED = 4 }; // BLOCKED: the owner has to allow it first
@@ -57,6 +58,13 @@ typedef struct {
 typedef struct {
     int32_t x, y, w, h;
 } BdPlace;
+
+// A tab, in points.
+typedef struct {
+    int32_t x, y, w;        // its place in the band, from the top left corner of the window with the tabs. No width: it has none
+    int32_t hold_x, hold_y; // where the mouse has it, from its own top left corner
+    uint32_t live;          // its visit is connected
+} BdTabAt;
 
 // How much sound from the other side waits to be played, and how often it has run out so far.
 typedef struct {
@@ -169,7 +177,7 @@ void bd_stay_hidden(uint32_t ms);
 // it too. NONE takes it away. From the main thread, again and again. 1: the owner turned sharing on or off.
 int32_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint8_t *home, size_t home_len);
 
-// Viewer. Each view draws one remote screen inside the program's own window, below the band of tabs.
+// Viewer. Each view draws one remote screen inside a window of the program, below the band at its top.
 // These come from the thread that owns the session:
 int32_t bd_view_open(uint32_t view, const BdView *v);
 void bd_view_close(uint32_t view);
@@ -177,20 +185,29 @@ void bd_view_scale(uint32_t view, uint32_t scale);
 void bd_view_allow(uint32_t view, uint32_t bits);     // 1: the mouse is that of the remote computer. 32: a click points at something
 void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t codec, uint32_t key, uint32_t ts);
 void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *pcm, size_t len); // after `lost` blocks that never came. Nothing: silence follows
-void bd_sound_told(BdHeard *out);
+void bd_sound_told(uint32_t view, BdHeard *out);
 void bd_view_cursor(uint32_t view, uint32_t size, uint32_t hot, uint32_t scale, const uint8_t *rgba, size_t len);
 // Numbers over the picture, in lines of a name, a tab and a value. Where the program draws above the
 // picture, it shows them itself. Every frame raises BD_SHOWN until they are taken away with no text.
 void bd_view_stats(uint32_t view, const uint8_t *text, size_t len);
-// And these from the main thread, where the window lives:
-// Brings one view to the front. 0: none. 1: its picture lies under what this program draws, which has
-// to stay clear there. `covered`: the program shows something over the picture, and has the mouse and the
-// keyboard until that is gone.
-int32_t bd_view_show(uint32_t view, uint32_t covered);
+// And these from the main thread, where the windows live. They have numbers: 0 is the one with the tabs, and
+// a visit that was taken out of it has a window with the number of its view.
+// Brings one view to the front of a window. 0: none. 1: its picture lies under what this program draws, which
+// has to stay clear there. `covered`: the program shows something over the picture, and has the mouse and the
+// keyboard until that is gone. A view is in one window at a time, and leaves the other by itself.
+int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t covered);
 void bd_view_pick(uint32_t view, uint32_t what, uint32_t value); // a choice from the options. The view's session hears it as BD_MENU
-// The band of tabs, and the part of it that moves the window. 1: the window fills the screen.
-int32_t bd_band(uint32_t height, uint32_t from, uint32_t to);
+// The band at the top, and the part of it that moves the window. 1: the window fills the screen.
+int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to);
 uint32_t bd_rooms(BdPlace *out, size_t max);          // what each screen leaves for windows, the main one first
-void bd_window_put(const BdPlace *at, uint32_t zoomed); // where the window goes when it opens. No width: anywhere
-int32_t bd_window_where(BdPlace *out);                // where it is, or was before it filled the screen. 2: it is maximised
-void bd_window(uint32_t what);                        // BD_MINIMIZE, BD_ZOOM, which also leaves full screen, or BD_FILL, which goes there
+void bd_window_put(const BdPlace *at, uint32_t zoomed); // where the window with the tabs goes when it opens. No width: anywhere
+void bd_window_new(uint32_t window, uint32_t at_mouse); // the next window to open is this one. It goes under the mouse, or next to the tabs
+// Where its owner let go of a window over the band of tabs, in points from the left. -1: nowhere there. Says it once.
+int32_t bd_window_dropped(uint32_t window);
+// The picture of a tab outside the band, over everything: what becomes of it, one of BD_TAB_*. Again and again while
+// it is pulled, also inside the band, so that it is known where it leaves from. 0: it hangs from the mouse, but the
+// button has been up for so long that the window must have missed it.
+uint32_t bd_tab(uint32_t what, const BdTabAt *at, const uint8_t *name, size_t len);
+void bd_window_fold(uint32_t window);                 // this one closes now, and becomes the tab that bd_tab was last told about
+int32_t bd_window_where(BdPlace *out);                // where the one with the tabs is, or was before it filled the screen. 2: it is maximised
+void bd_window(uint32_t window, uint32_t what);       // BD_MINIMIZE, BD_ZOOM, which also leaves full screen, BD_FILL, which goes there, or BD_RAISE

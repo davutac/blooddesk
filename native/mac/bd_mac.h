@@ -2,6 +2,25 @@
 #pragma once
 #include <ApplicationServices/ApplicationServices.h>
 
+// A picture as bd_ink.h has them, that starts at the top. What it holds is freed along with it.
+static inline CGContextRef open_picture(double w, double h, double k) {
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    size_t wide = (size_t)ceil(w * k);
+    CGContextRef c = CGBitmapContextCreate(NULL, wide, (size_t)ceil(h * k), 8, wide * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(rgb);
+    return c;
+}
+
+@class NSWindow;
+
+// In view_mac.m: the one with the tabs, if there is one.
+NSWindow *bd_tabs_window(void);
+
+// In tab_mac.m: what bd_tab was last told about becomes this window, which is about to appear, or this window
+// becomes that.
+void bd_tab_unfold(NSWindow *w);
+void bd_tab_fold(NSWindow *w);
+
 // Only an app may ask for the pointer's shape. Whether this program is one by now; asking makes it one.
 int bd_be_app(void);
 

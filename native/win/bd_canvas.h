@@ -3,6 +3,9 @@
 #include "../bd_ink.h"
 #include <windows.h>
 
+// In view_win.c: the window with the tabs, if there is one.
+HWND bd_tabs_window(void);
+
 typedef struct {
     HDC dc;
     HBITMAP bitmap;

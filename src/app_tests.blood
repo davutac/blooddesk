@@ -191,7 +191,7 @@ test "going home discards an unfinished password" {
 test "Windows gets no title bar from the toolkit, because ours is there" {
     for own_buttons in [false, true] {
         let a = App { name: "x", own_buttons }
-        let .Standard { unified_toolbar, .. } = window_spec(a).kind.surface_mode(false) else { assert false }
+        let .Standard { unified_toolbar, .. } = window_spec(a, a.size, a.size).kind.surface_mode(false) else { assert false }
         assert unified_toolbar != own_buttons
     }
 }
@@ -228,4 +228,51 @@ test "a click on Get a code shows at once, and a host that says nothing is repor
     assert a.invitation is .Finding
     a.take_invitation(.Idle, 200)
     assert a.invitation is .Idle && !a.trouble.is_empty()
+}
+
+test "a tab goes to another place in the band, and those that left it do not count" {
+    let a = App { name: "x", tabs: [visit(1, "a", "", .Live), visit(2, "b", "", .Live), visit(3, "c", "", .Live), visit(4, "d", "", .Live)] }
+    a.move_tab(1, 2)
+    assert a.docked() == [2, 3, 1, 4]
+    a.move_tab(4, 0)
+    assert a.docked() == [4, 2, 3, 1]
+    a.move_tab(4, 99)
+    assert a.docked() == [2, 3, 1, 4]
+    a.tabs[1].own = .Some(own())
+    assert a.docked() == [2, 1, 4]
+    a.move_tab(2, 1)
+    assert a.docked() == [1, 2, 4] && a.tabs.len() == 4
+}
+
+priv fn own() -> Own { Own { size: ui.Size.new(960.0, 640.0), width: 960.0, height: 640.0 } }
+
+test "a window of its own comes back as the tab in front, where it was let go" {
+    let cases: [(Option<f32>, [u32; 3]); 3] = [(.None, [1, 2, 3]), (.Some(0.0), [2, 1, 3]), (.Some(9_000.0), [1, 3, 2])]
+    for (x, order) in cases {
+        let a = App { name: "x", front: 3, tabs: [visit(1, "a", "", .Live), visit(2, "b", "", .Live), visit(3, "c", "", .Live)] }
+        a.tabs[1].own = .Some(own())
+        a.options = .Some(Drawer { tab: 2 })
+        a.attach(2, x)
+        assert a.docked() == order && a.front == 2 && a.options.is_none() && a.raise == .Some(0)
+    }
+}
+
+test "a visit in its own window is brought forward there, and the tab in front stays" {
+    let a = App { name: "x", front: 1, tabs: [visit(1, "a", "", .Live), visit(2, "b", "", .Live)] }
+    a.tabs[1].own = .Some(own())
+    a.bring(2)
+    assert a.front == 1 && a.raise == .Some(2)
+    a.leave_band(1)
+    assert a.front == 0
+}
+
+test "the window with the tabs and each visit outside of it are declared" {
+    let a = App { name: "x", tabs: [visit(1, "a", "", .Live), visit(2, "b", "", .Live)] }
+    let sh = ui.app.Shell.new<Win, Msg>()
+    shell(a, mut sh)
+    let before = sh.len()
+    a.tabs[1].own = .Some(own())
+    sh.clear()
+    shell(a, mut sh)
+    assert sh.len() == before + 1
 }

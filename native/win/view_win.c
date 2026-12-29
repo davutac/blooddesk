@@ -9,6 +9,7 @@
 #include "bd_win.h"
 #include <audioclient.h>
 #include <avrt.h>
+#include <dwmapi.h>
 #include <imm.h>
 #include <math.h>
 #include <windowsx.h>
@@ -16,6 +17,7 @@
 // One remote screen. Its session's thread opens, feeds and closes it; the main thread shows it.
 typedef struct {
     BdView view;
+    volatile LONG at; // written by the main thread. The window it is in front of, and one more. 0: none
     volatile LONG allowed;
     volatile LONG counting; // the numbers over the picture need BD_SHOWN
     // Session thread.
@@ -50,23 +52,66 @@ typedef struct {
 } Pane;
 
 static Pane panes[BD_VIEWS + 1] = {[0 ... BD_VIEWS] = {.lock = SRWLOCK_INIT}};
-static volatile LONG front; // written by the main thread. 0: none
 
 static Pane *pane_of(uint32_t view) { return &panes[view && view <= BD_VIEWS ? view : 0]; }
 static uint32_t side_of(const Pane *p) { return (uint32_t)(p - panes); }
-static BOOL is_front(const Pane *p) { return front == (LONG)side_of(p); }
+static BOOL is_front(const Pane *p) { return p->at != 0; }
 static BOOL is_measured(const Pane *p) { return p->view.measure || p->counting; }
 
 static void tell(Pane *p, uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     bd_push(&bd_queues[side_of(p)], (BdEvent){.kind = kind, .a = a, .b = b, .c = c, .d = d}, NULL, 0);
 }
 
-static HWND window;                         // the toolkit's
-static volatile LONG room_w, room_h, room_top; // its inside, and how much of that the band takes
-enum { SHOW = WM_APP + 0x240, CURSOR };  // messages to ourselves
+// The toolkit draws on a layer above everything in its window, clear where it draws nothing. A window
+// has room for one more layer, below that: the picture's. dcomp.h is C++ only, hence these tables.
+typedef struct Visual Visual;
+typedef struct Target Target;
+typedef struct Composer Composer;
+struct Visual { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Visual *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Visual *); ULONG (STDMETHODCALLTYPE *Release)(Visual *); void *others[12]; HRESULT (STDMETHODCALLTYPE *SetContent)(Visual *, IUnknown *); } *lpVtbl; };
+struct Target { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Target *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Target *); ULONG (STDMETHODCALLTYPE *Release)(Target *); HRESULT (STDMETHODCALLTYPE *SetRoot)(Target *, Visual *); } *lpVtbl; };
+struct Composer { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Composer *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Composer *); ULONG (STDMETHODCALLTYPE *Release)(Composer *); HRESULT (STDMETHODCALLTYPE *Commit)(Composer *); void *others[2]; HRESULT (STDMETHODCALLTYPE *CreateTargetForHwnd)(Composer *, HWND, BOOL, Target **); HRESULT (STDMETHODCALLTYPE *CreateVisual)(Composer *, Visual **); } *lpVtbl; };
 
+// A window of the toolkit, with what this file adds to it. Other threads read the first four.
+typedef struct {
+    HWND window;
+    volatile LONG room_w, room_h, room_top; // its inside, and how much of that the band takes
+    uint32_t front;                // the view in front, or 0
+    Target *under;
+    Visual *visual;
+    uint32_t on_view, on_serial;   // whose chain is on the layer
+    uint32_t strip_from, strip_to; // in points
+    BOOL toolkit_presses, over_picture;
+    BOOL untouched;                // the view in front has not been clicked since it came there
+    BOOL covered;                  // the toolkit shows something over it, and has the mouse and the keyboard
+    POINT pressed_at;              // the last left click that went to the toolkit, and when
+    LONG pressed_ms;
+    HWND corner;                   // the button that leaves full screen
+    Canvas corner_look;
+    double corner_k, corner_seen;  // pixels in a point, and how visible it is, from 0 to 1
+    BOOL corner_shows, corner_over, corner_down, had_corner;
+    ULONGLONG corner_at, corner_until;
+    BOOL moved;                    // by its owner, just now
+    RECT moved_from;
+    LONG dropped;                  // where it was let go over the tabs, and one more
+} Win;
+
+static Win wins[BD_VIEWS + 1]; // the first has the tabs
+
+static Win *win_of(HWND w) {
+    for (uint32_t i = 0; w && i <= BD_VIEWS; i++)
+        if (wins[i].window == w) return &wins[i];
+    return NULL;
+}
+static Win *win_with(const Pane *p) {
+    LONG at = p->at;
+    return at ? &wins[at - 1] : NULL;
+}
+
+enum { SHOW = WM_APP + 0x240, CURSOR }; // messages to ourselves
+
+// The window with the tabs is there as long as any, and takes them for all.
 static void post(UINT msg, WPARAM w, LPARAM l) {
-    HWND to = window;
+    HWND to = wins[0].window;
     if (to) PostMessageW(to, msg, w, l);
 }
 
@@ -99,18 +144,20 @@ static BOOL suit_chain(Pane *p, LONG w, LONG h) {
 }
 
 // The window may move to another screen, and its owner can make white brighter at any time.
-static float white_here(Pane *p) {
+static float white_here(Pane *p, const Win *w) {
     MONITORINFOEXW m = {.cbSize = sizeof m};
     if (p->white && bd_clock_us() - p->white_at < 1000000) return p->white;
-    p->white = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&m) ? bd_white(m.szDevice) : 80;
+    p->white = GetMonitorInfoW(MonitorFromWindow(w->window, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&m) ? bd_white(m.szDevice) : 80;
     p->white_at = bd_clock_us();
     return p->white;
 }
 
 // Draws the latest picture. The lock is held.
 static void draw(Pane *p) {
-    LONG w = room_w, h = room_h, top = room_top;
-    if (!p->chain || !p->picture || !is_front(p) || w < 1 || h <= top) return;
+    const Win *o = win_with(p);
+    if (!p->chain || !p->picture || !o) return;
+    LONG w = o->room_w, h = o->room_h, top = o->room_top;
+    if (w < 1 || h <= top) return;
     if (!suit_chain(p, w, h)) return;
     BdRect r = rect_in(p, w, h - top);
     if (r.w < 1 || r.h < 1) return;
@@ -123,7 +170,7 @@ static void draw(Pane *p) {
         .part = {(LONG)lround((x0 - r.x) * kx), (LONG)lround((y0 - r.y) * ky), (LONG)lround((x1 - r.x) * kx), (LONG)lround((y1 - r.y) * ky)},
         .place = {(LONG)lround(x0), top + (LONG)lround(y0), (LONG)lround(x1), top + (LONG)lround(y1)},
     };
-    BOOL ok = p->hdr ? bd_from_hdr(&p->gpu, &p->paint, &q, white_here(p)) : bd_blit(&p->gpu, &p->blit, &q);
+    BOOL ok = p->hdr ? bd_from_hdr(&p->gpu, &p->paint, &q, white_here(p, o)) : bd_blit(&p->gpu, &p->blit, &q);
     ID3D11Texture2D_Release(back);
     // Whatever is newest when the screen refreshes is what it shows. Nothing waits here.
     if (!ok || FAILED(IDXGISwapChain1_Present(p->chain, 0, 0))) return;
@@ -149,7 +196,8 @@ static BOOL open_chain(Pane *p) {
     IDXGIDevice *d = NULL;
     IDXGIAdapter *a = NULL;
     IDXGIFactory2 *f = NULL;
-    p->chain_w = room_w > 0 ? room_w : 1280, p->chain_h = room_h > 0 ? room_h : 720;
+    const Win *o = win_with(p);
+    p->chain_w = o && o->room_w > 0 ? o->room_w : 1280, p->chain_h = o && o->room_h > 0 ? o->room_h : 720;
     DXGI_SWAP_CHAIN_DESC1 c = {
         .Width = (UINT)p->chain_w, .Height = (UINT)p->chain_h, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {.Count = 1}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
         .BufferCount = 3, .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
@@ -424,7 +472,8 @@ uint32_t bd_decoders(void) {
 
 // ---------------------------------------------------------------- sound
 
-static BdSound sound;
+static BdSound sounds[BD_VIEWS + 1]; // whatever is in front of a window can be heard, all of it at once
+static BOOL heard[BD_VIEWS + 1];
 static BOOL speaking;
 static SRWLOCK sound_lock = SRWLOCK_INIT; // held to feed, start and stop. The speaker never waits for it
 static HANDLE speaker, speak_now;         // its thread, and the event that is set while it should play
@@ -473,7 +522,7 @@ static DWORD WINAPI speak(void *unused) {
             UINT32 n = room - waiting;
             if (n) {
                 if (FAILED(IAudioRenderClient_GetBuffer(to, n, &data))) break;
-                bd_sound_play(&sound, (int16_t *)data, n);
+                bd_sound_mix(sounds, BD_VIEWS + 1, (int16_t *)data, n);
                 IAudioRenderClient_ReleaseBuffer(to, n, 0);
             }
             if (bd_clock_us() - looked > 1000000) {
@@ -489,11 +538,16 @@ static DWORD WINAPI speak(void *unused) {
 }
 
 // A speaker that plays silence still keeps the sound hardware awake.
-static void hush(void) {
+static void hush(uint32_t view) {
     AcquireSRWLockExclusive(&sound_lock);
-    if (speak_now) ResetEvent(speak_now);
-    speaking = FALSE;
-    bd_sound_drop(&sound);
+    heard[view] = FALSE;
+    bd_sound_drop(&sounds[view]);
+    BOOL others = FALSE;
+    for (uint32_t i = 0; i <= BD_VIEWS; i++) others |= heard[i];
+    if (!others) {
+        if (speak_now) ResetEvent(speak_now);
+        speaking = FALSE;
+    }
     ReleaseSRWLockExclusive(&sound_lock);
 }
 
@@ -507,62 +561,60 @@ void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *data, size_t len
         speaking = TRUE;
         SetEvent(speak_now);
     }
-    if (speaking && bd_sound_put(&sound, data, (uint32_t)(len / 4), lost)) bd_echo_mark();
+    if (speaking && is_front(p)) {
+        heard[side_of(p)] = TRUE;
+        if (bd_sound_put(&sounds[side_of(p)], data, (uint32_t)(len / 4), lost)) bd_echo_mark();
+    }
     ReleaseSRWLockExclusive(&sound_lock);
 }
 
-void bd_sound_told(BdHeard *out) { *out = (BdHeard){bd_sound_get(&sound.held) * 125 / 6, bd_sound_get(&sound.gaps)}; }
+void bd_sound_told(uint32_t view, BdHeard *out) {
+    BdSound *s = &sounds[side_of(pane_of(view))];
+    *out = (BdHeard){bd_sound_get(&s->held) * 125 / 6, bd_sound_get(&s->gaps)};
+}
 
 // ---------------------------------------------------------------- composition
 
-// The toolkit draws on a layer above everything in its window, clear where it draws nothing. A window
-// has room for one more layer, below that: the picture's. dcomp.h is C++ only, hence these tables.
-typedef struct Visual Visual;
-typedef struct Target Target;
-typedef struct Composer Composer;
-struct Visual { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Visual *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Visual *); ULONG (STDMETHODCALLTYPE *Release)(Visual *); void *others[12]; HRESULT (STDMETHODCALLTYPE *SetContent)(Visual *, IUnknown *); } *lpVtbl; };
-struct Target { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Target *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Target *); ULONG (STDMETHODCALLTYPE *Release)(Target *); HRESULT (STDMETHODCALLTYPE *SetRoot)(Target *, Visual *); } *lpVtbl; };
-struct Composer { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Composer *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Composer *); ULONG (STDMETHODCALLTYPE *Release)(Composer *); HRESULT (STDMETHODCALLTYPE *Commit)(Composer *); void *others[2]; HRESULT (STDMETHODCALLTYPE *CreateTargetForHwnd)(Composer *, HWND, BOOL, Target **); HRESULT (STDMETHODCALLTYPE *CreateVisual)(Composer *, Visual **); } *lpVtbl; };
 static const GUID IID_COMPOSER = {0xC37EA93A, 0xE7AA, 0x450D, {0xB1, 0x6F, 0x97, 0x46, 0xCB, 0x04, 0x07, 0xF3}};
 STDAPI DCompositionCreateDevice(IUnknown *device, REFIID iid, void **out);
 
-static Composer *composer;
-static Target *under;
-static Visual *visual;
-static uint32_t on_view, on_serial; // whose chain is on the layer
+static Composer *composer; // one for all windows
 
-static void close_layer(void) {
-    DROP(visual);
-    DROP(under);
-    DROP(composer);
-    on_view = on_serial = 0;
+static void close_layer(Win *o) {
+    DROP(o->visual);
+    DROP(o->under);
+    o->on_view = o->on_serial = 0;
 }
 
-static BOOL open_layer(void) {
-    if (visual) return TRUE;
-    if (SUCCEEDED(DCompositionCreateDevice(NULL, &IID_COMPOSER, (void **)&composer)) && SUCCEEDED(composer->lpVtbl->CreateTargetForHwnd(composer, window, FALSE, &under)) && SUCCEEDED(composer->lpVtbl->CreateVisual(composer, &visual)) && SUCCEEDED(under->lpVtbl->SetRoot(under, visual))) return TRUE;
-    close_layer();
+static BOOL open_layer(Win *o) {
+    if (o->visual) return TRUE;
+    if (!composer && FAILED(DCompositionCreateDevice(NULL, &IID_COMPOSER, (void **)&composer))) {
+        composer = NULL;
+        return FALSE;
+    }
+    if (SUCCEEDED(composer->lpVtbl->CreateTargetForHwnd(composer, o->window, FALSE, &o->under)) && SUCCEEDED(composer->lpVtbl->CreateVisual(composer, &o->visual)) && SUCCEEDED(o->under->lpVtbl->SetRoot(o->under, o->visual))) return TRUE;
+    close_layer(o);
     return FALSE;
 }
 
 // Puts the picture of the view in front on the layer. Answers whether it can be seen there.
-static BOOL bring_forward(void) {
-    if (!window || (!front && !on_view) || !open_layer()) return FALSE;
-    Pane *p = &panes[front];
+static BOOL bring_forward(Win *o) {
+    if (!o->window || (!o->front && !o->on_view) || !open_layer(o)) return FALSE;
+    Pane *p = &panes[o->front];
     AcquireSRWLockExclusive(&p->lock);
-    BOOL there = front && p->chain;
+    BOOL there = o->front && p->chain;
     if (there && !p->drawn) draw(p);
     BOOL shows = there && p->drawn;
-    if (!there && on_view) {
-        visual->lpVtbl->SetContent(visual, NULL);
+    if (!there && o->on_view) {
+        o->visual->lpVtbl->SetContent(o->visual, NULL);
         composer->lpVtbl->Commit(composer);
-        on_view = 0;
-    } else if (there && (on_view != (uint32_t)front || on_serial != p->serial)) {
+        o->on_view = 0;
+    } else if (there && (o->on_view != o->front || o->on_serial != p->serial)) {
         // Something else may have been in front while the window or the picture changed.
         draw(p);
-        visual->lpVtbl->SetContent(visual, (IUnknown *)p->chain);
+        o->visual->lpVtbl->SetContent(o->visual, (IUnknown *)p->chain);
         composer->lpVtbl->Commit(composer);
-        on_view = (uint32_t)front, on_serial = p->serial;
+        o->on_view = o->front, o->on_serial = p->serial;
     }
     ReleaseSRWLockExclusive(&p->lock);
     return shows;
@@ -570,15 +622,10 @@ static BOOL bring_forward(void) {
 
 // ---------------------------------------------------------------- keyboard and mouse
 
-static WNDPROC theirs; // the toolkit's own window procedure
-static uint32_t band = 52, strip_from, strip_to; // in points
-static BOOL toolkit_presses, over_picture;
-static BOOL untouched;      // the view in front has not been clicked since it came there
-static BOOL covered;        // the toolkit shows something over it, and has the mouse and the keyboard
-static POINT pressed_at;    // the last left click that went to the toolkit, and when
-static LONG pressed_ms;
+static WNDPROC theirs; // the toolkit's own window procedure, the same for all of them
+static uint32_t band = 52; // in points
 
-static double unit(void) { return window ? GetDpiForWindow(window) / 96.0 : 1; }
+static double unit(const Win *o) { return o && o->window ? GetDpiForWindow(o->window) / 96.0 : 1; }
 static BOOL is_full(HWND w) { return !(GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION); }
 
 static uint32_t hid_of(uint32_t scan) {
@@ -597,18 +644,19 @@ static void let_go(Pane *p) {
     BOOL dragging = p->buttons != 0;
     memset(p->held, 0, sizeof p->held);
     p->buttons = 0;
-    if (dragging && GetCapture() == window) ReleaseCapture();
+    Win *o = win_with(p);
+    if (dragging && o && GetCapture() == o->window) ReleaseCapture();
     tell(p, BD_BLUR, 0, 0, 0, 0);
 }
 
 // The toolkit switches on F11, but only while no other key is down. So for a moment none is.
-static void toggle_full(void) {
-    if (front) let_go(&panes[front]);
+static void toggle_full(Win *o) {
+    if (o->front) let_go(&panes[o->front]);
     BYTE now[256], none[256] = {0};
     GetKeyboardState(now);
     SetKeyboardState(none);
-    CallWindowProcW(theirs, window, WM_KEYDOWN, VK_F11, 1 | 0x57 << 16);
-    CallWindowProcW(theirs, window, WM_KEYUP, VK_F11, (LPARAM)(1u | 0x57u << 16 | 3u << 30));
+    CallWindowProcW(theirs, o->window, WM_KEYDOWN, VK_F11, 1 | 0x57 << 16);
+    CallWindowProcW(theirs, o->window, WM_KEYUP, VK_F11, (LPARAM)(1u | 0x57u << 16 | 3u << 30));
     SetKeyboardState(now);
 }
 
@@ -616,14 +664,14 @@ static void toggle_full(void) {
 static BOOL is_full_key(UINT msg, WPARAM vk) { return (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_RETURN && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) < 0; }
 
 // AltGr arrives as a left Control nobody pressed, and then the right Alt.
-static BOOL is_phantom(WPARAM vk, LPARAM lp) {
+static BOOL is_phantom(HWND w, WPARAM vk, LPARAM lp) {
     MSG next;
     if (vk != VK_CONTROL || lp & 1 << 24) return FALSE;
-    if (!PeekMessageW(&next, window, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE)) return FALSE;
+    if (!PeekMessageW(&next, w, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE)) return FALSE;
     return (next.message == WM_KEYDOWN || next.message == WM_SYSKEYDOWN) && next.wParam == VK_MENU && next.lParam & 1 << 24 && next.time == (DWORD)GetMessageTime();
 }
 
-static void on_key(Pane *p, UINT msg, WPARAM vk, LPARAM lp) {
+static void on_key(Pane *p, HWND w, UINT msg, WPARAM vk, LPARAM lp) {
     BOOL down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     uint32_t scan = (uint32_t)lp >> 16 & 0xFF, far_side = (uint32_t)lp >> 24 & 1;
     // On-screen keyboards may leave the scan code out.
@@ -631,7 +679,7 @@ static void on_key(Pane *p, UINT msg, WPARAM vk, LPARAM lp) {
     else if (far_side && scan != 0x36) scan |= 0xE000;
     if (scan == 0xE046) scan = 0x45;   // Control and Pause
     if (scan == 0x54) scan = 0xE037;   // Alt and Print Screen
-    if (down && is_phantom(vk, lp)) return;
+    if (down && is_phantom(w, vk, lp)) return;
     uint32_t hid = hid_of(scan);
     // Print Screen only reports that it came up.
     if (scan == 0xE037 && !down && !p->held[hid]) key(p, hid, TRUE);
@@ -640,12 +688,12 @@ static void on_key(Pane *p, UINT msg, WPARAM vk, LPARAM lp) {
 
 // ---------------------------------------------------------------- the button that leaves full screen
 
-// A window over the picture. bd_corner.h says when it shows. Only the main thread uses these.
-static HWND corner;
-static Canvas corner_look;
-static double corner_k, corner_seen; // pixels in a point, and how visible it is, from 0 to 1
-static BOOL corner_shows, corner_over, corner_down;
-static ULONGLONG corner_at, corner_until;
+// A window over the picture. bd_corner.h says when it shows.
+static Win *win_under(HWND corner) {
+    for (uint32_t i = 0; i <= BD_VIEWS; i++)
+        if (wins[i].corner == corner) return &wins[i];
+    return NULL;
+}
 
 // How far a place on the grid of the icon is from its lines.
 static double from_icon(double x, double y) {
@@ -659,121 +707,124 @@ static double from_icon(double x, double y) {
     return d;
 }
 
-static void draw_corner(void) {
-    double k = unit(), half = BD_CORNER_SIZE / 2;
-    int look = corner_down ? 2 : corner_over;
-    if ((k != corner_k || !corner_look.bits) && !open_canvas(&corner_look, BD_CORNER_SIZE, BD_CORNER_SIZE, k)) return;
-    corner_k = k;
-    for (int j = 0; j < corner_look.h; j++)
-        for (int i = 0; i < corner_look.w; i++) {
+static void draw_corner(Win *o) {
+    double k = unit(o), half = BD_CORNER_SIZE / 2;
+    int look = o->corner_down ? 2 : o->corner_over;
+    Canvas *c = &o->corner_look;
+    if ((k != o->corner_k || !c->bits) && !open_canvas(c, BD_CORNER_SIZE, BD_CORNER_SIZE, k)) return;
+    o->corner_k = k;
+    for (int j = 0; j < c->h; j++)
+        for (int i = 0; i < c->w; i++) {
             double x = (i + 0.5) / k - half, y = (j + 0.5) / k - half, rgba[4] = {0};
             double edge = from_box(x, y, BD_CORNER_SIZE, BD_CORNER_SIZE, BD_CORNER_ROUND), icon = from_icon(x + BD_CORNER_GRID / 2, y + BD_CORNER_GRID / 2);
             double inside = clamp(0.5 - edge * k), line = inside * clamp(0.5 + (edge + 1) * k);
             lay(rgba, BD_CORNER_LOOK[look].color, inside * BD_CORNER_LOOK[look].cover);
             lay(rgba, BD_CORNER_EDGE, line);
             lay(rgba, BD_CORNER_INK, clamp(0.5 - (icon - BD_CORNER_LINE / 2) * k));
-            corner_look.bits[j * corner_look.w + i] = join(rgba);
+            c->bits[j * c->w + i] = join(rgba);
         }
 }
 
-static void put_corner(void) {
+static void put_corner(Win *o) {
     RECT all;
-    if (!corner_look.bits || !GetWindowRect(window, &all)) return;
-    show_canvas(corner, &corner_look, all.right - (int)lround((BD_CORNER_RIGHT + BD_CORNER_SIZE) * corner_k), all.top + (int)lround(BD_CORNER_TOP * corner_k), corner_seen);
+    if (!o->corner_look.bits || !GetWindowRect(o->window, &all)) return;
+    show_canvas(o->corner, &o->corner_look, all.right - (int)lround((BD_CORNER_RIGHT + BD_CORNER_SIZE) * o->corner_k), all.top + (int)lround(BD_CORNER_TOP * o->corner_k), o->corner_seen);
 }
 
-static void light_corner(BOOL over, BOOL down) {
-    if (over == corner_over && down == corner_down) return;
-    corner_over = over, corner_down = down;
-    draw_corner();
-    put_corner();
+static void light_corner(Win *o, BOOL over, BOOL down) {
+    if (over == o->corner_over && down == o->corner_down) return;
+    o->corner_over = over, o->corner_down = down;
+    draw_corner(o);
+    put_corner(o);
 }
 
-static void drop_corner(void) {
-    if (!corner_shows) return;
-    KillTimer(corner, 1);
-    ShowWindow(corner, SW_HIDE);
-    corner_shows = corner_over = corner_down = FALSE;
-    corner_seen = 0;
+static void drop_corner(Win *o) {
+    if (!o->corner_shows) return;
+    KillTimer(o->corner, 1);
+    ShowWindow(o->corner, SW_HIDE);
+    o->corner_shows = o->corner_over = o->corner_down = FALSE;
+    o->corner_seen = 0;
 }
 
-static BOOL is_in_corner(POINT at, BOOL shown) {
+static BOOL is_in_corner(const Win *o, POINT at, BOOL shown) {
     RECT all;
-    double k = unit();
-    ClientToScreen(window, &at);
-    return GetWindowRect(window, &all) && bd_in_corner((all.right - at.x) / k, (at.y - all.top) / k, shown);
+    double k = unit(o);
+    ClientToScreen(o->window, &at);
+    return GetWindowRect(o->window, &all) && bd_in_corner((all.right - at.x) / k, (at.y - all.top) / k, shown);
 }
 
-static void turn_corner(void) {
+static void turn_corner(Win *o) {
     ULONGLONG now = GetTickCount64();
-    double gone = (double)(now - corner_at) / 1000, before = corner_seen;
+    double gone = (double)(now - o->corner_at) / 1000, before = o->corner_seen;
     POINT at;
-    corner_at = now;
-    if (GetCursorPos(&at) && ScreenToClient(window, &at) && is_in_corner(at, TRUE) && corner_until < now + (ULONGLONG)(BD_CORNER_STAY * 1000)) corner_until = now + (ULONGLONG)(BD_CORNER_STAY * 1000);
-    corner_seen = clamp(corner_seen + (now < corner_until ? gone / BD_CORNER_IN : -gone / BD_CORNER_OUT));
-    if (now >= corner_until && corner_seen <= 0) drop_corner();
-    else if (corner_seen != before) put_corner();
+    o->corner_at = now;
+    if (GetCursorPos(&at) && ScreenToClient(o->window, &at) && is_in_corner(o, at, TRUE) && o->corner_until < now + (ULONGLONG)(BD_CORNER_STAY * 1000)) o->corner_until = now + (ULONGLONG)(BD_CORNER_STAY * 1000);
+    o->corner_seen = clamp(o->corner_seen + (now < o->corner_until ? gone / BD_CORNER_IN : -gone / BD_CORNER_OUT));
+    if (now >= o->corner_until && o->corner_seen <= 0) drop_corner(o);
+    else if (o->corner_seen != before) put_corner(o);
 }
 
 static LRESULT CALLBACK on_corner(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    // While it is being made it belongs to none of them yet.
+    Win *o = win_under(w);
+    if (!o) return DefWindowProcW(w, msg, wp, lp);
     switch (msg) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE; // the keyboard stays where it is
-        case WM_TIMER: turn_corner(); return 0;
+        case WM_TIMER: turn_corner(o); return 0;
         case WM_MOUSEMOVE:
             TrackMouseEvent(&(TRACKMOUSEEVENT){.cbSize = sizeof(TRACKMOUSEEVENT), .dwFlags = TME_LEAVE, .hwndTrack = w});
-            light_corner(TRUE, corner_down);
+            light_corner(o, TRUE, o->corner_down);
             return 0;
-        case WM_MOUSELEAVE: light_corner(FALSE, FALSE); return 0;
-        case WM_LBUTTONDOWN: light_corner(TRUE, TRUE); return 0;
+        case WM_MOUSELEAVE: light_corner(o, FALSE, FALSE); return 0;
+        case WM_LBUTTONDOWN: light_corner(o, TRUE, TRUE); return 0;
         case WM_LBUTTONUP: {
-            BOOL pressed = corner_down;
-            light_corner(corner_over, FALSE);
-            if (pressed) toggle_full();
+            BOOL pressed = o->corner_down;
+            light_corner(o, o->corner_over, FALSE);
+            if (pressed) toggle_full(o);
             return 0;
         }
         case WM_NCDESTROY:
-            corner = NULL;
-            corner_shows = FALSE;
-            drop_canvas(&corner_look);
+            o->corner = NULL;
+            o->corner_shows = FALSE;
+            drop_canvas(&o->corner_look);
             break;
     }
     return DefWindowProcW(w, msg, wp, lp);
 }
 
-static void show_corner(double seconds) {
-    if (!corner) {
+static void show_corner(Win *o, double seconds) {
+    if (!o->corner) {
         WNDCLASSW c = {.lpfnWndProc = on_corner, .hInstance = GetModuleHandleW(NULL), .hCursor = LoadCursorW(NULL, IDC_ARROW), .lpszClassName = L"BloodDeskCorner"};
         RegisterClassW(&c);
-        corner = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, c.lpszClassName, L"Exit full screen", WS_POPUP, 0, 0, 1, 1, window, NULL, c.hInstance, NULL);
-        if (!corner) return;
+        o->corner = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, c.lpszClassName, L"Exit full screen", WS_POPUP, 0, 0, 1, 1, o->window, NULL, c.hInstance, NULL);
+        if (!o->corner) return;
     }
     ULONGLONG now = GetTickCount64();
-    corner_until = now + (ULONGLONG)(seconds * 1000);
-    if (corner_shows) return;
-    corner_shows = TRUE;
-    corner_at = now;
-    draw_corner();
-    put_corner();
-    SetWindowPos(corner, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    SetTimer(corner, 1, 15, NULL);
+    o->corner_until = now + (ULONGLONG)(seconds * 1000);
+    if (o->corner_shows) return;
+    o->corner_shows = TRUE;
+    o->corner_at = now;
+    draw_corner(o);
+    put_corner(o);
+    SetWindowPos(o->corner, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(o->corner, 1, 15, NULL);
 }
 
 // Only over a remote screen: everywhere else the band has such a button.
-static void settle_corner(void) {
-    static BOOL was;
-    BOOL now = window && front && is_full(window);
-    if (now && !was) show_corner(BD_CORNER_FIRST);
-    else if (now && corner_shows) put_corner();
-    if (!now) drop_corner();
-    was = now;
+static void settle_corner(Win *o) {
+    BOOL now = o->window && o->front && is_full(o->window);
+    if (now && !o->had_corner) show_corner(o, BD_CORNER_FIRST);
+    else if (now && o->corner_shows) put_corner(o);
+    if (!now) drop_corner(o);
+    o->had_corner = now;
 }
 
 // ---------------------------------------------------------------- the picture's mouse
 
-static BOOL locate(Pane *p, int px, int py, uint32_t *x, uint32_t *y) {
+static BOOL locate(const Win *o, Pane *p, int px, int py, uint32_t *x, uint32_t *y) {
     AcquireSRWLockExclusive(&p->lock);
-    double w = room_w, h = room_h - room_top;
-    p->mouse_x = px, p->mouse_y = py - room_top;
+    double w = o->room_w, h = o->room_h - o->room_top;
+    p->mouse_x = px, p->mouse_y = py - o->room_top;
     BdRect r = rect_in(p, w, h);
     if (p->view.scale >= 10 && (r.w > w || r.h > h)) draw(p);
     BOOL inside = p->picture && bd_to_picture(r, p->mouse_x, p->mouse_y, x, y);
@@ -781,32 +832,32 @@ static BOOL locate(Pane *p, int px, int py, uint32_t *x, uint32_t *y) {
     return inside;
 }
 
-static void set_cursor(Pane *p) {
+static void set_cursor(const Win *o, Pane *p) {
     POINT at;
     uint32_t x, y;
     GetCursorPos(&at);
-    ScreenToClient(window, &at);
+    ScreenToClient(o->window, &at);
     BOOL points = p->allowed & 32, own = p->allowed & 1 && p->has_cursor;
-    if ((points || own) && !locate(p, at.x, at.y, &x, &y)) points = own = FALSE;
+    if ((points || own) && !locate(o, p, at.x, at.y, &x, &y)) points = own = FALSE;
     SetCursor(points ? LoadCursorW(NULL, IDC_HAND) : own ? p->cursor : LoadCursorW(NULL, IDC_ARROW));
 }
 
 // Whether a click at `at` is the rest of a double click that brought up this view, and not meant for it.
-static BOOL is_stray(uint32_t b, POINT at) {
-    return untouched && !b && (DWORD)(GetMessageTime() - pressed_ms) <= GetDoubleClickTime()
-        && abs(at.x - pressed_at.x) <= GetSystemMetrics(SM_CXDOUBLECLK) && abs(at.y - pressed_at.y) <= GetSystemMetrics(SM_CYDOUBLECLK);
+static BOOL is_stray(const Win *o, uint32_t b, POINT at) {
+    return o->untouched && !b && (DWORD)(GetMessageTime() - o->pressed_ms) <= GetDoubleClickTime()
+        && abs(at.x - o->pressed_at.x) <= GetSystemMetrics(SM_CXDOUBLECLK) && abs(at.y - o->pressed_at.y) <= GetSystemMetrics(SM_CYDOUBLECLK);
 }
 
-static void on_button(Pane *p, uint32_t b, BOOL down, LPARAM lp) {
+static void on_button(Win *o, Pane *p, uint32_t b, BOOL down, LPARAM lp) {
     if (down) {
-        if (is_stray(b, (POINT){GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return;
-        untouched = FALSE;
+        if (is_stray(o, b, (POINT){GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return;
+        o->untouched = FALSE;
     }
     uint32_t x = 0, y = 0;
-    BOOL inside = locate(p, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &x, &y);
+    BOOL inside = locate(o, p, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &x, &y);
     if (down && inside) {
         // Drags may leave the window.
-        if (!p->buttons) SetCapture(window);
+        if (!p->buttons) SetCapture(o->window);
         p->buttons |= 1u << b;
         tell(p, BD_BUTTON, b, 1, x, y);
     } else if (!down && p->buttons & 1u << b) {
@@ -818,27 +869,27 @@ static void on_button(Pane *p, uint32_t b, BOOL down, LPARAM lp) {
 
 // The click that brings the window to the front is meant for the window, and does nothing over there. The
 // band takes it as always.
-static BOOL is_first_click(POINT at) { return front && GetForegroundWindow() != window && at.y >= room_top; }
+static BOOL is_first_click(const Win *o, POINT at) { return o->front && GetForegroundWindow() != o->window && at.y >= o->room_top; }
 
 // Mouse messages that belong to the picture. Answers whether this was one.
-static BOOL on_mouse(Pane *p, UINT msg, WPARAM wp, LPARAM lp) {
+static BOOL on_mouse(Win *o, Pane *p, UINT msg, WPARAM wp, LPARAM lp) {
     POINT at = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     BOOL wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
-    if (wheel) ScreenToClient(window, &at);
-    BOOL mine = p->buttons || (!toolkit_presses && at.y >= room_top);
-    if (mine && !over_picture) CallWindowProcW(theirs, window, WM_MOUSELEAVE, 0, 0); // or a tab stays lit
-    over_picture = mine;
+    if (wheel) ScreenToClient(o->window, &at);
+    BOOL mine = p->buttons || (!o->toolkit_presses && at.y >= o->room_top);
+    if (mine && !o->over_picture) CallWindowProcW(theirs, o->window, WM_MOUSELEAVE, 0, 0); // or a tab stays lit
+    o->over_picture = mine;
     if (!mine) return FALSE;
     uint32_t x, y;
     switch (msg) {
         case WM_MOUSEMOVE:
-            if (locate(p, at.x, at.y, &x, &y) || p->buttons) tell(p, BD_MOVE, 0, 0, x, y);
-            if (!p->buttons && is_full(window) && is_in_corner(at, FALSE)) show_corner(BD_CORNER_STAY);
+            if (locate(o, p, at.x, at.y, &x, &y) || p->buttons) tell(p, BD_MOVE, 0, 0, x, y);
+            if (!p->buttons && is_full(o->window) && is_in_corner(o, at, FALSE)) show_corner(o, BD_CORNER_STAY);
             break;
-        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP: on_button(p, 0, msg != WM_LBUTTONUP, lp); break;
-        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP: on_button(p, 1, msg != WM_RBUTTONUP, lp); break;
-        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP: on_button(p, 2, msg != WM_MBUTTONUP, lp); break;
-        case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: case WM_XBUTTONUP: on_button(p, GET_XBUTTON_WPARAM(wp) == XBUTTON2 ? 4 : 3, msg != WM_XBUTTONUP, lp); break;
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP: on_button(o, p, 0, msg != WM_LBUTTONUP, lp); break;
+        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP: on_button(o, p, 1, msg != WM_RBUTTONUP, lp); break;
+        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP: on_button(o, p, 2, msg != WM_MBUTTONUP, lp); break;
+        case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: case WM_XBUTTONUP: on_button(o, p, GET_XBUTTON_WPARAM(wp) == XBUTTON2 ? 4 : 3, msg != WM_XBUTTONUP, lp); break;
         // A notch is 120 here and 48 points on the way, in tenths.
         case WM_MOUSEWHEEL: tell(p, BD_WHEEL, 0, (uint32_t)(GET_WHEEL_DELTA_WPARAM(wp) * 4), 0, 0); break;
         case WM_MOUSEHWHEEL: tell(p, BD_WHEEL, (uint32_t)(GET_WHEEL_DELTA_WPARAM(wp) * -4), 0, 0, 0); break;
@@ -848,14 +899,15 @@ static BOOL on_mouse(Pane *p, UINT msg, WPARAM wp, LPARAM lp) {
 
 // ---------------------------------------------------------------- window
 
-static void measure(HWND w) {
+static void measure(Win *o) {
+    HWND w = o->window;
     RECT r;
     if (IsIconic(w) || !GetClientRect(w, &r)) return;
-    InterlockedExchange(&room_w, r.right);
-    InterlockedExchange(&room_h, r.bottom);
+    InterlockedExchange(&o->room_w, r.right);
+    InterlockedExchange(&o->room_h, r.bottom);
     // Full screen has no band: the picture gets everything.
-    InterlockedExchange(&room_top, is_full(w) ? 0 : (LONG)lround(band * unit()));
-    settle_corner();
+    InterlockedExchange(&o->room_top, is_full(w) ? 0 : (LONG)lround(band * unit(o)));
+    settle_corner(o);
 }
 
 static int frame_of(HWND w) {
@@ -864,17 +916,22 @@ static int frame_of(HWND w) {
 }
 
 // The top edge and the free part of the band do what a title bar does.
-static LRESULT hit(HWND w, LRESULT r, LPARAM lp) {
+static LRESULT hit(const Win *o, HWND w, LRESULT r, LPARAM lp) {
     if (r != HTCLIENT || is_full(w)) return r;
     POINT at = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     ScreenToClient(w, &at);
-    double k = unit();
-    if (at.y < frame_of(w) && !IsZoomed(w)) return at.x < frame_of(w) * 2 ? HTTOPLEFT : at.x >= room_w - frame_of(w) * 2 ? HTTOPRIGHT : HTTOP;
-    return at.y < band * k && at.x >= strip_from * k && at.x < room_w - strip_to * k ? HTCAPTION : r;
+    double k = unit(o);
+    if (at.y < frame_of(w) && !IsZoomed(w)) return at.x < frame_of(w) * 2 ? HTTOPLEFT : at.x >= o->room_w - frame_of(w) * 2 ? HTTOPRIGHT : HTTOP;
+    return at.y < band * k && at.x >= o->strip_from * k && at.x < o->room_w - o->strip_to * k ? HTCAPTION : r;
 }
 
 static BdPlace wanted, last;
 static BOOL wanted_zoomed, last_zoomed;
+static Win *awaited; // the next one to open that is not the one with the tabs
+static BOOL awaited_by_mouse;
+
+// How far into a new window the mouse is that pulled it out, in points.
+#define HOLD_X 140
 
 static BdPlace place_of(RECT r) { return (BdPlace){r.left, r.top, r.right - r.left, r.bottom - r.top}; }
 
@@ -915,20 +972,89 @@ static void look(HWND w) {
 }
 
 int32_t bd_window_where(BdPlace *out) {
-    if (window) look(window);
+    if (wins[0].window) look(wins[0].window);
     *out = last;
     return last_zoomed ? 2 : last.w > 0;
 }
 
+// ---------------------------------------------------------------- back to the tabs
+
+// Windows that are there without being seen.
+static BOOL is_seen(HWND w) {
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
+    return IsWindowVisible(w) && !IsIconic(w) && !cloaked && !(GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT);
+}
+
+// Where the mouse is on the band of tabs, in points, unless another window than `moving` lies over it there.
+// -1: elsewhere.
+static LONG over_tabs(HWND moving) {
+    Win *tabs = &wins[0];
+    POINT at, in;
+    RECT r;
+    if (!tabs->window || !is_seen(tabs->window) || !GetCursorPos(&at)) return -1;
+    in = at;
+    ScreenToClient(tabs->window, &in);
+    if (in.x < 0 || in.x >= tabs->room_w || in.y < 0 || in.y >= tabs->room_top) return -1;
+    for (HWND w = GetTopWindow(NULL); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        if (w == moving || !is_seen(w) || !GetWindowRect(w, &r) || !PtInRect(&r, at)) continue;
+        return w == tabs->window ? (LONG)lround(in.x / unit(tabs)) : -1;
+    }
+    return -1;
+}
+
+static void put_down(Win *o) {
+    RECT now;
+    if (o == wins || !o->moved || !GetWindowRect(o->window, &now)) return;
+    // Escape brings it back to where it was.
+    if (now.left != o->moved_from.left || now.top != o->moved_from.top) o->dropped = over_tabs(o->window) + 1;
+}
+
+int32_t bd_window_dropped(uint32_t window) {
+    if (window > BD_VIEWS) return -1;
+    int32_t at = (int32_t)wins[window].dropped - 1;
+    wins[window].dropped = 0;
+    return at;
+}
+
+HWND bd_tabs_window(void) { return wins[0].window; }
+
+// The system shows how a window closes by itself.
+void bd_window_fold(uint32_t window) { (void)window; }
+
+// ---------------------------------------------------------------- the windows
+
+// Nobody sees or hears this one any more.
+static void put_away(uint32_t view) {
+    if (!view) return;
+    let_go(&panes[view]);
+    InterlockedExchange(&panes[view].at, 0);
+    hush(view);
+}
+
+// The window has closed, or never opened.
+static void forget(Win *o) {
+    HWND corner = o->corner;
+    put_away(o->front);
+    close_layer(o);
+    if (corner) DestroyWindow(corner);
+    *o = (Win){0};
+}
+
 static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
-    Pane *p = front && !covered ? &panes[front] : NULL;
+    Win *o = win_of(w);
+    if (!o) return CallWindowProcW(theirs, w, msg, wp, lp);
+    Pane *p = o->front && !o->covered ? &panes[o->front] : NULL;
     switch (msg) {
-        case SHOW: bring_forward(); return 0;
+        case SHOW:
+            for (uint32_t i = 0; i <= BD_VIEWS; i++) bring_forward(&wins[i]);
+            return 0;
         case CURSOR: {
             Pane *q = pane_of((uint32_t)wp);
             HCURSOR old = q->cursor;
             q->cursor = (HCURSOR)lp, q->has_cursor = TRUE;
-            if (q == p && over_picture && GetForegroundWindow() == w) set_cursor(q);
+            Win *at = win_with(q);
+            if (at && !at->covered && at->over_picture && GetForegroundWindow() == at->window) set_cursor(at, q);
             if (old) DestroyCursor(old);
             return 0;
         }
@@ -944,52 +1070,60 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEACTIVATE: {
             POINT at;
-            if (LOWORD(lp) == HTCLIENT && GetCursorPos(&at) && ScreenToClient(w, &at) && is_first_click(at)) return MA_ACTIVATEANDEAT;
+            if (LOWORD(lp) == HTCLIENT && GetCursorPos(&at) && ScreenToClient(w, &at) && is_first_click(o, at)) return MA_ACTIVATEANDEAT;
             break;
         }
-        case WM_NCHITTEST: return hit(w, CallWindowProcW(theirs, w, msg, wp, lp), lp);
+        case WM_NCHITTEST: return hit(o, w, CallWindowProcW(theirs, w, msg, wp, lp), lp);
         case WM_SIZE: case WM_DPICHANGED: {
             LRESULT r = CallWindowProcW(theirs, w, msg, wp, lp);
-            measure(w);
-            if (front) draw_again(&panes[front]);
+            measure(o);
+            if (o->front) draw_again(&panes[o->front]);
             return r;
         }
-        case WM_DISPLAYCHANGE: bd_push(&bd_queues[BD_HOST], (BdEvent){.kind = BD_DISPLAYS}, NULL, 0); break;
+        case WM_DISPLAYCHANGE:
+            if (o == wins) bd_push(&bd_queues[BD_HOST], (BdEvent){.kind = BD_DISPLAYS}, NULL, 0);
+            break;
+        case WM_ENTERSIZEMOVE:
+            o->moved = FALSE;
+            GetWindowRect(w, &o->moved_from);
+            break;
+        case WM_MOVING: o->moved = TRUE; break;
+        case WM_EXITSIZEMOVE: put_down(o); break;
         case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP:
             if (is_full_key(msg, wp)) {
-                if (!(lp & 1 << 30)) toggle_full();
+                if (!(lp & 1 << 30)) toggle_full(o);
                 return 0;
             }
             if (!p) break;
-            on_key(p, msg, wp, lp);
+            on_key(p, w, msg, wp, lp);
             return 0;
         case WM_CHAR: case WM_SYSCHAR: case WM_DEADCHAR: case WM_SYSDEADCHAR: case WM_UNICHAR:
             if (!p) break;
             return 0;
         case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK: case WM_MOUSEMOVE: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
         case WM_RBUTTONDBLCLK: case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK: case WM_XBUTTONDOWN: case WM_XBUTTONUP: case WM_XBUTTONDBLCLK:
-            if (p && on_mouse(p, msg, wp, lp)) return msg >= WM_XBUTTONDOWN && msg <= WM_XBUTTONDBLCLK;
-            if (msg == WM_LBUTTONDOWN) toolkit_presses = TRUE, pressed_at = (POINT){GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, pressed_ms = GetMessageTime();
-            if (msg == WM_LBUTTONUP) toolkit_presses = FALSE;
+            if (p && on_mouse(o, p, msg, wp, lp)) return msg >= WM_XBUTTONDOWN && msg <= WM_XBUTTONDBLCLK;
+            if (msg == WM_LBUTTONDOWN) o->toolkit_presses = TRUE, o->pressed_at = (POINT){GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, o->pressed_ms = GetMessageTime();
+            if (msg == WM_LBUTTONUP) o->toolkit_presses = FALSE;
             break;
         case WM_CAPTURECHANGED:
-            toolkit_presses = FALSE;
+            o->toolkit_presses = FALSE;
             // Something else took the mouse in the middle of a drag.
             if (p && p->buttons && (HWND)lp != w) let_go(p);
             break;
         case WM_SETCURSOR:
-            if (!p || LOWORD(lp) != HTCLIENT || !over_picture) break;
-            set_cursor(p);
+            if (!p || LOWORD(lp) != HTCLIENT || !o->over_picture) break;
+            set_cursor(o, p);
             return TRUE;
         case WM_KILLFOCUS:
             if (p) let_go(p);
             break;
-        case WM_DESTROY: look(w); break;
+        case WM_DESTROY:
+            if (o == wins) look(w);
+            break;
         case WM_NCDESTROY: {
             LRESULT r = CallWindowProcW(theirs, w, msg, wp, lp);
-            InterlockedExchange(&front, 0);
-            close_layer();
-            window = NULL;
+            forget(o);
             return r;
         }
     }
@@ -1003,9 +1137,31 @@ static BOOL is_toolkits(HWND w) {
     return GetClassNameW(w, name, 32) && !lstrcmpW(name, TOOLKIT);
 }
 
+static LONG least(LONG a, LONG b) { return a < b ? a : b; }
+
+// Puts a new window of its own under the mouse, or next to the tabs, where all of it can be seen.
+static void place(Win *o) {
+    POINT at = {last.x, last.y};
+    if (awaited_by_mouse) GetCursorPos(&at);
+    MONITORINFO on = {.cbSize = sizeof on};
+    if (!GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &on)) return;
+    // Twice, because it may arrive on a screen with another scale, and that changes its size.
+    for (int i = 0; i < 2; i++) {
+        RECT r;
+        double k = unit(o);
+        GetWindowRect(o->window, &r);
+        LONG w = r.right - r.left, h = r.bottom - r.top;
+        LONG x = awaited_by_mouse ? at.x - (LONG)fmin(HOLD_X * k, w / 2) : at.x + (LONG)lround(32 * k);
+        LONG y = awaited_by_mouse ? at.y - (LONG)lround(band * k / 2) : at.y + (LONG)lround(32 * k);
+        x = least(x, on.rcWork.right - w), x = x < on.rcWork.left ? on.rcWork.left : x;
+        y = least(y, on.rcWork.bottom - h), y = y < on.rcWork.top ? on.rcWork.top : y;
+        SetWindowPos(o->window, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 // Takes the toolkit's window over, and its title bar away. The inside stays as large as it was.
-static void move_in(HWND w) {
-    window = w;
+static void move_in(Win *o, HWND w) {
+    o->window = w;
     RECT all;
     POINT inside = {0, 0};
     GetWindowRect(w, &all);
@@ -1014,81 +1170,122 @@ static void move_in(HWND w) {
     int bar = IsIconic(w) || IsZoomed(w) || is_full(w) ? 0 : inside.y - all.top;
     SetWindowPos(w, NULL, 0, 0, all.right - all.left, all.bottom - all.top - bar, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | (bar ? 0 : SWP_NOSIZE));
     // Twice, because it may arrive on a screen with another scale, and that changes its size.
-    for (int i = 0; i < 2 && wanted.w > 0; i++) SetWindowPos(w, NULL, wanted.x, wanted.y, wanted.w, wanted.h, SWP_NOZORDER | SWP_NOACTIVATE);
-    if (wanted_zoomed) PostMessageW(w, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
-    wanted.w = 0, wanted_zoomed = FALSE;
+    for (int i = 0; o == wins && i < 2 && wanted.w > 0; i++) SetWindowPos(w, NULL, wanted.x, wanted.y, wanted.w, wanted.h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (o == wins && wanted_zoomed) PostMessageW(w, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+    if (o == wins) wanted.w = 0, wanted_zoomed = FALSE;
+    else place(o);
     // The taskbar's picture. scripts/package-windows.ps1 puts it in the program.
     for (int big = ICON_SMALL; big <= ICON_BIG; big++) {
         int size = GetSystemMetricsForDpi(big ? SM_CXICON : SM_CXSMICON, GetDpiForWindow(w));
         HANDLE icon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, 0);
         if (icon) SendMessageW(w, WM_SETICON, (WPARAM)big, (LPARAM)icon);
     }
-    measure(w);
+    measure(o);
 }
 
-// Sees the toolkit's window right before it appears, so that nobody ever sees its title bar.
+// Sees the toolkit's windows right before they appear, so that nobody ever sees their title bar.
 static HHOOK waiting;
 
 static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp) {
     const CWPSTRUCT *m = (const CWPSTRUCT *)lp;
-    if (code == HC_ACTION && !window && m->message == WM_SHOWWINDOW && m->wParam && is_toolkits(m->hwnd)) move_in(m->hwnd);
+    if (code == HC_ACTION && m->message == WM_SHOWWINDOW && m->wParam && (!wins[0].window || awaited) && is_toolkits(m->hwnd) && !win_of(m->hwnd)) {
+        Win *o = wins[0].window ? awaited : wins;
+        if (o == awaited) awaited = NULL;
+        move_in(o, m->hwnd);
+    }
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
 static BOOL CALLBACK find_window(HWND w, LPARAM unused) {
     (void)unused;
-    if (is_toolkits(w) && IsWindowVisible(w)) move_in(w);
-    return !window;
+    if (is_toolkits(w) && IsWindowVisible(w)) move_in(wins, w);
+    return !wins[0].window;
 }
 
-static BOOL settle_in(void) {
-    if (!window && !waiting) waiting = SetWindowsHookExW(WH_CALLWNDPROC, on_message, NULL, GetCurrentThreadId());
-    if (!window) EnumThreadWindows(GetCurrentThreadId(), find_window, 0);
-    if (window && waiting) {
+static void await(void) {
+    if (!waiting) waiting = SetWindowsHookExW(WH_CALLWNDPROC, on_message, NULL, GetCurrentThreadId());
+}
+
+static BOOL settle_in(Win *o) {
+    if (!wins[0].window) {
+        await();
+        EnumThreadWindows(GetCurrentThreadId(), find_window, 0);
+    }
+    if (wins[0].window && !awaited && waiting) {
         UnhookWindowsHookEx(waiting);
         waiting = NULL;
     }
-    return window != NULL;
+    return o->window != NULL;
 }
 
-int32_t bd_view_show(uint32_t view, uint32_t under) {
+void bd_window_new(uint32_t window, uint32_t at_mouse) {
+    if (!window || window > BD_VIEWS || !settle_in(wins)) return;
+    look(wins[0].window);
+    forget(&wins[window]);
+    awaited = &wins[window], awaited_by_mouse = at_mouse != 0;
+    await();
+}
+
+int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
+    if (window > BD_VIEWS) return 0;
     if (view > BD_VIEWS) view = 0;
-    uint32_t before = (uint32_t)front;
-    if (!settle_in()) return 0;
-    if (covered != (under != 0)) {
-        covered = under != 0;
-        over_picture = FALSE;
-        if (before && covered) let_go(&panes[before]);
+    Win *o = &wins[window];
+    if (!settle_in(o)) return 0;
+    uint32_t before = o->front;
+    if (o->covered != (under != 0)) {
+        o->covered = under != 0;
+        o->over_picture = FALSE;
+        if (before && o->covered) let_go(&panes[before]);
     }
     if (before != view) {
-        if (before) let_go(&panes[before]);
-        InterlockedExchange(&front, (LONG)view);
-        over_picture = FALSE;
-        untouched = TRUE;
-        hush();
+        put_away(before);
+        Win *other = view ? win_with(&panes[view]) : NULL;
+        if (other) {
+            put_away(view);
+            other->front = 0;
+            ImmAssociateContextEx(other->window, NULL, IACE_DEFAULT);
+            // One picture cannot be on two layers.
+            bring_forward(other);
+            settle_corner(other);
+        }
+        o->front = view;
+        if (view) InterlockedExchange(&panes[view].at, (LONG)window + 1);
+        o->over_picture = FALSE;
+        o->untouched = TRUE;
         // The other computer composes its own characters.
-        ImmAssociateContextEx(window, NULL, view ? 0 : IACE_DEFAULT);
+        ImmAssociateContextEx(o->window, NULL, view ? 0 : IACE_DEFAULT);
     }
-    return bring_forward();
+    return bring_forward(o);
 }
 
 void bd_view_pick(uint32_t view, uint32_t what, uint32_t value) {
     if (view && view <= BD_VIEWS) tell(&panes[view], BD_MENU, what, value, 0, 0);
 }
 
-BOOL bd_view_in_front(uint32_t view) { return view && (LONG)view == front && window && GetForegroundWindow() == window; }
-
-int32_t bd_band(uint32_t height, uint32_t from, uint32_t to) {
-    band = height, strip_from = from, strip_to = to;
-    if (!settle_in()) return 0;
-    measure(window);
-    return is_full(window);
+BOOL bd_view_in_front(uint32_t view) {
+    const Win *o = view ? win_with(pane_of(view)) : NULL;
+    return o && o->window && GetForegroundWindow() == o->window;
 }
 
-void bd_window(uint32_t what) {
-    if (!settle_in()) return;
-    if (what == BD_FILL || (what == BD_ZOOM && is_full(window))) toggle_full();
-    else PostMessageW(window, WM_SYSCOMMAND, what == BD_MINIMIZE ? SC_MINIMIZE : IsZoomed(window) ? SC_RESTORE : SC_MAXIMIZE, 0);
+int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to) {
+    band = height;
+    if (window > BD_VIEWS) return 0;
+    Win *o = &wins[window];
+    o->strip_from = from, o->strip_to = to;
+    if (!settle_in(o)) return 0;
+    measure(o);
+    return is_full(o->window);
+}
+
+void bd_window(uint32_t window, uint32_t what) {
+    if (window > BD_VIEWS || !settle_in(&wins[window])) return;
+    Win *o = &wins[window];
+    HWND w = o->window;
+    if (what == BD_RAISE) {
+        if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+        SetForegroundWindow(w);
+    } else if (what == BD_FILL || (what == BD_ZOOM && is_full(w))) toggle_full(o);
+    else PostMessageW(w, WM_SYSCOMMAND, what == BD_MINIMIZE ? SC_MINIMIZE : IsZoomed(w) ? SC_RESTORE : SC_MAXIMIZE, 0);
 }
 
 int32_t bd_view_open(uint32_t view, const BdView *o) {
@@ -1159,10 +1356,11 @@ static HCURSOR make_cursor(const uint8_t *rgba, uint32_t pw, uint32_t ph, uint32
 void bd_view_cursor(uint32_t view, uint32_t size, uint32_t hot, uint32_t scale, const uint8_t *rgba, size_t len) {
     Pane *p = pane_of(view);
     uint32_t pw = size >> 16, ph = size & 0xFFFF;
-    if (p->view.hidden || !window) return;
+    if (p->view.hidden || !wins[0].window) return;
     HCURSOR c = NULL; // none: the remote hides its pointer, so this one hides too
     if (pw && ph && pw <= 256 && ph <= 256 && len >= (size_t)pw * ph * 4) {
-        double k = unit() / (scale ? scale : 1);
+        const Win *o = win_with(p);
+        double k = unit(o ? o : wins) / (scale ? scale : 1);
         uint32_t w = (uint32_t)fmin(fmax(lround(pw * k), 1), 256), h = (uint32_t)fmin(fmax(lround(ph * k), 1), 256);
         c = make_cursor(rgba, pw, ph, w, h, (hot >> 16) * w / pw, (hot & 0xFFFF) * h / ph);
         if (!c) return;

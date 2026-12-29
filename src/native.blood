@@ -86,11 +86,19 @@ pub const END: u32 = 1
 /// Once nobody is visiting. The system starts it again right away.
 pub const END_SOON: u32 = 2
 
+/// What a tab outside the band does: it goes to its place there, hangs from the mouse, or becomes the next window
+/// to open.
+pub const TAB_HOME: u32 = 0
+pub const TAB_HANGS: u32 = 1
+pub const TAB_OPENS: u32 = 2
+
 /// What `Native.window` does.
 pub const MINIMIZE: u32 = 1
 pub const ZOOM: u32 = 2
 /// Goes into full screen.
 pub const FILL: u32 = 3
+/// Brings it to the front.
+pub const RAISE: u32 = 4
 
 @repr(C) @derive(Copy)
 pub struct Event {
@@ -119,6 +127,17 @@ pub struct Place {
     pub y: i32 = 0
     pub w: i32 = 0
     pub h: i32 = 0
+}
+
+/// A tab, in points: its place in the band of the window with the tabs, if it has any, and where the mouse has it.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct TabAt {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub hold_x: i32 = 0
+    pub hold_y: i32 = 0
+    pub live: u32 = 0
 }
 
 @repr(C) @derive(Copy, Eq, Show)
@@ -264,17 +283,27 @@ pub shareable extern service Native {
     fn view_video(view: u32, data: [u8], codec: u32, key: u32, ts: u32) = "bd_view_video";
     /// Plays a block that came after `lost` ones that did not. An empty one says that silence follows.
     fn view_audio(view: u32, lost: u32, pcm: [u8]) = "bd_view_audio";
-    fn sound_told(mut out: Heard) = "bd_sound_told";
+    fn sound_told(view: u32, mut out: Heard) = "bd_sound_told";
     fn view_cursor(view: u32, size: u32, hot: u32, scale: u32, rgba: [u8]) = "bd_view_cursor";
     fn view_stats(view: u32, text: [u8]) = "bd_view_stats";
-    // These only from the main thread.
-    fn view_show(view: u32, covered: u32) -> i32 = "bd_view_show";
+    // These only from the main thread. Window 0 has the tabs, and a visit outside of it has the one with the
+    // number of its view.
+    fn view_show(window: u32, view: u32, covered: u32) -> i32 = "bd_view_show";
     fn view_pick(view: u32, what: u32, value: u32) = "bd_view_pick";
-    fn band(height: u32, from: u32, to: u32) -> i32 = "bd_band";
+    fn band(window: u32, height: u32, from: u32, to: u32) -> i32 = "bd_band";
     fn rooms(mut out: [Place]) -> u32 = "bd_rooms";
     fn window_put(at: Place, zoomed: u32) = "bd_window_put";
     fn window_where(mut out: Place) -> i32 = "bd_window_where";
-    fn window(what: u32) = "bd_window";
+    fn window(window: u32, what: u32) = "bd_window";
+    /// The next window to open is this one: under the mouse, or next to the tabs.
+    fn window_new(window: u32, at_mouse: u32) = "bd_window_new";
+    /// Where it was let go over the band of tabs, in points from the left, or -1. Says it once.
+    fn window_dropped(window: u32) -> i32 = "bd_window_dropped";
+    /// What becomes of the picture of a tab outside the band: one of `TAB_*`. 0: it hangs from the mouse, but the
+    /// button came up long ago.
+    fn tab(what: u32, at: TabAt, name: [u8]) -> u32 = "bd_tab";
+    /// This one closes now, and becomes the tab that `tab` was last told about.
+    fn window_fold(window: u32) = "bd_window_fold";
 }
 
 /// Tests can substitute the two endpoints' own routes without consulting the test machine.
