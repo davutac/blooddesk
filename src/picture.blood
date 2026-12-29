@@ -1,0 +1,79 @@
+/// Pictures on the clipboard. They cross the network as PNG, in parts: a visitor or host from before this
+/// existed passes over each of them, but would end the visit over a single message that long.
+namespace bd.picture
+
+/// Longest PNG the clipboard sync carries.
+pub const MAX: u64 = 16_777_216
+/// Most of it in one message. Has to stay well below `bd.wire.MSG_MAX`.
+pub const PART: u64 = 1_048_576
+/// More than an 8K screen has. A small file can claim to be far larger, and whoever pastes it pays for that.
+const MAX_PIXELS: u64 = 40_000_000
+
+priv fn caps() -> image.Caps { image.Caps { max_pixels: MAX_PIXELS, max_chunks: 100_000 } }
+
+/// How long the PNG at the start of `bytes` is, if there is one that may cross the network. Windows can leave
+/// a few bytes after it on the clipboard.
+pub fn length(bytes: [u8]) -> Option<u64> {
+    let head = image.inspect(bytes, caps()) catch { _ => return .None }
+    if head.format != .Png { return .None }
+    // After the signature: chunks of a length, a name, that many bytes and a checksum.
+    loop (at: u64 = 8) {
+        if at + 12 > bytes.len() { return .None }
+        let next = at + 12 + std.bytes.load_u32_be(bytes, at).to_u64()
+        if next > bytes.len() || next > MAX { return .None }
+        if std.bytes.eq(bytes[at + 4..at + 8], b"IEND") { return .Some(next) }
+        continue(next)
+    }
+}
+
+/// What to tell the other side about something that was copied here, which `Native.wait` said is of `kind`.
+/// Nothing for a picture that is too large.
+pub fn messages(kind: u32, data: [u8]) -> Vec<bd.wire.Msg> {
+    if kind != bd.native.PICTURE { return [.Clip(std.text.from_utf8_lossy(data))] }
+    let .Some(n) = length(data) else { return [] }
+    split(data[0..n])
+}
+
+pub fn split(png: [u8]) -> Vec<bd.wire.Msg> {
+    let all: Vec<bd.wire.Msg> = []
+    loop (from: u64 = 0) {
+        let to = std.num.min(from + PART, png.len())
+        all.push(.Picture { part: png[from..to].to_vec(), last: to == png.len() })
+        if to == png.len() { break }
+        continue(to)
+    }
+    all
+}
+
+/// Puts the parts of a picture from the other side together again.
+pub struct Parts {
+    held: Vec<u8> = []
+    /// It is longer than it may be. The rest of it is passed over.
+    over: bool = false
+}
+
+/// Takes in the next part. Answers the PNG once it is complete, and only if it is one.
+pub fn Parts.take(mut p: Parts, part: [u8], last: bool) -> Option<Vec<u8>> {
+    if p.over || p.held.len() + part.len() > MAX {
+        p.over = true
+        p.held = []
+    } else {
+        p.held.push_bytes(part)
+    }
+    if !last { return .None }
+    let png = std.mem.take(mut p.held)
+    if std.mem.replace(mut p.over, false) || length(png) != .Some(png.len()) { return .None }
+    .Some(move png)
+}
+
+/// Puts a picture that `Parts.take` answered on the clipboard of this computer.
+pub fn put(side: u32, png: [u8]) needs { bd.native.Native } {
+    // Most programs on Windows only take pixels. They are worked out here, so that no code of the system
+    // reads what came over the network.
+    if std.os.target() is .Windows {
+        let shot = image.decode(png, caps()) catch { _ => return }
+        bd.native.Native.clipboard_picture(side, png, shot.pixels, shot.w, shot.h)
+    } else {
+        bd.native.Native.clipboard_picture(side, png, [], 0, 0)
+    }
+}

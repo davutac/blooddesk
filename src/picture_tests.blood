@@ -1,0 +1,62 @@
+namespace bd.picture
+
+priv fn sample(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    // Noise does not compress, so this is about as long as its pixels.
+    image.png_encode(image.Image { w, h, pixels: std.rand.stream_bytes(7, w.to_u64() * h.to_u64() * 4) })?
+}
+
+/// What arrives of the messages about something copied.
+priv fn arrive(mut p: Parts, all: Vec<bd.wire.Msg>) -> Option<Vec<u8>> fails { std.Malformed } {
+    let got: Option<Vec<u8>> = .None
+    for m in all {
+        let raw = bd.wire.encode(m)
+        assert raw.len() < bd.wire.MSG_MAX
+        if bd.wire.decode(raw)? is .Picture { part, last } { got = p.take(part, last) }
+    }
+    got
+}
+
+test "a picture arrives as it was, in parts" {
+    let png = sample(900, 700)?
+    let all = messages(bd.native.PICTURE, png)
+    assert all.len() == 3
+    assert arrive(mut Parts {}, all)? == .Some(png)
+}
+
+test "what Windows leaves after a picture stays behind" {
+    let png = sample(4, 4)?
+    let padded = png.clone()
+    padded.push_bytes([0, 0, 0, 0, 0])
+    assert length(padded) == .Some(png.len())
+    assert arrive(mut Parts {}, messages(bd.native.PICTURE, padded))? == .Some(png)
+}
+
+test "only a whole PNG is a picture" {
+    let png = sample(4, 4)?
+    assert length([]) == .None
+    assert length("hello") == .None
+    assert length(png[0..png.len() - 1]) == .None
+    assert length(image.bmp_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] })?) == .None
+    assert messages(bd.native.PICTURE, "hello").is_empty()
+    // It says it is far larger than any screen.
+    let huge = png.clone()
+    huge[16] = 0x7F
+    assert length(huge) == .None
+    let p = Parts {}
+    assert p.take("hello", true) == .None
+    assert p.take(png, true) == .Some(png)
+}
+
+test "a picture that is too long does not take the next one with it" {
+    let p = Parts {}
+    let part: Vec<u8> = Vec.filled(PART, 0)
+    for _i in 0..=MAX / PART { assert p.take(part, false) == .None }
+    assert p.held.is_empty()
+    assert p.take(part, true) == .None
+    let png = sample(4, 4)?
+    assert p.take(png, true) == .Some(png)
+}
+
+test "text is still text" {
+    assert messages(bd.native.CLIPBOARD, "héllo") == [bd.wire.Msg.Clip("héllo")]
+}

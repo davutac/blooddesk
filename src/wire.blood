@@ -189,6 +189,8 @@ pub enum Msg {
     // Between the owner's window and the background host only.
     Invite(bd.p2p.Request)
     Invitation(bd.p2p.Status)
+    // Both ways: a part of a copied picture, as `bd.picture` cuts it.
+    Picture { part: Vec<u8>, last: bool }
 }
 
 pub fn is_av1(codec: u32) -> bool { codec & (CODEC_AV1 | CODEC_AV1_HDR) != 0 }

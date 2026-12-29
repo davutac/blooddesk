@@ -11,7 +11,7 @@ On different networks, [get a code](docs/usage.md#over-the-internet) on one comp
 and click Allow. There’s no account and no manual port forwarding.
 
 - Hardware-encoded video in AV1 or HEVC, up to 120 pictures a second, with HDR
-- Sound, a shared text clipboard, and up to eight visitors at once
+- Sound, a shared clipboard for text and pictures, and up to eight visitors at once
 - Encrypted, with a password that is new after every visit unless you set your own
 - Visits without an open window, and without a monitor on Windows
 

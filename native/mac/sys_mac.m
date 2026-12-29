@@ -360,6 +360,7 @@ static dispatch_source_t watchers[BD_VIEWS + 1];
 static NSInteger seen[BD_VIEWS + 1];
 static pthread_mutex_t clip_lock = PTHREAD_MUTEX_INITIALIZER;
 #define CLIP_MAX (4u << 20)
+#define PICTURE_MAX (16u << 20) // as in src/picture.blood
 
 static BOOL is_private(NSPasteboard *p) {
     // Password managers mark what they copy. That never leaves this computer.
@@ -368,19 +369,57 @@ static BOOL is_private(NSPasteboard *p) {
     return NO;
 }
 
+// Programs that offer no PNG offer TIFF. A large one takes a moment to convert, and views look on the main thread.
+static void send_tiff(uint32_t side, dispatch_source_t whose, NSInteger now, NSData *tiff) {
+    static dispatch_queue_t slow;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        slow = dispatch_queue_create("app.blooddesk.picture", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(slow, ^{
+        @autoreleasepool {
+            // It may hold the same picture for ordinary screens too.
+            NSBitmapImageRep *best = nil;
+            for (NSImageRep *r in [NSBitmapImageRep imageRepsWithData:tiff])
+                if ([r isKindOfClass:NSBitmapImageRep.class] && r.pixelsWide > best.pixelsWide) best = (NSBitmapImageRep *)r;
+            NSData *png = [best representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            pthread_mutex_lock(&clip_lock);
+            // By now something else may have been copied, or this visit may be over and the next one to someone else.
+            BOOL still = whose && watchers[side] == whose && seen[side] == now && NSPasteboard.generalPasteboard.changeCount == now;
+            if (still && png.length && png.length <= PICTURE_MAX) bd_push(&bd_queues[side], (BdEvent){.kind = BD_PICTURE}, png.bytes, png.length);
+            pthread_mutex_unlock(&clip_lock);
+        }
+    });
+}
+
 static void look(uint32_t side) {
     if (side != BD_HOST && !bd_view_in_front(side)) return;
     NSPasteboard *p = NSPasteboard.generalPasteboard;
+    // The host looks from another thread than the views, and a pasteboard only bears one at a time.
     pthread_mutex_lock(&clip_lock);
     NSInteger now = p.changeCount;
-    BOOL fresh = now != seen[side];
-    seen[side] = now;
+    // Whoever copies empties it first, and a large picture may take a while to follow. That does not count as
+    // another change, so it is not seen yet.
+    BOOL fresh = now != seen[side] && p.types.count;
+    if (fresh) seen[side] = now;
+    dispatch_source_t whose = watchers[side];
+    NSData *text = nil, *png = nil, *tiff = nil;
+    if (fresh && !is_private(p)) {
+        NSString *words = [p stringForType:NSPasteboardTypeString];
+        text = [words dataUsingEncoding:NSUTF8StringEncoding];
+        // Text comes first: cells of a table have a picture of themselves with them, and files their icon. Only
+        // Safari does it the other way round, and puts the address of a copied picture next to it.
+        if (!text.length || [words isEqualToString:[NSURL URLFromPasteboard:p].absoluteString]) {
+            png = [p dataForType:NSPasteboardTypePNG];
+            if (!png.length) tiff = [p dataForType:NSPasteboardTypeTIFF];
+        }
+        // Something else may have been copied since the first look, and that may be private. The next look sees it.
+        if (p.changeCount != now || is_private(p)) text = png = tiff = nil;
+    }
     pthread_mutex_unlock(&clip_lock);
-    if (!fresh || is_private(p)) return;
-    NSData *text = [[p stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
-    // Something else may have been copied since the first look, and that may be private. The next look sees it.
-    if (p.changeCount != now || is_private(p)) return;
-    if (text.length && text.length <= CLIP_MAX) bd_push(&bd_queues[side], (BdEvent){.kind = BD_CLIPBOARD}, text.bytes, text.length);
+    if (png.length && png.length <= PICTURE_MAX) bd_push(&bd_queues[side], (BdEvent){.kind = BD_PICTURE}, png.bytes, png.length);
+    else if (tiff.length) send_tiff(side, whose, now, tiff);
+    else if (text.length && text.length <= CLIP_MAX) bd_push(&bd_queues[side], (BdEvent){.kind = BD_CLIPBOARD}, text.bytes, text.length);
 }
 
 void bd_clipboard_watch(uint32_t side, uint32_t on) {
@@ -420,6 +459,24 @@ void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len) {
             [p setString:s forType:NSPasteboardTypeString];
         }
         // What came from this side is not news to it. To the others it is.
+        seen[side] = p.changeCount;
+        pthread_mutex_unlock(&clip_lock);
+    }
+}
+
+// The programs here read the PNG themselves.
+void bd_clipboard_picture(uint32_t side, const uint8_t *png, size_t len, const uint8_t *rgba, size_t size, uint32_t w, uint32_t h) {
+    (void)rgba, (void)size, (void)w, (void)h;
+    if (side > BD_VIEWS || !len || len > PICTURE_MAX) return;
+    @autoreleasepool {
+        NSData *d = [NSData dataWithBytes:png length:len];
+        NSPasteboard *p = NSPasteboard.generalPasteboard;
+        pthread_mutex_lock(&clip_lock);
+        // As with text, the same again is not a change.
+        if (![[p dataForType:NSPasteboardTypePNG] isEqualToData:d]) {
+            [p clearContents];
+            [p setData:d forType:NSPasteboardTypePNG];
+        }
         seen[side] = p.changeCount;
         pthread_mutex_unlock(&clip_lock);
     }

@@ -393,6 +393,8 @@ priv struct Session {
     received: u64 = 0
     repaired: u64 = 0
     sound: Option<u32> = .None
+    /// What has arrived of a picture that was copied there.
+    copying: bd.picture.Parts = bd.picture.Parts {}
     /// The stream, as the host announced it.
     picture: str = ""
     fps: u32 = 0
@@ -842,8 +844,10 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             }
         }
         // The same goes for what was done since, except for something copied.
-        if cut && seat.drain() is .Some(text) && seat.wants(bd.wire.ALLOW_CLIPBOARD) {
-            seat.on_link { mut l => l.tell(sock, .Clip(text.clone())) }
+        if cut && seat.drain() is .Some(copied) && seat.wants(bd.wire.ALLOW_CLIPBOARD) {
+            seat.on_link { mut l =>
+                for m in copied { l.tell(sock, m) }
+            }
         }
         met = .Some((answer.identity, known && !other))
         if !kept { way = .Some(Return { identity: answer.identity, lock: answer.lock, salt: answer.salt, key: again }) }
@@ -933,12 +937,14 @@ priv fn Seat.hold(seat: Seat) needs { bd.native.Native } {
 }
 
 /// Forgets what was done here. Answers what was copied last, if anything was.
-priv fn Seat.drain(seat: Seat) -> Option<str> needs { bd.native.Native } {
+priv fn Seat.drain(seat: Seat) -> Option<Vec<bd.wire.Msg>> needs { bd.native.Native } {
     let ev = bd.native.Event {}
-    let copied: Option<str> = .None
+    let copied: Option<Vec<bd.wire.Msg>> = .None
     while bd.native.Native.wait(seat.side, mut ev, 0) != 0 {
         if ev.kind == bd.native.DECODE_FAILED { seat.bad_picture.store(true, .Release) }
-        if ev.kind == bd.native.CLIPBOARD { copied = .Some(std.text.from_utf8_lossy(bd.native.payload(seat.side, ev))) }
+        if ev.kind == bd.native.CLIPBOARD || ev.kind == bd.native.PICTURE {
+            copied = .Some(bd.picture.messages(ev.kind, bd.native.payload(seat.side, ev)))
+        }
     }
     copied
 }
@@ -1088,6 +1094,11 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
         .CursorHidden => bd.native.Native.view_cursor(seat.side, 0, 0, 1, [])
         .Clip(text) => {
             if s.allow & bd.wire.ALLOW_CLIPBOARD != 0 && seat.wants(bd.wire.ALLOW_CLIPBOARD) && text.len() <= bd.wire.CLIP_MAX { bd.native.Native.clipboard_set(seat.side, text) }
+        }
+        .Picture { part, last } => {
+            // Parts count even without permission: it can change halfway, and the next picture starts clean.
+            let .Some(png) = s.copying.take(part, last) else { return }
+            if s.allow & bd.wire.ALLOW_CLIPBOARD != 0 && seat.wants(bd.wire.ALLOW_CLIPBOARD) { bd.picture.put(seat.side, png) }
         }
         .Sizes { chosen, all } => {
             let some = all.slice(0, std.num.min(all.len(), SIZES_MAX))
@@ -1307,9 +1318,13 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
             if seat.stats.load(.Relaxed) { seat.fresh.with { mut v => v.push(one) } }
         } else if ev.kind == bd.native.DECODE_FAILED {
             seat.bad_picture.store(true, .Release)
-        } else if ev.kind == bd.native.CLIPBOARD {
-            let text = std.text.from_utf8_lossy(bd.native.payload(seat.side, ev))
-            if seat.wants(bd.wire.ALLOW_CLIPBOARD) { seat.on_link { mut l => l.tell(sock, .Clip(text.clone())) } }
+        } else if ev.kind == bd.native.CLIPBOARD || ev.kind == bd.native.PICTURE {
+            if !seat.wants(bd.wire.ALLOW_CLIPBOARD) { continue }
+            // All at once: a key pressed after copying has to arrive after what was copied.
+            let copied = bd.picture.messages(ev.kind, bd.native.payload(seat.side, ev))
+            seat.on_link { mut l =>
+                for m in copied { l.tell(sock, m) }
+            }
         } else if ev.kind == bd.native.KEY && !seat.wants(bd.wire.ALLOW_KEYBOARD) {
             continue
         } else if (ev.kind == bd.native.BUTTON || ev.kind == bd.native.WHEEL) && !seat.wants(bd.wire.ALLOW_MOUSE) {

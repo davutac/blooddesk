@@ -5,6 +5,8 @@
 #include <iphlpapi.h>
 #include <mstcpip.h>
 #include <shellapi.h>
+#include <initguid.h> // the GUIDs of the next one are defined, not just declared
+#include <wincodec.h>
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
@@ -218,8 +220,10 @@ void bd_multicast_from(uint64_t socket, uint32_t ip) {
 BOOL bd_view_in_front(uint32_t view); // view_win.c
 
 #define CLIP_MAX (4u << 20)
+#define PICTURE_MAX (16u << 20) // as in src/picture.blood
 static SRWLOCK clip_lock = SRWLOCK_INIT;
 static BOOL watching[BD_VIEWS + 1];
+static uint32_t turns[BD_VIEWS + 1]; // counts how often watching began
 static DWORD seen[BD_VIEWS + 1]; // 0: nothing yet. Windows never counts to 0
 static HANDLE watcher;
 
@@ -268,20 +272,103 @@ static char *read_text(size_t *len) {
     return text;
 }
 
+// What browsers and many other programs offer next to pixels.
+static UINT png_format(void) {
+    static UINT id;
+    if (!id) id = RegisterClipboardFormatW(L"PNG");
+    return id;
+}
+
+// The clipboard is open. There can be a few bytes more than were put there.
+static uint8_t *read_png(size_t *len) {
+    HANDLE h = GetClipboardData(png_format());
+    const void *from = h ? GlobalLock(h) : NULL;
+    if (!from) return NULL;
+    size_t size = GlobalSize(h);
+    // The rounding must not keep out one that just fits.
+    uint8_t *png = size && size <= PICTURE_MAX + 4096 ? malloc(size) : NULL;
+    if (png) memcpy(png, from, size), *len = size;
+    GlobalUnlock(h);
+    return png;
+}
+
+// Copies the pixels, so that nobody has to wait for the clipboard while they become a PNG. It is open.
+static HBITMAP read_pixels(void) {
+    HBITMAP b = GetClipboardData(CF_BITMAP);
+    return b ? CopyImage(b, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION) : NULL;
+}
+
+// Without transparency: programs that mean it offer a PNG, and others leave anything at all in its place.
+static uint8_t *to_png(HBITMAP from, size_t *len) {
+    IWICImagingFactory *f = NULL;
+    IWICBitmap *pixels = NULL;
+    IWICFormatConverter *plain = NULL;
+    IStream *out = NULL;
+    IWICBitmapEncoder *e = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    HGLOBAL mem = NULL;
+    STATSTG about = {0};
+    uint8_t *png = NULL;
+    HRESULT begun = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT r = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&f);
+    if (SUCCEEDED(r)) r = IWICImagingFactory_CreateBitmapFromHBITMAP(f, from, NULL, WICBitmapIgnoreAlpha, &pixels);
+    if (SUCCEEDED(r)) r = IWICImagingFactory_CreateFormatConverter(f, &plain);
+    if (SUCCEEDED(r)) r = IWICFormatConverter_Initialize(plain, (IWICBitmapSource *)pixels, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom);
+    if (SUCCEEDED(r)) r = CreateStreamOnHGlobal(NULL, TRUE, &out);
+    if (SUCCEEDED(r)) r = IWICImagingFactory_CreateEncoder(f, &GUID_ContainerFormatPng, NULL, &e);
+    if (SUCCEEDED(r)) r = IWICBitmapEncoder_Initialize(e, out, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(r)) r = IWICBitmapEncoder_CreateNewFrame(e, &frame, NULL);
+    if (SUCCEEDED(r)) r = IWICBitmapFrameEncode_Initialize(frame, NULL);
+    if (SUCCEEDED(r)) r = IWICBitmapFrameEncode_WriteSource(frame, (IWICBitmapSource *)plain, NULL);
+    if (SUCCEEDED(r)) r = IWICBitmapFrameEncode_Commit(frame);
+    if (SUCCEEDED(r)) r = IWICBitmapEncoder_Commit(e);
+    if (SUCCEEDED(r)) r = IStream_Stat(out, &about, STATFLAG_NONAME);
+    if (SUCCEEDED(r)) r = GetHGlobalFromStream(out, &mem);
+    const void *made = SUCCEEDED(r) && about.cbSize.QuadPart && about.cbSize.QuadPart <= PICTURE_MAX ? GlobalLock(mem) : NULL;
+    if (made) {
+        size_t size = (size_t)about.cbSize.QuadPart;
+        if ((png = malloc(size))) memcpy(png, made, size), *len = size;
+        GlobalUnlock(mem);
+    }
+    if (frame) IWICBitmapFrameEncode_Release(frame);
+    if (e) IWICBitmapEncoder_Release(e);
+    if (out) IStream_Release(out);
+    if (plain) IWICFormatConverter_Release(plain);
+    if (pixels) IWICBitmap_Release(pixels);
+    if (f) IWICImagingFactory_Release(f);
+    if (SUCCEEDED(begun)) CoUninitialize();
+    return png;
+}
+
 static void look(uint32_t side) {
     if (side != BD_HOST && !bd_view_in_front(side)) return;
     AcquireSRWLockExclusive(&clip_lock);
     DWORD now = GetClipboardSequenceNumber();
+    uint32_t turn = turns[side];
     char *text = NULL;
+    uint8_t *png = NULL;
+    HBITMAP pixels = NULL;
     size_t len = 0;
     if (now != seen[side] && open_clipboard(NULL)) {
-        if (!is_private()) text = read_text(&len);
+        // Text comes first: cells of a table have a picture of themselves with them.
+        if (!is_private() && !(text = read_text(&len)) && !IsClipboardFormatAvailable(CF_UNICODETEXT) && !(png = read_png(&len))) pixels = read_pixels();
         CloseClipboard();
         seen[side] = now;
     }
     ReleaseSRWLockExclusive(&clip_lock);
     if (text && len && len <= CLIP_MAX) bd_push(&bd_queues[side], (BdEvent){.kind = BD_CLIPBOARD}, text, len);
     free(text);
+    if (pixels) {
+        png = to_png(pixels, &len);
+        DeleteObject(pixels);
+    }
+    if (!png) return;
+    AcquireSRWLockShared(&clip_lock);
+    // By now something else may have been copied, or this visit may be over and the next one to someone else.
+    BOOL still = watching[side] && turns[side] == turn && seen[side] == now && GetClipboardSequenceNumber() == now;
+    if (still) bd_push(&bd_queues[side], (BdEvent){.kind = BD_PICTURE}, png, len);
+    ReleaseSRWLockShared(&clip_lock);
+    free(png);
 }
 
 static DWORD WINAPI watch(void *unused) {
@@ -300,7 +387,10 @@ void bd_clipboard_watch(uint32_t side, uint32_t on) {
     if (side > BD_VIEWS) return;
     AcquireSRWLockExclusive(&clip_lock);
     // Only direct visits to a computer that is known offer clipboard contents from before the connection.
-    if (on && !watching[side]) seen[side] = side != BD_HOST && on != BD_CLIP_CHANGES_ONLY ? 0 : GetClipboardSequenceNumber();
+    if (on && !watching[side]) {
+        seen[side] = side != BD_HOST && on != BD_CLIP_CHANGES_ONLY ? 0 : GetClipboardSequenceNumber();
+        turns[side]++;
+    }
     watching[side] = on != 0;
     if (on && !watcher) watcher = CreateThread(NULL, 0, watch, NULL, 0, NULL);
     ReleaseSRWLockExclusive(&clip_lock);
@@ -351,6 +441,67 @@ void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len) {
     if (w) DestroyWindow(w);
     ReleaseSRWLockExclusive(&clip_lock);
     if (mem) GlobalFree(mem);
+}
+
+// A copy that the clipboard can take over.
+static HGLOBAL global_of(const void *data, size_t len) {
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, len);
+    void *to = mem ? GlobalLock(mem) : NULL;
+    if (!to) {
+        if (mem) GlobalFree(mem);
+        return NULL;
+    }
+    memcpy(to, data, len);
+    GlobalUnlock(mem);
+    return mem;
+}
+
+// The pixels as Windows wants them: blue first, and the bottom row on top.
+static HGLOBAL bitmap_of(const uint8_t *rgba, uint32_t w, uint32_t h) {
+    size_t row = (size_t)w * 4;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + row * h);
+    BITMAPV5HEADER *head = mem ? GlobalLock(mem) : NULL;
+    if (!head) {
+        if (mem) GlobalFree(mem);
+        return NULL;
+    }
+    *head = (BITMAPV5HEADER){
+        .bV5Size = sizeof *head, .bV5Width = (LONG)w, .bV5Height = (LONG)h, .bV5Planes = 1, .bV5BitCount = 32, .bV5Compression = BI_BITFIELDS,
+        .bV5SizeImage = (DWORD)(row * h), .bV5RedMask = 0x00FF0000, .bV5GreenMask = 0x0000FF00, .bV5BlueMask = 0x000000FF, .bV5AlphaMask = 0xFF000000,
+        .bV5CSType = LCS_sRGB, .bV5Intent = LCS_GM_IMAGES};
+    uint8_t *to = (uint8_t *)(head + 1);
+    for (uint32_t y = h; y-- > 0;) {
+        const uint8_t *from = rgba + row * y;
+        for (uint32_t x = 0; x < w; x++, from += 4, to += 4) to[0] = from[2], to[1] = from[1], to[2] = from[0], to[3] = from[3];
+    }
+    GlobalUnlock(mem);
+    return mem;
+}
+
+// Both as a PNG, which keeps transparency for the programs that know it, and as pixels for all others.
+void bd_clipboard_picture(uint32_t side, const uint8_t *png, size_t len, const uint8_t *rgba, size_t size, uint32_t w, uint32_t h) {
+    if (side > BD_VIEWS || !len || len > PICTURE_MAX || !w || !h || w > INT32_MAX || h > INT32_MAX || size > INT32_MAX || size / 4 / w < h) return;
+    HGLOBAL file = global_of(png, len), pixels = bitmap_of(rgba, w, h);
+    AcquireSRWLockExclusive(&clip_lock);
+    HWND o = file && pixels ? CreateWindowExW(0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL) : NULL;
+    if (o && open_clipboard(o)) {
+        // As with text, the same again is not a change.
+        size_t have = 0;
+        uint8_t *old = read_png(&have);
+        BOOL same = old && have >= len && !memcmp(old, png, len);
+        free(old);
+        if (!same) {
+            EmptyClipboard();
+            if (SetClipboardData(png_format(), file)) file = NULL;
+            if (SetClipboardData(CF_DIBV5, pixels)) pixels = NULL;
+        }
+        CloseClipboard();
+        seen[side] = GetClipboardSequenceNumber();
+    }
+    if (o) DestroyWindow(o);
+    ReleaseSRWLockExclusive(&clip_lock);
+    if (file) GlobalFree(file);
+    if (pixels) GlobalFree(pixels);
 }
 
 uint64_t bd_clipboard_revision(void) { return GetClipboardSequenceNumber(); }
