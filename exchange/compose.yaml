@@ -9,8 +9,12 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    environment:
+      # Megabits a second for all relayed visits together. Empty for no cap, 0 for no relay.
+      RELAY_MBIT: ${RELAY_MBIT:-}
     ports:
-      # Tells computers which address and port their router shows (STUN).
+      # Tells computers which address and port their router shows (STUN), and carries visits that find no
+      # direct route.
       - "3478:3478/udp"
       # For a reverse proxy of your own on this computer.
       - "127.0.0.1:8787:8787"

@@ -30,6 +30,10 @@ priv struct Routers {
     /// NATs let in any port of an address that something was sent to, not only that very port.
     lenient: bool = false
     sent: Vec<(u16, std.sys.SocketAddr)> = []
+    /// The server carries visits too: between which ports, and how many packets it did.
+    relay: bool = false
+    joined: Vec<u16> = []
+    carried: u64 = 0
     /// Who asked the server.
     asked: Vec<u16> = []
     removed: u64 = 0
@@ -48,6 +52,23 @@ priv fn Routers.lets_in(st: Routers, src: u16, addr: std.sys.SocketAddr, dst: u1
     if addr != st.external(dst) { return false }
     if st.mapped.contains(dst) || addr is .V4 { .. } && st.direct.contains(addr) { return true }
     st.sent.contains((dst, st.external(src))) || st.lenient && st.opened.contains((dst, src))
+}
+
+/// What the server does with a packet that is no question about an address: where it goes, and what is in it.
+priv fn Routers.pass(mut st: Routers, src: u16, b: [u8]) -> (u16, Vec<u8>) {
+    if b.len() == 56 && b[0..8] == std.bytes.of_str("bd relay") {
+        assert st.relay
+        let out = b[0..8].to_vec()
+        let cookie: [u8; 16] = [(src & 255).to_u8() | 1; 16]
+        if b[40..] == cookie {
+            if !st.joined.contains(src) { st.joined.push(src) }
+            out.push(1)
+        } else { for c in cookie { out.push(c) } }
+        return (src, out)
+    }
+    assert st.joined.contains(src)
+    for port in st.joined { if port != src { st.carried += 1; return (port, b.to_vec()) } }
+    (0, [])
 }
 
 priv fn Routers.mapping(mut st: Routers, b: [u8]) -> std.bytes.Bytes {
@@ -125,8 +146,12 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
             return bytes.len()
         }
         if addr == CLOUD {
-            std.sync.Shared.with_mutex<Routers, ()>(state, |mut st: Routers| { st.asked.push(src) })
-            let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(src), bd.stun.answer(bytes, outside(src)))?
+            let (to, packet) = std.sync.Shared.with_mutex<Routers, (u16, Vec<u8>)>(state, |mut st: Routers| -> (u16, Vec<u8>) {
+                if bytes.len() != 20 { return st.pass(src, bytes) }
+                st.asked.push(src)
+                (src, std.bytes.Bytes.into_vec(bd.stun.answer(bytes, outside(src), st.relay)))
+            })
+            if to != 0 { let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(to), packet)? }
             return bytes.len()
         }
         if addr == std.sys.SocketAddr.localhost(addr.port()) { return std.sys.Net.send_to(fd, addr, bytes)? }
@@ -148,9 +173,12 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
         let src = got.addr.port()
         let dst = std.sys.Net.local_port(fd)?
         if src == dst {
-            got.addr = if std.bytes.load_u16_be(into, 0) == 0x0101 { CLOUD } else { ROUTER }
+            let kind = std.bytes.load_u16_be(into, 0)
+            got.addr = if kind == 0x0101 || kind == 0x6264 { CLOUD } else { ROUTER }
         } else {
             got.addr = std.sync.Shared.with_mutex<Routers, std.sys.SocketAddr>(state, |mut st: Routers| -> std.sys.SocketAddr {
+                // Where the relay is needed, nothing arrives directly.
+                if st.carried > 0 && st.joined.contains(src) && st.joined.contains(dst) { return CLOUD }
                 if st.opened.contains((src, dst)) { st.external(src) } else { std.sys.SocketAddr.localhost(src) }
             })
         }
@@ -375,6 +403,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
                 assert within(3_000) { !seat.taken() && names(desk).is_empty() }
             }
             assert within(3_000) { std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool {
+                assert (st.carried > 0) == (st.relay && !st.symmetric.is_empty())
                 st.mapped.is_empty() && st.removed == (if mapped { 1 } else { 0 }) && st.requests == st.removed &&
                     st.opened.len() == (if end is .Connected { 2 } else { 0 }) && st.asked.is_empty() != asks
             }) }
@@ -402,6 +431,15 @@ test "two IPv6 peers punch both firewalls without a mapping" {
 test "a server of one's own is the only one that both computers ask" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected, Routers {}, true, "desk.example.com:8443")?
+        // One that relays has nothing to do where the two find each other.
+        try_route(HOME, AWAY, false, .Connected, Routers { relay: true }, true, "desk.example.com")?
+    }
+}
+
+@tag("video")
+test "a server of one's own carries the visit where no NAT opens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_route(HOME, AWAY, false, .Connected, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true }, true, "desk.example.com")?
     }
 }
 

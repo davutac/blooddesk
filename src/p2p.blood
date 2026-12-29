@@ -13,6 +13,8 @@ const DETAILS: u64 = 72
 const RETURN_DETAILS: u64 = 32
 /// How long it may take to find a route and leave the invite at the exchange.
 const FINDING_US: u64 = 30_000_000
+/// A direct route that works at all does so by now. It is faster, and costs nobody anything.
+const DIRECT_US: u64 = 3_000_000
 const EXPIRED: str = "The code expired. Get a new one."
 
 pub fn now_s() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 }
@@ -48,12 +50,16 @@ pub struct Routes {
     pub nat: Option<std.sys.SocketAddr> = .None
     /// The firewall in front of it usually wants the same.
     pub six: Option<std.sys.SocketAddr> = .None
+    /// A server of someone's own that carries the visit if nothing else works. The same on both sides.
+    pub relay: Option<std.sys.SocketAddr> = .None
 }
 
 const FOUR: u8 = 1
 const NAT: u8 = 2
 const SIX: u8 = 4
+const RELAY: u8 = 8
 
+/// The direct ones.
 pub fn Routes.all(r: Routes) -> Vec<std.sys.SocketAddr> {
     let out: Vec<std.sys.SocketAddr> = []
     for route in [r.four, r.nat, r.six] {
@@ -65,22 +71,25 @@ pub fn Routes.all(r: Routes) -> Vec<std.sys.SocketAddr> {
 pub fn Routes.is_empty(r: Routes) -> bool { r == Routes {} }
 
 priv fn Routes.valid(r: Routes) -> bool {
-    r.all().all({ a => usable(a) }) && !(r.four is .Some(.V6 { .. })) && !(r.nat is .Some(.V6 { .. })) && !(r.six is .Some(.V4 { .. }))
+    r.all().all({ a => usable(a) }) && !(r.four is .Some(.V6 { .. })) && !(r.nat is .Some(.V6 { .. })) && !(r.six is .Some(.V4 { .. })) &&
+        if r.relay is .Some(addr) { usable(addr) && addr is .V4 { .. } } else { true }
 }
 
 /// The routes of `them` that a side with `mine` can use. Nothing if the two cannot meet at all: over IPv6
-/// that takes an address on both sides, over IPv4 a reachable one on either, or a NAT on both.
+/// that takes an address on both sides, over IPv4 a reachable one on either, a NAT on both, or a relay.
 priv fn towards(them: Routes, mine: Routes) -> Option<Routes> {
     let out = them
     if mine.six.is_none() { out.six = .None }
-    if out.six.is_none() && them.four.is_none() && mine.four.is_none() && !(them.nat.is_some() && mine.nat.is_some()) { return .None }
+    if mine.relay != them.relay { out.relay = .None }
+    if out.relay.is_none() && out.six.is_none() && them.four.is_none() && mine.four.is_none() && !(them.nat.is_some() && mine.nat.is_some()) { return .None }
     .Some(out)
 }
 
 /// Which routes there are, and then their addresses.
 priv fn write_routes(mut b: std.bytes.Bytes, r: Routes) {
-    b.push_byte((if r.four.is_some() { FOUR } else { 0 }) | (if r.nat.is_some() { NAT } else { 0 }) | (if r.six.is_some() { SIX } else { 0 }))
-    for route in [r.four, r.nat, r.six] {
+    b.push_byte((if r.four.is_some() { FOUR } else { 0 }) | (if r.nat.is_some() { NAT } else { 0 }) | (if r.six.is_some() { SIX } else { 0 }) |
+        (if r.relay.is_some() { RELAY } else { 0 }))
+    for route in [r.four, r.nat, r.six, r.relay] {
         let .Some(addr) = route else { continue }
         match addr {
             .V4 { ip, .. } => b.push_u32_be(ip.bits())
@@ -96,9 +105,9 @@ priv fn read_four(b: [u8]) -> std.sys.SocketAddr {
 
 /// The routes in front of the last `tail` bytes.
 priv fn routes_of(b: [u8], tail: u64) -> Option<Routes> {
-    if b.len() <= tail || b[0] > (FOUR | NAT | SIX) { return .None }
+    if b.len() <= tail || b[0] > (FOUR | NAT | SIX | RELAY) { return .None }
     let has = b[0]
-    let size = 1 + (if has & FOUR != 0 { 6 } else { 0 }) + (if has & NAT != 0 { 6 } else { 0 }) + (if has & SIX != 0 { 18 } else { 0 })
+    let size = 1 + (if has & FOUR != 0 { 6 } else { 0 }) + (if has & NAT != 0 { 6 } else { 0 }) + (if has & SIX != 0 { 18 } else { 0 }) + (if has & RELAY != 0 { 6 } else { 0 })
     if b.len() != size + tail { return .None }
     let r = Routes {}
     let at: u64 = 1
@@ -108,7 +117,9 @@ priv fn routes_of(b: [u8], tail: u64) -> Option<Routes> {
         let ip: [u8; 16] = [0; 16]
         let _ = std.slice.copy_bytes(mut ip, b[at..at + 16])
         r.six = .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), std.bytes.load_u16_be(b, at + 16)))
+        at += 18
     }
+    if has & RELAY != 0 { r.relay = .Some(read_four(b[at..at + 6])) }
     if r.valid() { .Some(r) } else { .None }
 }
 
@@ -186,13 +197,16 @@ pub fn Path.probe(p: Path, signal: Signal) -> [u8; 33] {
 priv fn Path.candidate(p: Path, from: std.sys.SocketAddr) -> bool {
     if !usable(from) { return false }
     let r = p.routes
-    from is .V4 { .. } && r.four.is_none() || r.all().any({ a => a.ip() == from.ip() })
+    r.relay == .Some(from) || from is .V4 { .. } && r.four.is_none() || r.all().any({ a => a.ip() == from.ip() })
 }
 
 pub fn Path.heard(p: Path, signal: Signal, from: std.sys.SocketAddr, data: [u8]) -> bool {
     if data.len() != 33 || data[0] != PROBE || !p.candidate(from) { return false }
     std.crypto.ct_eq(p.probe(signal), data)
 }
+
+/// What both sides tell the relay, and nobody else can.
+pub fn Path.secret(p: Path) -> [u8; 32] { std.crypto.hmac_sha256(p.key, "relay") }
 
 /// The padding carries proof of this particular visitor's key, bound to the fresh hello.
 pub fn Path.stamp(p: Path, mut offer: bd.crypt.Offer) {
@@ -245,6 +259,7 @@ pub struct Host {
     until_us: u64 = 0
     expires: u64 = 0
     give_up_us: u64 = 0
+    relay_us: u64 = 0
     next_us: u64 = 0
     /// For IPv4 and IPv6, so that checks on one do not go unanswered because of the other.
     echo_us: [u64; 2] = [0; 2]
@@ -303,9 +318,18 @@ pub fn Host.allow(mut h: Host, now: u64, wall: u64) {
     h.path = h.asking.take()
     h.status = .Connecting
     h.give_up_us = now + 20_000_000
+    h.relay_us = now + DIRECT_US
 }
 
-/// After the owner has allowed the visit, check every route for up to twenty seconds.
+/// Where to meet the visitor if there is no direct route, once the owner has let them in, and the secret
+/// for that.
+pub fn Host.relay(h: Host) -> Option<(std.sys.SocketAddr, [u8; 32])> {
+    let .Some(p) = h.path else { return .None }
+    let at = p.routes.relay?
+    .Some((at, p.secret()))
+}
+
+/// After the owner has allowed the visit, check every route for up to twenty seconds, and the relay last.
 pub fn Host.tick(mut h: Host, now: u64, wall: u64, send: |std.sys.SocketAddr, [u8]| -> ()) {
     if !h.active() { return }
     if h.status is .Finding {
@@ -317,6 +341,7 @@ pub fn Host.tick(mut h: Host, now: u64, wall: u64, send: |std.sys.SocketAddr, [u
     if h.status is .Connecting && h.met.is_none() && now >= h.next_us && h.path is .Some(p) {
         h.next_us = now + 300_000
         for to in p.routes.all() { send(to, p.probe(.Host)) }
+        if now >= h.relay_us && p.routes.relay is .Some(to) { send(to, p.probe(.Host)) }
     }
 }
 

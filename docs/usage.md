@@ -80,9 +80,11 @@ only asks it once you get or enter a code, and every 15 seconds until the visit 
 router keeps the port open. If the host has a public IPv4 address, neither computer asks.
 
 **Your own server.** You can [run both services yourself](self-hosting.md) and name that server in
-Settings, on both computers. BloodDesk then asks neither of the two above.
+Settings, on both computers. BloodDesk then asks neither of the two above. It asks your server for the
+address even if the host has a public one, because that server can also
+[carry the visit](self-hosting.md#the-relay) when no direct route works.
 
-Screen, sound and input never pass through any of them. They travel directly between the two
+Screen, sound and input never pass through `exchange.blooddesk.app` or `stun.cloudflare.com`. They travel directly between the two
 computers, which means that each can see the other’s address.
 
 **How it connects.** BloodDesk reads the network settings on each computer. It can use a public
@@ -103,7 +105,8 @@ on its own. BloodDesk never requests a permanent rule or maps the ordinary LAN p
 **If it fails.** Some routers, and many mobile and company networks, show a different port to each
 destination or block UDP. If even one of the computers is behind one of those, it may take a reachable
 IPv4 address on the other side, or IPv6 on both. Without that, try a different network or use a direct
-address through a VPN. There’s no relay. If either computer changes networks, start again with a new
+address through a VPN. BloodDesk’s own service is no relay, but [your own server](self-hosting.md#the-relay)
+is one. If either computer changes networks, start again with a new
 code.
 
 ### Passwords and permissions

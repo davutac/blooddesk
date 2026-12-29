@@ -245,6 +245,41 @@ test "both sides try every route they have in common, and the visit stays on the
     }
 }
 
+test "a relay comes last, and only if both sides know the same one" {
+    provide { std.sys.Random.Live } {
+        let me = bd.crypt.Identity.from_seed([4; 32])
+        let server = std.sys.SocketAddr.parse_ip("13.1.1.9", 3478)?
+        let nat = std.sys.SocketAddr.parse_ip("13.1.1.1", 43000)?
+        let host = Routes { nat: .Some(nat), relay: .Some(server) }
+        let code = signed(me, [8; 32], host, 500)
+        for n in 0..code.len() { assert read_invite(code[0..n]).is_none() && read_invite(changed(code, n)).is_none() }
+        let .Some(i) = read_invite(code) else { assert false }
+        assert i.routes == host && i.routes.all() == [nat]
+        for bad in [std.sys.SocketAddr.localhost(3478), std.sys.SocketAddr.parse_ip("2601:123::2345", 3478)?] {
+            assert read_invite(signed(me, [8; 32], Routes { relay: .Some(bad) }, 500)).is_none()
+        }
+        assert i.reply(code, Routes {}, [6; 32]).is_none() && i.reply(code, Routes { relay: .Some(server.with_port(3479)) }, [6; 32]).is_none()
+
+        let h = Host {}
+        h.start(1)
+        h.offer(me, host, 10, 100)
+        h.show("K7QF-2MPA", 10, 100)
+        let .Some(own) = read_invite(h.invite) else { assert false }
+        let .Some((reply, p)) = own.reply(h.invite, Routes { relay: .Some(server) }, [6; 32]) else { assert false }
+        assert h.ask("Ann", reply) && h.relay().is_none()
+        h.allow(20, 100)
+        assert h.relay() == .Some((server, p.secret())) && p.secret() != Path { routes: Routes {}, key: [1; 32] }.secret()
+        h.tick(30, 100) { _to, _b => assert false }
+        h.tick(DIRECT_US, 100) { _to, _b => assert false }
+        let tried: u64 = 0
+        h.tick(DIRECT_US + 300_000, 100) { to, b => assert to == server && p.heard(.Host, server, b); tried += 1 }
+        assert tried == 1
+        let hello = bd.crypt.offer()?
+        p.stamp(mut hello)
+        assert !h.hello(server.with_port(3479), bd.crypt.offer()?.packet, 4_000_000, 100) && h.hello(server, hello.packet, 4_000_000, 100)
+    }
+}
+
 test "an outbound peer is learned only through the approved key and never from a LAN packet" {
     provide { std.sys.Random.Live } {
         let me = bd.crypt.Identity.from_seed([4; 32])

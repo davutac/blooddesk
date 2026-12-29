@@ -11,6 +11,8 @@ pub const SERVER: str = "stun.cloudflare.com"
 const PORT: u64 = 3478
 const COOKIE: u32 = 0x2112_A442
 const HEADER: u64 = 20
+/// Without a value. Only a server of someone's own says so: it also carries visits.
+const RELAYS: u16 = 0xC0BD
 const TRIES: u64 = 3
 /// The name of the server may take this long to look up. A visit may work without it.
 const LOOKUP_US: u64 = 5_000_000
@@ -41,6 +43,7 @@ pub struct Client {
     tries: u64 = 0
     due_us: u64 = 0
     nat: Option<std.sys.SocketAddr> = .None
+    relays: bool = false
     moved: bool = false
 }
 
@@ -51,6 +54,11 @@ pub fn Client.pending(c: Client) -> bool { c.nat.is_none() && (c.phase is .Looki
 
 /// What others see, as long as it is what they were told.
 pub fn Client.address(c: Client) -> Option<std.sys.SocketAddr> { if c.moved { .None } else { c.nat } }
+
+/// The server, if it carries visits too.
+pub fn Client.relay(c: Client) -> Option<std.sys.SocketAddr> {
+    if c.relays && c.address().is_some() && bd.p2p.usable(c.server) { .Some(c.server) } else { .None }
+}
 
 /// The network has another public address now.
 pub fn Client.lost(c: Client) -> bool { c.moved }
@@ -103,33 +111,36 @@ pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> 
 /// Anything but the answer to the outstanding request has no effect.
 pub fn Client.hear(mut c: Client, from: std.sys.SocketAddr, packet: [u8], now: u64) {
     if !(c.phase is .Asking) || c.tries == 0 || from != c.server { return }
-    let .Some(addr) = read(packet, c.id) else { return }
+    let .Some((addr, relays)) = read(packet, c.id) else { return }
     // Invites already name the first one. Another port is no reason to give up, because the other side
     // accepts any port of the same address.
     if c.nat is .Some(old) {
         if old.ip() != addr.ip() { c.moved = true }
     } else {
         c.nat = .Some(addr)
+        c.relays = relays
     }
     c.phase = .Known
     c.due_us = now + RENEW_US
 }
 
-/// The XOR-MAPPED-ADDRESS of a success response.
-priv fn read(b: [u8], id: [u8; 12]) -> Option<std.sys.SocketAddr> {
+/// The XOR-MAPPED-ADDRESS of a success response, and whether RELAYS came before it.
+priv fn read(b: [u8], id: [u8; 12]) -> Option<(std.sys.SocketAddr, bool)> {
     if b.len() < HEADER || std.bytes.load_u16_be(b, 0) != 0x0101 || std.bytes.load_u16_be(b, 2).to_u64() != b.len() - HEADER { return .None }
     if std.bytes.load_u32_be(b, 4) != COOKIE || b[8..20] != id { return .None }
     let at = HEADER
+    let relays = false
     while at + 4 <= b.len() {
         let kind = std.bytes.load_u16_be(b, at)
         let size = std.bytes.load_u16_be(b, at + 2).to_u64()
         at += 4
         if size > b.len() - at { return .None }
+        if kind == RELAYS { relays = true }
         if kind == 0x0020 {
             if size != 8 || b[at + 1] != 1 { return .None }
             let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, at + 4) ^ COOKIE)
             let addr = std.sys.SocketAddr.v4(ip, std.bytes.load_u16_be(b, at + 2) ^ 0x2112)
-            return if bd.p2p.usable(addr) { .Some(addr) } else { .None }
+            return if bd.p2p.usable(addr) { .Some((addr, relays)) } else { .None }
         }
         // Each one is padded to four bytes.
         at += (size + 3) / 4 * 4

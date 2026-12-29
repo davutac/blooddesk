@@ -16,6 +16,8 @@ test "a second of frames becomes numbers, and the next one starts from nothing" 
     assert value(first, "Picture") == "2560 × 1440, AV1"
     assert value(first, "Frame rate") == "–" && value(first, "Bitrate") == "–" && value(first, "Delay") == "–"
     assert value(first, "Round trip") == "2.1 ms"
+    let other = Meter {}
+    assert value(other.tell(1, Known { rtt_us: 2_100, relayed: true }, []), "Round trip") == "2.1 ms, relayed"
     // This clock runs a million microseconds behind the host's.
     m.compare(100, 1_000_000 + 1_100, 2_100, 5_000_000)
     let shown: Vec<Shown> = []

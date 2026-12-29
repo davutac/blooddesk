@@ -4,9 +4,9 @@ A [visit with a code](usage.md#over-the-internet) needs a server that introduces
 Normally that is `exchange.blooddesk.app`, with `stun.cloudflare.com` to find out what a router shows to
 others. You can run both yourself. Everything else about BloodDesk works without a server.
 
-It only introduces them. Screen, sound and input travel directly between the two computers, so the
-smallest server you can rent is enough, and it needs no database. It is no relay: where
-[two networks block a direct connection](usage.md#over-the-internet), your own server does not help.
+Your own server can do one thing more: if two networks block a direct connection, it
+[carries the visit](#the-relay). Otherwise screen, sound and input travel directly between the two
+computers. The smallest server you can rent is enough to begin with, and it needs no database.
 
 ## Set it up
 
@@ -20,7 +20,7 @@ and a domain name.
    | Port | For |
    |---|---|
    | 80 and 443, TCP | codes, and the certificate, which Caddy gets and renews by itself |
-   | 3478, UDP | telling a computer which address its router shows (STUN) |
+   | 3478, UDP | telling a computer which address its router shows (STUN), and the relay |
 
 3. Start it:
 
@@ -41,6 +41,26 @@ To see whether it works, run `curl -I https://desk.example.com`. The answer shou
 is no question from BloodDesk. If you get an error about the certificate or the connection instead,
 `docker compose logs caddy` says why.
 
+## The relay
+
+Once the host clicks Allow, both computers try every direct route for three seconds. Only if none works does
+the visit go through your server. It stays there until it ends, and **Statistics** says "relayed"
+next to the round trip. The server passes on encrypted packets, and cannot see or change what is in them.
+
+A relayed visit uses your server's traffic, and once in each direction: a picture of 20 Mbit/s is 20 in and
+20 out, or about 18 GB an hour in total. There is no cap unless you set one, in megabits a second for all
+relayed visits together, in the file `.env`:
+
+```sh
+RELAY_MBIT=100
+```
+
+Then run `docker compose up -d` again. BloodDesk makes do with what it gets and lowers the quality.
+`RELAY_MBIT=0` turns the relay off.
+
+- One computer can have one relayed visitor at a time. Others can still visit it directly.
+- Both computers need IPv4 to reach the relay, and a network that lets UDP out to port 3478.
+
 ## Update it
 
 ```sh
@@ -49,8 +69,8 @@ docker compose pull caddy
 docker compose up -d --build
 ```
 
-Codes that are waiting at that moment stay good: the host leaves them there again. Visits go on, because
-they do not use the server.
+Codes that are waiting at that moment stay good: the host leaves them there again. Direct visits go on, but
+relayed ones end.
 
 ## Behind your own reverse proxy
 
@@ -79,9 +99,11 @@ reach the exchange directly.
 ## Good to know
 
 - **Who can use it.** Anyone who knows the name. The [limits](building.md#the-exchange) are the same as
-  at `exchange.blooddesk.app`, so nobody can guess codes or take all the room.
+  at `exchange.blooddesk.app`, so nobody can guess codes or take all the room. They can also use the relay, and there is no password for
+  that. If you pay for traffic, set a cap.
 - **What it sees.** The IP address of both computers and that they have the same code, but not the code or
-  the messages. It keeps them in memory, and writes neither to a disk or a log.
+  the messages. For a relayed visit it also sees when and how much they send. It keeps all of that in memory,
+  and writes nothing to a disk or a log.
 - **Certificates.** It has to be one that both computers trust. Caddy's come from Let's Encrypt or
   ZeroSSL, which list every name they give one to in public.
 - **Docker Desktop and rootless Docker** may hide where requests come from. Then everyone shares one limit,

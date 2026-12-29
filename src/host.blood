@@ -297,6 +297,7 @@ priv struct Server {
     invitation: bd.p2p.Host = bd.p2p.Host {}
     internet: Option<Internet> = .None
     stun: bd.stun.Client = bd.stun.Client {}
+    relay: bd.relay.Client = bd.relay.Client {}
     guard: bd.password.Guard = bd.password.Guard {}
     repairs: Vec<std.bytes.Bytes> = video_buffers()
     callers: Vec<Caller> = []
@@ -556,6 +557,7 @@ priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from:
     if invited && packet[0] != bd.wire.P_HELLO && packet[0] != bd.wire.P_DATA {
         if s.invitation.active() {
             s.stun.hear(from, packet, bd.link.now_us())
+            s.relay.hear(from, packet, bd.link.now_us())
             s.invitation.hear(from, packet, bd.link.now_us(), bd.p2p.now_s()) { to, p => sock.send(true, to, p) }
         }
         return
@@ -1330,10 +1332,10 @@ priv fn Internet.offer(i: Internet, gateway: bd.gateway.Client, stun: bd.stun.Cl
 }
 
 /// Finds out what the NAT in front of the IPv4 socket shows to others, and keeps that open until the
-/// visit has started. Without a NAT there is nothing to ask.
+/// visit has started. Without a NAT there is nothing to ask, except whether a server of the owner's relays.
 priv fn Server.tick_stun(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: Internet, now: u64) needs { bd.native.System } {
     if !s.invitation.active() { s.stun.stop(); return }
-    if i.four < 1024 || bd.gateway.direct4(i.network, i.four).is_some() { return }
+    if i.four < 1024 || bd.gateway.direct4(i.network, i.four).is_some() && desk.config.with({ c => c.server.is_empty() }) { return }
     if s.invitation.needs_invite() && s.stun.is_idle() {
         s.stun.start(now)
         desk.lookup.with { mut l => l = .Wanted }
@@ -1367,13 +1369,21 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
         }
         if (gateway.lost() || s.stun.lost()) && s.invitation.active() && i.offer(gateway, s.stun).is_empty() { s.cancel_invite(bd.p2p.MOVED) }
         if s.invitation.needs_invite() && !gateway.pending() && !s.stun.pending() {
-            s.invitation.offer(s.me, i.offer(gateway, s.stun), now, bd.p2p.now_s())
+            let routes = i.offer(gateway, s.stun)
+            // The relay tells visitors apart by where their host is, so it can only carry one of them.
+            let at = s.stun.relay()
+            if !s.guests.any({ g => at.is_some() && g.invited_from == at }) { routes.relay = at }
+            s.invitation.offer(s.me, routes, now, bd.p2p.now_s())
         }
         s.internet = .Some(i)
     }
     if s.invitation.active() {
         s.invitation.tick(now, bd.p2p.now_s()) { to, p => sock.send(true, to, p) }
     }
+    if s.invitation.relay() is .Some((at, secret)) {
+        if s.relay.is_idle() { s.relay.start(at, secret, now) }
+        s.relay.tick(now) { to, p => sock.send(true, to, p) }
+    } else { s.relay.stop() }
     s.sort_mail(desk, now)
     if s.internet.is_some() && !s.invitation.active() {
         s.callers.retain { c => !c.link.invited || c.done }

@@ -4,15 +4,16 @@ priv const CLOUD: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.fr
 priv const SEEN: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0102), 50001)
 
 /// What a server answers to someone at `addr`. For tests of whole visits too.
-pub fn answer(request: [u8], addr: std.sys.SocketAddr) -> std.bytes.Bytes {
+pub fn answer(request: [u8], addr: std.sys.SocketAddr, relays: bool = false) -> std.bytes.Bytes {
     assert request.len() == HEADER && std.bytes.load_u32_be(request, 0) == 0x0001_0000 && std.bytes.load_u32_be(request, 4) == COOKIE
     let .V4 { ip, .. } = addr else { assert false }
     let b = std.bytes.Bytes.new()
-    b.push_u32_be(0x0101_0014)
+    b.push_u32_be(if relays { 0x0101_0018 } else { 0x0101_0014 })
     b.push_bytes(request[4..20])
     // Something else comes first, with padding.
     b.push_u32_be(0x8022_0003)
     b.push_u32_be(0x6162_6300)
+    if relays { b.push_u32_be(0xC0BD_0000) }
     b.push_u32_be(0x0020_0008)
     b.push_u16_be(1)
     b.push_u16_be(addr.port() ^ 0x2112)
@@ -53,9 +54,14 @@ test "the answer of the server is read, and a forged or broken one is not" {
         }
         assert c.pending() && c.address().is_none()
         c.hear(CLOUD, good, 40)
-        assert !c.pending() && c.address() == .Some(SEEN) && !c.lost()
+        assert !c.pending() && c.address() == .Some(SEEN) && !c.lost() && c.relay().is_none()
         c.stop()
         assert c.is_idle() && c.address().is_none()
+        c.start(50)
+        c.found(.Some(CLOUD), 50)
+        let again = sent(mut c, 50)
+        c.hear(CLOUD, answer(again, SEEN, true), 60)
+        assert c.address() == .Some(SEEN) && c.relay() == .Some(CLOUD)
     }
 }
 

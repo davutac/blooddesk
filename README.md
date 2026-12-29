@@ -32,7 +32,7 @@ control, allow Screen Recording and Accessibility when BloodDesk asks.
 - Visits over the internet use direct IPv4 or IPv6. BloodDesk can ask your own router for a temporary
   UDP port using PCP or NAT-PMP, or have both routers open for each other. Both computers try every
   route they have. If none works, as between some mobile or company networks, the visit cannot start.
-  There is no relay.
+  Only a [server of your own](docs/self-hosting.md#the-relay) can carry it then.
 - A [small online service](docs/usage.md#over-the-internet) introduces two computers that share a code. It
   sees their IP addresses, but never the code, the screen or a password. A public server of Cloudflare
   tells them which address their router shows. You can [run your own server](docs/self-hosting.md) instead of
