@@ -21,9 +21,9 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
     let known = desk.config.with { mut c => (try c.identity()).ok() }
     let .Some(me) = known else { return }
     let here = std.sys.Ipv4Addr.LOCALHOST
-    let sock = bd.link.open_socket(std.sys.SocketAddr.v4(here, 0)) catch { _ => return }
-    defer std.sys.Net.close_quiet(move sock)
-    let ears = bd.link.Ears.open(sock) catch { _ => return }
+    let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(here, 0)) catch { _ => return }
+    defer sock.close()
+    let ears = bd.link.Ears.open(sock.main) catch { _ => return }
     defer ears.close()
     let to = std.sys.SocketAddr.v4(here, port)
     let .Some((answer, keys)) = bd.viewer.greet(desk.stop, sock, mut ears, to) else { return }
@@ -39,7 +39,7 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
     let heard_us = bd.link.now_us()
     while !desk.stop.load(.Acquire) && !inbox.broken && bd.link.now_us() < heard_us + SILENCE_US {
         ears.wait(if link.outbox.is_idle() { 50 } else { 5 })
-        while bd.link.receive(sock, mut packet) is .Some(from) {
+        while bd.link.receive(sock.main, mut packet) is .Some(from) {
             if from != to || opener.open(packet, mut plain).is_none() || plain.is_empty() { continue }
             heard_us = bd.link.now_us()
             let kind = plain.view_of()[0]
@@ -55,11 +55,12 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
                 if m is .Order(what) {
                     if what & bd.wire.ORDER_SAVED != 0 { desk.renewed.store(true, .Release) }
                 }
+                if m is .Invitation(status) { desk.status.with { mut st => st.invitation = status.clone() } }
                 if m is .State { password, viewers, access, askers } {
                     desk.status.with { mut st =>
                         st = bd.host.Status {
                             port, password: password.clone(), viewers: viewers.map { v => bd.wire.Visitor { session: v.session, name: bd.wire.printable(v.name), allow: v.allow, id: v.id.clone() } }
-                            fingerprint: bd.crypt.fingerprint(me.public), background: true, access
+                            fingerprint: bd.crypt.fingerprint(me.public), background: true, access, invitation: st.invitation.clone()
                         }
                     }
                     desk.askers.with { mut a =>

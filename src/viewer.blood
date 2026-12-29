@@ -14,11 +14,11 @@ const AWAY_HZ: u32 = 1
 /// Whom to visit.
 @derive(Eq, Show)
 pub struct Order {
-    /// An address, a name, or either with a port.
+    /// An address, a name, either with a port, or a one-use invite.
     pub to: str = ""
     /// Tried before asking.
     pub password: Option<str> = .None
-    /// Decodes without a window, and with nobody there to ask.
+    /// Decodes without a window. An invite still requires an explicit password reply.
     pub hidden: bool = false
     /// Records when each frame was ready.
     pub measure: bool = false
@@ -30,6 +30,8 @@ pub struct Order {
 @derive(Eq, Show)
 pub enum Stage {
     Reaching
+    /// The visitor sends this back privately, then waits for the owner to approve it.
+    Reply { code: str, expires: u64 }
     /// Needs the password. `fingerprint` is empty for a computer visited before.
     Asking { chosen: bool, note: str, fingerprint: str }
     /// Another computer than last time answers at this address.
@@ -43,6 +45,7 @@ pub enum Stage {
 @derive(Eq, Show)
 pub struct Face {
     pub stage: Stage = .Reaching
+    pub invited: bool = false
     /// What the other computer calls itself, once it has answered.
     pub host: str = ""
     /// Its identity as hex, known from then on.
@@ -186,7 +189,7 @@ pub fn Seat.begin(seat: Seat, order: Order) {
     seat.shown.with { mut v => v.clear() }
     seat.answer.with { mut a => a.clear() }
     seat.order.with { mut o => o = order.clone() }
-    seat.face.with { mut f => f = Face {} }
+    seat.face.with { mut f => f = Face { invited: bd.p2p.contains_code(order.to) } }
     seat.sizes.with { mut z => z = Sizes {} }
 }
 
@@ -301,7 +304,8 @@ priv fn Seat.settle(seat: Seat) needs { bd.native.Native } {
         f.uses = seat.uses.load(.Acquire).to_u8()
         let now = f.allow & f.uses
         bd.native.Native.view_allow(seat.side, (if points(f) { now | bd.wire.CAN_POINT } else { now }).to_u32())
-        bd.native.Native.clipboard_watch(seat.side, flag(now & bd.wire.ALLOW_CLIPBOARD != 0))
+        let clip = if now & bd.wire.ALLOW_CLIPBOARD == 0 { 0 } else if f.invited { bd.native.CLIP_CHANGES_ONLY } else { 1 }
+        bd.native.Native.clipboard_watch(seat.side, clip)
     }
 }
 
@@ -343,6 +347,7 @@ priv enum Phase {
 /// The receiving half of a session.
 priv struct Session {
     session: u32
+    invited_from: Option<std.sys.SocketAddr> = .None
     opener: bd.crypt.Opener
     inbox: bd.channel.Inbox = bd.channel.Inbox {}
     frames: bd.video.Assembler = bd.video.Assembler {}
@@ -388,6 +393,7 @@ priv fn profile_code(p: bd.wire.Profile) -> u32 {
 
 /// Splits `host[:port]` and finds the host's IPv4 address.
 pub fn resolve(to: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if bd.p2p.contains_code(to) { return .None }
     let parts = to.trim().split(":")
     if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() { return .None }
     let host = parts[0].clone()
@@ -404,7 +410,7 @@ priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
 
 /// Carries out the visit the seat was taken for, from the first hello to the last goodbye.
 pub fn Seat.serve(seat: Seat, book: Book) needs { bd.native.System, std.sys.Dns } {
-    let o = seat.order.with { o => o.clone() }
+    let o = seat.order.with { mut o => std.mem.replace(mut o, Order {}) }
     let prefs = book.prefs.with { p => p.clone() }
     let screen = bd.native.screen()
     seat.scale.store(prefs.scale, .Relaxed)
@@ -422,30 +428,153 @@ pub fn Seat.serve(seat: Seat, book: Book) needs { bd.native.System, std.sys.Dns 
     }
     bd.native.Native.view_close(seat.side)
     seat.link.with { mut l => l.clear() }
-    seat.busy.store(false, .Release)
+    seat.answer.with { mut a => a.clear() }
     let p = why ?? Parting { title: "Disconnected" }
     seat.at(.Ended { title: p.title.clone(), text: p.text.clone() })
+    seat.busy.store(false, .Release)
+}
+
+/// A public endpoint is transient. Only the identity in the signed invite is trusted to answer.
+priv struct Meeting {
+    path: bd.p2p.Path
+    identity: [u8; 32]
+    expires: u64
+    until_us: u64
+}
+
+priv fn Meeting.expired(m: Meeting) -> bool needs { std.sys.Clock } {
+    bd.p2p.now_s() >= m.expires || bd.link.now_us() >= m.until_us
+}
+
+priv fn matches_invite(identity: [u8; 32], answer: bd.crypt.Answer) -> bool {
+    answer.identity == identity && !(answer.lock is .Open) && answer.mem_kib == bd.crypt.KDF_MEM_KIB
+}
+
+priv fn closed() -> Parting { Parting { title: "Invite closed", text: "Ask the host for a new invite." } }
+priv fn expired() -> Parting { Parting { title: "Invite expired", text: "Ask for a new invite and try again." } }
+priv fn no_address() -> Parting { Parting { title: "Couldn’t start a direct connection", text: bd.p2p.NO_ADDRESS } }
+
+/// Check the complete invite before consulting a router or sending any traffic.
+priv fn verify(book: Book, text: str) -> std.Result<bd.p2p.Invite, Parting> needs { std.sys.Clock } {
+    let .Some(invite) = bd.p2p.read_invite(text) else {
+        return .Err(Parting { title: "Invalid invite", text: "Copy the whole invite from the host and try again." })
+    }
+    let wall = bd.p2p.now_s()
+    if invite.expires <= wall { return .Err(expired()) }
+    if invite.expires > wall + bd.p2p.LIFETIME_S + 60 {
+        return .Err(Parting { title: "Check the clocks", text: "Set both computers to the correct time and try a fresh invite." })
+    }
+    if book.me is .Some(me) && invite.identity == me.public {
+        return .Err(Parting { title: "This is your own invite", text: "Send it to the person who wants to connect." })
+    }
+    .Ok(move invite)
+}
+
+/// Prefer a normal outbound connection. Only if the host cannot offer a route do we ask
+/// this router for a lease and wait for an authenticated probe from the host.
+priv fn meet(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, text: str, invite: bd.p2p.Invite,
+    n: bd.native.Network, local: std.sys.SocketAddr, mut gateway: bd.gateway.Client) -> std.Result<Meeting, Parting> needs { bd.native.System } {
+    let wall = bd.p2p.now_s()
+    if invite.expires <= wall { return .Err(expired()) }
+    let until_us = bd.link.now_us() + std.num.min(invite.expires - wall, bd.p2p.LIFETIME_S) * 1_000_000
+    let port = std.sys.Net.local_port(sock.main) catch { _ => return .Err(no_address()) }
+    let reverse = invite.peer == bd.p2p.OUTBOUND || local.family() != invite.peer.family()
+    let addr = if local is .V6 { .. } { local.with_port(port) } else { bd.gateway.direct4(n, port) ?? bd.p2p.OUTBOUND }
+    if reverse && addr == bd.p2p.OUTBOUND {
+        gateway.start(n, port)
+        while gateway.pending() && !seat.stop.load(.Acquire) {
+            let now = bd.link.now_us()
+            if now >= until_us || bd.p2p.now_s() >= invite.expires { return .Err(expired()) }
+            gateway.tick(now)
+            if gateway.pending() { ears.wait(30) }
+        }
+        if seat.stop.load(.Acquire) { return .Err(Parting { title: "Cancelled" }) }
+        addr = gateway.mapped() ?? bd.p2p.OUTBOUND
+        if addr == bd.p2p.OUTBOUND { return .Err(no_address()) }
+    }
+    let secret = bd.crypt.random32() catch { _ => return .Err(Parting { title: "Couldn’t create a reply" }) }
+    let .Some((code, path)) = invite.reply(text, addr, secret) else { return .Err(Parting { title: "Invalid invite" }) }
+    seat.at(.Reply { code, expires: invite.expires })
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    let next_us: u64 = 0
+    while !seat.stop.load(.Acquire) {
+        let now = bd.link.now_us()
+        if now >= until_us || bd.p2p.now_s() >= invite.expires { return .Err(expired()) }
+        gateway.tick(now)
+        if gateway.lost() { return .Err(Parting { title: "Connection lost", text: bd.p2p.MOVED }) }
+        if path.peer != bd.p2p.OUTBOUND && now >= next_us {
+            next_us = now + 1_000_000
+            bd.link.transmit(sock.main, path.peer, path.probe(.Viewer))
+        }
+        ears.wait(50)
+        for _i in 0..64u64 {
+            let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
+            if path.heard(.HostCancelled, from, packet) { return .Err(closed()) }
+            if path.heard(.Host, from, packet) {
+                path.peer = from
+                return .Ok(Meeting { path, identity: invite.identity, expires: invite.expires, until_us })
+            }
+        }
+    }
+    .Err(Parting { title: "Cancelled" })
 }
 
 /// The whole visit. Answers why it ended, or nothing when the person left.
 priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.native.System, std.sys.Dns } {
-    let sock = bd.link.open_socket(std.sys.SocketAddr.unspecified(0)) catch { _ => return no_socket() }
-    defer std.sys.Net.close_quiet(move sock)
-    let ears = bd.link.Ears.open(sock) catch { _ => return no_socket() }
+    let request: Option<bd.p2p.Invite> = .None
+    let local = std.sys.SocketAddr.unspecified(0)
+    let n = bd.native.Network {}
+    if bd.p2p.contains_code(o.to) {
+        let invite = match verify(book, o.to.trim()) {
+            .Err(e) => return .Some(e)
+            .Ok(i) => i
+        }
+        n = bd.native.Routes.primary()
+        if invite.peer is .V6 { .. } && bd.gateway.direct6(n, 1024) is .Some(addr) {
+            local = addr.with_port(0)
+        } else if invite.peer == bd.p2p.OUTBOUND || invite.peer is .V6 { .. } {
+            if n.ipv4 == 0 { return .Some(no_address()) }
+            local = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.ipv4), 0)
+        }
+        request = .Some(move invite)
+    }
+    let sock = bd.link.Sockets.open(local) catch { _ => return no_socket() }
+    defer sock.close()
+    let ears = bd.link.Ears.open(sock.main) catch { _ => return no_socket() }
     defer ears.close()
-    let .Some(to) = resolve(o.to) else {
-        return .Some(Parting { title: "Cannot find “${o.to}”", text: "Check the name or address." })
+    let gateway = bd.gateway.Client {}
+    defer gateway.close()
+    let meeting: Option<Meeting> = .None
+    let to = if request is .Some(invite) {
+        match meet(seat, sock, mut ears, o.to.trim(), invite, n, local, mut gateway) {
+            .Err(e) => return .Some(e)
+            .Ok(m) => { let peer = m.path.peer; meeting = .Some(m); peer }
+        }
+    } else {
+        let .Some(addr) = resolve(o.to) else {
+            return .Some(Parting { title: "Cannot find “${o.to}”", text: "Check the name or address." })
+        }
+        addr
     }
     let note = ""
-    let given = o.password.clone()
+    // A password provided for an ordinary address must never be offered to a pasted invite.
+    let given = if meeting.is_some() { Option<str>.None } else { o.password.clone() }
     while !seat.stop.load(.Acquire) {
         seat.at(.Reaching)
-        let .Some((answer, keys)) = greet(seat.stop, sock, mut ears, to) else {
+        let path: Option<bd.p2p.Path> = if meeting is .Some(m) { .Some(m.path) } else { .None }
+        let .Some((answer, keys)) = greet(seat.stop, sock, mut ears, to, path) else {
             if seat.stop.load(.Acquire) { return .None }
+            if meeting.is_some() { return .Some(Parting { title: "No answer from the host", text: bd.p2p.UNREACHABLE }) }
             return .Some(Parting {
                 title: "No answer from ${o.to}"
                 text: "Check that BloodDesk is open there, and that no firewall blocks UDP port ${to.port()}."
             })
+        }
+        if meeting is .Some(m) {
+            if m.expired() { return .Some(expired()) }
+            if !matches_invite(m.identity, answer) {
+                return .Some(Parting { title: "Host verification failed", text: "This connection doesn’t match the invite. Check with the owner." })
+            }
         }
         let greeted = bd.link.now_us()
         let host = bd.wire.printable(answer.name)
@@ -454,27 +583,35 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             f.host = host.clone()
             f.whom = identity.clone()
         }
-        let trust: bd.config.Trust = if book.home.is_some() { book.prefs.with { p => p.trust(to.text(), identity) } } else { .Known }
+        let address = if meeting.is_some() { "" } else { to.text() }
+        let trust: bd.config.Trust = if book.home.is_some() || meeting.is_some() { book.prefs.with { p => p.trust(address, identity) } } else { .Known }
         if trust is .Changed {
             seat.at(.Changed { fingerprint: bd.crypt.fingerprint(answer.identity) })
-            if seat.wait_reply().is_none() { return .None }
+            if seat.wait_reply(sock, meeting, mut gateway).is_none() { return .None }
         }
         let proof: Vec<u8> = []
         if !(answer.lock is .Open) {
             let typed = given.take() ?? ""
             if typed.is_empty() {
-                if o.hidden { return .Some(Parting { title: "$host needs a password" }) }
+                if o.hidden && meeting.is_none() { return .Some(Parting { title: "$host needs a password" }) }
                 seat.at(.Asking {
                     chosen: answer.lock is .Chosen, note: note.clone()
-                    fingerprint: if trust is .Known { "" } else { bd.crypt.fingerprint(answer.identity) }
+                    fingerprint: if trust is .Known && meeting.is_none() { "" } else { bd.crypt.fingerprint(answer.identity) }
                 })
-                let .Some(text) = seat.wait_reply() else { return .None }
-                if bd.link.now_us() > greeted + STALE_US {
+                let .Some(text) = seat.wait_reply(sock, meeting, mut gateway) else {
+                    if meeting is .Some(m) && !seat.stop.load(.Acquire) {
+                        if m.expired() { return .Some(expired()) }
+                        return .Some(closed())
+                    }
+                    return .None
+                }
+                if meeting.is_none() && bd.link.now_us() > greeted + STALE_US {
                     given = .Some(text)
                     continue
                 }
                 typed = text
             }
+            if meeting is .Some(m) && m.expired() { return .Some(expired()) }
             seat.at(.Checking)
             let key = bd.crypt.stretch(bd.password.canonical(typed, answer.lock), answer.salt, answer.mem_kib, answer.iterations)
             proof.push_bytes(bd.crypt.prove(key, keys.binding))
@@ -500,11 +637,13 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         seat.sizes.with { mut z => z = Sizes {} }
         // That size was chosen for the first display.
         let recall = if last.display == 0 { last.size } else { bd.wire.Size {} }
-        let s = Session { session: answer.session, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall }
+        let invited_from: Option<std.sys.SocketAddr> = if meeting.is_some() { .Some(to) } else { .None }
+        let s = Session { session: answer.session, invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall }
         while s.phase is .Waiting && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {}
         match s.phase {
             .Refused { why, left } => {
-                if !(why is .WrongPassword) || o.hidden { return .Some(refusal(why, host)) }
+                if meeting.is_some() && left == 0 && why is .WrongPassword { return .Some(refusal(.LockedOut, host)) }
+                if !(why is .WrongPassword) || o.hidden && meeting.is_none() { return .Some(refusal(why, host)) }
                 note = if left == 0 { "That was the last try for now. Wait half a minute." } else if left == 1 { "Wrong password. 1 try left." } else { "Wrong password. $left tries left." }
                 continue
             }
@@ -513,7 +652,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         }
         if book.home is .Some(home) {
             book.prefs.with { mut p =>
-                p.pin(to.text(), identity, host, s.os)
+                p.pin(address, identity, host, s.os)
                 // Only a convenience: without it the next visit asks to compare fingerprints again.
                 let _ = try bd.config.save_viewer(home, p)
             }
@@ -521,9 +660,11 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         seat.over.store(false, .Release)
         seat.at(.Live)
         scope {
-            let hands = fork { control(seat, book, sock, uses.to_u32(), decodes) }
+            let hands = fork { control(seat, book, sock, uses.to_u32(), decodes, o.measure) }
             defer hands.join_ok()
-            while s.phase is .In && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {}
+            while s.phase is .In && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {
+                gateway.tick(bd.link.now_us())
+            }
             seat.over.store(true, .Release)
             bd.native.Native.poke(seat.side)
         }
@@ -538,28 +679,47 @@ priv fn no_socket() -> Option<Parting> {
 }
 
 /// What the person answers, or nothing when they leave instead.
-priv fn Seat.wait_reply(seat: Seat) -> Option<str> needs { std.tasks.Tasks } {
-    seat.answer.with { mut a => a.clear() }
+priv fn Seat.wait_reply(seat: Seat, sock: bd.link.Sockets, meeting: Option<Meeting>, mut gateway: bd.gateway.Client) -> Option<str> needs { bd.native.System } {
+    let next_us: u64 = 0
+    let heard_us = bd.link.now_us()
+    let packet = std.bytes.Bytes.new()
     while !seat.stop.load(.Acquire) {
+        if meeting is .Some(m) {
+            let now = bd.link.now_us()
+            gateway.tick(now)
+            if gateway.lost() || m.expired() || now >= heard_us + 16_000_000 { return .None }
+            if now >= next_us {
+                next_us = now + 4_000_000
+                bd.link.transmit(sock.main, m.path.peer, m.path.probe(.Viewer))
+            }
+            for _i in 0..32u64 {
+                let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
+                if m.path.heard(.HostCancelled, from, packet) { return .None }
+                if from == m.path.peer && m.path.heard(.Host, from, packet) { heard_us = now }
+            }
+        }
         let got: Option<str> = seat.answer.with { mut a => (try a.pop()).ok() }
         if got.is_some() { return got }
         std.tasks.sleep(std.time.millis(30)) catch { _ => return .None }
     }
+    if meeting is .Some(m) { bd.link.transmit(sock.main, m.path.peer, m.path.probe(.ViewerCancelled)) }
     .None
 }
 
 /// Exchanges hellos. Nothing when nobody answers for five seconds, or after `stop`.
-pub fn greet(stop: Atomic<bool>, sock: std.os.Fd, mut ears: bd.link.Ears, to: std.sys.SocketAddr) -> Option<(bd.crypt.Answer, bd.crypt.Keys)>
+pub fn greet(stop: Atomic<bool>, sock: bd.link.Sockets, mut ears: bd.link.Ears, to: std.sys.SocketAddr, path: Option<bd.p2p.Path> = .None) -> Option<(bd.crypt.Answer, bd.crypt.Keys)>
     needs { bd.native.System } {
     let offer = bd.crypt.offer() catch { _ => return .None }
+    if path is .Some(p) { p.stamp(mut offer) }
     let packet = std.bytes.Bytes.new()
     for _try in 0..20u64 {
         if stop.load(.Acquire) { return .None }
-        bd.link.transmit(sock, to, offer.packet)
+        bd.link.transmit(sock.main, to, offer.packet)
         let until = bd.link.now_us() + 250_000
         while bd.link.now_us() < until {
             ears.wait(50)
-            while bd.link.receive(sock, mut packet) is .Some(from) {
+            for _i in 0..64u64 {
+                let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
                 if from != to { continue }
                 let met = bd.crypt.finish(offer, packet) catch { _ => continue }
                 return .Some(move met)
@@ -580,12 +740,13 @@ priv fn refusal(why: bd.wire.Refusal, host: str) -> Parting {
 }
 
 /// Waits for packets, handles them, and does what is due. Answers whether to go on.
-priv fn Session.step(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd, mut ears: bd.link.Ears) -> bool needs { bd.native.System } {
+priv fn Session.step(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, mut ears: bd.link.Ears) -> bool needs { bd.native.System } {
     let waiting = seat.link.with { l => l.any({ x => !x.outbox.is_idle() }) }
     let wait = s.frames.wait_ms(bd.link.now_us(), s.pulse.rtt_us.to_u64())
     ears.wait(if waiting { std.num.min(wait, 4) } else { wait })
     for _i in 0..512u64 {
-        if bd.link.receive(sock, mut s.packet).is_none() { break }
+        let .Some(from) = bd.link.receive(sock.main, mut s.packet) else { break }
+        if s.invited_from is .Some(peer) && peer != from { continue }
         if bd.crypt.session_of(s.packet) != .Some(s.session) { continue }
         if s.opener.open(s.packet, mut s.plain).is_none() || s.plain.is_empty() { continue }
         s.heard_us = bd.link.now_us()
@@ -598,7 +759,7 @@ priv fn Session.step(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd, mu
 }
 
 /// One decrypted packet, in `s.plain`.
-priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd) needs { bd.native.System } {
+priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets) needs { bd.native.System } {
     let kind = s.plain.view_of()[0]
     let body: [u8] = s.plain.view_of()[1..]
     if kind == bd.wire.F_VIDEO {
@@ -653,7 +814,7 @@ priv fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
     }
 }
 
-priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd, m: bd.wire.Msg) needs { bd.native.System } {
+priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, m: bd.wire.Msg) needs { bd.native.System } {
     match m {
         .Refused { why, tries_left } => s.phase = .Refused { why, left: tries_left }
         .Welcome { os, displays, .. } => {
@@ -685,7 +846,7 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: std.os.
         }
         .CursorHidden => bd.native.Native.view_cursor(seat.side, 0, 0, 1, [])
         .Clip(text) => {
-            if s.allow & bd.wire.ALLOW_CLIPBOARD != 0 && seat.wants(bd.wire.ALLOW_CLIPBOARD) && text.len() <= bd.wire.CLIP_MAX { bd.native.Native.clipboard_set(seat.side, text) }
+            if s.allow & bd.wire.ALLOW_CLIPBOARD != 0 && seat.wants(bd.wire.ALLOW_CLIPBOARD) && text.len() <= bd.wire.CLIP_MAX && !bd.p2p.contains_code(text) { bd.native.Native.clipboard_set(seat.side, text) }
         }
         .Sizes { chosen, all } => {
             let some = all.slice(0, std.num.min(all.len(), SIZES_MAX))
@@ -713,7 +874,7 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: std.os.
 }
 
 /// Asks for what is missing, acknowledges what came, and reports how the network does.
-priv fn Session.catch_up(mut s: Session, seat: Seat, sock: std.os.Fd, now: u64) needs { bd.native.System } {
+priv fn Session.catch_up(mut s: Session, seat: Seat, sock: bd.link.Sockets, now: u64) needs { bd.native.System } {
     let due: Vec<Vec<u8>> = []
     s.frames.repair(now, s.pulse.rtt_us.to_u64()) { frame, missing =>
         let b = std.bytes.Bytes.new()
@@ -811,7 +972,7 @@ priv fn Session.report(mut s: Session, seat: Seat, now: u64) -> Vec<u8> {
 }
 
 /// Says goodbye if this side is the one leaving. Answers what the person should be told.
-priv fn Session.leave(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd, mut ears: bd.link.Ears) -> Option<Parting>
+priv fn Session.leave(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, mut ears: bd.link.Ears) -> Option<Parting>
     needs { bd.native.System } {
     match s.phase {
         .Over(.Replaced) => return .Some(Parting { title: "Another connection to ${s.host} took over" })
@@ -832,13 +993,12 @@ priv fn Session.leave(mut s: Session, seat: Seat, book: Book, sock: std.os.Fd, m
 
 /// Sends what the person at this computer does, the moment they do it. The host knows already that they
 /// want to use `told`, and see one of the codecs in `decodes`.
-priv fn control(seat: Seat, book: Book, sock: std.os.Fd, told: u32, decodes: u32) needs { bd.native.System } {
+priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decodes: u32, measured: bool) needs { bd.native.System } {
     let known = told
     let offered = decodes
     let ev = bd.native.Event {}
     let seq: u32 = 0
     let body = std.bytes.Bytes.new()
-    let measured = seat.order.with { o => o.measure }
     // They hold the button down to show something.
     let pointing = false
     while !seat.over.load(.Acquire) {
@@ -893,7 +1053,7 @@ priv fn control(seat: Seat, book: Book, sock: std.os.Fd, told: u32, decodes: u32
             seat.bad_picture.store(true, .Release)
         } else if ev.kind == bd.native.CLIPBOARD {
             let text = std.text.from_utf8_lossy(bd.native.payload(seat.side, ev))
-            if seat.wants(bd.wire.ALLOW_CLIPBOARD) { seat.on_link { mut l => l.tell(sock, .Clip(text.clone())) } }
+            if !bd.p2p.contains_code(text) && seat.wants(bd.wire.ALLOW_CLIPBOARD) { seat.on_link { mut l => l.tell(sock, .Clip(text.clone())) } }
         } else if ev.kind == bd.native.KEY && !seat.wants(bd.wire.ALLOW_KEYBOARD) {
             continue
         } else if (ev.kind == bd.native.BUTTON || ev.kind == bd.native.WHEEL) && !seat.wants(bd.wire.ALLOW_MOUSE) {

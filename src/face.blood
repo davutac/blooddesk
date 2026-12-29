@@ -140,7 +140,7 @@ pub fn draw(_id: ui.app.Main, a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             if open {
                 v.col("open", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 12.0) }) { mut v => draw_stats(a, mut v) }
             } else if a.front_tab() is .Some(i) {
-                draw_tab_page(a.tabs[i], arrive, mut v)
+                draw_tab_page(a.tabs[i], arrive, a.now_s, mut v)
             } else {
                 draw_home(a, mut v)
             }
@@ -164,7 +164,7 @@ pub fn prompt_id(a: bd.app.App) -> ui.Id {
         let page = root_id().child("page${t.id}").child("words")
         if t.face.stage is .Ended { .. } { return page.child("do").child("again") }
         if t.face.stage is .Asking { chosen, .. } {
-            return page.child("password").child(if chosen { "hidden" } else { "typed" })
+            return page.child("password").child(if chosen || t.face.invited { "hidden" } else { "typed" })
         }
     } else if a.page is .Settings && a.choosing {
         return root_id().child("home").child("settings").child("all").child("list").child("sharing").child("choose").child(if a.show_draft { "visible" } else { "draft" })
@@ -177,7 +177,7 @@ pub fn prompt_id(a: bd.app.App) -> ui.Id {
 const ICON: f32 = 16.0
 
 @derive(Copy)
-priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Clip, Sound, Sliders, Bar, Shrink, Back, On, Lock, Shield, Warning, History, Network, Arrow, Background, Info, Eye }
+priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Clip, Sound, Sliders, Bar, Shrink, Back, On, Lock, Shield, Warning, History, Network, Globe, Arrow, Background, Info, Eye }
 
 /// Lines on a grid of 16, all as thin as the type beside them.
 priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
@@ -226,6 +226,13 @@ priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
                 c.arc(ui.canvas.Pt.new(8.1, 8.0), 6.0, 3.63, 9.05, s)
                 path([(2.0, 2.4), (2.0, 5.7), (5.3, 5.7)], s, mut c)
                 path([(8.0, 4.8), (8.0, 8.0), (10.4, 9.4)], s, mut c)
+            }
+            .Globe => {
+                c.arc(ui.canvas.Pt.new(8.0, 8.0), 6.4, 0.0, 6.2832, s)
+                path([(1.6, 8.0), (14.4, 8.0)], s, mut c)
+                for x in [-1.0f32, 1.0] {
+                    path([(8.0, 1.6), (8.0 + x * 1.8, 4.0), (8.0 + x * 2.5, 8.0), (8.0 + x * 1.8, 12.0), (8.0, 14.4)], s, mut c)
+                }
             }
             .Network => {
                 for r in [3.8f32, 6.3, 8.8] { c.arc(ui.canvas.Pt.new(8.0, 12.7), r, 3.86, 5.565, s) }
@@ -622,8 +629,56 @@ priv fn draw_me(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
                 .Failed => {}
             }
         }
+        draw_internet(a, mut v)
         draw_guests(a, mut v)
         if !draw_access(a, mut v) { draw_news(a, mut v) }
+    }
+}
+
+priv fn remaining(expires: u64, now: u64) -> str {
+    let n = std.num.max(expires, now) - now
+    let seconds = n % 60
+    let zero = if seconds < 10 { "0" } else { "" }
+    "${n / 60}:$zero$seconds left"
+}
+
+/// Both sides start here. The owner approves only the reply received from the intended visitor.
+priv fn draw_internet(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let sharing = a.sharing is .On || a.sharing is .Busy
+    let (title, hint) = match a.invitation {
+        .Idle => ("Over the internet", "Invites may share your IP and open a temporary router port.")
+        .Finding => ("Creating an invite…", "Checking this computer and its router for a direct route.")
+        .Ready { expires, wrong, .. } => {
+            let state = if wrong { "Reply didn’t match" } else if a.invite_copied { "Invite copied" } else { "Invite ready" }
+            let note = if wrong { "Ask the visitor to copy their reply again." } else if a.invite_copied {
+                "Send it privately. Paste their reply to approve."
+            } else { "Copy the invite and send it privately." }
+            ("$state  ·  ${remaining(expires, a.now_s)}", note)
+        }
+        .Connecting => ("Connecting directly…", "Keep BloodDesk open on both computers.")
+        .Password => ("Fingerprint  ·  ${a.fingerprint}", "Compare it, then share the password separately.")
+        .Failed(why) => ("Invite unavailable", why.clone())
+    }
+    v.spacer("gap-net", pt(1.0), pt(14.0))
+    rule("over-net", mut v)
+    v.spacer("gap-actions", pt(1.0), pt(12.0))
+    v.row("internet", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+        let warning = a.invitation is .Failed(_) || a.invitation is .Ready { wrong: true, .. }
+        icon("icon", if warning { .Warning } else { .Globe }, if warning { RED } else { SOFT }, mut v)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.text_box("title", title, .Fill, pt(18.0), strong(14.0, if warning { RED } else { TEXT }, mut v))
+            v.text_box("hint", hint, .Fill, .Hug, words(12.5, QUIET, mut v))
+        }
+        if a.invitation is .Idle || a.invitation is .Failed(_) {
+            if sharing { soft_button("invite", "Copy invite", .CopyInvite, mut v) }
+            soft_button("join", "Paste invite", .PasteInvite, mut v)
+        } else {
+            quiet_button("cancel", "Cancel", .CancelInvite, mut v)
+            if a.invitation is .Ready { .. } {
+                soft_button("copy", if a.invite_copied { "Copy again" } else { "Copy invite" }, .CopyInvite, mut v)
+                main_button("approve", "Paste reply", 102.0, 32.0, true, .PasteReply, mut v)
+            }
+        }
     }
 }
 
@@ -843,7 +898,7 @@ priv fn draw_guests(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     v.spacer("air2", pt(1.0), pt(8.0))
     // Leave room to start another visit even alongside an update or a permissions request.
     let more = !(bd.app.next_step(a.access, a.asked) is .Done) || a.update.news is .Newer { .. } || a.fitting.is_some()
-    let space = a.height - MIN_H + (if more { 0.0 } else { 60.0 }) - (if a.trouble.is_empty() { 0.0 } else { 60.0 })
+    let space = a.height - MIN_H - 62.0 + (if more { 0.0 } else { 60.0 }) - (if a.trouble.is_empty() { 0.0 } else { 60.0 })
     let seen = if space < 0.0 { 1 } else if space < GUEST_H { 2 } else if space < 2.0 * GUEST_H { 3 } else { GUESTS_SEEN }
     if a.viewers.len() > seen {
         // Start on complete rows so every visible Disconnect button is usable.
@@ -1034,7 +1089,7 @@ priv fn draw_go(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let ready = a.wants_go()
     v.row("go", ui.Box { w: pt(FIELD_W), h: pt(FIELD_H), gap: 8.0 }) { mut v =>
         let style = field_style(address_id(), a.to.is_empty(), mut v)
-        v.field("to", "Computer name or IP address", a.to, ui.FieldSpec { h: pt(FIELD_H), style }) { move text => bd.app.Msg.To { text } }
+        v.field("to", "Name, IP address or invite", a.to, ui.FieldSpec { h: pt(FIELD_H), style }) { move text => bd.app.Msg.To { text } }
         if ready { v.on_key(.Enter, ui.Mods {}, .Go) }
         main_button("connect", "Connect", 96.0, FIELD_H, ready, .Go, mut v)
     }
@@ -1383,7 +1438,7 @@ const SCREEN_H: f32 = 116.0
 const PROMPT_W: f32 = 400.0
 
 /// What a tab shows until the remote screen covers it, and after that is gone.
-priv fn draw_tab_page(t: bd.app.Tab, arrive: f32, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_tab_page(t: bd.app.Tab, arrive: f32, now: u64, mut v: ui.View<bd.app.Msg>) {
     if t.face.stage is .Live {
         v.rect("live", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(0x000000)) }), w: .Fill, h: .Fill })
         return
@@ -1402,19 +1457,31 @@ priv fn draw_tab_page(t: bd.app.Tab, arrive: f32, mut v: ui.View<bd.app.Msg>) {
             let name = t.title()
             match t.face.stage {
                 .Reaching => {
-                    say("Connecting to $name", if t.to == name { "" } else { t.to }, mut v)
+                    if t.face.invited {
+                        say("Connecting over the internet…", "Checking the direct connection", mut v)
+                    } else { say("Connecting to $name", if t.to == name { "" } else { t.to }, mut v) }
                     after("Cancel", t.id, mut v)
+                }
+                .Reply { expires, .. } => {
+                    let how = if t.reply_copied { "Send it back privately. " } else { "Copy your reply and send it back privately. " }
+                    say(if t.reply_copied { "Reply copied" } else { "Send your reply" }, "${how}Keep this tab open while the owner chooses Paste reply.", mut v)
+                    note_line("time", remaining(expires, now), mut v)
+                    v.spacer("air", pt(1.0), pt(8.0))
+                    v.row("do", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        main_button("copy", if t.reply_copied { "Copy again" } else { "Copy reply" }, 118.0, FIELD_H, true, .CopyReply { tab: t.id }, mut v)
+                        quiet_button("cancel", "Cancel", .Leave { tab: t.id }, mut v)
+                    }
                 }
                 .Checking => {
                     say("Connecting to $name", "Checking the password", mut v)
                     after("Cancel", t.id, mut v)
                 }
                 .Asking { chosen, note, fingerprint } => {
-                    let where = if chosen { "Enter the password set by the owner." } else { "Find the password on the other computer’s Home tab." }
+                    let where = if t.face.invited { "Ask the owner for the password separately." } else if chosen { "Enter the password set by the owner." } else { "Find the password on the other computer’s Home tab." }
                     say("Password for $name", if note.is_empty() { where } else { note }, mut v)
-                    draw_password(t, chosen, mut v)
+                    draw_password(t, chosen || t.face.invited, mut v)
                     if !fingerprint.is_empty() {
-                        identity_note(fingerprint, false, mut v)
+                        identity_note(fingerprint, false, mut v, t.face.invited)
                     }
                 }
                 .Changed { fingerprint } => {
@@ -1430,8 +1497,12 @@ priv fn draw_tab_page(t: bd.app.Tab, arrive: f32, mut v: ui.View<bd.app.Msg>) {
                     say(title, text, mut v)
                     v.spacer("air", pt(1.0), pt(12.0))
                     v.row("do", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        main_button("again", "Connect again", 140.0, FIELD_H, true, .Go, mut v)
-                        quiet_button("leave", "Close tab", .Leave { tab: t.id }, mut v)
+                        if t.face.invited {
+                            main_button("again", "Close tab", 118.0, FIELD_H, true, .Leave { tab: t.id }, mut v)
+                        } else {
+                            main_button("again", "Connect again", 140.0, FIELD_H, true, .Go, mut v)
+                            quiet_button("leave", "Close tab", .Leave { tab: t.id }, mut v)
+                        }
                     }
                 }
                 .Live => {}
@@ -1442,16 +1513,18 @@ priv fn draw_tab_page(t: bd.app.Tab, arrive: f32, mut v: ui.View<bd.app.Msg>) {
 }
 
 /// For a first visit or a changed identity, put the two values to compare in the same type.
-priv fn identity_note(fingerprint: str, changed: bool, mut v: ui.View<bd.app.Msg>) {
+priv fn identity_note(fingerprint: str, changed: bool, mut v: ui.View<bd.app.Msg>, invited: bool = false) {
     v.spacer("space", pt(1.0), pt(8.0))
     let style = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 12.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
     v.col("identity", ui.Box { style, pad: ui.Insets.all(16.0), gap: 8.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             icon("icon", if changed { .Warning } else { .Shield }, SOFT, mut v)
-            v.text_box("label", if changed { "New fingerprint" } else { "First connection" }, .Fill, pt(18.0), strong(14.0, TEXT, mut v))
+            v.text_box("label", if invited { "Host fingerprint" } else if changed { "New fingerprint" } else { "First connection" }, .Fill, pt(18.0), strong(14.0, TEXT, mut v))
             v.text("value", fingerprint, v.style(ui.Style { font: font(14.0, ui.FACE_MONO), color: .Some(rgb(TEXT)) }))
         }
-        let note = if changed {
+        let note = if invited {
+            "Compare this with the fingerprint on the host’s Home tab before you enter the password."
+        } else if changed {
             "Only connect if this fingerprint matches the one in BloodDesk Settings on the other computer."
         } else {
             "Compare this fingerprint with the one in BloodDesk Settings on the other computer."

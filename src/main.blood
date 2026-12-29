@@ -6,6 +6,7 @@ BloodDesk: a small, fast remote desktop for macOS and Windows.
 
   blooddesk                       open the window and share this computer
   blooddesk connect HOST[:PORT]   the same, and visit a computer right away
+  blooddesk connect INVITE        reply to an internet invite in the window
   blooddesk host                  share this computer without a window, until Ctrl-C
   blooddesk find                  list computers on this network
   blooddesk update                get the latest version, if this one is older
@@ -16,12 +17,12 @@ BloodDesk: a small, fast remote desktop for macOS and Windows.
       [--seconds N] [--profile auto|fast|quality] [--hdr] [--window] [--port N] [--via HOST:PORT]
   blooddesk licenses              show the license of BloodDesk, and those of what it is made with
 
-BLOODDESK_PASSWORD, when set, is used by `connect` instead of asking.
+BLOODDESK_PASSWORD, when set, is used by `connect` for direct addresses only.
 BLOODDESK_HOME, when set, is where settings are kept.
 """
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, ui.WindowHost } {
         let args = std.os.args()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
         if verb == "" {
@@ -30,7 +31,7 @@ pub fn main() -> u8 {
             return window(bd.app.Start {})
         }
         if verb == "connect" && args.len() == 2 {
-            let password = std.sys.Env.var_non_empty("BLOODDESK_PASSWORD")
+            let password = if bd.p2p.contains_code(args[1]) { Option<str>.None } else { std.sys.Env.var_non_empty("BLOODDESK_PASSWORD") }
             return window(bd.app.Start { visit: .Some(bd.viewer.Order { to: args[1].clone(), password }) })
         }
         if verb == "background" { return background(args[1..]) }

@@ -93,6 +93,59 @@ static Near near_by(uint32_t ip, ULONG prefer) {
 
 int32_t bd_is_on_link(uint32_t ip) { return ip >> 24 == 127 || near_by(ip, 0).index != 0; }
 
+// Pick the default routes using both metrics. In particular, do not look for a physical
+// gateway behind a VPN selected as the default route.
+void bd_network(BdNetwork *out) {
+    *out = (BdNetwork){0};
+    ULONG size = 32 << 10;
+    IP_ADAPTER_ADDRESSES *all = NULL;
+    ULONG r = ERROR_BUFFER_OVERFLOW;
+    for (int i = 0; i < 4 && r == ERROR_BUFFER_OVERFLOW; i++) {
+        free(all);
+        all = malloc(size);
+        if (!all) return;
+        r = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, all, &size);
+    }
+    PMIB_IPFORWARD_TABLE2 routes = NULL;
+    if (r || GetIpForwardTable2(AF_UNSPEC, &routes)) { free(all); return; }
+    uint64_t best4 = UINT64_MAX, best6 = UINT64_MAX;
+    for (ULONG i = 0; i < routes->NumEntries; ++i) {
+        MIB_IPFORWARD_ROW2 *row = &routes->Table[i];
+        if (row->DestinationPrefix.PrefixLength || !row->ValidLifetime || row->Loopback) continue;
+        BOOL v4 = row->DestinationPrefix.Prefix.si_family == AF_INET;
+        for (IP_ADAPTER_ADDRESSES *a = all; a; a = a->Next) {
+            if (a->OperStatus != IfOperStatusUp || row->InterfaceLuid.Value != a->Luid.Value) continue;
+            uint64_t metric = (uint64_t)row->Metric + (v4 ? a->Ipv4Metric : a->Ipv6Metric);
+            if (metric >= (v4 ? best4 : best6)) continue;
+            if (v4) { best4 = metric; out->ipv4 = out->gateway = 0; }
+            else { best6 = metric; memset(out->ipv6, 0, sizeof out->ipv6); }
+            if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL || a->IfType == IF_TYPE_PROP_VIRTUAL) continue;
+            for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+                SOCKADDR *p = u->Address.lpSockaddr;
+                if (!p || u->DadState != IpDadStatePreferred) continue;
+                if (v4 && p->sa_family == AF_INET && u->OnLinkPrefixLength && u->OnLinkPrefixLength <= 32) {
+                    uint32_t mine = ntohl(((SOCKADDR_IN *)p)->sin_addr.s_addr);
+                    uint32_t gw = ntohl(row->NextHop.Ipv4.sin_addr.s_addr);
+                    uint32_t mask = UINT32_MAX << (32 - u->OnLinkPrefixLength);
+                    if (!out->ipv4) out->ipv4 = mine;
+                    if (mine != gw && (gw & mask) == (mine & mask) && (gw & ~mask) && (gw | mask) != UINT32_MAX) {
+                        out->ipv4 = mine;
+                        out->gateway = gw;
+                        break;
+                    }
+                } else if (!v4 && p->sa_family == AF_INET6) {
+                    const uint8_t *ip = ((SOCKADDR_IN6 *)p)->sin6_addr.s6_addr;
+                    if ((ip[0] & 0xe0) != 0x20) continue;
+                    memcpy(out->ipv6, ip, sizeof out->ipv6);
+                    if (u->SuffixOrigin == IpSuffixOriginRandom) break;
+                }
+            }
+        }
+    }
+    FreeMibTable(routes);
+    free(all);
+}
+
 static volatile LONG moves; // counts every address this computer gets or loses
 
 static void WINAPI on_move(void *unused, MIB_UNICASTIPADDRESS_ROW *row, MIB_NOTIFICATION_TYPE type) {
@@ -246,8 +299,8 @@ static DWORD WINAPI watch(void *unused) {
 void bd_clipboard_watch(uint32_t side, uint32_t on) {
     if (side > BD_VIEWS) return;
     AcquireSRWLockExclusive(&clip_lock);
-    // A viewer offers what is already there, so that copying first and connecting second works.
-    if (on && !watching[side]) seen[side] = side != BD_HOST ? 0 : GetClipboardSequenceNumber();
+    // Only ordinary direct visits offer clipboard contents from before the connection.
+    if (on && !watching[side]) seen[side] = side != BD_HOST && on != BD_CLIP_CHANGES_ONLY ? 0 : GetClipboardSequenceNumber();
     watching[side] = on != 0;
     if (on && !watcher) watcher = CreateThread(NULL, 0, watch, NULL, 0, NULL);
     ReleaseSRWLockExclusive(&clip_lock);
@@ -298,4 +351,33 @@ void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len) {
     if (w) DestroyWindow(w);
     ReleaseSRWLockExclusive(&clip_lock);
     if (mem) GlobalFree(mem);
+}
+
+uint64_t bd_clipboard_revision(void) { return GetClipboardSequenceNumber(); }
+
+// Only short codes and the rotating password. Exclude them from history and roaming, and do
+// not replace anything someone copied while we were waiting for the network.
+uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len) {
+    if (!len || len > 512) return 0;
+    UINT exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    if (!exclude) return 0;
+    HGLOBAL flag = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, (len + 1) * sizeof(WCHAR));
+    WCHAR *to = mem ? GlobalLock(mem) : NULL;
+    int n = to ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)len, to, (int)len) : 0;
+    if (to) GlobalUnlock(mem);
+    if (n && flag) {
+        HWND w = CreateWindowExW(0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+        if (w && open_clipboard(w)) {
+            if (GetClipboardSequenceNumber() == revision && EmptyClipboard() && SetClipboardData(exclude, flag)) {
+                flag = NULL;
+                if (SetClipboardData(CF_UNICODETEXT, mem)) mem = NULL;
+            }
+            CloseClipboard();
+        }
+        if (w) DestroyWindow(w);
+    }
+    if (flag) GlobalFree(flag);
+    if (mem) GlobalFree(mem);
+    return n && !mem;
 }

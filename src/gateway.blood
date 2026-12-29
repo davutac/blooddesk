@@ -1,0 +1,215 @@
+/// Short UDP leases for a single invite socket. The OS supplies the default router on our own
+/// subnet. No address received from a peer, DNS, a directory or a multicast reply is used here.
+namespace bd.gateway
+
+const PORT: u16 = 5351
+const SECONDS: u32 = 120
+const UDP: u8 = 17
+
+pub fn direct4(n: bd.native.Network, port: u16) -> Option<std.sys.SocketAddr> {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.ipv4), port)
+    if bd.p2p.usable(addr) { .Some(addr) } else { .None }
+}
+
+pub fn direct6(n: bd.native.Network, port: u16) -> Option<std.sys.SocketAddr> {
+    let addr = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(n.ipv6), port)
+    if bd.p2p.usable(addr) { .Some(addr) } else { .None }
+}
+
+priv fn private4(ip: u32) -> bool {
+    ip >> 24 == 10 || ip >> 20 == 0xAC1 || ip >> 16 == 0xC0A8
+}
+
+priv fn allowed(n: bd.native.Network, port: u16) -> bool {
+    port >= 1024 && private4(n.ipv4) && private4(n.gateway) && n.ipv4 != n.gateway
+}
+
+@derive(Copy)
+priv enum Method { Pcp, Address, Pmp }
+
+/// RFC 6887 MAP, falling back to RFC 6886 when the router only understands NAT-PMP.
+/// A separate socket bound to this interface receives router responses, never desktop data.
+priv struct Rule {
+    local: u32
+    router: std.sys.SocketAddr
+    internal: u16
+    nonce: [u8; 12]
+    method: Method = .Pcp
+    public_ip: u32 = 0
+    external: u16 = 0
+    /// Even a lost response may have installed a mapping. Remove only our exact UDP port.
+    requested: bool = false
+    failed: bool = false
+    mapped: Option<std.sys.SocketAddr> = .None
+    tries: u64 = 0
+    due_us: u64 = 0
+    end_us: u64 = 0
+}
+
+priv fn ipv4(mut b: std.bytes.Bytes, ip: u32) {
+    b.push_u64_be(0)
+    b.push_u32_be(0x0000_FFFF)
+    b.push_u32_be(ip)
+}
+
+priv fn packet(r: Rule, seconds: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(60)
+    if r.method is .Pcp {
+        b.push_u32_be(0x0201_0000)
+        b.push_u32_be(seconds)
+        ipv4(mut b, r.local)
+        b.push_bytes(r.nonce)
+        b.push_u32_be(UDP.to_u32() << 24)
+        b.push_u16_be(r.internal)
+        b.push_u16_be(r.external)
+        ipv4(mut b, r.public_ip)
+    } else if seconds == 0 || r.method is .Pmp {
+        b.push_u32_be(0x0001_0000)
+        b.push_u16_be(r.internal)
+        b.push_u16_be(if seconds == 0 { 0 } else if r.external == 0 { r.internal } else { r.external })
+        b.push_u32_be(seconds)
+    } else {
+        b.push_u16_be(0)
+    }
+    move b
+}
+
+priv fn due(mut r: Rule, now: u64) -> Option<std.bytes.Bytes> {
+    if r.failed || now < r.due_us { return .None }
+    if r.tries >= 3 || r.end_us > 0 && now >= r.end_us {
+        r.failed = true
+        return .None
+    }
+    if !(r.method is .Address) { r.requested = true }
+    r.due_us = now + (250_000u64 << r.tries)
+    r.tries += 1
+    .Some(packet(r, SECONDS))
+}
+
+priv fn Rule.granted(mut r: Rule, ip: u32, port: u16, seconds: u32, now: u64) {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port)
+    if seconds < 30 || seconds > 300 || !bd.p2p.usable(addr) || r.mapped.is_some() && r.mapped != .Some(addr) {
+        r.failed = true
+        return
+    }
+    r.mapped = .Some(addr)
+    r.public_ip = ip
+    r.external = port
+    r.end_us = now + seconds.to_u64() * 1_000_000
+    r.due_us = now + seconds.to_u64() * 500_000
+    r.tries = 0
+    if r.method is .Pmp { r.method = .Address }
+}
+
+/// Require a response from the local gateway to the outstanding request. In particular a late
+/// reply may not renew the lifetime, switch the protocol, or replace an address already shared.
+priv fn hear(mut r: Rule, from: std.sys.SocketAddr, p: [u8], now: u64) {
+    if r.failed || r.tries == 0 || from != r.router || p.len() < 8 { return }
+    if r.end_us > 0 && now >= r.end_us { r.failed = true; return }
+    match r.method {
+        .Pcp => {
+            if p.len() == 8 && std.bytes.load_u32_be(p, 0) == 0x0081_0001 && r.mapped.is_none() {
+                r.method = .Address
+                r.requested = false
+                r.tries = 0
+                r.due_us = now
+                return
+            }
+            if p.len() < 24 || p[0] != 2 || p[1] != 0x81 { return }
+            if p[3] != 0 { r.failed = true; return }
+            if p.len() != 60 || p[24..36] != r.nonce || p[36] != UDP || std.bytes.load_u16_be(p, 40) != r.internal { return }
+            if std.bytes.load_u64_be(p, 44) != 0 || std.bytes.load_u32_be(p, 52) != 0xFFFF { r.failed = true; return }
+            r.granted(std.bytes.load_u32_be(p, 56), std.bytes.load_u16_be(p, 42), std.bytes.load_u32_be(p, 4), now)
+        }
+        .Address => {
+            if p.len() != 12 || std.bytes.load_u16_be(p, 0) != 0x0080 { return }
+            let ip = std.bytes.load_u32_be(p, 8)
+            if std.bytes.load_u16_be(p, 2) != 0 || !bd.p2p.usable(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), r.internal)) ||
+                r.mapped.is_some() && r.public_ip != ip {
+                r.failed = true
+                return
+            }
+            r.public_ip = ip
+            r.method = .Pmp
+            r.tries = 0
+            r.due_us = now
+        }
+        .Pmp => {
+            if p.len() != 16 || std.bytes.load_u16_be(p, 0) != 0x0081 || std.bytes.load_u16_be(p, 8) != r.internal { return }
+            if std.bytes.load_u16_be(p, 2) != 0 { r.failed = true; return }
+            r.granted(r.public_ip, std.bytes.load_u16_be(p, 10), std.bytes.load_u32_be(p, 12), now)
+        }
+    }
+}
+
+pub struct Client {
+    control: Option<std.os.Fd> = .None
+    rule: Option<Rule> = .None
+}
+
+pub fn Client.start(mut c: Client, n: bd.native.Network, port: u16) needs { bd.native.System } {
+    if c.rule.is_some() || !allowed(n, port) { return }
+    let bytes = std.sys.Random.bytes(12) catch { _ => return }
+    let nonce: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut nonce, bytes)
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.ipv4), 0)) catch { _ => return }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => { std.sys.Net.close_quiet(move fd); return } }
+    let router = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.gateway), PORT)
+    c.rule = .Some(Rule { local: n.ipv4, router, internal: port, nonce })
+    match std.mem.replace(mut c.control, .Some(move fd)) {
+        .Some(old) => std.sys.Net.close_quiet(move old)
+        .None => {}
+    }
+}
+
+pub fn Client.mapped(c: Client) -> Option<std.sys.SocketAddr> {
+    if c.rule is .Some(r) && !r.failed { r.mapped } else { .None }
+}
+
+pub fn Client.pending(c: Client) -> bool {
+    c.rule is .Some(r) && !r.failed && r.mapped.is_none()
+}
+
+pub fn Client.lost(c: Client) -> bool { c.rule is .Some(r) && r.failed && r.mapped.is_some() }
+
+priv fn Rule.same_route(r: Rule) -> bool needs { bd.native.Routes } {
+    let n = bd.native.Routes.primary()
+    n.ipv4 == r.local && r.router == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.gateway), PORT)
+}
+
+/// Run on the connection thread. Bounded and nonblocking, including during renewal.
+pub fn Client.tick(mut c: Client, now: u64) needs { bd.native.System } {
+    if c.rule is .Some(waiting) && (waiting.failed || waiting.tries == 0 && now < waiting.due_us) { return }
+    let .Some(fd) = c.control else { return }
+    let .Some(r) = c.rule.take() else { return }
+    let incoming = std.bytes.Bytes.with_capacity(64)
+    for _i in 0..8u64 {
+        let .Some(from) = bd.link.receive(fd, mut incoming) else { break }
+        hear(mut r, from, incoming, now)
+    }
+    if !r.failed && now >= r.due_us && !r.same_route() { r.failed = true }
+    if due(mut r, now) is .Some(q) { bd.link.transmit(fd, r.router, q) }
+    if r.failed {
+        // A bad grant (including an unexpectedly long lease) must be released now, even
+        // if the IPv6 or reverse path succeeds and the visit continues for hours.
+        if r.requested && r.same_route() { bd.link.transmit(fd, r.router, packet(r, 0)) }
+        r.requested = false
+    }
+    c.rule = .Some(move r)
+}
+
+pub fn Client.stop(mut c: Client) needs { bd.native.System } {
+    let rule = c.rule.take()
+    if c.control.take() is .Some(fd) {
+        if rule is .Some(r) && r.requested && r.same_route() {
+            bd.link.transmit(fd, r.router, packet(r, 0))
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+pub fn Client.close(move c: Client) needs { bd.native.System } {
+    c.stop()
+    let Client { control, .. } = move c
+    if move control is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}

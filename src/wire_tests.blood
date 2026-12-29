@@ -27,6 +27,9 @@ test "messages survive a round trip" {
         .Uses(ALLOW_MOUSE),
         .Grant { session: 7, allow: ALLOW_KEYBOARD },
         .Dismiss(7),
+        .Invite(.Start(bd.p2p.VERSION)), .Invite(.Reply("bd-reply:test")), .Invite(.Cancel),
+        .Invitation(.Ready { code: "bd-invite:test", expires: 5_000_000_000, wrong: true }),
+        .Invitation(.Failed("Try again")), .Invitation(.Idle),
         .Point { down: true, x: 65535, y: 7, seq: 9 },
     ]
     for m in all {

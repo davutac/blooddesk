@@ -82,7 +82,7 @@ priv fn names(desk: bd.host.Desk) -> Vec<str> { desk.status.with { st => st.view
 
 @tag("video")
 test "two people see the same computer at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
         // A test must leave this computer's clipboard alone. Without the mouse they could not choose a display.
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE }
         let desk = bd.host.Desk.new(move config, "Attic")
@@ -132,5 +132,25 @@ test "two people see the same computer at once" {
             two.leave()
             assert within(8_000) { desk.status.with { st => st.viewers.is_empty() } }
         }
+    }
+}
+
+test "internet passwords are offered only to the identity and password mode agreed for the invite" {
+    let me = bd.crypt.Identity.from_seed([4; 32])
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("bd-invite", ["127.0.0.1"])
+        assert resolve("bd-invite:47800").is_none()
+        assert resolve("bd-reply:47800").is_none()
+        let a = bd.crypt.Answer { session: 1, identity: me.public, salt: [0; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Rotating, name: "Attic" }
+        assert matches_invite(me.public, a)
+        a.lock = .Open
+        assert !matches_invite(me.public, a)
+        a.lock = .Chosen
+        assert matches_invite(me.public, a)
+        a.mem_kib = 1024
+        assert !matches_invite(me.public, a)
+        a.mem_kib = bd.crypt.KDF_MEM_KIB
+        a.identity = [1; 32]
+        assert !matches_invite(me.public, a)
     }
 }

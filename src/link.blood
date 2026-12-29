@@ -5,6 +5,8 @@ namespace bd.link
 pub struct Link {
     pub session: u32
     pub peer: std.sys.SocketAddr
+    /// Only on the host. This visitor came through the temporary internet socket.
+    pub invited: bool = false
     pub rtt_us: u64 = 20_000
     pub sealer: bd.crypt.Sealer
     pub outbox: bd.channel.Outbox = bd.channel.Outbox {}
@@ -49,13 +51,13 @@ priv fn is_full(k: std.sys.IoKind) -> bool {
 }
 
 /// Encrypts and sends one frame body.
-pub fn Link.send(mut l: Link, sock: std.os.Fd, body: [u8]) needs { std.sys.Net, std.tasks.Tasks, bd.native.Native } {
+pub fn Link.send(mut l: Link, sock: Sockets, body: [u8]) needs { std.sys.Net, std.tasks.Tasks, bd.native.Native } {
     l.sealer.seal(l.session, body, mut l.packet)
-    transmit(sock, l.peer, l.packet)
+    sock.send(l.invited, l.peer, l.packet)
 }
 
 /// Sends whatever the reliable channel has due.
-pub fn Link.flush(mut l: Link, sock: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
+pub fn Link.flush(mut l: Link, sock: Sockets) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
     if l.outbox.is_idle() { return }
     let due: Vec<Vec<u8>> = []
     l.outbox.flush(now_us(), l.rtt_us, mut l.body) { p => due.push(p.to_vec()) }
@@ -63,13 +65,13 @@ pub fn Link.flush(mut l: Link, sock: std.os.Fd) needs { std.sys.Net, std.sys.Clo
 }
 
 /// Queues a message on the reliable channel and sends it at once.
-pub fn Link.tell(mut l: Link, sock: std.os.Fd, m: bd.wire.Msg) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
+pub fn Link.tell(mut l: Link, sock: Sockets, m: bd.wire.Msg) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
     l.outbox.push(bd.wire.encode(m))
     l.flush(sock)
 }
 
 /// Takes in the body of an `F_ACK` frame, after its type byte.
-pub fn Link.on_ack(mut l: Link, sock: std.os.Fd, body: [u8]) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
+pub fn Link.on_ack(mut l: Link, sock: Sockets, body: [u8]) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
     if body.len() != 12 { return }
     l.outbox.on_ack(std.bytes.load_u32_le(body, 0), std.bytes.load_u64_le(body, 4), now_us(), l.rtt_us)
     l.flush(sock)
@@ -81,14 +83,86 @@ pub fn open_socket(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, bd.
     errdefer std.sys.Net.close_quiet(move sock)
     std.sys.Net.set_nonblocking(sock, true)?
     bd.native.with_socket(sock) { s => bd.native.Native.tune_socket(s) }
-    aim(sock, 0)
+    if at is .V4 { .. } { aim(sock, 0) }
     move sock
 }
 
-/// Waits for packets on one socket.
+/// Only the host needs extra sockets. The LAN listener and the owner's local channel
+/// are never mapped. A visit stays on the socket and address family that admitted it.
+pub struct Sockets {
+    pub main: std.os.Fd
+    four: std.sync.Mutex<Option<std.os.Fd>>
+    six: std.sync.Mutex<Option<std.os.Fd>>
+}
+
+pub fn Sockets.open(at: std.sys.SocketAddr) -> Sockets needs { std.sys.Net, bd.native.Native } fails { std.sys.IoError } {
+    Sockets { main: open_socket(at)?, four: std.sync.Mutex.new(.None), six: std.sync.Mutex.new(.None) }
+}
+
+priv fn close_slot(move slot: std.sync.Mutex<Option<std.os.Fd>>) needs { std.sys.Net } {
+    if std.sync.Mutex.into_inner(move slot) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+pub fn Sockets.close(move s: Sockets) needs { std.sys.Net } {
+    let Sockets { main, four, six } = move s
+    std.sys.Net.close_quiet(move main)
+    close_slot(move four)
+    close_slot(move six)
+}
+
+priv fn Sockets.extra(s: Sockets, v6: bool) -> view std.sync.Mutex<Option<std.os.Fd>> {
+    if v6 { s.six } else { s.four }
+}
+
+pub fn Sockets.listen(s: Sockets, mut e: Ears, at: std.sys.SocketAddr) -> u16 needs { std.sys.Net, std.sys.Poll, bd.native.Native } fails { std.sys.IoError } {
+    let v6 = at is .V6 { .. }
+    s.extra(v6).with { mut slot =>
+        if slot is .Some(fd) { return std.sys.Net.local_port(fd)? }
+        let fd = open_socket(at.with_port(0))?
+        errdefer std.sys.Net.close_quiet(move fd)
+        let port = std.sys.Net.local_port(fd)?
+        let token = std.sys.Token { raw: if v6 { 3 } else { 2 } }
+        std.sys.Poll.register_fd(mut e.poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+        match std.mem.replace(mut slot, .Some(move fd)) {
+            .None => {}
+            .Some(old) => std.sys.Net.close_quiet(move old)
+        }
+        port
+    }
+}
+
+pub fn Sockets.stop_listening(s: Sockets, mut e: Ears) needs { std.sys.Net, std.sys.Poll } {
+    for v6 in [false, true] {
+        s.extra(v6).with { mut slot =>
+            if slot.take() is .Some(fd) {
+                let _ = try std.sys.Poll.deregister_fd(mut e.poller, fd.borrow())
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+    }
+}
+
+pub fn Sockets.send(s: Sockets, invited: bool, to: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net, std.tasks.Tasks, bd.native.Native } {
+    if !invited { transmit(s.main, to, packet); return }
+    s.extra(to is .V6 { .. }).with { slot =>
+        if slot is .Some(fd) { transmit(fd, to, packet) }
+    }
+}
+
+pub fn Sockets.receive_invited(s: Sockets, v6: bool, mut into: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    s.extra(v6).with { slot =>
+        if slot is .Some(fd) { receive(fd, mut into) } else { Option<std.sys.SocketAddr>.None }
+    }
+}
+
+/// Waits for packets on the registered sockets.
 pub struct Ears {
     poller: std.sys.Poller
     events: Vec<std.sys.PollEvent> = []
+}
+
+pub fn Ears.has_invited(e: Ears, v6: bool) -> bool {
+    e.events.any { ev => ev.token.raw == (if v6 { 3 } else { 2 }) }
 }
 
 pub fn Ears.open(sock: std.os.Fd) -> Ears needs { std.sys.Poll } fails { std.sys.IoError } {

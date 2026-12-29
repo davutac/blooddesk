@@ -1,0 +1,115 @@
+namespace bd.gateway
+
+pub layer Route(move profile: bd.native.Network): bd.native.Routes {
+    fn primary() -> bd.native.Network { profile }
+}
+
+test "the router client is idle without a request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
+        let n = bd.native.Network { ipv4: 0xC0A8_0123, gateway: 0xC0A8_0101 }
+        provide { Route(n) } {
+            assert bd.native.Routes.primary() == n && allowed(n, 44021)
+            let client = Client {}
+            defer client.close()
+            client.tick(0)
+            client.stop()
+            assert !client.pending() && client.mapped().is_none() && !client.lost()
+        }
+    }
+}
+
+priv const GATEWAY: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xC0A8_0101), 5351)
+priv const PUBLIC: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0102), 50001)
+
+priv fn example() -> Rule {
+    Rule { local: 0xC0A8_0123, router: GATEWAY, internal: 50000, nonce: [8; 12] }
+}
+
+test "mapping requests are restricted to a private default gateway and one high UDP port" {
+    let n = bd.native.Network { ipv4: 0xC0A8_0123, gateway: 0xC0A8_0101 }
+    assert allowed(n, 50000)
+    assert !allowed(n, 0) && !allowed(n, 53)
+    for value in [n.ipv4, 0, 0x7F00_0001, 0xA9FE_0001, 0xFFFF_FFFF, 0x0B01_0102, 0x6440_0001] {
+        n.gateway = value
+        assert !allowed(n, 50000)
+    }
+    let r = example()
+    let .Some(q) = due(mut r, 0) else { assert false }
+    assert std.enc.hex_str(q) == "020100000000007800000000000000000000ffffc0a8012308080808080808080808080811000000c350000000000000000000000000ffff00000000"
+    assert due(mut r, 100_000).is_none()
+    assert due(mut r, 250_000).is_some() && due(mut r, 750_000).is_some()
+    assert due(mut r, 1_750_000).is_none() && r.failed && r.requested
+    let close = packet(r, 0)
+    assert std.bytes.load_u32_be(close, 4) == 0 && close.view_range(24, 42) == q.view_range(24, 42)
+}
+
+priv fn granted_pcp() -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec("02810000000000780000000300000000000000000000000008080808080808080808080811000000c350c35100000000000000000000ffff0b010102")?
+}
+
+test "PCP checks source, nonce, UDP and internal port and binds renewals to the original endpoint" {
+    let r = example()
+    let b = granted_pcp()?
+    hear(mut r, GATEWAY, b, 0)
+    assert r.mapped.is_none()
+    let _ = due(mut r, 0)
+    for n in 0..b.len() { hear(mut r, GATEWAY, b[0..n], 0) }
+    for i in [0u64, 1, 24, 35, 36, 40, 41] {
+        let wrong = b.clone()
+        wrong[i] ^= 1
+        hear(mut r, GATEWAY, wrong, 0)
+    }
+    hear(mut r, PUBLIC, b, 0)
+    hear(mut r, GATEWAY.with_port(1234), b, 0)
+    assert !r.failed && r.mapped.is_none()
+    hear(mut r, GATEWAY, b, 100)
+    assert !r.failed && r.mapped == .Some(PUBLIC)
+    hear(mut r, GATEWAY, b, 99_000)
+    assert due(mut r, 60_000_099).is_none()
+    let .Some(renewal) = due(mut r, 60_000_100) else { assert false }
+    assert renewal.view_range(24, 60) == b[24..60]
+    b[43] ^= 1
+    hear(mut r, GATEWAY, b, 60_000_200)
+    assert r.failed && r.mapped == .Some(PUBLIC)
+}
+
+test "private, oversized and short-lived router grants fail closed" {
+    let b = granted_pcp()?
+    for i in [4u64, 7, 42, 44, 54, 56] {
+        let r = example()
+        let _ = due(mut r, 10)
+        let bad = b.clone()
+        bad[i] = if i == 56 { 10 } else if i == 42 || i == 7 { 0 } else { 9 }
+        hear(mut r, GATEWAY, bad, 20)
+        assert r.failed && r.mapped.is_none()
+    }
+    let r = example()
+    let _ = due(mut r, 10)
+    hear(mut r, GATEWAY, b, 20)
+    assert due(mut r, 120_000_020).is_none() && r.failed
+}
+
+test "NAT-PMP discovers the gateway address before mapping and deletes exactly one port" {
+    let r = example()
+    let _ = due(mut r, 0)
+    hear(mut r, GATEWAY, [0,129,0,1,0,0,0,3], 10)
+    let .Some(q) = due(mut r, 10) else { assert false }
+    assert std.enc.hex_str(q) == "0000" && !r.requested
+    hear(mut r, GATEWAY, [0,128,0,0,0,0,0,3,11,1,1,2], 20)
+    let .Some(map) = due(mut r, 20) else { assert false }
+    assert std.enc.hex_str(map) == "00010000c350c35000000078"
+    let grant = std.enc.hex_decode_vec("0081000000000003c350c35100000078")?
+    hear(mut r, GATEWAY, grant, 40)
+    assert !r.failed && r.mapped == .Some(PUBLIC)
+    assert std.enc.hex_str(packet(r, 0)) == "00010000c350000000000000"
+    let .Some(again) = due(mut r, 60_000_040) else { assert false }
+    assert std.enc.hex_str(again) == "0000"
+    hear(mut r, GATEWAY, [0,128,0,0,0,0,0,63,11,1,1,2], 60_000_050)
+    let .Some(renew) = due(mut r, 60_000_050) else { assert false }
+    assert std.enc.hex_str(renew) == "00010000c350c35100000078"
+    hear(mut r, GATEWAY, grant, 60_000_100)
+    assert !r.failed && r.mapped == .Some(PUBLIC)
+    let _ = due(mut r, 120_000_110)
+    hear(mut r, GATEWAY, [0,128,0,0,0,0,0,124,11,1,1,3], 120_000_150)
+    assert r.failed && due(mut r, 120_000_150).is_none()
+}

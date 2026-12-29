@@ -181,6 +181,9 @@ pub enum Msg {
     // Viewer to host: shows the people there what this viewer means, from pressing the button until letting
     // go of it. `Move`s in between take it along.
     Point { down: bool, x: u16, y: u16, seq: u32 }
+    // Between the owner's window and the background host only.
+    Invite(bd.p2p.Request)
+    Invitation(bd.p2p.Status)
 }
 
 pub fn is_av1(codec: u32) -> bool { codec & (CODEC_AV1 | CODEC_AV1_HDR) != 0 }
