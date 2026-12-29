@@ -96,6 +96,24 @@ it("limits whoever the proxy says is asking, whatever they claim themselves", as
 	expect((await ask(name(), "join", EVE, { from: "::ffff:198.51.101.7" }))[0]).toBe(404);
 });
 
+it("answers without HTTPS only if its owner wants that, and then believes no header", async () => {
+	const plain = await serve(0, 0, undefined, true);
+	const answered: Array<number> = [];
+	for (let i = 0; i < 61; i++) {
+		const response = await fetch(`http://127.0.0.1:${plain.port}/v1/join`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"X-Forwarded-For": `198.51.${i}.7`,
+			},
+			body: name() + EVE,
+		});
+		answered.push(response.status);
+	}
+	await plain.stop();
+	expect(answered).toEqual([...Array.from({ length: 60 }, () => 404), 429]);
+});
+
 it("stops a flood, even of someone who has a room", async () => {
 	const room = name();
 	expect((await ask(room, "open", `${HOST}x`))[0]).toBe(200);

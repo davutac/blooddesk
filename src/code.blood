@@ -58,10 +58,16 @@ pub enum Trouble {
     Unreachable
 }
 
-/// The server in what someone typed or pasted: a name with a port if that is not the usual one. Always HTTPS.
+/// What a server of someone's own starts with if it has no certificate. All others are asked over HTTPS.
+const PLAIN: str = "http://"
+
+/// The server in what someone typed or pasted: a name with a port if that is not the usual one. It only
+/// starts with `PLAIN` if they typed that, so that nobody goes without HTTPS by accident.
 pub fn read_server(typed: str) -> Option<str> {
     let text = typed.trim().clone()
-    if text.starts_with("https://") { text = text["https://".len()..text.len()].clone() }
+    let plain = text.starts_with(PLAIN)
+    let scheme: view str = if plain { PLAIN } else { "https://" }
+    if text.starts_with(scheme) { text = text[scheme.len()..text.len()].clone() }
     if text.ends_with("/") { text = text[0..text.len() - 1].clone() }
     let parts = text.split(":")
     if text.is_empty() || text.len() > SERVER_MAX || parts.len() > 2 { return .None }
@@ -70,6 +76,7 @@ pub fn read_server(typed: str) -> Option<str> {
         if port == 0 || port > 65_535 { return .None }
     }
     let out = std.bytes.Bytes.new()
+    if plain { out.push_str(PLAIN) }
     for i in 0..text.len() {
         let c = text.byte(i)
         if c >= 'A' && c <= 'Z' { c += 32 }
@@ -81,6 +88,19 @@ pub fn read_server(typed: str) -> Option<str> {
         if label.is_empty() || label.starts_with("-") || label.ends_with("-") { return .None }
     }
     (try out.to_str()).ok()
+}
+
+/// The name or address of a server from `read_server`, with neither scheme nor port.
+pub fn host_of(server: str) -> str {
+    let start = if server.starts_with(PLAIN) { PLAIN.len() } else { 0 }
+    let name = server[start..server.len()].clone()
+    name.split(":")[0].clone()
+}
+
+/// Where to ask `server`, which is empty for `EXCHANGE`.
+priv fn address(server: str, verb: str) -> str {
+    if server.is_empty() { return "https://$EXCHANGE/v1/$verb" }
+    if server.starts_with(PLAIN) { "$server/v1/$verb" } else { "https://$server/v1/$verb" }
 }
 
 /// Tests can stand in for the network. `server` is empty for `EXCHANGE`.
@@ -95,8 +115,7 @@ pub layer Online: Exchange needs { bd.native.Native } {
         let all = std.bytes.Bytes.new()
         all.push_bytes(room)
         all.push_bytes(body)
-        let host: view str = if server.is_empty() { EXCHANGE } else { server }
-        let n = bd.native.Native.post("https://$host/v1/$verb", all, mut out)
+        let n = bd.native.Native.post(address(server, verb), all, mut out)
         if n >= 0 { return .Ok(out[0..n.to_u64()].to_vec()) }
         .Err(if n == -404 { .Gone } else if n == -409 { .Taken } else { .Unreachable })
     }

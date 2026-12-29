@@ -568,7 +568,7 @@ test "the server for codes can be changed, but not to something that is none" {
     a.naming = true
     assert prompt_id(a) == card.child("name").child("server")
     let save = card.child("name").child("save")
-    for (typed, said) in [("", "save server"), ("desk.example.com", "save server"), ("http://desk", "")] {
+    for (typed, said) in [("", "save server"), ("desk.example.com", "save server"), ("http://desk:8787", "save server"), ("ftp://desk", "")] {
         a.server_draft = typed.clone()
         assert press(a, save, .None, .None) == said
     }

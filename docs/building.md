@@ -51,7 +51,7 @@ behind. Never use its storage: Cloudflare can restore that for 30 days. If the o
 that still wait for a reply open their codes again. Logs and traces are off, because they would record
 who used it.
 
-It only answers over HTTPS, and it limits everyone who asks:
+It only answers over HTTPS, unless the owner of a server [wants otherwise](self-hosting.md#without-a-domain), and it limits everyone who asks:
 
 | Who | At most |
 |---|---|

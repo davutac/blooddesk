@@ -21,7 +21,7 @@ const RENEW_US: u64 = 15_000_000
 
 /// The one that goes with `exchange`, which is empty for ours. A server of someone's own is both.
 pub fn server(exchange: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
-    let host = if exchange.is_empty() { SERVER.clone() } else { exchange.split(":")[0].clone() }
+    let host = if exchange.is_empty() { SERVER.clone() } else { bd.code.host_of(exchange) }
     bd.viewer.resolve("$host:$PORT")
 }
 

@@ -72,6 +72,31 @@ docker compose up -d --build
 Codes that are waiting at that moment stay good: the host leaves them there again. Direct visits go on, but
 relayed ones end.
 
+## Without a domain
+
+At home, or if you have no domain, the server also works without HTTPS. It needs Linux with Docker, such as
+a NAS, and nothing else:
+
+```sh
+cd blooddesk/exchange
+docker compose -f compose.http.yaml up -d --build
+```
+
+In Settings, on **both** computers, type its address with `http://` in front, such as
+`http://192.168.178.20:8787`. Without `http://`, BloodDesk asks over HTTPS and does not find it. If something
+else has port 8787, put another into the file `.env`, as in `PORT=8788`.
+
+To visit over the internet, type the public address or name of your router instead, and have the router
+forward that TCP port and UDP port 3478 to the server.
+
+- **What you give up.** Whoever can watch the connection sees what the [server sees](#good-to-know), and can
+  disturb a code while it is in use. The code itself is never sent, and the messages and the visit stay
+  encrypted. They could only try every possible code against what they recorded, which takes an enormous
+  amount of computing.
+- **A server in the same home as one of the computers** may see that computer's address at home instead of
+  the public one. Then a visit from outside may not find a direct route.
+- Do not put a proxy in front of this one. It would take everyone for the same computer.
+
 ## Behind your own reverse proxy
 
 If something else already has ports 80 and 443, start only the exchange:
@@ -104,7 +129,7 @@ reach the exchange directly.
 - **What it sees.** The IP address of both computers and that they have the same code, but not the code or
   the messages. For a relayed visit it also sees when and how much they send. It keeps all of that in memory,
   and writes nothing to a disk or a log.
-- **Certificates.** It has to be one that both computers trust. Caddy's come from Let's Encrypt or
+- **Certificates.** With HTTPS, it has to be one that both computers trust. Caddy's come from Let's Encrypt or
   ZeroSSL, which list every name they give one to in public.
 - **Docker Desktop and rootless Docker** may hide where requests come from. Then everyone shares one limit,
   and STUN gives wrong answers. Use Docker Engine on Linux.

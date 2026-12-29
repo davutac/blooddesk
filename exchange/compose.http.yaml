@@ -1,0 +1,19 @@
+# Your own server for codes, without a domain and HTTPS. What that means: docs/self-hosting.md
+name: blooddesk
+
+services:
+  exchange:
+    build: .
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Some systems, such as Synology's, otherwise hide who sends a packet. STUN then gives wrong answers.
+    network_mode: host
+    environment:
+      PLAIN_HTTP: "1"
+      # TCP, for codes. UDP port 3478 is always the same.
+      PORT: ${PORT:-8787}
+      # Megabits a second for all relayed visits together. Empty for no cap, 0 for no relay.
+      RELAY_MBIT: ${RELAY_MBIT:-}

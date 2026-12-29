@@ -15,6 +15,8 @@ export interface Keeper {
 	/** Keeps floods away from the rooms, which have limits of their own. */
 	admits: (origin: Origin) => boolean | Promise<boolean>;
 	ask: (question: Question) => Answer | Promise<Answer>;
+	/** Whether it may be asked without HTTPS. Only for a server whose owner wants that. */
+	plain?: boolean;
 }
 
 /** The whole body, or nothing if there is none or it has more than `max` bytes. */
@@ -45,8 +47,8 @@ async function answer(request: Request, address: string, keeper: Keeper): Promis
 	if (request.method !== "POST") {
 		return { status: 405 };
 	}
-	// Only over HTTPS, except for trying it out on this computer.
-	if (protocol !== "https:" && hostname !== "localhost") {
+	// Only over HTTPS, except for trying it out on this computer, or if its owner says otherwise.
+	if (protocol !== "https:" && hostname !== "localhost" && !keeper.plain) {
 		return { status: 403 };
 	}
 	// A web page cannot send this type without asking first, and gets no for an answer. So nobody can

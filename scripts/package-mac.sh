@@ -60,6 +60,17 @@ cat >"$app/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key><string>$version</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <!-- For a server of someone's own that they named with http://. Ours and updates keep to HTTPS. -->
+        <key>NSAllowsArbitraryLoads</key><true/>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>blooddesk.app</key><dict><key>NSIncludesSubdomains</key><true/></dict>
+            <key>github.com</key><dict><key>NSIncludesSubdomains</key><true/></dict>
+            <key>githubusercontent.com</key><dict><key>NSIncludesSubdomains</key><true/></dict>
+        </dict>
+    </dict>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>BloodDesk finds the computers on your network and connects to them.</string>
 </dict>

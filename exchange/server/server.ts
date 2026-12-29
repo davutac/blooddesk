@@ -35,9 +35,10 @@ function lastOf(request: IncomingMessage, header: string): string | undefined {
 	return [request.headers[header] ?? []].flat().join(",").split(",").at(-1)?.trim();
 }
 
-/** Who asks. IPv4 may come in the form it has on a socket for both. */
-function addressOf(request: IncomingMessage): string {
-	const address = lastOf(request, "x-forwarded-for") || (request.socket.remoteAddress ?? "");
+/** Who asks. IPv4 may come in the form it has on a socket for both. Without a proxy, a header is only a claim. */
+function addressOf(request: IncomingMessage, plain: boolean): string {
+	const claimed = plain ? undefined : lastOf(request, "x-forwarded-for");
+	const address = claimed || (request.socket.remoteAddress ?? "");
 	return address.replace(/^::ffff:(?=\d+\.)/iu, "");
 }
 
@@ -72,18 +73,27 @@ async function toRequest(request: IncomingMessage): Promise<Request> {
 /** A packet that does not get out is lost, like any may be. */
 function ignore(): void {}
 
-/** Port 0 takes any that is free. Without a `relay`, it only introduces computers. */
-export async function serve(port: number, stunPort: number, relay?: Relay): Promise<Running> {
+/**
+ * Port 0 takes any that is free. Without a `relay`, it only introduces computers. With `plain`, computers
+ * ask it directly and without HTTPS, and not through a proxy.
+ */
+export async function serve(
+	port: number,
+	stunPort: number,
+	relay?: Relay,
+	plain = false,
+): Promise<Running> {
 	const rooms = new RoomList(timingSafeEqual);
 	const all = new Counter(PER_SOURCE, PER_NETWORK);
 	const keeper: Keeper = {
 		admits: (origin) => all.allows(origin),
 		ask: (question) => rooms.ask(question),
+		plain,
 	};
 
 	const http = createServer({ requestTimeout: TIMEOUT_MS }, (request, response) => {
 		const answer = async (): Promise<void> => {
-			const answered = await respond(await toRequest(request), addressOf(request), keeper);
+			const answered = await respond(await toRequest(request), addressOf(request, plain), keeper);
 			response.writeHead(answered.status, Object.fromEntries(answered.headers));
 			response.end(new Uint8Array(await answered.arrayBuffer()));
 		};

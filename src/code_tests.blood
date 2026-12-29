@@ -79,12 +79,21 @@ test "a code is read the way people type it, and names of computers are not code
 }
 
 test "a server is read the way people type or paste it" {
-    for (typed, server) in [("desk.example.com", "desk.example.com"), (" https://Desk.Example.com/ ", "desk.example.com"), ("desk.example.com:8443", "desk.example.com:8443"), ("192.0.2.7", "192.0.2.7"), ("attic", "attic")] {
+    for (typed, server) in [("desk.example.com", "desk.example.com"), (" https://Desk.Example.com/ ", "desk.example.com"), ("desk.example.com:8443", "desk.example.com:8443"), ("192.0.2.7", "192.0.2.7"), ("attic", "attic"),
+        (" http://192.0.2.7:8787/ ", "http://192.0.2.7:8787"), ("http://Desk.example.com", "http://desk.example.com")] {
         assert read_server(typed) == .Some(server.clone())
     }
-    for typed in ["", " ", "https://", "http://desk.example.com", "desk.example.com/v1", "desk.example.com:0", "desk.example.com:65536", "desk:", ":443", "a:b:c", "desk..com",
+    for typed in ["", " ", "https://", "http://", "http://https://desk.com", "http://desk.com/v1", "ftp://desk.com", "desk.example.com/v1", "desk.example.com:0", "desk.example.com:65536", "desk:", ":443", "a:b:c", "desk..com",
         ".com", "-desk.com", "desk-.com", "me@desk.com", "desk com", "désk.com", "desk?x", "desk#x"] {
         assert read_server(typed).is_none()
+    }
+}
+
+test "only a server that says so is asked without HTTPS" {
+    for (server, url, host) in [("", "https://exchange.blooddesk.app/v1/join", ""), ("desk.example.com:8443", "https://desk.example.com:8443/v1/join", "desk.example.com"),
+        ("http://192.0.2.7:8787", "http://192.0.2.7:8787/v1/join", "192.0.2.7"), ("http://attic", "http://attic/v1/join", "attic")] {
+        assert address(server, "join") == url
+        assert host_of(server) == host
     }
 }
 

@@ -358,7 +358,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone() })
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { BehindRouters(move handle), Names(known, if server.is_empty() { "stun.cloudflare.com" } else { server.split(":")[0].clone() }), bd.code.Memory(move door) } {
+    provide { BehindRouters(move handle), Names(known, if server.is_empty() { "stun.cloudflare.com" } else { bd.code.host_of(server) }), bd.code.Memory(move door) } {
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0, server: server.clone() }
         let desk = bd.host.Desk.new(move config, "Host")
         defer desk.close()
@@ -432,7 +432,7 @@ test "a server of one's own is the only one that both computers ask" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected, Routers {}, true, "desk.example.com:8443")?
         // One that relays has nothing to do where the two find each other.
-        try_route(HOME, AWAY, false, .Connected, Routers { relay: true }, true, "desk.example.com")?
+        try_route(HOME, AWAY, false, .Connected, Routers { relay: true }, true, "http://desk.example.com:8787")?
     }
 }
 
