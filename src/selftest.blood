@@ -43,7 +43,7 @@ pub fn summarize(move us: Vec<u32>) -> Delay {
 priv fn ms(us: u32) -> f64 { (us.to_f64() / 10.0).round() / 100.0 }
 
 /// Answers what was measured, or why nothing was.
-pub fn run(o: Options) -> std.Result<Result, str> needs { bd.native.System, std.sys.Dns, std.sys.Process, ui.WindowHost } fails { std.os.Errno } {
+pub fn run(o: Options) -> std.Result<Result, str> needs { bd.native.System, std.sys.Dns, ui.WindowHost } fails { std.os.Errno } {
     let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }
     let desk = bd.host.Desk.new(move config, "Self-test")
     defer desk.close()
@@ -58,7 +58,7 @@ pub fn run(o: Options) -> std.Result<Result, str> needs { bd.native.System, std.
 /// Everything the program does, with its window. The host has to have a known port and password
 /// before the window opens, so the visit starts from a chosen one.
 priv fn in_window(desk: bd.host.Desk, host: bd.host.Options, o: Options) -> std.Result<bd.app.Outcome, str>
-    needs { bd.native.System, std.sys.Dns, std.sys.Process, ui.WindowHost } fails { std.os.Errno } {
+    needs { bd.native.System, std.sys.Dns, ui.WindowHost } fails { std.os.Errno } {
     let password = std.enc.hex_str(bd.crypt.random32()?)
     let chosen = bd.host.choose(password)?
     desk.config.with { mut c =>

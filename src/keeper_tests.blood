@@ -53,6 +53,40 @@ test "the owner's window sees the one in the background, and tells it what to do
 }
 
 @tag("video")
+test "whoever asks the one in the background over the tailnet is known to the window, as someone from there" {
+    let state = std.sync.Shared.new_mutex<bd.tailnet.Pretense>(bd.tailnet.Pretense {})
+    defer std.sync.Shared.release_mutex<bd.tailnet.Pretense>(move state)
+    let joined = state.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let seed = std.enc.hex_str(bd.crypt.random32()?)
+        let back = desk_with(seed)
+        defer back.close()
+        let front = desk_with(seed)
+        defer front.close()
+        let (near, far) = (std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.from_bits(bd.tailnet.HERE + 1))
+        back.askers.with { mut a =>
+            a.heard(std.sys.SocketAddr.v4(near, 47_801), bd.link.now_us())
+            a.heard(std.sys.SocketAddr.v4(far, 47_801), bd.link.now_us(), true)
+        }
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(back, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer back.stop.store(true, .Release)
+            assert soon() { back.status.with { st => st.port != 0 } }
+            let port = back.status.with { st => st.port }
+            let watched = fork { attend(front, port) }
+            defer watched.join_ok()
+            defer front.stop.store(true, .Release)
+            assert soon() { front.askers.with { mut a => a.recent(bd.link.now_us(), true) } == [near, far] }
+            assert front.askers.with({ mut a => a.recent(bd.link.now_us()) }) == [near]
+        }
+    }
+}
+
+@tag("video")
 test "what the owner decides right before closing the window still counts" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)

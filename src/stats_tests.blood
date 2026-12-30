@@ -40,6 +40,18 @@ test "a second of frames becomes numbers, and the next one starts from nothing" 
     assert value(still, "Packet loss") == "–"
 }
 
+test "a visit over a tailnet says how Tailscale gets there, and no other visit speaks of it" {
+    let m = Meter {}
+    assert !m.tell(1, Known {}, []).contains("Tailscale")
+    // It has not said yet.
+    assert value(m.tell(1, Known { tailnet: true }, []), "Tailscale") == "–"
+    for (way, words) in [(bd.tailnet.Way.Direct, "direct"), (.Peer, "through a peer relay"), (.Relay("fra"), "relayed (fra)")] {
+        let names = [line.split("\t")[0].clone() for line in m.tell(1, Known { tailnet: true, way: .Some(way.clone()) }, []).lines()]
+        assert names[5..8] == ["Round trip", "Tailscale", "Network queue"]
+        assert value(m.tell(1, Known { tailnet: true, way: .Some(way.clone()) }, []), "Tailscale") == words
+    }
+}
+
 test "a picture drawn again is not another frame, and one without a time still says when it was decoded" {
     let m = Meter {}
     m.compare(0, 0, 0, 1)

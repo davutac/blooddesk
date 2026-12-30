@@ -139,6 +139,7 @@ uint32_t bd_displays(BdDisplay *out, size_t max);
 uint32_t bd_display_name(uint32_t key, uint8_t *buf, size_t len); // what people call that monitor, in UTF-8. 0: the system does not say
 void bd_screen(BdDisplay *out);                       // the screen this program is on
 int32_t bd_is_on_link(uint32_t ipv4);                 // in a subnet of one of our interfaces
+uint32_t bd_tailnet(uint32_t besides);                // our own address in a tailnet other than `besides`, from local OS tables only. 0: there is none
 // The primary interfaces, from local OS tables only. IPv4 fields are in host order, IPv6 in
 // network order. A gateway must be on the same subnet. Zero means unavailable.
 typedef struct { uint32_t ipv4, gateway; uint8_t ipv6[16]; } BdNetwork;

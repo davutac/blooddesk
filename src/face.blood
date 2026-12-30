@@ -1431,9 +1431,19 @@ priv fn draw_connect(a: bd.app.App, shift: f32, mut v: ui.View<bd.app.Msg>) {
             // What is in the list keeps a little distance by itself, for the background of the one under the mouse.
             v.spacer("air", pt(1.0), pt(APART - RING))
             v.scroll("list", ui.Box { h: .Fill, pad: inset(RING, RING, RING, 0.0) }) { mut v =>
-                section("near", "On this network", mut v)
-                v.spacer("air", pt(1.0), pt(UNDER - REACH))
-                if a.spots.is_empty() { draw_nobody(a.recent.is_empty(), mut v) } else { draw_tiles(a, mut v) }
+                let near = [s.clone() for s in a.spots if !s.tailnet]
+                let far = [s.clone() for s in a.spots if s.tailnet]
+                if !near.is_empty() || far.is_empty() {
+                    section("near", "On this network", mut v)
+                    v.spacer("air", pt(1.0), pt(UNDER - REACH))
+                    if near.is_empty() { draw_nobody(a.recent.is_empty(), mut v) } else { draw_tiles(a, "tiles", near, mut v) }
+                }
+                if !far.is_empty() {
+                    if !near.is_empty() { v.spacer("air4", pt(1.0), pt(APART - REACH)) }
+                    section("far", "On Tailscale", mut v)
+                    v.spacer("air5", pt(1.0), pt(UNDER - REACH))
+                    draw_tiles(a, "far tiles", far, mut v)
+                }
                 if !a.recent.is_empty() {
                     v.spacer("air2", pt(1.0), pt(APART - REACH))
                     section("past", "Recent connections", mut v)
@@ -1489,7 +1499,8 @@ priv fn draw_nobody(roomy: bool, mut v: ui.View<bd.app.Msg>) {
     }
 }
 
-priv fn draw_tiles(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+/// The computers in `spots`, side by side.
+priv fn draw_tiles(a: bd.app.App, key: str, spots: [bd.app.Spot], mut v: ui.View<bd.app.Msg>) {
     let room = others_w(a)
     let cols = std.num.clamp(std.f32.floor((room + TILE_GAP) / (TILE_MIN + TILE_GAP)).to_u64(), 1, 5)
     let screens = room - TILE_GAP * (cols - 1).to_f32()
@@ -1497,11 +1508,11 @@ priv fn draw_tiles(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     // The points that are left over go to the first ones, so that the last ends where the field above does.
     let left = (screens - w * cols.to_f32()).to_u64()
     let h = std.f32.floor(w * 0.56)
-    let rows = (a.spots.len() + cols - 1) / cols
-    v.col("tiles", ui.Box { gap: UNDER - REACH }) { mut v =>
+    let rows = (spots.len() + cols - 1) / cols
+    v.col(key, ui.Box { gap: UNDER - REACH }) { mut v =>
         for r in 0..rows {
             v.row_at("line", r, ui.Box { gap: TILE_GAP - 2.0 * REACH, align: .Start }) { mut v =>
-                for i in r * cols..std.num.min(r * cols + cols, a.spots.len()) { draw_tile(a.spots[i], visit_of(a, a.spots[i]), if i % cols < left { w + 1.0 } else { w }, h, mut v) }
+                for i in r * cols..std.num.min(r * cols + cols, spots.len()) { draw_tile(spots[i], visit_of(a, spots[i]), if i % cols < left { w + 1.0 } else { w }, h, mut v) }
             }
         }
     }
@@ -2385,6 +2396,11 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         }
         rule("rule1", mut v)
         draw_switch("open", .Network, "No password on this network", "Anyone on this network can connect without it.", c.open_lan, .ToggleOpenLan, mut v)
+        // Whoever turned it on must be able to turn it off, also while Tailscale is not there.
+        if a.joined || c.open_tailnet {
+            rule("rule10", mut v)
+            draw_switch("own", .Person, "No password for your Tailscale devices", "Devices signed in to your Tailscale account can connect without it.", c.open_tailnet, .ToggleOpenTailnet, mut v)
+        }
         rule("rule2", mut v)
         draw_kind(a, mut v)
     }

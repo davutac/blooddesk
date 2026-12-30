@@ -46,6 +46,44 @@ Command-W in it, ends the visit. Closing the window with the tabs closes the oth
 with Tab and press Enter. You can also type a computer name or IP address and press Enter. Click an
 address under your own computer's name to copy it. If several are shown, each copies separately.
 
+### Tailscale
+
+If both computers are in the same [tailnet](https://tailscale.com/docs/concepts/tailnet), they find each other
+wherever they are. Home lists the others under "On Tailscale", and you connect as you would on your own network.
+There is nothing to set up in BloodDesk, but both computers need a version that knows about Tailscale. You can also
+type a computer's Tailscale name or address.
+
+- **Who is listed.** Macs and Windows computers that are online and on which BloodDesk is running and shared. A computer
+  that is on your own network too is only listed there, because that way is shorter. It usually takes about ten seconds
+  until one shows up, and half a minute if it has only just joined the tailnet.
+- **Passwords.** A tailnet can have other people in it, so it does not count as your own network, and they need the
+  password. "No password for your Tailscale devices" in Settings lets in the devices that are signed in to the same
+  Tailscale account as this computer. It is off until you turn it on, and only there while Tailscale is running.
+  - Whoever uses one of those devices gets in, also with another user account on it. So does everyone whose traffic it
+    passes on under its own address, which a router can be set up to do. Turn it on only if that is fine for every device
+    in your account.
+  - Devices of other people, also those shared with you, still need the password. So do devices with a
+    [tag](https://tailscale.com/docs/features/tags), because they belong to nobody, and all of them if this computer has one.
+  - A device you have just added is usually known within half a minute. While Tailscale does not answer, everyone needs the
+    password. The same goes while another VPN on this computer uses addresses that start with 100.64 to 100.127 too,
+    because then they do not say whose device it is.
+- **Subnet routers.** If one on your own network lets the tailnet into it, whoever comes that way has the
+  [address of the router](https://tailscale.com/docs/features/subnet-routers#disable-snat). To BloodDesk they are on your
+  own network, and "No password on this network" lets them in without one.
+- **Before anyone signs in** to a Windows computer, it is only there over Tailscale if Tailscale is set to
+  [run unattended](https://tailscale.com/docs/how-to/run-unattended) on it.
+- **What BloodDesk asks.** It has Tailscale's own program say who is in the tailnet, every 30 seconds while the window is
+  open. Then it asks up to 64 of those computers directly, your own first, whether BloodDesk is there. In the same way
+  your computer tells its name to whoever asks it on UDP 47801. Visits need UDP 47800. The tailnet's
+  [access rules](https://tailscale.com/docs/features/access-control/acls) decide who may reach the two. While your own
+  devices need no password, BloodDesk also asks Tailscale's program every 30 seconds which ones those are, without a
+  window too. During a visit over the tailnet it asks every 5 seconds for the statistics, while they are on.
+- **If a computer is missing**, `blooddesk find` lists what BloodDesk finds, in a terminal. With more than 64 Macs and
+  Windows computers online, some are never asked, but you can still type their name. BloodDesk needs Tailscale's IPv4
+  addresses, and does not see a Tailscale in
+  [userspace networking mode](https://tailscale.com/docs/concepts/userspace-networking). On Windows, it looks for
+  Tailscale in `C:\Program Files\Tailscale`, and nowhere else.
+
 ### Over the internet
 
 Use the same version on both computers. Restart an older background host after upgrading.
@@ -61,7 +99,7 @@ their computer shows, so on its own it proves nothing.
 A code lasts five minutes and works for one visitor. **Cancel** ends it early, and **Decline** turns the
 visitor away. Nothing of the screen is sent before you click Allow. When BloodDesk shares in the
 background, a notification asks you to open it. Every visit needs a new code and someone to
-allow it, so for unattended access use a direct address through a VPN.
+allow it, so for unattended access use [Tailscale](#tailscale) or a direct address through another VPN.
 
 Capital letters, spaces and the dash don’t matter when typing a code. If a computer on your network has
 a name that reads like a code, the name wins. To reach one that isn’t listed, add the port, as in
@@ -117,7 +155,8 @@ code.
 
 **Getting in.** A computer lets a visitor in with its password. The password is new at every start and
 after every visit, unless you set your own. You can also let everybody on your own network in without
-a password. That is off until you turn it on.
+a password. That is off until you turn it on. [A tailnet](#tailscale) does not count as your own network. Your own
+devices there have a switch for themselves, which is off too.
 
 **If the connection drops.** A visit by name or address keeps the last picture and tries for a minute to go
 on, for example after a change of network. It needs no password for that, even though the other computer may
@@ -253,6 +292,9 @@ sleeps cannot be reached. `blooddesk service on` and `off` do the same.
 rate, bitrate, delay, decoding time, round trip, network queue, packet loss and sound. Delay runs from
 the capture over there to the screen here. A frame is only sent when something changes, so a still
 screen shows close to 0 fps. Sound says how much of it waits to be played, and how often it ran out.
+During a visit over [Tailscale](#tailscale) they also say how it gets there: "direct" is the quickest, "through a
+peer relay" goes by way of another computer in the tailnet, and "relayed" through one of Tailscale's own servers, with
+the short name of its region. A visit often starts relayed and becomes direct after a moment.
 
 **Sound.** The computer in front of you keeps about 30 ms of it in reserve, and more on a network that
 needs it. If each of two computers visits the other, only one of them can be heard at a time, because

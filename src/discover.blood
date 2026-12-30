@@ -1,6 +1,6 @@
 /// Finding other BloodDesk computers on this network. A query goes to a multicast group; each host
-/// that wants to be found answers the asker directly. Answers are only hints: who a computer really
-/// is gets proved when connecting.
+/// that wants to be found answers the asker directly. Those on a tailnet get the same query one by one, from
+/// `bd.tailnet`. Answers are only hints: who a computer really is gets proved when connecting.
 namespace bd.discover
 
 const GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0xEFFF_4744)
@@ -10,6 +10,9 @@ const FIXED: u64 = 44
 const NAME_MAX: u64 = 64
 /// A computer that has not answered for this long is gone.
 const FORGET_US: u64 = 10_000_000
+/// The same on a tailnet, where each is asked less often, because every question goes out on its own.
+const FORGET_FAR_US: u64 = 35_000_000
+pub const ASK_FAR_EVERY_US: u64 = 10_000_000
 
 @derive(Eq, Show)
 pub struct Peer {
@@ -18,7 +21,11 @@ pub struct Peer {
     pub os: u8
     pub identity: [u8; 32]
     pub seen_us: u64 = 0
+    /// It answered over the tailnet.
+    pub tailnet: bool = false
 }
+
+priv fn lasts_us(tailnet: bool) -> u64 { if tailnet { FORGET_FAR_US } else { FORGET_US } }
 
 pub fn query(nonce: u32) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -60,45 +67,59 @@ pub fn read_answer(packet: [u8], nonce: u32, from: std.sys.SocketAddr, now_us: u
     })
 }
 
-/// The computers heard from lately, in a steady order.
+/// The computers heard from lately, in a steady order. One that is on this network and on the tailnet is there twice.
 pub struct Peers {
     pub list: Vec<Peer> = []
 }
 
 pub fn Peers.heard(mut p: Peers, peer: Peer) {
-    let at = p.list.find_index { q => q.identity == peer.identity }
+    let at = p.list.find_index { q => q.identity == peer.identity && q.tailnet == peer.tailnet }
     if at is .Some(i) {
         // Answers come over every shared network. Keep the address already shown while it works.
-        if p.list[i].addr == peer.addr || peer.seen_us > p.list[i].seen_us + FORGET_US / 2 { p.list[i] = peer.clone() }
-    } else if p.list.len() < 64 {
+        if p.list[i].addr == peer.addr || peer.seen_us > p.list[i].seen_us + lasts_us(peer.tailnet) / 2 { p.list[i] = peer.clone() }
+    } else if p.list.len() < 128 {
         p.list.push(peer.clone())
         p.list.sort_by { a, b => a.name.cmp(b.name) }
     }
 }
 
 pub fn Peers.forget(mut p: Peers, now_us: u64) {
-    p.list.retain { q => now_us < q.seen_us + FORGET_US }
+    p.list.retain { q => now_us < q.seen_us + lasts_us(q.tailnet) }
+}
+
+/// Each computer once. The way over this network is the shorter one.
+pub fn Peers.shown(p: Peers) -> Vec<Peer> {
+    [q.clone() for q in p.list if !q.tailnet || !p.list.any({ r => !r.tailnet && r.identity == q.identity })]
 }
 
 /// Who asked lately. Many routers carry a query from Wi-Fi to cable but not the other way, so one of
-/// two computers would never hear the other. But whoever asks is there, and can be asked directly.
+/// two computers would never hear the other. But whoever asks is there, and can be asked directly. It also finds
+/// those on the tailnet when Tailscale does not say here who is there.
 pub struct Askers {
-    list: Vec<(std.sys.Ipv4Addr, u64)> = []
+    list: Vec<Asker> = []
 }
 
-pub fn Askers.heard(mut a: Askers, from: std.sys.SocketAddr, now_us: u64) {
+@derive(Copy)
+struct Asker {
+    ip: std.sys.Ipv4Addr
+    seen_us: u64
+    tailnet: bool
+}
+
+pub fn Askers.heard(mut a: Askers, from: std.sys.SocketAddr, now_us: u64, tailnet: bool = false) {
     let .V4 { ip, .. } = from else { return }
-    if a.list.find_index({ x => x.0 == ip }) is .Some(i) {
-        a.list[i] = (ip, now_us)
+    let one = Asker { ip, seen_us: now_us, tailnet }
+    if a.list.find_index({ x => x.ip == ip }) is .Some(i) {
+        a.list[i] = one
     } else if a.list.len() < 64 {
-        a.list.push((ip, now_us))
+        a.list.push(one)
     }
 }
 
-/// Forgets the silent and names the rest.
-pub fn Askers.recent(mut a: Askers, now_us: u64) -> Vec<std.sys.Ipv4Addr> {
-    a.list.retain { x => now_us < x.1 + FORGET_US }
-    [x.0 for x in a.list]
+/// Forgets the silent and names the rest, those on the tailnet only with `far`.
+pub fn Askers.recent(mut a: Askers, now_us: u64, far: bool = false) -> Vec<std.sys.Ipv4Addr> {
+    a.list.retain { x => now_us < x.seen_us + lasts_us(x.tailnet) }
+    [x.ip for x in a.list if far || !x.tailnet]
 }
 
 /// Opens the socket that hears queries, once `join` was called. Only one program per computer can have it.

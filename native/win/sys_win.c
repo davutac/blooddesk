@@ -69,24 +69,34 @@ int32_t bd_is_calm(void) {
     return !moves;
 }
 
-// The adapter on whose own network an address is, `prefer` if that is one of several.
-typedef struct { ULONG index; BOOL own; } Near;
-
-static Near near_by(uint32_t ip, ULONG prefer) {
-    Near found = {0};
+// The adapters with their IPv4 addresses, for the caller to free. NULL if Windows does not say.
+static IP_ADAPTER_ADDRESSES *adapters(void) {
     ULONG size = 32 << 10;
     IP_ADAPTER_ADDRESSES *all = NULL;
     ULONG r = ERROR_BUFFER_OVERFLOW;
     for (int i = 0; i < 4 && r == ERROR_BUFFER_OVERFLOW; i++) {
         free(all);
         all = malloc(size);
-        if (!all) return found;
+        if (!all) return NULL;
         r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, all, &size);
     }
-    for (IP_ADAPTER_ADDRESSES *a = r ? NULL : all; a; a = a->Next) {
-        // Tunnels reach far beyond this network, so they do not count as local. Many of them, like
-        // WireGuard's, call themselves IF_TYPE_PROP_VIRTUAL.
-        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL || a->IfType == IF_TYPE_PROP_VIRTUAL) continue;
+    if (!r) return all;
+    free(all);
+    return NULL;
+}
+
+// Many tunnels, like WireGuard's and Tailscale's, call themselves IF_TYPE_PROP_VIRTUAL.
+static BOOL is_tunnel(const IP_ADAPTER_ADDRESSES *a) { return a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL || a->IfType == IF_TYPE_PROP_VIRTUAL; }
+
+// The adapter on whose own network an address is, `prefer` if that is one of several.
+typedef struct { ULONG index; BOOL own; } Near;
+
+static Near near_by(uint32_t ip, ULONG prefer) {
+    Near found = {0};
+    IP_ADAPTER_ADDRESSES *all = adapters();
+    for (IP_ADAPTER_ADDRESSES *a = all; a; a = a->Next) {
+        // Tunnels reach far beyond this network, so they do not count as local.
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || is_tunnel(a)) continue;
         for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
             if (u->Address.lpSockaddr->sa_family != AF_INET || !u->OnLinkPrefixLength || u->OnLinkPrefixLength > 32) continue;
             uint32_t mine = ntohl(((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr);
@@ -101,6 +111,22 @@ static Near near_by(uint32_t ip, ULONG prefer) {
 }
 
 int32_t bd_is_on_link(uint32_t ip) { return ip >> 24 == 127 || near_by(ip, 0).index != 0; }
+
+// Tailscale's addresses are all in 100.64.0.0/10. Some providers give those out too, but not to a tunnel.
+uint32_t bd_tailnet(uint32_t besides) {
+    uint32_t found = 0;
+    IP_ADAPTER_ADDRESSES *all = adapters();
+    for (IP_ADAPTER_ADDRESSES *a = all; a && !found; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || !is_tunnel(a)) continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u && !found; u = u->Next) {
+            if (u->Address.lpSockaddr->sa_family != AF_INET) continue;
+            uint32_t mine = ntohl(((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr);
+            if (mine >> 22 == 0x191 && mine != besides) found = mine;
+        }
+    }
+    free(all);
+    return found;
+}
 
 // Pick the default routes using both metrics. In particular, do not look for a physical
 // gateway behind a VPN selected as the default route.

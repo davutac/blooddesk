@@ -245,6 +245,9 @@ pub shareable extern service Native {
     fn display_name(key: u32, mut buf: [u8]) -> u32 = "bd_display_name";
     fn screen(mut out: Display) = "bd_screen";
     fn is_on_link(ipv4: u32) -> i32 = "bd_is_on_link";
+    /// The address that Tailscale gave this computer, or another VPN that uses the same ones, unless it is `besides`.
+    /// 0: there is none now.
+    fn tailnet(besides: u32) -> u32 = "bd_tailnet";
     fn network(mut out: Network) = "bd_network";
     fn tune_socket(socket: u64) = "bd_tune_socket";
     fn multicast_from(socket: u64, ipv4: u32) = "bd_multicast_from";
@@ -363,6 +366,8 @@ pub shareable extern service Native {
 /// Tests can substitute the two endpoints' own routes without consulting the test machine.
 pub shareable service Routes {
     fn primary() -> Network;
+    /// As in `Native`.
+    fn tailnet(besides: u32) -> u32;
 }
 
 pub layer LocalRoutes: Routes needs { Native } {
@@ -371,6 +376,8 @@ pub layer LocalRoutes: Routes needs { Native } {
         Native.network(mut n)
         n
     }
+
+    fn tailnet(besides: u32) -> u32 { Native.tailnet(besides) }
 }
 
 /// What a visitor does to this computer. Tests can substitute one that only writes it down. All as in `Native`.
@@ -393,6 +400,8 @@ pub bundle System = {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, Hands, bd.code.Exchange
     // For the shells of visitors.
     pty.PtySys, std.os.Libc
+    // To ask Tailscale.
+    std.sys.Process
 }
 
 /// The payload of the event the last `Native.wait` returned.

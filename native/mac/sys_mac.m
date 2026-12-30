@@ -292,6 +292,20 @@ int32_t bd_is_on_link(uint32_t ip) {
     return found;
 }
 
+// Tailscale's addresses are all in 100.64.0.0/10. Some providers give those out too, but not to a tunnel.
+uint32_t bd_tailnet(uint32_t besides) {
+    struct ifaddrs *all = NULL;
+    uint32_t found = 0;
+    if (getifaddrs(&all)) return 0;
+    for (struct ifaddrs *i = all; i && !found; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_POINTOPOINT)) continue;
+        uint32_t mine = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        if (mine >> 22 == 0x191 && mine != besides) found = mine;
+    }
+    freeifaddrs(all);
+    return found;
+}
+
 void bd_network(BdNetwork *out) {
     *out = (BdNetwork){0};
     @autoreleasepool {

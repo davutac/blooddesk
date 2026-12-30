@@ -419,6 +419,7 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .Go { .. } => s.push("go")
                 .ChangeOwn => s.push("change")
                 .RevealDraft => s.push("reveal")
+                .ToggleOpenTailnet => s.push("open tailnet")
                 .ChangeServer => s.push("change server")
                 .SaveServer => s.push("save server")
                 .GoOn { .. } => s.push("confirm")
@@ -1201,6 +1202,24 @@ test "the settings are one column in the middle, however wide the window is" {
     }
 }
 
+test "the owner's Tailscale devices are only spoken of where there is a tailnet, or to turn that off again" {
+    let row = cards_id().child("sharing").child("own")
+    for (joined, on) in [(false, false), (true, false), (false, true), (true, true)] {
+        let a = bd.app.App { name: "Study", page: .Settings, sharing: .On, width: MIN_W, height: HEIGHT, joined }
+        a.choices.open_tailnet = on
+        let w = ui.Scene.open<bd.app.Msg>(2_048, MIN_W, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        assert w.rect_of(row).is_some() == (joined || on)
+        if joined || on {
+            let said = w.a11y.speak(row)
+            assert said.starts_with("No password for your Tailscale devices") && said.ends_with(", checked") == on
+            assert press(a, row, .None, .None) == "open tailnet"
+        }
+    }
+}
+
 test "the pencil opens the password editor and revealing a draft is optional" {
     let a = bd.app.App { name: "Study", sharing: .On, width: MIN_W, height: MIN_H }
     a.choices.own = true
@@ -1260,6 +1279,32 @@ test "the network grid leaves room for a focus ring and grows with the window" {
         let .Some(field) = w.rect_of(address_id()) else { assert false; return }
         assert last.x + last.w - REACH == button.x + button.w && first.x + REACH == field.x
         assert w.rect_of(tiles.child("line").index(1).child("pc$columns")).is_some()
+    }
+}
+
+test "computers on the tailnet have a heading of their own, below those on this network" {
+    let list = others_id().child("list")
+    let near = bd.app.Spot { key: "aa", name: "Attic", os: bd.wire.OS_MAC, addr: "10.0.0.2" }
+    let far = bd.app.Spot { key: "bb", name: "Barn", os: bd.wire.OS_WINDOWS, addr: "100.64.0.2", tailnet: true }
+    let (here, there) = (list.child("tiles").child("line").index(0).child("aa"), list.child("far tiles").child("line").index(0).child("bb"))
+    for (has_near, has_far) in [(true, true), (true, false), (false, true), (false, false)] {
+        let a = with_tabs(0, WIDTH)
+        if has_far { a.spots.push(far.clone()) }
+        if has_near { a.spots.push(near.clone()) }
+        let w = ui.Scene.open<bd.app.Msg>(1_024, WIDTH, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        assert w.rect_of(here).is_some() == has_near && w.rect_of(there).is_some() == has_far
+        assert w.rect_of(list.child("far")).is_some() == has_far
+        // Without anyone at all it says how to get someone onto this network.
+        assert w.rect_of(list.child("near")).is_some() == (has_near || !has_far)
+        assert w.rect_of(list.child("nobody")).is_some() == (!has_near && !has_far)
+        if has_near && has_far {
+            let (.Some(above), .Some(below)) = (w.rect_of(here), w.rect_of(there)) else { assert false; return }
+            assert above.y + above.h < below.y
+            assert w.a11y.speak(there) == "button, Barn, Windows"
+        }
     }
 }
 

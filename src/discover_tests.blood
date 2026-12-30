@@ -63,3 +63,28 @@ test "whoever asks is asked back until they go quiet" {
     assert a.recent(FORGET_US + 1_000) == [ip(2)]
     assert a.recent(FORGET_US * 3).is_empty()
 }
+
+test "a computer on this network and on the tailnet shows once, with the address of this network" {
+    let all = Peers {}
+    let far = Peer { tailnet: true, ..peer(1, "Barn", 9, 0) }
+    all.heard(far)
+    assert all.shown() == [far.clone()]
+    all.heard(peer(1, "Barn", 2, 1_000))
+    all.heard(Peer { tailnet: true, ..peer(2, "Attic", 8, 1_000) })
+    assert all.shown().map({ p => p.addr.ip().text() }) == ["10.0.0.8", "10.0.0.2"]
+    // It left the house. Those on the tailnet are asked less often, and so are not gone yet.
+    all.forget(FORGET_US + 1_000)
+    assert all.shown().map({ p => p.addr.ip().text() }) == ["10.0.0.8", "10.0.0.9"]
+    assert ASK_FAR_EVERY_US * 2 < FORGET_FAR_US
+    all.forget(FORGET_FAR_US + 1_000)
+    assert all.shown().is_empty()
+}
+
+test "whoever asks over the tailnet is asked back when it is the tailnet's turn" {
+    let a = Askers {}
+    a.heard(std.sys.SocketAddr.v4(ip(2), 5_000), 0)
+    a.heard(std.sys.SocketAddr.v4(ip(3), 5_000), 0, true)
+    assert a.recent(1) == [ip(2)] && a.recent(1, true) == [ip(2), ip(3)]
+    assert a.recent(FORGET_US).is_empty() && a.recent(FORGET_US, true) == [ip(3)]
+    assert a.recent(FORGET_FAR_US, true).is_empty()
+}

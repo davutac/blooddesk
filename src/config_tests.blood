@@ -175,9 +175,9 @@ test "the monitors stay as they were left" {
 
 test "settings stay as they were left, and survive a damaged file" {
     provide { std.sys.MemFs } {
-        save_host("/home", HostConfig { sharing: false, open_lan: true, allow: 7, visitors: [Rule { id: "aa", name: "Ann", allow: 4 }] })?
+        save_host("/home", HostConfig { sharing: false, open_lan: true, open_tailnet: true, allow: 7, visitors: [Rule { id: "aa", name: "Ann", allow: 4 }] })?
         let c = load_host("/home")
-        assert !c.sharing && c.open_lan && c.allow == 7 && c.allow_for("aa") == 4
+        assert !c.sharing && c.open_lan && c.open_tailnet && c.allow == 7 && c.allow_for("aa") == 4
         std.sys.write_text("/home/host.json", "{ \"open_lan\": tr")?
         assert load_host("/home") == HostConfig {}
         assert load_viewer("/nowhere") == ViewerConfig {}
@@ -199,7 +199,7 @@ test "settings of another version are kept" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/host.json", "{\"seed\":\"ab\",\"sharing\":true,\"open_lan\":true,\"allow\":3,\"chosen\":null,\"use_chosen\":false}")?
         let c = load_host("/")
-        assert c.seed == "ab" && c.open_lan && c.allow == 3 && c.visitors.is_empty()
+        assert c.seed == "ab" && c.open_lan && !c.open_tailnet && c.allow == 3 && c.visitors.is_empty()
         // From one that is newer than this.
         std.sys.write_text("/host.json", "{\"seed\":\"ab\",\"allow\":3,\"wine\":{\"red\":[1,2]}}")?
         assert load_host("/").seed == "ab"

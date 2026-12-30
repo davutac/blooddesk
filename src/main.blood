@@ -8,7 +8,7 @@ BloodDesk: a small, fast remote desktop for macOS and Windows.
   blooddesk connect HOST[:PORT]   the same, and visit a computer right away
   blooddesk connect CODE          the same over the internet, with the code from the other computer
   blooddesk host                  share this computer without a window, until Ctrl-C
-  blooddesk find                  list computers on this network
+  blooddesk find                  list computers on this network and on your tailnet
   blooddesk update                get the latest version, if this one is older
   blooddesk service on|off        share this computer in the background from when it starts, or no longer
   blooddesk monitor on|off        set up a virtual monitor on a Windows computer without one, or remove it
@@ -92,7 +92,7 @@ priv fn open_host_config(home: str) -> bd.config.HostConfig needs { std.sys.Fs, 
     c
 }
 
-priv fn window(move start: bd.app.Start) -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+priv fn window(move start: bd.app.Start) -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Env, std.sys.Stdio, ui.WindowHost } {
     let home = start.home.take() ?? bd.config.folder()
     let config = open_host_config(home) catch { _ => return say("cannot write to $home") }
     let desk = bd.host.Desk.new(move config, bd.host.computer_name(), bd.shell.Program.here())
@@ -143,7 +143,7 @@ priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std
 
 priv fn find() -> u8 needs { bd.native.System, std.sys.Stdio } {
     let found = bd.app.find(1_500) catch { _ => return say("cannot search this network") }
-    if found.is_empty() { return say("no computers found on this network") }
+    if found.is_empty() { return say("no computers found on this network or a tailnet") }
     let text = ""
     for p in found { text.push("${p.addr.text()}  ${p.name}\n") }
     tell(text)
@@ -266,7 +266,7 @@ priv fn describe(st: bd.host.Status) -> str {
     "port ${st.port}   password ${st.password}   fingerprint ${st.fingerprint}   ${bd.host.who(st.viewers)}\n"
 }
 
-priv fn selftest(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+priv fn selftest(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Stdio, ui.WindowHost } {
     let o = bd.selftest.Options {}
     let i: u64 = 1
     while i < args.len() {
