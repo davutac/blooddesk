@@ -339,13 +339,15 @@ test "a password is good for nothing once there is a new one, also for someone w
 }
 
 test "nobody is known to be the owner's any more once Tailscale does not answer" {
-    let desk = Desk.new(bd.config.HostConfig {}, "Attic")
-    defer desk.close()
-    let own = bd.tailnet.read_own(bd.tailnet.status("Running", bd.tailnet.others([bd.tailnet.theirs("100.64.0.2", 7)])))
-    desk.learn(own)
-    assert knows_own(desk)
-    desk.learn(.None)
-    assert !knows_own(desk)
+    provide { bd.native.Native } {
+        let desk = Desk.new(bd.config.HostConfig {}, "Attic")
+        defer desk.close()
+        let own = bd.tailnet.read_own(bd.tailnet.status("Running", bd.tailnet.others([bd.tailnet.theirs("100.64.0.2", 7)])))
+        desk.learn(own)
+        assert knows_own(desk)
+        desk.learn(.None)
+        assert !knows_own(desk)
+    }
 }
 
 /// Has the host at `port` see its visitors come from `who`.

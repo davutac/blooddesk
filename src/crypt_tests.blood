@@ -8,7 +8,7 @@ priv fn answer(name: str) -> Answer {
 }
 
 test "a handshake gives both sides matching keys" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let me = Identity.from_seed(random32()?)
         let o = offer()?
         let (reply, host) = accept(o.packet, me, answer("Studio"))?
@@ -36,7 +36,7 @@ test "a handshake gives both sides matching keys" {
 }
 
 test "a tampered reply is refused" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let me = Identity.from_seed(random32()?)
         let o = offer()?
         let (reply, _keys) = accept(o.packet, me, answer("Studio"))?
@@ -52,7 +52,7 @@ test "a tampered reply is refused" {
 }
 
 test "a host cannot ask for a proof that gives the password away, or for all our memory" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let me = Identity.from_seed(random32()?)
         for (cost, fine) in [(1024u32, false), (KDF_MEM_KIB - 1, false), (KDF_MEM_KIB, true), (262_145, false)] {
             let o = offer()?
@@ -68,7 +68,7 @@ priv fn holds(b: [u8], part: [u8]) -> bool {
 }
 
 test "behind a veil, nobody else learns from the reply who the host is" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let me = Identity.from_seed(random32()?)
         let o = offer()?
         let (bare, _k) = accept(o.packet, me, answer("Studio"))?
@@ -93,7 +93,7 @@ test "behind a veil, nobody else learns from the reply who the host is" {
 }
 
 test "replayed, forged and ancient packets are dropped" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let me = Identity.from_seed(random32()?)
         let o = offer()?
         let (reply, host) = accept(o.packet, me, answer("x"))?
@@ -123,9 +123,9 @@ test "replayed, forged and ancient packets are dropped" {
 }
 
 /// Lets packets come in some order, and answers whether each was taken once.
-priv fn taken_once(key: std.crypto.AesGcmKey, mut t: std.Tape) -> bool {
-    let from = Sealer { key: key.clone() }
-    let to = Opener { key: key.clone() }
+priv fn taken_once(mut t: std.Tape) -> bool needs { bd.native.Native } {
+    let from = Sealer { key: [7; 32] }
+    let to = Opener { key: [7; 32] }
     let wire = std.bytes.Bytes.new()
     let plain = std.bytes.Bytes.new()
     let taken = Set.new<u64>()
@@ -145,23 +145,26 @@ priv fn taken_once(key: std.crypto.AesGcmKey, mut t: std.Tape) -> bool {
 }
 
 test "no packet is taken twice, and none that is only a little late is lost" {
-    let key = std.crypto.AesGcmKey.new([7; 32])?
-    verify.property(trials: 500) { mut t => taken_once(key, mut t) }
+    provide { bd.native.Native } { verify.property(trials: 500) { mut t => taken_once(mut t) } }
 }
 
 test "a proof needs the right password, salt and session" {
-    let k = stretch("correct horse", [1; 16], 1024, 1)
-    assert prove(k, [2; 32]) == prove(stretch("correct horse", [1; 16], 1024, 1), [2; 32])
-    assert prove(k, [2; 32]) != prove(k, [3; 32])
-    assert k != stretch("correct horsf", [1; 16], 1024, 1)
-    assert k != stretch("correct horse", [2; 16], 1024, 1)
+    provide { bd.native.Native } {
+        let k = stretch("correct horse", [1; 16], 1024, 1)
+        assert prove(k, [2; 32]) == prove(stretch("correct horse", [1; 16], 1024, 1), [2; 32])
+        assert prove(k, [2; 32]) != prove(k, [3; 32])
+        assert k != stretch("correct horsf", [1; 16], 1024, 1)
+        assert k != stretch("correct horse", [2; 16], 1024, 1)
+    }
 }
 
 test "fingerprints are short and stable" {
-    let f = fingerprint([7; 32])
-    assert f.len() == 14
-    assert f == fingerprint([7; 32])
-    assert f != fingerprint([8; 32])
+    provide { bd.native.Native } {
+        let f = fingerprint([7; 32])
+        assert f.len() == 14
+        assert f == fingerprint([7; 32])
+        assert f != fingerprint([8; 32])
+    }
 }
 
 test "text is cut between characters" {
@@ -170,9 +173,11 @@ test "text is cut between characters" {
 }
 
 test "every computer knows a visitor by something else" {
-    let (ann, bob) = (Identity.from_seed([1; 32]), Identity.from_seed([2; 32]))
-    let (attic, barn) = (Identity.from_seed([3; 32]).public, Identity.from_seed([4; 32]).public)
-    assert ann.known_to(attic) == ann.known_to(attic)
-    assert ann.known_to(attic) != ann.known_to(barn) && ann.known_to(attic) != bob.known_to(attic)
-    assert ann.known_to(attic) != ann.public
+    provide { bd.native.Native } {
+        let (ann, bob) = (Identity.from_seed([1; 32]), Identity.from_seed([2; 32]))
+        let (attic, barn) = (Identity.from_seed([3; 32]).public, Identity.from_seed([4; 32]).public)
+        assert ann.known_to(attic) == ann.known_to(attic)
+        assert ann.known_to(attic) != ann.known_to(barn) && ann.known_to(attic) != bob.known_to(attic)
+        assert ann.known_to(attic) != ann.public
+    }
 }

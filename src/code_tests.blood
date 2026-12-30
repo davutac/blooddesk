@@ -109,7 +109,7 @@ test "the key of a server is long enough and has nothing in it that gets lost on
 }
 
 test "a server of one's own gets a proof of its key for each request, and rooms that nobody finds without it" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let key = "0123456789abcdef"
         let mine = Room.of("K7QF-2MPA", "desk.example.com", key)?
         // The same as in exchange/server/server.test.ts.
@@ -127,7 +127,7 @@ test "a server of one's own gets a proof of its key for each request, and rooms 
 }
 
 test "two computers with one code meet, and nobody in between learns or changes anything" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let rooms = std.sync.Shared.new_mutex<Rooms>(Rooms {})
         defer std.sync.Shared.release_mutex<Rooms>(move rooms)
         let handle = rooms.share()
@@ -165,7 +165,7 @@ test "two computers with one code meet, and nobody in between learns or changes 
 }
 
 test "a name from the network is cut and cleaned" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let r = Room.of("K7QF-2MPA")?
         for (plain, name) in [("\u{3}Ann!", Option<str>.Some("Ann")), ("\u{9}Ann", Option<str>.None), ("", Option<str>.None)] {
             let .Some(sealed) = seal(r.reply, std.bytes.of_str(plain)) else { assert false }

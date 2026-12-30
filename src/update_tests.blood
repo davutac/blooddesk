@@ -5,27 +5,31 @@ const TEST_KEY: str = "b55bf2ffcc6087fcd32592bccb81572e0151139c0464a00a103d9b4b9
 const LINES: str = "blooddesk 1.20.3\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 5 BloodDesk-mac-arm64.zip\n340d600392818df2413382dc7d8325c360d83ea49a262d31760348484bbc10b5 7 BloodDesk-windows-portable.exe\n"
 const SIGNED: str = "9bced9177b78cccfac6a24670e3d6259423793e9116d34a39173047c800ddf5e00d7d44d1befa1b85120ce91808d664cb05757db8ff1d0d8f1045da3439d5c0d"
 
-priv fn read(list: str, file: str) -> Option<Release> { read_list(std.bytes.of_str(list), bd.config.bytes32(TEST_KEY) ?? [0; 32], file) }
+priv fn read(list: str, file: str) -> Option<Release> needs { bd.native.Native } { read_list(std.bytes.of_str(list), bd.config.bytes32(TEST_KEY) ?? [0; 32], file) }
 
 test "a signed list says what there is for each system" {
-    let list = "${LINES}seal $SIGNED\n"
-    let .Some(mac) = read(list, "BloodDesk-mac-arm64.zip") else { assert false; return }
-    let .Some(windows) = read(list, "BloodDesk-windows-portable.exe") else { assert false; return }
-    assert mac.version == "1.20.3" && mac.size == 5 && windows.size == 7
-    assert mac.is_it(std.bytes.of_str("hello")) && !mac.is_it(std.bytes.of_str("hellp")) && !mac.is_it(std.bytes.of_str("hello!"))
-    assert read(list, "BloodDesk-linux.zip").is_none()
+    provide { bd.native.Native } {
+        let list = "${LINES}seal $SIGNED\n"
+        let .Some(mac) = read(list, "BloodDesk-mac-arm64.zip") else { assert false; return }
+        let .Some(windows) = read(list, "BloodDesk-windows-portable.exe") else { assert false; return }
+        assert mac.version == "1.20.3" && mac.size == 5 && windows.size == 7
+        assert mac.is_it(std.bytes.of_str("hello")) && !mac.is_it(std.bytes.of_str("hellp")) && !mac.is_it(std.bytes.of_str("hello!"))
+        assert read(list, "BloodDesk-linux.zip").is_none()
+    }
 }
 
 test "a list that anyone else wrote or changed counts for nothing" {
-    let mac = "BloodDesk-mac-arm64.zip"
-    let good = "${LINES}seal $SIGNED\n"
-    assert read(good, mac).is_some()
-    for bad in [
-        good.replace("1.20.3", "1.20.4"), good.replace(" 5 ", " 6 "), good.replace("arm64.zip\n", "arm64.zip\n\n"), good.replace(SIGNED, "")
-        good.replace(SIGNED[0..2], "00"), "$LINES", "x$good", "", "seal $SIGNED", "\nseal $SIGNED"
-    ] { assert read(bad, mac).is_none() }
-    // Not even with a genuine signature, when it is by another key.
-    assert read_list(std.bytes.of_str(good), bd.config.bytes32(KEY) ?? [0; 32], mac).is_none()
+    provide { bd.native.Native } {
+        let mac = "BloodDesk-mac-arm64.zip"
+        let good = "${LINES}seal $SIGNED\n"
+        assert read(good, mac).is_some()
+        for bad in [
+            good.replace("1.20.3", "1.20.4"), good.replace(" 5 ", " 6 "), good.replace("arm64.zip\n", "arm64.zip\n\n"), good.replace(SIGNED, "")
+            good.replace(SIGNED[0..2], "00"), "$LINES", "x$good", "", "seal $SIGNED", "\nseal $SIGNED"
+        ] { assert read(bad, mac).is_none() }
+        // Not even with a genuine signature, when it is by another key.
+        assert read_list(std.bytes.of_str(good), bd.config.bytes32(KEY) ?? [0; 32], mac).is_none()
+    }
 }
 
 test "this program knows a usable key" { assert bd.config.bytes32(KEY).is_some() && numbers(VERSION).is_some() }

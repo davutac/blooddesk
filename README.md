@@ -41,7 +41,10 @@ control, allow Screen Recording and Accessibility when BloodDesk asks.
   sees their IP addresses, but never the code, the screen or a password. A public server of Cloudflare
   tells them which address their router shows. You can [run your own server](docs/self-hosting.md) instead of
   both.
-- The cryptography comes from Blood's standard library, which **has not been audited**.
+- BloodDesk does not use Blood's own cryptography packages, which Blood itself calls unaudited. It uses C
+  libraries instead: [AWS-LC](https://github.com/aws/aws-lc), and for passwords and codes also the reference
+  implementation of [Argon2](https://github.com/P-H-C/phc-winner-argon2). How BloodDesk uses them
+  **has not been audited** either.
 
 [Using BloodDesk](docs/usage.md) explains every feature and limit, and [Building BloodDesk](docs/building.md)
 how to build and release it.

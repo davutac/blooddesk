@@ -390,8 +390,8 @@ began then, until all visitors have left once.
 
 - Ordinary connections by name or address need an IPv4 route to the host, normally on UDP 47800.
   [Visits with a code](#over-the-internet) can also use IPv6 and use separate UDP ports.
-- Desktop traffic and password proofs are encrypted. Blood’s cryptography and the way codes work
-  **have not been independently audited**.
+- Desktop traffic and password proofs are encrypted, with the cryptography of AWS-LC and Argon2. How BloodDesk
+  uses them and the way codes work **have not been independently audited**.
 - The clipboard carries text up to 4 MB and pictures up to 16 MB as PNG, but no files. When something copied is
   both, such as cells of a table, only the text goes along. Versions up to 0.6.2 only exchange text.
 - What you decide for one visitor is a convenience, not a lock. BloodDesk knows them again by their

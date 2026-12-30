@@ -1,0 +1,123 @@
+/// Every computer that still has the cryptography of Blood's standard library must understand this one, so both have to
+/// answer the same. The other tests have what the standards say.
+namespace bd.awslc
+
+priv fn some(mut t: std.Tape, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0..t.uint_span(0, most) { out.push(t.uint_span(0, 255).to_u8()) }
+    out
+}
+
+priv fn key(mut t: std.Tape) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = t.uint_span(0, 255).to_u8() }
+    out
+}
+
+priv fn hashes_agree(mut t: std.Tape) -> bool needs { bd.native.Native } {
+    let (k, data) = (some(mut t, 100), some(mut t, 300))
+    let long = key(mut t)
+    let okm: [u8; 32] = [0; 32]
+    if (try std.crypto.hkdf_sha256_expand_into(long, "for a test", mut okm)).is_err() { return false }
+    sha256(data) == std.crypto.sha256(data) && hmac(k, data) == std.crypto.hmac_sha256(k, data) &&
+        hmac(k, data) == std.crypto.hkdf_sha256_extract(k, data) && expand(long, "for a test") == okm
+}
+
+priv fn curves_agree(mut t: std.Tape) -> bool needs { bd.native.Native } {
+    let (a, b, data) = (key(mut t), key(mut t), some(mut t, 200))
+    let peer = x25519_public(b)
+    let sig = ed25519_sign(a, data)
+    let public = ed25519_public(a)
+    let changed = sig
+    changed[t.uint_span(0, 63)] ^= 1
+    peer == std.crypto.x25519_public(b) && x25519(a, peer) == (try std.crypto.x25519_shared(a, peer)).ok() &&
+        x25519(a, peer) == x25519(b, x25519_public(a)) &&
+        public == std.crypto.ed25519_public(a) && sig == std.crypto.ed25519_sign_bytes(a, data) &&
+        ed25519_verify(public, data, sig) && !ed25519_verify(public, data, changed)
+}
+
+priv fn sealed_agree(mut t: std.Tape) -> bool needs { bd.native.Native } {
+    let (k, open_part, data) = (key(mut t), some(mut t, 40), some(mut t, 300))
+    let nonce: [u8; 12] = [t.uint_span(0, 255).to_u8(); 12]
+    let Ok(theirs) = try std.crypto.AesGcmKey.new(k) else { return false }
+    let (a, b, back) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    // What is already there stays.
+    for _i in 0..3u64 { a.push_byte(9); b.push_byte(9); back.push_byte(9) }
+    seal(k, nonce, open_part, data, mut a)
+    if (try theirs.seal(nonce, open_part, data, mut b)).is_err() || a.view_range(0, a.len()) != b.view_range(0, b.len()) { return false }
+    let sealed = a.view_range(3, a.len()).to_vec()
+    if !open(k, nonce, open_part, sealed, mut back) || back.view_range(3, back.len()) != data { return false }
+    sealed[t.uint_span(0, sealed.len() - 1)] ^= 1
+    let before = back.len()
+    !open(k, nonce, open_part, sealed, mut back) && back.len() == before
+}
+
+test "hashes are those of the standard library" {
+    provide { bd.native.Native } { verify.property(trials: 300) { mut t => hashes_agree(mut t) } }
+}
+
+test "keys and signatures are those of the standard library" {
+    provide { bd.native.Native } { verify.property(trials: 100) { mut t => curves_agree(mut t) } }
+}
+
+test "what one of them seals the other opens, and nothing that was changed" {
+    provide { bd.native.Native } { verify.property(trials: 300) { mut t => sealed_agree(mut t) } }
+}
+
+test "passwords become the same keys as before" {
+    provide { bd.native.Native } {
+        for (password, mem_kib, iterations) in [("", 8u32, 1u32), ("correct horse", 1024, 3), ("k7m-p2x-9wd", bd.crypt.KDF_MEM_KIB, bd.crypt.KDF_ITERATIONS)] {
+            let theirs: [u8; 32] = [0; 32]
+            std.crypto.argon2id_into(password, [5; 16], mem_kib, iterations, 1, mut theirs)?
+            assert argon2id(password, [5; 16], mem_kib, iterations) == theirs
+        }
+    }
+}
+
+test "answers are those of the standards" {
+    provide { bd.native.Native } {
+        // FIPS 180-4, RFC 4231 (2), RFC 7748 (6.1) and RFC 8032 (7.1, 1).
+        assert std.enc.hex_str(sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert std.enc.hex_str(hmac("Jefe", "what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        let a = bd.config.bytes32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a") ?? [0; 32]
+        let b = bd.config.bytes32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb") ?? [0; 32]
+        assert x25519(b, a) == bd.config.bytes32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+        assert std.enc.hex_str(x25519_public(b)) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        let seed = bd.config.bytes32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") ?? [0; 32]
+        let public = ed25519_public(seed)
+        assert std.enc.hex_str(public) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        assert ed25519_verify(public, "", ed25519_sign(seed, ""))
+    }
+}
+
+test "a key that everybody has the secret of is no key" {
+    provide { bd.native.Native } {
+        for y in [
+            "0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ] {
+            let k = bd.config.bytes32(y) ?? [9; 32]
+            // This fits every eighth message or more, without any secret.
+            let forged: [u8; 64] = [0; 64]
+            forged[0] = 1
+            for sign in [0u8, 128] {
+                k[31] ^= sign
+                for i in 0..100u64 { assert !ed25519_verify(k, "message $i", forged) }
+            }
+        }
+        // The same for a secret between two: everybody would have this one.
+        assert x25519([7; 32], [0; 32]).is_none()
+        let one: [u8; 32] = [0; 32]
+        one[0] = 1
+        assert x25519([7; 32], one).is_none()
+    }
+}
+
+test "only the same is the same" {
+    provide { bd.native.Native } {
+        assert same("", "") && same("proof", "proof")
+        assert !same("proof", "prooF") && !same("proof", "proofs") && !same("", "p")
+    }
+}

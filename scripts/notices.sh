@@ -1,10 +1,14 @@
 #!/bin/bash
 # Writes THIRD-PARTY-NOTICES.txt and src/notices.blood: the licenses that every copy of BloodDesk comes with.
-# Run it after changing LICENSE or moving to another version of Blood, whose own notices it takes.
+# Run it on a Mac after changing LICENSE or moving to another version of Blood or AWS-LC, whose own notices it takes.
+# "blood pkg fetch" has to come first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 blood=$(dirname "$(readlink -f "$(command -v blood)")")
+# Where Blood keeps the libraries that package.blood names by their SHA-256.
+awslc=$(sed -n '/target: "macos-arm64"/,/}/s/^ *sha256: "\(.*\)"$/\1/p' package.blood)
+awslc=${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}/native/$awslc/licenses
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 line() { printf '%.0s-' {1..80}; echo; }
@@ -16,6 +20,12 @@ line() { printf '%.0s-' {1..80}; echo; }
     for file in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
         echo; line; echo "Blood: $file"; line; echo
         cat "$blood/$file"
+    done
+    echo; line; echo
+    echo "BloodDesk also contains AWS-LC and Argon2. What follows is what they come with."
+    for file in NOTICE.aws-lc LICENSE.aws-lc LICENSE.argon2; do
+        echo; line; echo "AWS-LC and Argon2: $file"; line; echo
+        cat "$awslc/$file"
     done
 } >"$work/notices"
 

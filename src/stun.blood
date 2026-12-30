@@ -98,7 +98,7 @@ priv fn Client.give_up(mut c: Client, now: u64) {
     c.due_us = now + RENEW_US
 }
 
-pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> ()) needs { std.sys.Random } {
+pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> ()) needs { bd.native.Native, std.sys.Random } {
     if c.phase is .Idle || c.phase is .Failed || now < c.due_us { return }
     if c.phase is .Looking { c.phase = .Failed; return }
     if c.phase is .Known { c.ask(now) }
@@ -109,7 +109,7 @@ pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> 
     b.push_u32_be(COOKIE)
     b.push_bytes(c.id)
     if !c.key.is_empty() {
-        let proof = std.crypto.hmac_sha256(std.bytes.of_str(c.key), b)
+        let proof = bd.awslc.hmac(std.bytes.of_str(c.key), b)
         b.push_u32_be(PROOF)
         b.push_bytes(proof)
     }

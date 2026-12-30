@@ -128,10 +128,10 @@ priv fn Node.ipv4(n: Node) -> Option<std.sys.Ipv4Addr> {
 
 /// Whose account it is, and where. Those who run a server like Tailscale's themselves count their accounts from 1, so
 /// the number alone could be somebody else's.
-priv fn Said.account(s: Said) -> i64 {
+priv fn Said.account(s: Said) -> i64 needs { bd.native.Native } {
     let me: view Node = s.me ?? return 0
     if !me.is_personal() { return 0 }
-    (std.bytes.load_u64_le(std.crypto.sha256(std.bytes.of_str("${me.owner} ${s.suffix()}")), 0) >> 1).to_i64()
+    (std.bytes.load_u64_le(bd.awslc.sha256(std.bytes.of_str("${me.owner} ${s.suffix()}")), 0) >> 1).to_i64()
 }
 
 priv fn Said.suffix(s: Said) -> str { if s.tailnet is .Some(t) { t.suffix.clone() } else { "" } }
@@ -143,7 +143,7 @@ priv fn said_of(text: str) -> Option<Said> {
 }
 
 /// Who is there. Nothing if Tailscale is not running.
-pub fn read(text: str) -> Option<There> {
+pub fn read(text: str) -> Option<There> needs { bd.native.Native } {
     let said = said_of(text)?
     let out = There { account: said.account() }
     let me: i64 = if said.me is .Some(n) { n.owner } else { 0 }
@@ -159,7 +159,7 @@ pub fn read(text: str) -> Option<There> {
 /// The computers that belong to whoever is signed in here, and the others in the tailnet, by what Tailscale said. These
 /// may get in without a password, so in any doubt there are none. Nothing if Tailscale cannot say, also while it does not
 /// hear which ones were removed.
-pub fn read_own(text: str) -> Option<Own> {
+pub fn read_own(text: str) -> Option<Own> needs { bd.native.Native } {
     let said = said_of(text)?
     let me: view Node = said.me?
     if !me.online { return .None }
