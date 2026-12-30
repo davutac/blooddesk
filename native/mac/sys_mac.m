@@ -306,6 +306,17 @@ uint32_t bd_tailnet(uint32_t besides) {
     return found;
 }
 
+// Connecting a UDP socket sends nothing, but makes the system choose.
+uint32_t bd_source_to(uint32_t ip) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(ip)}, from = {0};
+    socklen_t len = sizeof from;
+    BOOL known = !connect(fd, (struct sockaddr *)&to, sizeof to) && !getsockname(fd, (struct sockaddr *)&from, &len);
+    close(fd);
+    return known ? ntohl(from.sin_addr.s_addr) : 0;
+}
+
 void bd_network(BdNetwork *out) {
     *out = (BdNetwork){0};
     @autoreleasepool {

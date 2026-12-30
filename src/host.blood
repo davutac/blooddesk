@@ -528,20 +528,22 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
     }
 }
 
+/// Without an answer nobody is known to be theirs, whoever was before.
+fn Desk.learn(desk: Desk, own: Option<bd.tailnet.Own>) { desk.own.with { mut o => o = own.clone() ?? bd.tailnet.Own {} } }
+
 /// Keeps asking Tailscale which computers are the owner's, as long as those need no password. Tailscale may take a
 /// moment to answer, so `serve` must not ask it.
 priv fn know_own(desk: Desk) needs { bd.native.System } {
     let next_us: u64 = 0
     while !desk.is_over() {
         let now = bd.link.now_us()
-        if !desk.config.with({ c => c.open_tailnet }) {
+        if desk.config.with({ c => c.own_account }) == 0 {
             if next_us != 0 { desk.own.with { mut o => o = bd.tailnet.Own {} } }
             next_us = 0
         } else if now >= next_us {
             let own = bd.tailnet.look_own()
             next_us = now + if own.is_some() { OWN_EVERY_US } else { OWN_SOON_US }
-            // Without an answer nobody is known to be theirs, whoever was before.
-            desk.own.with { mut o => o = own.clone() ?? bd.tailnet.Own {} }
+            desk.learn(own)
         }
         std.tasks.sleep(std.time.millis(50)) catch { _ => return }
     }
@@ -775,8 +777,12 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
     if !sharing && (invited || !is_ours(from)) { return }
     // Our reply got lost: say the same again.
     if s.callers.find_index({ c => c.client == client && c.link.peer == from && c.link.invited == invited }) is .Some(i) {
-        sock.send(invited, from, s.callers[i].reply)
-        return
+        // Unless it let them in without a password, and now they need one, or it would now go to somebody else.
+        if !(s.callers[i].lock is .Open) || s.door(desk, from, invited).0 is .Open {
+            sock.send(invited, from, s.callers[i].reply)
+            return
+        }
+        let _ = s.callers.try_remove(i)
     }
     if now > s.hellos_from_us + 1_000_000 {
         s.hellos_from_us = now
@@ -808,11 +814,11 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
 
 /// What someone from there has to show right now, and what that is checked against.
 priv fn Server.door(s: Server, desk: Desk, from: std.sys.SocketAddr, invited: bool) -> (bd.password.Lock, Secret) needs { bd.native.Native, bd.native.Routes } {
-    let (open_lan, open_tailnet, chosen) = desk.config.with { c =>
-        (c.open_lan, c.open_tailnet, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
+    let (open_lan, account, chosen) = desk.config.with { c =>
+        (c.open_lan, c.own_account, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
     }
     // The owner has let an invited visitor in already.
-    let open = invited || open_lan && is_local(from) || open_tailnet && desk.own.with({ o => o.has(from) })
+    let open = invited || open_lan && is_local(from) || desk.own.with({ o => o.has(from, account) })
     let lock: bd.password.Lock = if open { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
     (lock, chosen ?? s.rotating)
 }

@@ -12,6 +12,8 @@ pub struct Pretense {
     pub hangs: bool = false
     /// The addresses of this computer on tunnels, as the system lists them.
     pub mine: Vec<u32> = [HERE]
+    /// Another network has a way of its own to all of them.
+    pub astray: bool = false
 }
 
 pub const HERE: u32 = 0x6440_0001
@@ -44,6 +46,9 @@ pub layer Joined(move state: std.sync.Shared<std.sync.Mutex<Pretense>>): bd.nati
         for ip in mine { if ip != besides { return ip } }
         0
     }
+    fn source_to(ipv4: u32) -> u32 {
+        if std.sync.Shared.with_mutex<Pretense, bool>(state, |mut p: Pretense| -> bool { p.astray }) { 0xC0A8_0105 } else { HERE }
+    }
 }
 
 /// Tailscale's program for the terminal.
@@ -75,6 +80,9 @@ pub fn status(state: str, others: str) -> str {
     json("{'Version':'1.106.7','BackendState':'$state','Self':${node("100.64.0.1", "macOS", 7, true)},'Health':[],'Peer':$others}")
 }
 
+/// Who is there, or nobody if Tailscale cannot say.
+priv fn there_by(text: str) -> There { read(text) ?? There {} }
+
 /// Each of `nodes` under a key of its own, as Tailscale has them.
 pub fn others(nodes: [str]) -> str {
     let out = "{"
@@ -95,23 +103,23 @@ test "Macs and Windows computers that are online are asked, one's own first" {
         node("100.64.0.2", "windows", 8, true), node("100.64.0.3", "macOS", 7, true), node("100.64.0.4", "windows", 7, false)
         node("100.64.0.5", "linux", 7, true), node("100.64.0.6", "", 9, true)
     ])
-    assert texts(read(status("Running", there)) ?? []) == ["100.64.0.3", "100.64.0.2", "100.64.0.6"]
+    assert texts(there_by(status("Running", there)).ips) == ["100.64.0.3", "100.64.0.2", "100.64.0.6"]
 }
 
 test "without a tailnet, or with an answer that nobody understands, there is nobody to ask" {
     let one = others([node("100.64.0.2", "windows", 8, true)])
-    assert read(status("Running", one)) is .Some(all) && all.len() == 1
+    assert read(status("Running", one)) is .Some(all) && all.ips.len() == 1
     assert read(status("Stopped", one)).is_none()
     for there in ["null", "{}", others([json("{'Online':true,'TailscaleIPs':null}")]), others([json("{'Online':true,'TailscaleIPs':['fd7a::1','?']}")])] {
         // A tailnet all the same.
-        assert read(status("Running", there)) is .Some(all) && all.is_empty()
+        assert read(status("Running", there)) is .Some(all) && all.ips.is_empty()
     }
     for text in ["", "{}", "The Tailscale GUI failed to start", json("{'BackendState':7}"), status("Running", "[]")] { assert read(text).is_none() }
 }
 
 test "a large tailnet is not asked as a whole" {
     let there = others([node("100.64.1.$i", "windows", if i == 199 { 7 } else { 8 }, true) for i in 0..200u64])
-    let found = read(status("Running", there)) ?? []
+    let found = there_by(status("Running", there)).ips
     assert found.len() == MOST && found[0].text() == "100.64.1.199"
 }
 
@@ -155,6 +163,13 @@ test "when it is not certain who is signed in here, nothing is theirs" {
     assert own(status("Running", others([theirs("100.64.0.2", 7), json("{'UserID':7,'Tags':'tag:server','TailscaleIPs':['100.64.0.3']}")]))).is_none()
 }
 
+test "nobody's account is signed in on a computer that belongs to nobody" {
+    assert there_by(status("Running", "null")).account == 7 && there_by(status("Stopped", "null")).account == 0
+    for more in ["", ",'UserID':0", ",'UserID':7,'Tags':['tag:server']"] {
+        assert there_by(json("{'BackendState':'Running','Self':{'TailscaleIPs':['100.64.0.1']$more}}")) == There {}
+    }
+}
+
 test "an address says nothing about whose computer it is once this one has another address there" {
     let state = std.sync.Shared.new_mutex<Pretense>(Pretense {})
     defer std.sync.Shared.release_mutex<Pretense>(move state)
@@ -165,8 +180,25 @@ test "an address says nothing about whose computer it is once this one has anoth
         // The second is that of another VPN, or of another tailnet, wherever the system lists it.
         for (mine, is_theirs) in [([HERE].to_vec(), true), ([HERE, HERE + 9].to_vec(), false), ([HERE + 9, HERE].to_vec(), false), ([HERE + 9].to_vec(), false), ([0u32].to_vec(), false)] {
             std.sync.Shared.with_mutex<Pretense, ()>(state, |mut p: Pretense| { p.mine = mine.clone() })
-            assert o.has(theirs) == is_theirs
+            assert o.has(theirs, 7) == is_theirs
         }
+        std.sync.Shared.with_mutex<Pretense, ()>(state, |mut p: Pretense| { p.mine = [HERE] })
+        // Only the account that is meant.
+        assert o.has(theirs, 7) && !o.has(theirs, 8) && !o.has(theirs, 0) && !(Own { account: 0, ..o.clone() }).has(theirs, 0)
+        // Tailscale has no other addresses, whatever it says.
+        let odd = std.sys.Ipv4Addr.parse("198.51.100.7")?
+        assert !(Own { ips: [odd], ..o.clone() }).has(std.sys.SocketAddr.v4(odd, 47_800), 7)
+        // This network would get what is meant for them.
+        std.sync.Shared.with_mutex<Pretense, ()>(state, |mut p: Pretense| { p.astray = true })
+        assert !o.has(theirs, 7)
+    }
+}
+
+test "the system says which address packets leave from" {
+    provide { bd.native.Native, bd.native.LocalRoutes } {
+        assert bd.native.Routes.source_to(0x7F00_0001) == 0x7F00_0001
+        // Nothing leaves for there.
+        assert bd.native.Routes.source_to(0xFFFF_FFFF) != 0x7F00_0001
     }
 }
 

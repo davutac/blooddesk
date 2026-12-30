@@ -70,9 +70,20 @@ pub enum Way {
     Relay(str)
 }
 
+/// Who is there, by what Tailscale said.
+@derive(Eq, Show)
+pub struct There {
+    /// The account that is signed in to Tailscale here. 0: this computer belongs to nobody.
+    pub account: i64 = 0
+    /// The Macs and Windows computers, those of the same account first.
+    pub ips: Vec<std.sys.Ipv4Addr> = []
+}
+
 /// The computers of whoever is signed in to Tailscale on this one, without this one.
 @derive(Eq, Show)
 pub struct Own {
+    /// The account they are signed in to.
+    account: i64 = 0
     /// The address of this one, by the same answer.
     at: u32 = 0
     ips: Vec<std.sys.Ipv4Addr> = []
@@ -103,16 +114,15 @@ priv fn said_of(text: str) -> Option<Said> {
     if said.state == "Running" { .Some(move said) } else { .None }
 }
 
-/// The Macs and Windows computers that are there, by what Tailscale said: those of the person at this one first.
-/// Nothing if it is not running.
-pub fn read(text: str) -> Option<Vec<std.sys.Ipv4Addr>> {
+/// Who is there. Nothing if Tailscale is not running.
+pub fn read(text: str) -> Option<There> {
     let said = said_of(text)?
-    let out: Vec<std.sys.Ipv4Addr> = []
+    let (me, personal) = if said.me is .Some(n) { (n.owner, n.is_personal()) } else { (0i64, false) }
+    let out = There { account: if personal { me } else { 0 } }
     let .Some(others) = said.others else { return .Some(out) }
-    let me = if said.me is .Some(n) { n.owner } else { 0 }
     for own in [true, false] {
         others.for_each { _key, n =>
-            if (n.owner == me) == own && n.may_share() && out.len() < MOST && n.ipv4() is .Some(ip) { out.push(ip) }
+            if (n.owner == me) == own && n.may_share() && out.ips.len() < MOST && n.ipv4() is .Some(ip) { out.ips.push(ip) }
         }
     }
     .Some(out)
@@ -124,8 +134,9 @@ pub fn read_own(text: str) -> Option<Own> {
     let said = said_of(text)?
     let me = said.me?
     let out = Own { at: me.ipv4()?.bits() }
-    let .Some(others) = said.others else { return .Some(out) }
     if !me.is_personal() { return .Some(out) }
+    out.account = me.owner
+    let .Some(others) = said.others else { return .Some(out) }
     others.for_each { _key, n =>
         if n.owner == me.owner && n.is_personal() && n.ipv4() is .Some(ip) { out.ips.push(ip) }
     }
@@ -151,18 +162,22 @@ pub fn has(a: std.sys.SocketAddr) -> bool needs { bd.native.Native, bd.native.Ro
     is_one(ip) && bd.native.Routes.tailnet(0) != 0 && bd.native.Native.is_on_link(ip.bits()) == 0
 }
 
-/// Whether that is one of them. Another VPN may give the same addresses to other people, so there must be none, and this
-/// computer must still be where it was when Tailscale said so.
-pub fn Own.has(o: Own, a: std.sys.SocketAddr) -> bool needs { bd.native.Native, bd.native.Routes } {
+/// Whether that is one of them, and they are of `account`. Another VPN may give the same addresses to other people, so
+/// there must be none, and this computer must still be where it was when Tailscale said so.
+///
+/// Anyone can write any address on a packet. Only its owner gets the answer, and without that nobody gets in, but only if
+/// the answer goes through the tunnel. A network can send it elsewhere, by offering a way of its own to that address.
+pub fn Own.has(o: Own, a: std.sys.SocketAddr, account: i64) -> bool needs { bd.native.Native, bd.native.Routes } {
     let .V4 { ip, .. } = a else { return false }
-    o.ips.contains(ip) && has(a) && bd.native.Routes.tailnet(0) == o.at && bd.native.Routes.tailnet(o.at) == 0
+    if account == 0 || o.account != account || !o.ips.contains(ip) || !has(a) { return false }
+    bd.native.Routes.tailnet(0) == o.at && bd.native.Routes.tailnet(o.at) == 0 && bd.native.Routes.source_to(ip.bits()) == o.at
 }
 
 /// Tailscale's addresses are all in 100.64.0.0/10.
 pub fn is_one(ip: std.sys.Ipv4Addr) -> bool { ip.bits() >> 22 == 0x191 }
 
 /// Asks Tailscale who is there. Nothing while this computer is in no tailnet.
-pub fn look() -> Option<Vec<std.sys.Ipv4Addr>> needs { bd.native.Routes, std.sys.Clock, std.sys.Process } {
+pub fn look() -> Option<There> needs { bd.native.Routes, std.sys.Clock, std.sys.Process } {
     if bd.native.Routes.tailnet(0) == 0 { .None } else { read(ask(ANSWER_US)) }
 }
 

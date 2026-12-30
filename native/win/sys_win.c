@@ -128,6 +128,12 @@ uint32_t bd_tailnet(uint32_t besides) {
     return found;
 }
 
+uint32_t bd_source_to(uint32_t ip) {
+    SOCKADDR_INET to = {.Ipv4 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(ip)}}, from = {0};
+    MIB_IPFORWARD_ROW2 route;
+    return GetBestRoute2(NULL, 0, NULL, &to, 0, &route, &from) ? 0 : ntohl(from.Ipv4.sin_addr.s_addr);
+}
+
 // Pick the default routes using both metrics. In particular, do not look for a physical
 // gateway behind a VPN selected as the default route.
 void bd_network(BdNetwork *out) {

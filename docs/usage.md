@@ -58,15 +58,18 @@ type a computer's Tailscale name or address.
   until one shows up, and half a minute if it has only just joined the tailnet.
 - **Passwords.** A tailnet can have other people in it, so it does not count as your own network, and they need the
   password. "No password for your Tailscale devices" in Settings lets in the devices that are signed in to the same
-  Tailscale account as this computer. It is off until you turn it on, and only there while Tailscale is running.
+  Tailscale account as this computer. It is off until you turn it on, and only there while Tailscale is running. It
+  only counts for the account that is signed in when you turn it on, not for another one that is signed in here later.
   - Whoever uses one of those devices gets in, also with another user account on it. So does everyone whose traffic it
     passes on under its own address, which a router can be set up to do. Turn it on only if that is fine for every device
     in your account.
   - Devices of other people, also those shared with you, still need the password. So do devices with a
     [tag](https://tailscale.com/docs/features/tags), because they belong to nobody, and all of them if this computer has one.
-  - A device you have just added is usually known within half a minute. While Tailscale does not answer, everyone needs the
-    password. The same goes while another VPN on this computer uses addresses that start with 100.64 to 100.127 too,
-    because then they do not say whose device it is.
+  - A device you have just added is usually known within half a minute, and one you have removed no longer counts after
+    that. Turning the setting off does not end a visit that is already running.
+  - Everyone needs the password when it is not certain whose device it is: while Tailscale does not answer, while another
+    VPN on this computer uses addresses that start with 100.64 to 100.127 too, and while the network this computer is on
+    [draws such addresses to itself](https://tailscale.com/blog/tunnelvision-analysis).
 - **Subnet routers.** If one on your own network lets the tailnet into it, whoever comes that way has the
   [address of the router](https://tailscale.com/docs/features/subnet-routers#disable-snat). To BloodDesk they are on your
   own network, and "No password on this network" lets them in without one.

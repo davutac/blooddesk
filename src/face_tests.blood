@@ -1204,15 +1204,17 @@ test "the settings are one column in the middle, however wide the window is" {
 
 test "the owner's Tailscale devices are only spoken of where there is a tailnet, or to turn that off again" {
     let row = cards_id().child("sharing").child("own")
-    for (joined, on) in [(false, false), (true, false), (false, true), (true, true)] {
-        let a = bd.app.App { name: "Study", page: .Settings, sharing: .On, width: MIN_W, height: HEIGHT, joined }
-        a.choices.open_tailnet = on
+    // The last one is on, but for somebody else's.
+    for (account, own_account, on) in [(0i64, 0i64, false), (7, 0, false), (0, 7, true), (7, 7, true), (8, 7, false)] {
+        let a = bd.app.App { name: "Study", page: .Settings, sharing: .On, width: MIN_W, height: HEIGHT, account }
+        a.choices.own_account = own_account
         let w = ui.Scene.open<bd.app.Msg>(2_048, MIN_W, HEIGHT)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-        assert w.rect_of(row).is_some() == (joined || on)
-        if joined || on {
+        let shown = account != 0 || own_account != 0
+        assert w.rect_of(row).is_some() == shown
+        if shown {
             let said = w.a11y.speak(row)
             assert said.starts_with("No password for your Tailscale devices") && said.ends_with(", checked") == on
             assert press(a, row, .None, .None) == "open tailnet"

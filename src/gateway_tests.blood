@@ -3,6 +3,7 @@ namespace bd.gateway
 pub layer Route(move profile: bd.native.Network): bd.native.Routes {
     fn primary() -> bd.native.Network { profile }
     fn tailnet(besides: u32) -> u32 { 0 }
+    fn source_to(ipv4: u32) -> u32 { 0 }
 }
 
 test "the router client is idle without a request" {

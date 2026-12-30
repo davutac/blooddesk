@@ -248,6 +248,8 @@ pub shareable extern service Native {
     /// The address that Tailscale gave this computer, or another VPN that uses the same ones, unless it is `besides`.
     /// 0: there is none now.
     fn tailnet(besides: u32) -> u32 = "bd_tailnet";
+    /// The address of this computer that packets to `ipv4` leave from now. 0: there is no way there.
+    fn source_to(ipv4: u32) -> u32 = "bd_source_to";
     fn network(mut out: Network) = "bd_network";
     fn tune_socket(socket: u64) = "bd_tune_socket";
     fn multicast_from(socket: u64, ipv4: u32) = "bd_multicast_from";
@@ -368,6 +370,7 @@ pub shareable service Routes {
     fn primary() -> Network;
     /// As in `Native`.
     fn tailnet(besides: u32) -> u32;
+    fn source_to(ipv4: u32) -> u32;
 }
 
 pub layer LocalRoutes: Routes needs { Native } {
@@ -378,6 +381,8 @@ pub layer LocalRoutes: Routes needs { Native } {
     }
 
     fn tailnet(besides: u32) -> u32 { Native.tailnet(besides) }
+
+    fn source_to(ipv4: u32) -> u32 { Native.source_to(ipv4) }
 }
 
 /// What a visitor does to this computer. Tests can substitute one that only writes it down. All as in `Native`.
