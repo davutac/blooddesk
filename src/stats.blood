@@ -5,8 +5,9 @@ namespace bd.stats
 pub const WINDOW_US: u64 = 1_000_000
 /// The clocks of two computers drift apart, so an old comparison makes way for a new one.
 const COMPARED_US: u64 = 10_000_000
-/// More frames than this are never on their way through a decoder.
-const HANDED_MAX: u64 = 64
+/// Of what is remembered until the next time the numbers are told: at most 120 frames come in a second, and those that
+/// are not shown stay for another one.
+const KEPT_MAX: u64 = 512
 const NOTHING: str = "–"
 
 /// When one frame was captured on the host's clock, decoded, and shown, on this one's.
@@ -27,7 +28,8 @@ pub enum Sound {
     Off
     /// Not allowed there.
     Refused
-    /// How much of it waits to be played, and how often it ran out since the program started.
+    /// How much of it waits to be played, 0 while there is nothing to hear, and how often it ran out since the
+    /// program started.
     On { held_us: u32, gaps: u32 }
 }
 
@@ -36,39 +38,83 @@ pub struct Known {
     pub picture: str = ""
     /// What the host aims at.
     pub fps: u32 = 0
-    pub rtt_us: u32 = 0
     pub queue_us: u32 = 0
     /// A server carries the visit.
     pub relayed: bool = false
     /// The visit goes over a tailnet, and how, once Tailscale has said so.
     pub tailnet: bool = false
     pub way: Option<bd.tailnet.Way> = .None
-    /// Packets that came, and those of them that had to be sent again, since the visit began.
-    pub received: u64 = 0
-    pub repaired: u64 = 0
+    /// Bytes that came since the visit began.
+    pub total: u64 = 0
     pub sound: Sound = .Off
 }
 
 pub struct Meter {
     pub from_us: u64 = 0
-    pub bytes: u64 = 0
+    /// Bytes of video.
+    pub video: u64 = 0
+    /// Bytes of everything, and packets. Each has a number, one more than the one before, so a gap is a loss.
+    bytes: u64 = 0
+    packets: u64 = 0
+    highest: u64 = 0
+    /// The highest number when the counting began, and how many came of the time before that. What is missing there may
+    /// only be late, so it does not count as lost until this time is over too.
+    before: u64 = 0
+    older: u64 = 0
+    settled: u64 = 0
+    /// The packet that came last is the newest.
+    in_order: bool = true
     frames: u64 = 0
-    /// Totals when the counting began.
-    received: u64 = 0
-    repaired: u64 = 0
-    gaps: u32 = 0
+    /// When the sound was first heard of.
+    gaps: Option<u32> = .None
+    trips: Vec<u32> = []
     handed: Vec<Handed> = []
+    /// The newest frame that was shown by the last time. The system may still tell about older ones after that.
+    reached: Option<u32> = .None
+    /// What the host said about frames that have yet to be shown, and what it aims at, once it has said so.
+    made: Vec<bd.wire.Made> = []
+    aim: Option<u32> = .None
     /// The host's clock minus this one's, the round trip it took to find out, and when that was.
     ahead: Option<u32> = .None
     trip_us: u32 = 0
     compared_us: u64 = 0
 }
 
-/// Takes note of a frame that goes to the decoder at `at_us`.
-pub fn Meter.hand(mut m: Meter, ts: u32, at_us: u32) {
+/// Takes note of a packet of `len` bytes. Its number comes from the host, which may say anything.
+pub fn Meter.arrive(mut m: Meter, number: u64, len: u64) {
+    if m.highest == 0 {
+        m.highest = number.saturating_sub(1)
+        m.before = m.highest
+        m.older = m.highest
+    }
+    m.bytes += len
+    if number > m.before { m.packets += 1 } else if number > m.older { m.settled += 1 }
+    m.in_order = number >= m.highest
+    m.highest = std.num.max(m.highest, number)
+}
+
+/// Takes note of a round trip. The host can answer as often as it likes.
+pub fn Meter.echo(mut m: Meter, trip_us: u32) {
+    if m.trips.len() < KEPT_MAX { m.trips.push(trip_us) }
+}
+
+/// Takes note of a frame that goes to the decoder at `at_us`. In the background nobody draws it, so it cannot be skipped.
+pub fn Meter.hand(mut m: Meter, ts: u32, at_us: u32, front: bool = true) {
     m.frames += 1
-    if m.handed.len() == HANDED_MAX { let _ = m.handed.try_remove(0) }
+    if !front {
+        m.handed.clear()
+        return
+    }
+    if m.handed.len() == KEPT_MAX { let _ = m.handed.try_remove(0) }
     m.handed.push(Handed { ts, at_us })
+}
+
+/// Takes note of what the host says about the latest frame it made. On a still screen that stays the same one.
+pub fn Meter.hear(mut m: Meter, one: bd.wire.Made) {
+    if m.in_order || m.aim.is_none() { m.aim = .Some(one.kbps) }
+    if m.made.any({ x => x.ts == one.ts }) { return }
+    if m.made.len() == KEPT_MAX { let _ = m.made.try_remove(0) }
+    m.made.push(one)
 }
 
 /// Compares clocks: the question left at `sent`, the host's clock said `there`, and the answer was here
@@ -81,47 +127,84 @@ pub fn Meter.compare(mut m: Meter, sent: u32, there: u32, back: u32, now_us: u64
     m.compared_us = now_us
 }
 
-/// The numbers since the last call, a line for each with its name, a tab and its value. Then it starts
-/// counting anew.
+/// The numbers since the last call, a line for each with its name, a tab and its value. An empty line sets those
+/// apart that belong together. Then it starts counting anew.
 pub fn Meter.tell(mut m: Meter, now_us: u64, k: Known, shown: [Shown]) -> str {
     let spent = now_us - m.from_us
     let begun = m.from_us != 0 && spent > 0
+    let making: Vec<u32> = []
+    let sending: Vec<u32> = []
     let decoding: Vec<u32> = []
+    let drawing: Vec<u32> = []
     let ready: Vec<u32> = []
     let seen: Vec<u32> = []
+    let newest: Option<u32> = .None
     for s in shown {
         // A picture drawn again, for a new size say, is no new frame.
         let .Some(i) = m.handed.find_index({ h => h.ts == s.ts }) else { continue }
-        decoding.push(since(m.handed[i].at_us, s.decoded_us))
+        let at_us = m.handed[i].at_us
         let _ = m.handed.try_remove(i)
-        if m.ahead is .Some(ahead) {
-            ready.push(since(s.ts, s.decoded_us.wrapping_add(ahead)))
-            if s.shown_us != 0 { seen.push(since(s.ts, s.shown_us.wrapping_add(ahead))) }
-        }
+        if newest.is_none() || bd.wire.after(s.ts, newest ?? s.ts) { newest = .Some(s.ts) }
+        decoding.push(since(at_us, s.decoded_us))
+        if s.shown_us != 0 { drawing.push(since(s.decoded_us, s.shown_us)) }
+        let took: Option<u32> = if m.made.find_index({ x => x.ts == s.ts }) is .Some(j) { .Some(m.made[j].took_us) } else { .None }
+        if took is .Some(us) { making.push(us) }
+        let .Some(ahead) = m.ahead else { continue }
+        ready.push(since(s.ts, s.decoded_us.wrapping_add(ahead)))
+        if s.shown_us != 0 { seen.push(since(s.ts, s.shown_us.wrapping_add(ahead))) }
+        if took is .Some(us) { sending.push(since(s.ts.wrapping_add(us), at_us.wrapping_add(ahead))) }
     }
-    let got = k.received - m.received
-    let lost = k.repaired - m.repaired
-    let delay = if !seen.is_empty() || ready.is_empty() { middle(move seen) } else { "${middle(move ready)} until decoded" }
-    let lines: Vec<(str, str)> = [
-        ("Picture", if k.picture.is_empty() { NOTHING } else { k.picture.clone() })
-        ("Frame rate", if begun { "${(m.frames * 1_000_000 + spent / 2) / spent} of ${k.fps} fps" } else { NOTHING })
-        ("Bitrate", if begun { "${tenths(m.bytes * 8_000 / spent)} Mbit/s" } else { NOTHING })
-        ("Delay", delay)
-        ("Decoding", middle(move decoding))
-        ("Round trip", if k.relayed { "${ms(k.rtt_us)}, relayed" } else { ms(k.rtt_us) })
-    ]
-    // It explains the round trip.
-    if k.tailnet { lines.push(("Tailscale", way(k.way))) }
-    lines.push(("Network queue", ms(k.queue_us)))
-    lines.push(("Packet loss", if got == 0 { NOTHING } else { "${tenths(lost * 100_000 / got)}%" }))
-    lines.push(("Sound", m.sound(k.sound, begun)))
+    // A newer one took their place before the screen came round to them.
+    let skipped: u64 = 0
+    if m.reached is .Some(n) {
+        let waiting = m.handed.len()
+        m.handed.retain { h => bd.wire.after(h.ts, n) }
+        m.made.retain { x => bd.wire.after(x.ts, n) }
+        skipped = waiting - m.handed.len()
+    }
+    // Far more than ever come in a second, and little enough to count with.
+    let all = std.num.min(m.before - m.older, 0xFFFF_FFFF)
+    let lost = all.saturating_sub(m.settled)
+    let video = if begun { tenths(m.video * 8_000 / spent) } else { "" }
+    let delay = if !seen.is_empty() || ready.is_empty() { spread(move seen) } else { "${middle(move ready)} until decoded" }
+    let queue = if m.trips.is_empty() { NOTHING } else { ms(k.queue_us) }
+
+    let lines: Vec<str> = []
+    line(mut lines, "Picture", if k.picture.is_empty() { NOTHING } else { k.picture })
+    let fps = if begun { "${(m.frames * 1_000_000 + spent / 2) / spent} of ${k.fps} fps" } else { NOTHING }
+    line(mut lines, "Frame rate", if skipped == 0 { fps } else { "$fps, $skipped skipped" })
+    line(mut lines, "Bitrate", if !begun { NOTHING } else if m.aim is .Some(kbps) { "$video of ${tenths(kbps.to_u64())} Mbit/s" } else { "$video Mbit/s" })
+    lines.push("")
+    line(mut lines, "Delay", delay)
+    // An older host does not say what it takes.
+    if m.aim.is_some() {
+        line(mut lines, "  Encoding", middle(move making))
+        line(mut lines, "  Transfer", middle(move sending))
+    }
+    line(mut lines, "  Decoding", middle(move decoding))
+    line(mut lines, "  Display", middle(move drawing))
+    lines.push("")
+    line(mut lines, "Round trip", spread(std.mem.take(mut m.trips)))
+    if k.relayed || !k.tailnet { line(mut lines, "Route", if k.relayed { "relayed" } else { "direct" }) }
+    if k.tailnet { line(mut lines, "Tailscale", way(k.way)) }
+    line(mut lines, "Network queue", queue)
+    line(mut lines, "Packet loss", if all == 0 { NOTHING } else { "${tenths(lost * 100_000 / all)}%" })
+    line(mut lines, "Received", if begun { "${tenths(m.bytes * 8_000 / spent)} Mbit/s, ${amount(k.total)} in all" } else { "${amount(k.total)} in all" })
+    lines.push("")
+    line(mut lines, "Sound", m.sound(k.sound))
     m.from_us = now_us
+    m.reached = newest
+    m.video = 0
     m.bytes = 0
+    m.older = m.before
+    m.settled = m.packets
+    m.before = m.highest
+    m.packets = 0
     m.frames = 0
-    m.received = k.received
-    m.repaired = k.repaired
-    std.text.join(lines.map({ l => "${l.0}\t${l.1}" }), "\n")
+    std.text.join(lines, "\n")
 }
+
+priv fn line(mut all: Vec<str>, name: str, value: str) { all.push("$name\t$value") }
 
 /// How Tailscale gets there. The region is the short name that Tailscale has for it.
 priv fn way(w: Option<bd.tailnet.Way>) -> str {
@@ -133,21 +216,22 @@ priv fn way(w: Option<bd.tailnet.Way>) -> str {
     }
 }
 
-/// Counts gaps from when the numbers were first wanted.
-priv fn Meter.sound(mut m: Meter, now: Sound, begun: bool) -> str {
+/// Counts gaps from when the numbers were first wanted, or the sound was, if that came later.
+priv fn Meter.sound(mut m: Meter, now: Sound) -> str {
     match now {
         .Off => "off"
         .Refused => "not allowed"
         .On { held_us, gaps } => {
-            if !begun { m.gaps = gaps }
-            let n = gaps.wrapping_sub(m.gaps)
-            "${ms(held_us)} buffered, ${if n == 0 { "no gaps" } else if n == 1 { "1 gap" } else { "$n gaps" }}"
+            let from = m.gaps ?? gaps
+            m.gaps = .Some(from)
+            let n = gaps.wrapping_sub(from)
+            "${if held_us == 0 { "silent" } else { "${ms(held_us)} buffered" }}, ${if n == 0 { "no gaps" } else if n == 1 { "1 gap" } else { "$n gaps" }}"
         }
     }
 }
 
 /// From one moment to a later one. Two clocks never agree entirely, so it may come out just below zero.
-priv fn since(from: u32, to: u32) -> u32 {
+pub fn since(from: u32, to: u32) -> u32 {
     let d = to.wrapping_sub(from)
     if d.cast_signed() < 0 { 0 } else { d }
 }
@@ -156,6 +240,19 @@ priv fn middle(move us: Vec<u32>) -> str {
     if us.is_empty() { return NOTHING }
     us.sort()
     ms(us[us.len() / 2])
+}
+
+/// The middle one, and the worst: a moment that stutters does not show in the middle.
+priv fn spread(move us: Vec<u32>) -> str {
+    if us.is_empty() { return NOTHING }
+    us.sort()
+    let (half, worst) = (ms(us[us.len() / 2]), ms(us[us.len() - 1]))
+    if half == worst { half } else { "$half, up to $worst" }
+}
+
+/// Of data, as the systems count it: a megabyte is a million bytes.
+priv fn amount(bytes: u64) -> str {
+    if bytes < 1_000_000_000 { "${tenths(bytes / 1_000)} MB" } else { "${tenths(bytes / 1_000_000)} GB" }
 }
 
 priv fn ms(us: u32) -> str { "${tenths(us.to_u64())} ms" }

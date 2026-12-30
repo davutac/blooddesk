@@ -65,7 +65,7 @@ type the new one into the computers that should go on.
 
 Once the host clicks Allow, both computers try every direct route for three seconds. Only if none works does
 the visit go through your server. It stays there until it ends, and **Statistics** says "relayed"
-next to the round trip. The server passes on encrypted packets. It cannot see or change what is in them,
+as its route. The server passes on encrypted packets. It cannot see or change what is in them,
 and they do not tell it the name of your computer.
 
 A relayed visit uses your server's traffic, and once in each direction: a picture of 20 Mbit/s is 20 in and

@@ -8,47 +8,216 @@ priv fn value(text: str, name: str) -> str {
     ""
 }
 
+/// A frame every 16 ms, captured on a clock that runs a million microseconds ahead of the one here. It takes 4 ms to
+/// make, 2 ms to come, 3 ms to decode and 9 ms to show.
+priv fn frame(i: u32) -> (u32, Shown) {
+    let ts = 2_000_000 + i * 16_000
+    (ts - 1_000_000 + 6_000, Shown { ts, decoded_us: ts - 1_000_000 + 9_000, shown_us: ts - 1_000_000 + 18_000 })
+}
+
 test "a second of frames becomes numbers, and the next one starts from nothing" {
     let m = Meter {}
-    let k = Known { picture: "2560 × 1440, AV1", fps: 60, rtt_us: 2_140, queue_us: 0, received: 1_000, repaired: 10 }
-    // Before the first second there is nothing to count.
+    let k = Known { picture: "2560 × 1440, AV1", fps: 60, queue_us: 1_500 }
+    // Before the first second there is nothing to count, and nothing is made up.
     let first = m.tell(5_000_000, k, [])
     assert value(first, "Picture") == "2560 × 1440, AV1"
-    assert value(first, "Frame rate") == "–" && value(first, "Bitrate") == "–" && value(first, "Delay") == "–"
-    assert value(first, "Round trip") == "2.1 ms"
-    let other = Meter {}
-    assert value(other.tell(1, Known { rtt_us: 2_100, relayed: true }, []), "Round trip") == "2.1 ms, relayed"
-    // This clock runs a million microseconds behind the host's.
+    for name in ["Frame rate", "Bitrate", "Delay", "  Decoding", "  Display", "Round trip", "Network queue", "Packet loss"] {
+        assert value(first, name) == "–"
+    }
+    assert value(first, "Received") == "0.0 MB in all"
     m.compare(100, 1_000_000 + 1_100, 2_100, 5_000_000)
     let shown: Vec<Shown> = []
     for i in 0..58u32 {
-        let ts = 2_000_000 + i * 16_000
-        m.hand(ts, ts - 1_000_000 + 6_000)
-        shown.push(Shown { ts, decoded_us: ts - 1_000_000 + 9_000, shown_us: ts - 1_000_000 + 18_000 })
+        let (at_us, one) = frame(i)
+        m.hand(one.ts, at_us)
+        // The host is only asked now and then.
+        if i % 3 == 0 { m.hear(bd.wire.Made { ts: one.ts, took_us: 4_000, kbps: 60_000 }) }
+        shown.push(one)
     }
-    m.bytes = 2_925_000
-    k.received = 3_000
-    k.repaired = 15
+    // One of them had to wait for the screen.
+    shown[30].shown_us += 13_200
+    for trip in [2_100u32, 9_800, 2_000] { m.echo(trip) }
+    for i in 1..=2_000u64 { m.arrive(i, 1_250) }
+    m.video = 2_925_000
+    k.total = 1_234_567_890
     let text = m.tell(6_000_000, k, shown)
     assert value(text, "Frame rate") == "58 of 60 fps"
-    assert value(text, "Bitrate") == "23.4 Mbit/s"
-    assert value(text, "Decoding") == "3.0 ms"
-    assert value(text, "Delay") == "18.0 ms"
-    assert value(text, "Packet loss") == "0.3%"
+    assert value(text, "Bitrate") == "23.4 of 60.0 Mbit/s"
+    assert value(text, "Delay") == "18.0 ms, up to 31.2 ms"
+    assert value(text, "  Encoding") == "4.0 ms" && value(text, "  Transfer") == "2.0 ms"
+    assert value(text, "  Decoding") == "3.0 ms" && value(text, "  Display") == "9.0 ms"
+    assert value(text, "Round trip") == "2.1 ms, up to 9.8 ms"
+    assert value(text, "Network queue") == "1.5 ms"
+    // What is missing may still come.
+    assert value(text, "Packet loss") == "–"
+    assert value(text, "Received") == "20.0 Mbit/s, 1.2 GB in all"
     let still = m.tell(7_000_000, k, [])
-    assert value(still, "Frame rate") == "0 of 60 fps" && value(still, "Bitrate") == "0.0 Mbit/s"
-    assert value(still, "Packet loss") == "–"
+    assert value(still, "Frame rate") == "0 of 60 fps" && value(still, "Bitrate") == "0.0 of 60.0 Mbit/s"
+    assert value(still, "Received") == "0.0 Mbit/s, 1.2 GB in all"
+    for name in ["Delay", "  Encoding", "  Transfer", "Round trip"] { assert value(still, name) == "–" }
+    assert value(still, "Packet loss") == "0.0%"
 }
 
-test "a visit over a tailnet says how Tailscale gets there, and no other visit speaks of it" {
+test "an older host does not say what it takes, and nobody guesses" {
     let m = Meter {}
-    assert !m.tell(1, Known {}, []).contains("Tailscale")
+    m.compare(100, 1_000_000 + 1_100, 2_100, 5_000_000)
+    let _ = m.tell(5_000_000, Known {}, [])
+    let (at_us, one) = frame(0)
+    m.hand(one.ts, at_us)
+    m.video = 1_000_000
+    let text = m.tell(6_000_000, Known {}, [one])
+    assert value(text, "Bitrate") == "8.0 Mbit/s" && value(text, "Delay") == "18.0 ms"
+    assert !text.contains("Encoding") && !text.contains("Transfer")
+}
+
+test "what the host says counts for the frame it is about, and once" {
+    let m = Meter {}
+    m.compare(100, 1_000_000 + 1_100, 2_100, 5_000_000)
+    // Of one that was never seen here, say from the visitor before.
+    m.hear(bd.wire.Made { ts: 77, took_us: 900_000, kbps: 1_000 })
+    let shown: Vec<Shown> = []
+    for i in 0..3u32 {
+        let (at_us, one) = frame(i)
+        m.hand(one.ts, at_us)
+        shown.push(one)
+        for _again in 0..5u64 { m.hear(bd.wire.Made { ts: one.ts, took_us: 1_000 * (i + 1), kbps: 1_000 }) }
+    }
+    assert m.made.len() == 4
+    assert value(m.tell(1_000_000, Known {}, shown), "  Encoding") == "2.0 ms"
+    let _ = m.tell(2_000_000, Known {}, [])
+    assert m.made.is_empty()
+    // It goes on about the last one while the screen is still.
+    for _i in 0..1_000u64 { m.hear(bd.wire.Made { ts: 9, took_us: 1, kbps: 1 }) }
+    assert m.made.len() == 1
+}
+
+test "what the host takes counts before the clocks are compared, and an older answer does not turn its aim back" {
+    let m = Meter {}
+    let _ = m.tell(1_000_000, Known {}, [])
+    let (at_us, one) = frame(0)
+    m.hand(one.ts, at_us)
+    m.arrive(1, 100)
+    m.arrive(3, 100)
+    m.hear(bd.wire.Made { ts: one.ts, took_us: 4_000, kbps: 12_000 })
+    m.arrive(2, 100)
+    m.hear(bd.wire.Made { ts: one.ts - 1, took_us: 9_000, kbps: 20_000 })
+    let text = m.tell(2_000_000, Known {}, [one])
+    assert value(text, "  Encoding") == "4.0 ms" && value(text, "  Transfer") == "–"
+    assert value(text, "Bitrate") == "0.0 of 12.0 Mbit/s"
+}
+
+test "a frame that a newer one replaced was skipped, and one that is on its way was not" {
+    let m = Meter {}
+    let _ = m.tell(1_000_000, Known {}, [])
+    let shown: Vec<Shown> = []
+    for i in 0..10u32 {
+        let (at_us, one) = frame(i)
+        m.hand(one.ts, at_us)
+        // The last ones are not there yet.
+        if i != 3 && i != 5 && i < 8 { shown.push(one) }
+    }
+    // Windows tells in any order, and has yet to say something about the fifth.
+    shown.reverse()
+    assert value(m.tell(2_000_000, Known { fps: 60 }, shown), "Frame rate") == "10 of 60 fps"
+    let late = [frame(8).1, frame(5).1, frame(9).1]
+    let text = m.tell(3_000_000, Known { fps: 60 }, late)
+    assert value(text, "Frame rate") == "0 of 60 fps, 1 skipped" && value(text, "  Decoding") == "3.0 ms"
+    // Each of them once.
+    assert value(m.tell(4_000_000, Known { fps: 60 }, []), "Frame rate") == "0 of 60 fps"
+    assert m.handed.is_empty()
+}
+
+test "a screen that was still for longer than half the clock goes round skips nothing" {
+    let m = Meter {}
+    let one = Shown { ts: 1_000, decoded_us: 5_000, shown_us: 9_000 }
+    m.hand(one.ts, 2_000)
+    let _ = m.tell(1_000_000, Known {}, [one])
+    let _ = m.tell(2_000_000, Known {}, [])
+    m.hand(0x9000_0000, 0x9000_1000)
+    assert !m.tell(3_000_000, Known {}, []).contains("skipped") && m.handed.len() == 1
+}
+
+test "every frame of a fast second counts, the first ones too" {
+    let m = Meter {}
+    m.compare(0, 0, 0, 1)
+    let _ = m.tell(1_000_000, Known {}, [])
+    let shown: Vec<Shown> = []
+    for i in 0..120u32 {
+        let ts = 1_000_000 + i * 8_333
+        m.hand(ts, ts + 2_000)
+        // It stutters at the start.
+        if i == 0 || i > 9 { shown.push(Shown { ts, decoded_us: ts + 4_000, shown_us: ts + (if i == 0 { 80_000 } else { 8_000 }) }) }
+    }
+    let text = m.tell(2_000_000, Known { fps: 120 }, shown)
+    assert value(text, "Frame rate") == "120 of 120 fps" && value(text, "Delay") == "8.0 ms, up to 80.0 ms"
+    assert value(m.tell(3_000_000, Known { fps: 120 }, []), "Frame rate") == "0 of 120 fps, 9 skipped"
+}
+
+test "in the background frames still come, and none is skipped" {
+    let m = Meter {}
+    let _ = m.tell(1_000_000, Known {}, [])
+    for i in 0..60u32 {
+        let (at_us, one) = frame(i)
+        // It goes to the back halfway.
+        m.hand(one.ts, at_us, i < 30)
+    }
+    assert value(m.tell(2_000_000, Known { fps: 60 }, []), "Frame rate") == "60 of 60 fps"
+    let (at_us, back) = frame(60)
+    m.hand(back.ts, at_us)
+    let _ = m.tell(3_000_000, Known { fps: 60 }, [back])
+    assert !m.tell(4_000_000, Known { fps: 60 }, []).contains("skipped")
+}
+
+test "a gap in the numbers of the packets is a loss, whatever was in them, unless it is filled in time" {
+    let m = Meter {}
+    // It may have begun long ago.
+    for i in 5_001..=5_100u64 { m.arrive(i, 100) }
+    assert value(m.tell(1_000_000, Known {}, []), "Packet loss") == "–"
+    for i in 5_101..=5_300u64 {
+        if i % 50 != 0 { m.arrive(i, 100) }
+    }
+    assert value(m.tell(2_000_000, Known {}, []), "Packet loss") == "0.0%"
+    // Two of those three were only late.
+    m.arrive(5_150, 100)
+    m.arrive(5_250, 100)
+    for i in 5_300..=5_400u64 {
+        if i < 5_301 || i > 5_303 { m.arrive(i, 100) }
+    }
+    assert value(m.tell(3_000_000, Known {}, []), "Packet loss") == "0.5%"
+    // Too late, and no replacement for one that is lost now.
+    m.arrive(5_200, 100)
+    assert value(m.tell(4_000_000, Known {}, []), "Packet loss") == "3.0%"
+    assert value(m.tell(5_000_000, Known {}, []), "Packet loss") == "–"
+    // A host can say anything.
+    for i in [0u64, std.u64.MAX, 1] { m.arrive(i, 100) }
+    let _ = m.tell(6_000_000, Known {}, [])
+    assert value(m.tell(7_000_000, Known {}, []), "Packet loss") == "100.0%"
+    for _i in 0..2_000u64 { m.echo(1) }
+    assert m.trips.len() == KEPT_MAX
+    let n = Meter {}
+    n.arrive(0, 100)
+    n.arrive(std.u64.MAX, 100)
+    for at in 1..4u64 { let _ = n.tell(at, Known {}, []) }
+}
+
+test "amounts of data stay short" {
+    assert amount(0) == "0.0 MB" && amount(12_340_000) == "12.3 MB"
+    assert amount(999_900_000) == "999.9 MB" && amount(1_000_000_000) == "1.0 GB" && amount(250_000_000_000) == "250.0 GB"
+}
+
+test "a visit says how it gets there, over a tailnet the way Tailscale has found" {
+    let m = Meter {}
+    let direct = m.tell(1, Known {}, [])
+    assert value(direct, "Route") == "direct" && !direct.contains("Tailscale")
+    assert value(m.tell(1, Known { relayed: true }, []), "Route") == "relayed"
     // It has not said yet.
     assert value(m.tell(1, Known { tailnet: true }, []), "Tailscale") == "–"
     for (way, words) in [(bd.tailnet.Way.Direct, "direct"), (.Peer, "through a peer relay"), (.Relay("fra"), "relayed (fra)")] {
-        let names = [line.split("\t")[0].clone() for line in m.tell(1, Known { tailnet: true, way: .Some(way.clone()) }, []).lines()]
-        assert names[5..8] == ["Round trip", "Tailscale", "Network queue"]
-        assert value(m.tell(1, Known { tailnet: true, way: .Some(way.clone()) }, []), "Tailscale") == words
+        let text = m.tell(1, Known { tailnet: true, way: .Some(way.clone()) }, [])
+        let all = [line.split("\t")[0].clone() for line in text.lines()]
+        let at = all.find_index({ n => n == "Round trip" }) ?? 0
+        assert all[at..at + 3] == ["Round trip", "Tailscale", "Network queue"]
+        assert value(text, "Tailscale") == words
     }
 }
 
@@ -59,7 +228,7 @@ test "a picture drawn again is not another frame, and one without a time still s
     let again = [Shown { ts: 1_000, decoded_us: 5_000, shown_us: 0 }, Shown { ts: 1_000, decoded_us: 900_000, shown_us: 0 }]
     let text = m.tell(1_000_000, Known {}, again)
     assert value(text, "Delay") == "4.0 ms until decoded"
-    assert value(text, "Decoding") == "2.0 ms"
+    assert value(text, "  Decoding") == "2.0 ms" && value(text, "  Display") == "–"
 }
 
 test "the quickest round trip decides how far apart the clocks are, until it is old" {
@@ -70,8 +239,8 @@ test "the quickest round trip decides how far apart the clocks are, until it is 
     assert m.ahead == .Some(49_000)
     m.compare(5_000, 55_500, 6_000, 30)
     assert m.ahead == .Some(50_000)
-    m.compare(5_000, 65_000, 25_000, 30 + COMPARED_US)
-    assert m.ahead == .Some(50_000)
+    m.compare(5_000, 66_000, 25_000, 30 + COMPARED_US)
+    assert m.ahead == .Some(51_000)
     // Clocks of 32 bits wrap around.
     let w = Meter {}
     w.compare(std.u32.MAX - 9, 500, 10, 10)
@@ -82,7 +251,7 @@ test "the quickest round trip decides how far apart the clocks are, until it is 
 test "frames that never come out of the decoder do not pile up" {
     let m = Meter {}
     for i in 0..1_000u32 { m.hand(i, i) }
-    assert m.handed.len() == HANDED_MAX && m.handed[0].ts == 936
+    assert m.handed.len() == KEPT_MAX && m.handed[0].ts == 488
 }
 
 test "sound says how much of it waits, and how often it ran out since the numbers are shown" {
@@ -93,4 +262,11 @@ test "sound says how much of it waits, and how often it ran out since the number
     assert value(n.tell(1_000_000, Known { sound: .On { held_us: 26_000, gaps: 7 } }, []), "Sound") == "26.0 ms buffered, no gaps"
     assert value(n.tell(2_000_000, Known { sound: .On { held_us: 31_250, gaps: 8 } }, []), "Sound") == "31.3 ms buffered, 1 gap"
     assert value(n.tell(3_000_000, Known { sound: .On { held_us: 40_000, gaps: 10 } }, []), "Sound") == "40.0 ms buffered, 3 gaps"
+    // Nothing plays there now.
+    assert value(n.tell(4_000_000, Known { sound: .On { held_us: 0, gaps: 10 } }, []), "Sound") == "silent, 3 gaps"
+    // Wanted only later: what ran out in another visit is not of this one.
+    let o = Meter {}
+    let _ = o.tell(1_000_000, Known {}, [])
+    let _ = o.tell(2_000_000, Known {}, [])
+    assert value(o.tell(3_000_000, Known { sound: .On { held_us: 26_000, gaps: 7 } }, []), "Sound") == "26.0 ms buffered, no gaps"
 }

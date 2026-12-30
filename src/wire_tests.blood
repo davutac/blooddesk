@@ -67,6 +67,14 @@ test "reports and moves round trip" {
     let r = std.bytes.Reader.new(out.view_of()[1..])
     assert Report.read(mut r) == .Some(rep)
     out.clear()
+    let made = Made { ts: 0xFFFF_FFF0, took_us: 6_100, kbps: 60_000 }
+    made.write(mut out)
+    assert out.view_of()[0] == F_MADE
+    let e = std.bytes.Reader.new(out.view_of()[1..])
+    assert Made.read(mut e) == .Some(made)
+    let part = std.bytes.Reader.new(out.view_of()[1..12])
+    assert Made.read(mut part) == .None
+    out.clear()
     let m = Move { seq: 5, x: 1, y: 65535 }
     m.write(mut out)
     let q = std.bytes.Reader.new(out.view_of()[1..])

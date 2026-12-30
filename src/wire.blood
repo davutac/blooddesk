@@ -37,6 +37,8 @@ pub const F_PONG: u8 = 9
 /// A question with the viewer's clock, and the answer: that again, and the host's. A host from before
 /// this existed does not answer.
 pub const F_CLOCK: u8 = 10
+/// Comes with that answer: a `Made`. A viewer from before this existed passes over it.
+pub const F_MADE: u8 = 11
 
 // What the host lets a viewer do. The host enforces these; the viewer only displays them.
 pub const ALLOW_MOUSE: u8 = 1
@@ -327,6 +329,32 @@ pub fn Report.read(mut r: std.bytes.Reader) -> Option<Report> {
     let rtt_us = r.u32_le()?
     let need_key = r.bool()?
     .Some(Report { kbps, loss, queue_us, rtt_us, need_key })
+}
+
+/// The latest frame of the host, for the viewer's statistics.
+@derive(Copy, Eq, Show)
+pub struct Made {
+    /// Capture time, as in the packets of the frame.
+    pub ts: u32 = 0
+    /// From then until it was ready to be sent.
+    pub took_us: u32 = 0
+    /// What the encoder is set to.
+    pub kbps: u32 = 0
+}
+
+pub fn Made.write(m: Made, mut out: std.bytes.Bytes) {
+    out.push_byte(F_MADE)
+    out.push_u32_le(m.ts)
+    out.push_u32_le(m.took_us)
+    out.push_u32_le(m.kbps)
+}
+
+/// Reads one whose `F_MADE` byte is already consumed.
+pub fn Made.read(mut r: std.bytes.Reader) -> Option<Made> {
+    let ts = r.u32_le()?
+    let took_us = r.u32_le()?
+    let kbps = r.u32_le()?
+    .Some(Made { ts, took_us, kbps })
 }
 
 /// A pointer position, in 65535ths of the shared display. Moves are not resent: a newer one is on

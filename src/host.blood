@@ -159,6 +159,8 @@ pub struct Desk {
     displays_changed: Atomic<bool>
     /// Kilobits per second the encoder is set to.
     kbps: Atomic<u32>
+    /// The latest frame, and which monitor it shows, as `bd.native.Display.key`.
+    made: std.sync.Mutex<Option<(u32, bd.wire.Made)>>
 }
 
 /// `config` must have its identity. `program` is what visitors who may have a terminal get, as `bd.shell.Program.here`.
@@ -187,13 +189,15 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Opti
         capture_lost: Atomic.new(false)
         displays_changed: Atomic.new(false)
         kbps: Atomic.new(0)
+        made: std.sync.Mutex.new(.None)
     }
 }
 
 priv fn Desk.is_over(d: Desk) -> bool { d.stop.load(.Acquire) || d.over.load(.Acquire) }
 
 pub fn Desk.close(move d: Desk) {
-    let Desk { config, status, orders, askers, own, mail, lookup, links, history, shells, .. } = move d
+    let Desk { config, status, orders, askers, own, mail, lookup, links, history, shells, made, .. } = move d
+    let _ = std.sync.Mutex.into_inner(move made)
     let _ = std.sync.Mutex.into_inner(move config)
     let _ = std.sync.Mutex.into_inner(move orders)
     let _ = std.sync.Mutex.into_inner(move status)
@@ -1455,7 +1459,21 @@ priv fn Server.on_guest(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64
         told.push_bytes(body)
         told.push_u32_le(bd.native.Native.clock_us())
         desk.on_link(session) { mut l => l.send(sock, told) }
+        desk.on_link(session) { mut l =>
+            if latest(desk, l.screens) is .Some(one) {
+                told.clear()
+                one.write(mut told)
+                l.send(sock, told)
+            }
+        }
     }
+}
+
+/// What there is to say about the latest frame to someone who may see `screens`. Like the frame itself, it goes to nobody
+/// who may not see that monitor, also right after everyone went on to another one.
+priv fn latest(desk: Desk, screens: bd.config.Screens) -> Option<bd.wire.Made> {
+    let .Some((screen, one)) = desk.made.with({ m => m }) else { return .None }
+    if screens.sees(screen) { .Some(one) } else { .None }
 }
 
 /// Tells one viewer, or all, which sizes the display they look at can take.
@@ -2195,6 +2213,8 @@ priv fn pump(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
         if ev.kind == bd.native.VIDEO {
             let count = bd.video.chunk_count(data.len())
             if count == 0 || count > bd.video.MAX_CHUNKS { continue }
+            let one = bd.wire.Made { ts: ev.ts, took_us: bd.stats.since(ev.ts, bd.native.Native.clock_us()), kbps: desk.kbps.load(.Relaxed) }
+            desk.made.with { mut m => m = .Some((ev.c, one)) }
             frame = frame.wrapping_add(1)
             let head = bd.video.Head { key: ev.a != 0, codec: ev.b, frame, index: 0, count: count.to_u16(), ts: ev.ts }
             // A viewer can ask for a lost chunk before the whole frame has gone out.

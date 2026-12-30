@@ -1633,8 +1633,14 @@ priv fn draw_row(s: bd.app.Spot, open: Option<Open>, w: f32, mut v: ui.View<bd.a
 priv fn draw_stats(t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
     if t.face.stats.is_empty() { return }
     let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(GROUND, 0.82)), radius: 8.0 })
-    v.col("stats", ui.Box { style: panel, w: pt(276.0), pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+    v.col("stats", ui.Box { style: panel, w: pt(312.0), pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+        let at: u64 = 0
         for line in t.face.stats.lines() {
+            at += 1
+            if line.is_empty() {
+                v.spacer("gap$at", .Fill, pt(8.0))
+                continue
+            }
             let parts = line.split("\t")
             if parts.len() != 2 {
                 v.text_box(line, line, .Fill, pt(18.0), label(12.0, 0xECECEC, mut v))

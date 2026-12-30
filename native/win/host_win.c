@@ -1485,7 +1485,7 @@ static DWORD WINAPI capture(void *unused) {
     while (ok) {
         AcquireSRWLockExclusive(&orders);
         BdCapture next = want;
-        BOOL end = ending, asked = key_wanted;
+        BOOL end = ending, asked = key_wanted, again_from_now = FALSE;
         key_wanted = FALSE;
         ReleaseSRWLockExclusive(&orders);
         if (end) break;
@@ -1514,13 +1514,15 @@ static DWORD WINAPI capture(void *unused) {
             ok = (e = open_encoder(&s.gpu, &c, FALSE)) != NULL;
             if (!ok) break;
             e->key = s.shows;
-            key = TRUE, fresh = ts != 0;
+            key = again_from_now = TRUE;
         }
         if (asked) {
             // On a still screen no new frame is coming, so send the last one again.
-            key = TRUE, fresh = ts != 0, due = bd_clock_us();
+            key = again_from_now = TRUE, due = bd_clock_us();
             pointer_hash = 0;
         }
+        // It is on its way since now, however long ago it first appeared. One that has yet to go out keeps its time.
+        if (again_from_now && ts && !fresh) ts = bd_clock_us(), fresh = TRUE;
         set_hearing(c.audio && !c.synthetic);
         if (!c.synthetic && !until(pointer_at)) {
             pointer_at = bd_clock_us() + 33000;

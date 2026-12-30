@@ -501,7 +501,7 @@ void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *data, size_t len
 
 void bd_sound_told(uint32_t view, BdHeard *out) {
     BdSound *s = &sounds[side_of(pane_of(view))];
-    *out = (BdHeard){bd_sound_get(&s->held) * 125 / 6, bd_sound_get(&s->gaps)};
+    *out = (BdHeard){bd_sound_held(s) * 125 / 6, bd_sound_get(&s->gaps)};
 }
 
 // ---------------------------------------------------------------- canvas
@@ -757,14 +757,17 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
 @implementation BdStats
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)p { return nil; }
-// Names in grey, values and whole sentences in white, one under the other.
+// Names in grey, values and whole sentences in white, one under the other. An empty line is a small gap.
 - (NSAttributedString *)lines {
     NSMutableParagraphStyle *columns = [NSMutableParagraphStyle new];
     columns.tabStops = @[ [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:104 options:@{}] ];
     columns.minimumLineHeight = columns.maximumLineHeight = 18;
     NSFont *font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     NSMutableAttributedString *all = [[NSMutableAttributedString alloc] initWithString:self.text attributes:@{NSFontAttributeName : font, NSParagraphStyleAttributeName : columns, NSForegroundColorAttributeName : grey(0x9E, 1)}];
+    NSMutableParagraphStyle *gap = [NSMutableParagraphStyle new];
+    gap.minimumLineHeight = gap.maximumLineHeight = 8;
     [self.text enumerateSubstringsInRange:NSMakeRange(0, self.text.length) options:NSStringEnumerationByLines usingBlock:^(NSString *line, NSRange r, NSRange whole, BOOL *stop) {
+        if (!r.length) [all addAttribute:NSParagraphStyleAttributeName value:gap range:whole];
         NSUInteger tab = [line rangeOfString:@"\t"].location;
         if (tab == NSNotFound) tab = 0;
         [all addAttribute:NSForegroundColorAttributeName value:grey(0xEC, 1) range:NSMakeRange(r.location + tab, r.length - tab)];
@@ -774,7 +777,7 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
 - (void)setText:(NSString *)text {
     _text = [text copy];
     self.accessibilityLabel = text;
-    self.frame = NSMakeRect(12, 12, 276, ceil([[self lines] boundingRectWithSize:NSMakeSize(1000, 1000) options:NSStringDrawingUsesLineFragmentOrigin].size.height) + 18);
+    self.frame = NSMakeRect(12, 12, 312, ceil([[self lines] boundingRectWithSize:NSMakeSize(1000, 1000) options:NSStringDrawingUsesLineFragmentOrigin].size.height) + 18);
     self.needsDisplay = YES;
 }
 - (void)drawRect:(NSRect)dirty {

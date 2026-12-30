@@ -110,6 +110,12 @@ static inline int bd_sound_put(BdSound *s, const uint8_t *data, uint32_t frames,
 // Forgets what has not been played. Same thread as `bd_sound_put`.
 static inline void bd_sound_drop(BdSound *s) { bd_sound_set(&s->skip, s->in); }
 
+// How many frames wait to be played, or 0 while nothing plays. After a drop the speaker may have stopped, and never say
+// so itself. Any thread.
+static inline uint32_t bd_sound_held(const BdSound *s) {
+    return (int32_t)(bd_sound_get(&s->skip) - bd_sound_get(&s->out)) > 0 ? 0 : bd_sound_get(&s->held);
+}
+
 static inline void bd_sound_say(BdSound *s, int16_t *to, float l, float r) {
     float v[2] = {l, r};
     if (s->jumped) {
@@ -189,8 +195,8 @@ static inline void bd_sound_play(BdSound *s, int16_t *to, uint32_t n) {
             s->calm = 0;
             if (s->spare > BD_SPARE) s->spare -= 48;
         }
-        bd_sound_set(&s->held, have);
     }
+    bd_sound_set(&s->held, s->playing ? have : 0);
     bd_sound_set(&s->out, out);
 }
 

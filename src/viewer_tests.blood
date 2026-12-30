@@ -68,6 +68,36 @@ test "why nothing happens over there" {
     }
 }
 
+test "news about the host neither cuts the counting short nor hides the numbers" {
+    provide { std.sys.Host, bd.native.Native } {
+        let me = bd.crypt.Identity.from_seed([7; 32])
+        let a = bd.crypt.Answer { session: 1, identity: me.public, salt: [0; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Open, name: "Attic" }
+        let (_reply, keys) = bd.crypt.accept(bd.crypt.offer()?.packet, me, a)?
+        let bd.crypt.Keys { opener, .. } = move keys
+        let s = Session { session: 1, opener: move opener, host: "Attic", heard_us: 1, fps: 60 }
+        let seat = Seat.new(1)
+        defer seat.close()
+        seat.stats.store(true, .Release)
+        Session.tell_stats(mut s, seat, 1_000_000)
+        for i in 0..60u32 { s.meter.hand(i, i) }
+        Session.tell_stats(mut s, seat, 2_000_000)
+        assert number(seat, "Frame rate") == "60 of 60 fps"
+        // Five milliseconds later one frame more is no 200 a second.
+        s.meter.hand(60, 60)
+        s.away = bd.wire.AWAY_INPUT
+        Session.tell_stats(mut s, seat, 2_005_000)
+        assert seat.look().stats.starts_with(away_words(bd.wire.AWAY_INPUT)) && number(seat, "Frame rate") == "60 of 60 fps"
+        Session.tell_stats(mut s, seat, 3_000_000)
+        assert number(seat, "Frame rate") == "1 of 60 fps"
+        seat.stats.store(false, .Release)
+        Session.tell_stats(mut s, seat, 3_001_000)
+        assert seat.look().stats == away_words(bd.wire.AWAY_INPUT)
+        s.away = bd.wire.AWAY_NOT
+        Session.tell_stats(mut s, seat, 3_002_000)
+        assert seat.look().stats.is_empty()
+    }
+}
+
 /// Whether something becomes true within `ms` milliseconds.
 priv fn within(ms: u64, is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
     for _i in 0..ms / 20 {
@@ -152,6 +182,15 @@ priv fn asked(state: std.sync.Shared<std.sync.Mutex<bd.tailnet.Pretense>>) -> u6
     std.sync.Shared.with_mutex<bd.tailnet.Pretense, u64>(state, |mut p: bd.tailnet.Pretense| -> u64 { p.asked })
 }
 
+/// What the numbers over the picture say about `name`.
+priv fn number(seat: Seat, name: str) -> str {
+    for line in seat.look().stats.lines() {
+        let parts = line.split("\t")
+        if parts[0] == name { return parts[1].clone() }
+    }
+    ""
+}
+
 @tag("video")
 test "a visit over a tailnet asks Tailscale for the way only while someone looks at the numbers" {
     let state = std.sync.Shared.new_mutex<bd.tailnet.Pretense>(bd.tailnet.Pretense {})
@@ -183,6 +222,10 @@ test "a visit over a tailnet asks Tailscale for the way only while someone looks
                 assert asked(state) == 0 && seat.look().stats.is_empty()
                 seat.stats.store(true, .Release)
                 assert within(4_000) { seat.look().stats.contains("Tailscale\tdirect") }
+                // The host says its part, and all of them together are measured.
+                for name in ["  Encoding", "  Transfer", "  Decoding", "Round trip"] { assert within(4_000) { number(seat, name).contains(" ms") } }
+                assert within(4_000) { number(seat, "Bitrate").contains(" of ") && number(seat, "Received").contains(" Mbit/s, ") }
+                assert within(4_000) { number(seat, "Delay").ends_with(" until decoded") && number(seat, "Packet loss") == "0.0%" }
                 seat.stats.store(false, .Release)
                 assert within(4_000) { seat.look().stats.is_empty() && seat.way.with { w => w.is_none() } }
                 lead(state, port, "")
