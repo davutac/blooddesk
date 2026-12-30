@@ -190,6 +190,7 @@ priv fn draw_own(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.View<b
         }
         if t.face.stage is .Reconnecting { draw_lost(t, own.width, own.height, !own.full, mut v) }
         if a.options is .Some(d) && d.tab == t.id { draw_options(a, d, own.width, own.height, mut v) }
+        if a.editing is .Some(e) && e.line.tab() == t.id { draw_editing(a, e, own.width, own.height, mut v) }
     }
 }
 
@@ -254,6 +255,7 @@ priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         if a.options is .Some(d) && d.tab == a.front { draw_options(a, d, a.width, a.height, mut v) }
         if a.offer && offers(a) is .Button && a.update.doing is .Nothing { draw_price(a, mut v) }
         if a.picking is .Some(p) && a.front == 0 { draw_monitors(a, p, mut v) }
+        if a.editing is .Some(e) && e.line.tab() == a.front { draw_editing(a, e, a.width, a.height, mut v) }
     }
 }
 
@@ -1462,8 +1464,8 @@ priv fn draw_connect(a: bd.app.App, shift: f32, mut v: ui.View<bd.app.Msg>) {
 priv fn draw_go(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let ready = a.wants_go()
     v.row("go", ui.Box { h: pt(FIELD_H), gap: NEAR, pad: ui.Insets.xy(GUTTER, 0.0) }) { mut v =>
-        let style = field_style(address_id(), a.to.is_empty(), mut v)
-        v.field("to", "Name, IP address or code", a.to, ui.FieldSpec { h: pt(FIELD_H), style }) { move text => bd.app.Msg.To { text } }
+        let style = field_style(address_id(), a.to.value.is_empty(), mut v)
+        text_line("to", "Name, IP address or code", .To, a.to, ui.FieldSpec { h: pt(FIELD_H), style }, mut v)
         if ready { v.on_key(.Enter, ui.Mods {}, .Go { tab: 0 }) }
         main_button("connect", "Connect", 96.0, FIELD_H, ready, .Go { tab: 0 }, mut v)
     }
@@ -2346,15 +2348,15 @@ priv fn after(label: str, tab: u32, mut v: ui.View<bd.app.Msg>) {
 }
 
 priv fn draw_password(t: bd.app.Tab, chosen: bool, mut v: ui.View<bd.app.Msg>) {
-    let empty = if chosen { t.hidden.text.is_empty() } else { t.typed.trim().is_empty() }
+    let empty = if chosen { t.hidden.text.is_empty() } else { t.typed.value.trim().is_empty() }
     v.spacer("air0", pt(1.0), pt(10.0))
     v.row("password", ui.Box { w: pt(PROMPT_W), h: pt(FIELD_H), gap: 8.0 }) { mut v =>
         let style = field_style(v.scope_id().child(if chosen { "hidden" } else { "typed" }), empty, mut v)
         let spec = ui.FieldSpec { h: pt(FIELD_H), style }
         if chosen {
-            v.text_field("hidden", "Password", t.hidden.dots, spec) { move change => bd.app.Msg.TypedHidden { tab: t.id, change } }
+            text_line("hidden", "Password", .Hidden { tab: t.id }, t.hidden.dots, spec, mut v)
         } else {
-            v.field("typed", "Password", t.typed, spec) { move text => bd.app.Msg.Typed { tab: t.id, text } }
+            text_line("typed", "Password", .Typed { tab: t.id }, t.typed, spec, mut v)
         }
         if !empty { v.on_key(.Enter, ui.Mods {}, .Go { tab: t.id }) }
         main_button("connect", "Connect", 96.0, FIELD_H, !empty, .Go { tab: t.id }, mut v)
@@ -2388,7 +2390,7 @@ pub fn waiting(a: bd.app.App) -> str {
 }
 
 priv fn draw_settings(a: bd.app.App, shift: f32, mut v: ui.View<bd.app.Msg>) {
-    if !a.offer && a.picking.is_none() { v.key(.Escape, ui.Mods {}, .Open { page: if a.choosing || a.naming { .Settings } else { .Connect } }) }
+    if !a.offer && a.picking.is_none() && a.editing.is_none() { v.key(.Escape, ui.Mods {}, .Open { page: if a.choosing || a.naming { .Settings } else { .Connect } }) }
     let side = std.f32.floor((a.width - std.num.min(a.width - 2.0 * ROOM, LIST_W)) / 2.0)
     v.scroll("all", ui.Box { h: .Fill }) { mut v =>
         v.col("list", ui.Box { pad: inset(side + shift, APART, side - shift, APART) }) { mut v =>
@@ -2574,9 +2576,9 @@ priv fn draw_kind(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         v.row("choose", ui.Box { style: enter_style(mut v), h: pt(FIELD_H), gap: 8.0, pad: inset(28.0, 0.0, 0.0, 0.0), align: .Center }) { mut v =>
             let spec = ui.FieldSpec { h: pt(FIELD_H), style: field_style(prompt_id(a), a.draft.text.is_empty(), mut v, GROUND) }
             if a.show_draft {
-                v.field("visible", "New password", a.draft.text, spec) { move text => bd.app.Msg.Draft { text } }
+                text_line("visible", "New password", .Draft, a.open_draft, spec, mut v)
             } else {
-                v.text_field("draft", "New password", a.draft.dots, spec) { move change => bd.app.Msg.DraftHidden { change } }
+                text_line("draft", "New password", .DraftHidden, a.draft.dots, spec, mut v)
             }
             if ready { v.on_key(.Enter, ui.Mods {}, .SaveOwn) }
             let eye = row_style_on(PICKED, v.scope_id().child("show"), mut v)
@@ -2600,7 +2602,7 @@ priv fn draw_kind(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 priv fn draw_server(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     v.row("own", setting_row()) { mut v =>
         icon("icon", .Globe, QUIET, mut v)
-        let note = if a.naming && bd.code.read_server(a.server_draft).is_some() && a.new_server().is_none() {
+        let note = if a.naming && bd.code.read_server(a.server_draft.value).is_some() && a.new_server().is_none() {
             "Add its key too: ${bd.code.KEY_MIN} characters or more, no spaces."
         } else if a.naming {
             "Both computers need the same one. Leave it empty to use BloodDesk’s own."
@@ -2615,14 +2617,14 @@ priv fn draw_server(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     if !a.naming { return }
     let ready = a.new_server().is_some()
     v.row("name", ui.Box { style: enter_style(mut v), h: pt(FIELD_H), gap: 8.0, pad: inset(28.0, 0.0, 0.0, 0.0), align: .Center }) { mut v =>
-        let spec = ui.FieldSpec { h: pt(FIELD_H), style: field_style(prompt_id(a), a.server_draft.is_empty(), mut v, GROUND) }
-        v.field("server", "desk.example.com", a.server_draft, spec) { move text => bd.app.Msg.ServerDraft { text } }
+        let spec = ui.FieldSpec { h: pt(FIELD_H), style: field_style(prompt_id(a), a.server_draft.value.is_empty(), mut v, GROUND) }
+        text_line("server", "desk.example.com", .Server, a.server_draft, spec, mut v)
         if ready { v.on_key(.Enter, ui.Mods {}, .SaveServer) }
     }
     v.spacer("between", pt(1.0), pt(8.0))
     v.row("key", ui.Box { style: enter_style(mut v), h: pt(FIELD_H), gap: 8.0, pad: inset(28.0, 0.0, 0.0, 0.0), align: .Center }) { mut v =>
-        let spec = ui.FieldSpec { h: pt(FIELD_H), style: field_style(v.scope_id().child("secret"), a.key_draft.is_empty(), mut v, GROUND) }
-        v.field("secret", "Its key", a.key_draft, spec) { move text => bd.app.Msg.KeyDraft { text } }
+        let spec = ui.FieldSpec { h: pt(FIELD_H), style: field_style(v.scope_id().child("secret"), a.key_draft.value.is_empty(), mut v, GROUND) }
+        text_line("secret", "Its key", .Key, a.key_draft, spec, mut v)
         if ready { v.on_key(.Enter, ui.Mods {}, .SaveServer) }
         quiet_button("cancel", "Cancel", .Open { page: .Settings }, mut v)
         main_button("save", "Save", 76.0, FIELD_H, ready, .SaveServer, mut v)

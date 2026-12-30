@@ -1,0 +1,89 @@
+/// The menu of a text field, where the right mouse button was pressed in it.
+namespace bd.face
+
+const EDIT_W: f32 = 190.0
+const EDIT_ROW: f32 = 30.0
+const EDIT_PAD: f32 = 5.0
+/// Its four lines, and the rule before the last one.
+const EDIT_H: f32 = 4.0 * EDIT_ROW + 4.0 * EDIT_PAD + 1.0
+
+/// A field with such a menu. macOS also takes a click with Control for the other button.
+priv fn text_line(key: str, hint: str, line: bd.app.Line, f: ui.TextField, spec: ui.FieldSpec, mut v: ui.View<bd.app.Msg>) {
+    let id = v.scope_id().child(key)
+    v.text_field(key, hint, f, spec) { move change => bd.app.Msg.Edit { line, change } }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        let other = e.kind is .Down { button: .Right, .. }
+        let held = std.os.target() is .MacOs && e.mods.ctrl && e.kind is .Down { button: .Left, .. }
+        if other || held { .Send(bd.app.Msg.EditMenu(bd.app.Editing { line, id, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass }
+    }
+}
+
+/// Where the menu goes in a window of that size: down and right of the mouse, or to its other side without room there.
+pub fn editing_at(x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {
+    let left = if x + EDIT_W + NEAR <= width { x } else { x - EDIT_W }
+    let top = if y + EDIT_H + NEAR <= height { y } else { y - EDIT_H }
+    (std.f32.floor(std.num.max(left, NEAR)), std.f32.floor(std.num.max(top, NEAR)))
+}
+
+/// What can be done with `f` now. Dots are nothing to take along. The clipboard is only looked at once someone pastes.
+pub fn edits(line: bd.app.Line, f: ui.TextField) -> Vec<bd.app.Edit> {
+    let out: Vec<bd.app.Edit> = []
+    if !line.is_masked() && !f.selection.is_empty() { out.push(.Cut); out.push(.Copy) }
+    out.push(.Paste)
+    if !f.value.is_empty() { out.push(.SelectAll) }
+    out
+}
+
+/// What it says, and the letter that does the same.
+priv fn edit_name(what: bd.app.Edit) -> (str, str) {
+    match what { .Cut => ("Cut", "X"), .Copy => ("Copy", "C"), .Paste => ("Paste", "V"), .SelectAll => ("Select all", "A") }
+}
+
+priv fn edit_id(what: bd.app.Edit) -> ui.Id { ui.key("window").child("editing").child("place").child("panel").child(edit_name(what).0) }
+
+/// A click beside it closes it, with either button.
+priv fn draw_editing(a: bd.app.App, e: bd.app.Editing, width: f32, height: f32, mut v: ui.View<bd.app.Msg>) {
+    let .Some(f) = a.field(e.line) else { return }
+    let can = edits(e.line, f)
+    let stops = [edit_id(what) for what in can]
+    let (x, y) = editing_at(e.x, e.y, width, height)
+    v.stack("editing", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ShutEditMenu)
+        v.key(.Down, ui.Mods {}, .Focus(stops[0]))
+        v.key(.Up, ui.Mods {}, .Focus(stops[stops.len() - 1]))
+        v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(.ShutEditMenu)
+        v.on_right_click(.ShutEditMenu)
+        v.decorative()
+        v.col("place", ui.Box { w: pt(x + EDIT_W), h: pt(y + EDIT_H), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(ui.Style { radius: 10.0, enter_dy: 0.0, ..panel_style() }), w: pt(EDIT_W), h: pt(EDIT_H), pad: ui.Insets.all(EDIT_PAD) }) { mut v =>
+                for what in [bd.app.Edit.Cut, .Copy, .Paste, .SelectAll] {
+                    if what is .SelectAll {
+                        v.spacer("over", pt(1.0), pt(EDIT_PAD))
+                        rule("rule", mut v)
+                        v.spacer("under", pt(1.0), pt(EDIT_PAD))
+                    }
+                    draw_edit(what, can.find_index({ w => w == what }), stops, a.own_buttons, mut v)
+                }
+            }
+            v.describe_dialog()
+        }
+    }
+}
+
+/// One line of it, number `at` of those that can be picked now.
+priv fn draw_edit(what: bd.app.Edit, at: Option<u64>, stops: [ui.Id], windows: bool, mut v: ui.View<bd.app.Msg>) {
+    let (name, letter) = edit_name(what)
+    let keys = if windows { "Ctrl+$letter" } else { "⌘$letter" }
+    let ink = if at.is_some() { TEXT } else { DIM }
+    let style = if at.is_some() { row_style_on(PICKED, edit_id(what), mut v) } else { ui.StyleId.none() }
+    v.row(name, ui.Box { style, h: pt(EDIT_ROW), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.text_box("label", name, .Fill, .Hug, label(13.0, ink, mut v))
+        v.text_box("keys", keys, .Hug, .Hug, label(12.0, if at.is_some() { QUIET } else { DIM }, mut v))
+    }
+    let .Some(i) = at else { v.describe(ui.DISABLED, name); return }
+    v.on_click(.EditWith(what))
+    v.describe(0, name)
+    v.on_key(.Down, ui.Mods {}, .Focus(stops[(i + 1) % stops.len()]))
+    v.on_key(.Up, ui.Mods {}, .Focus(stops[(i + stops.len() - 1) % stops.len()]))
+}
