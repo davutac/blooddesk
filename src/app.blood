@@ -171,7 +171,7 @@ pub struct Tab {
     /// For how many whole minutes it has been connected, while it is.
     pub minutes: Option<u64> = .None
     /// The password being typed: a rotating one in the open, a chosen one as dots.
-    pub typed: str = ""
+    pub typed: ui.TextField = ui.TextField {}
     pub hidden: bd.hidden.Hidden = bd.hidden.Hidden {}
     /// It has left the band.
     pub own: Option<Own> = .None
@@ -247,6 +247,59 @@ pub struct Picking {
     pub keys: bool = false
 }
 
+/// A field that someone types in.
+@derive(Copy, Eq, Show)
+pub enum Line {
+    To
+    /// The password for a visit: a rotating one, or a chosen one as dots.
+    Typed { tab: u32 }
+    Hidden { tab: u32 }
+    /// The owner's new password, and the same as dots.
+    Draft
+    DraftHidden
+    Server
+    Key
+}
+
+/// The tab it is in, or 0 for home.
+pub fn Line.tab(l: Line) -> u32 { if l is .Typed { tab } | .Hidden { tab } { tab } else { 0 } }
+
+/// Whether it shows dots, which are nothing to copy.
+pub fn Line.is_masked(l: Line) -> bool { l is .Hidden { .. } | .DraftHidden }
+
+/// Whether what is in it should not stay in the history of a clipboard.
+priv fn Line.is_secret(l: Line) -> bool { l is .Typed { .. } | .Draft | .Key }
+
+/// What the menu of a field can do.
+@derive(Copy, Eq, Show)
+pub enum Edit { Cut, Copy, Paste, SelectAll }
+
+/// The menu of a field, while it is open.
+@derive(Copy)
+pub struct Editing {
+    pub line: Line
+    /// The field, which gets the keyboard back.
+    pub id: ui.Id
+    /// Where the mouse was, in the window.
+    pub x: f32
+    pub y: f32
+}
+
+/// What is selected in a field, or where its cursor is, as the window has it. The toolkit only says so with an edit.
+@derive(Copy)
+pub struct Marked {
+    pub id: ui.Id
+    pub anchor: u64
+    pub caret: u64
+}
+
+/// The same for the field with the keyboard, if a field has it.
+pub fn marked_in(w: ui.Scene<Msg>) -> Option<Marked> {
+    if w.eph.selection is .Some(s) { return .Some(Marked { id: s.field, anchor: s.anchor.to_u64(), caret: s.head.to_u64() }) }
+    let c = w.eph.caret?
+    .Some(Marked { id: c.field, anchor: c.at.to_u64(), caret: c.at.to_u64() })
+}
+
 pub struct App {
     pub name: str
     /// The window's inside in points.
@@ -293,6 +346,9 @@ pub struct App {
     pub screens_us: u64 = 0
     pub shared: bd.config.Screens = bd.config.Screens {}
     pub picking: Option<Picking> = .None
+    pub editing: Option<Editing> = .None
+    /// How the windows had their fields before what happens now.
+    pub marked: Vec<Marked> = []
     pub fingerprint: str = ""
     /// Someone else than this window shares this computer.
     pub background: bool = false
@@ -304,7 +360,7 @@ pub struct App {
     /// Who is signed in to Tailscale here, as `bd.tailnet.There.account`.
     pub account: i64 = 0
     pub page: Page = .Connect
-    pub to: str = ""
+    pub to: ui.TextField = ui.TextField {}
     pub tabs: Vec<Tab> = []
     /// The tab in front, or 0 for the home page.
     pub front: u32 = 0
@@ -347,12 +403,14 @@ pub struct App {
     pub choosing: bool = false
     pub draft: bd.hidden.Hidden = bd.hidden.Hidden {}
     pub show_draft: bool = false
+    /// The same password in the open, while that is on show.
+    pub open_draft: ui.TextField = ui.TextField {}
     /// Where codes lead, as `HostConfig.server` and `HostConfig.server_key`, and what the owner is typing instead.
     pub server: str = ""
     pub server_key: str = ""
     pub naming: bool = false
-    pub server_draft: str = ""
-    pub key_draft: str = ""
+    pub server_draft: ui.TextField = ui.TextField {}
+    pub key_draft: ui.TextField = ui.TextField {}
     /// The latest copy owns the check mark until its timer expires.
     pub copied: Option<CopyItem> = .None
     pub copy_id: u32 = 0
@@ -407,14 +465,15 @@ pub enum Msg {
     UseOwn
     ChangeOwn
     RevealDraft
-    DraftHidden { change: ui.FieldChange }
-    Draft { text: str }
     SaveOwn
     ChangeServer
-    ServerDraft { text: str }
-    KeyDraft { text: str }
     SaveServer
-    To { text: str }
+    /// Someone typed in a field, or selected something there.
+    Edit { line: Line, change: ui.FieldChange }
+    /// Opens the menu of a field, does one of the things in it, or closes it.
+    EditMenu(Editing)
+    EditWith(Edit)
+    ShutEditMenu
     Visit { spot: Spot }
     Wake { spot: Spot }
     /// The Return key: whatever the page of a tab is waiting for. 0 is home.
@@ -437,8 +496,6 @@ pub enum Msg {
     /// Gives a visit a window of its own, or puts it back among the tabs.
     Detach { tab: u32 }
     Attach { tab: u32 }
-    Typed { tab: u32, text: str }
-    TypedHidden { tab: u32, change: ui.FieldChange }
     GoOn { tab: u32 }
     /// Opens a menu of a visit, `.All` or `.Actions`, or closes it.
     Options { tab: u32, sheet: Sheet }
@@ -621,6 +678,15 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
                 } else if a.composing.contains(win) {
                     let _ = ui.WindowHost.set_ime_cursor(host, [ui.ImeCursor.inactive()])
                     a.composing.retain { w => w != win }
+                }
+            }
+            a.marked.clear()
+            for win in a.windows() {
+                let .Some(at) = r.find_slot(win) else { continue }
+                let lent = r.take_slot(at)
+                if move lent is .Some(slot) {
+                    if marked_in(slot.session.scene) is .Some(m) { a.marked.push(m) }
+                    r.restore_slot(at, move slot)
                 }
             }
             for t in mut a.tabs {
@@ -950,6 +1016,85 @@ pub fn App.check_monitors(mut a: App) {
     if a.front != 0 || !there || !bd.face.can_choose(a, p.who) { a.picking = .None }
 }
 
+/// What is in `line`, as long as that is on show.
+pub fn App.field(a: App, line: Line) -> Option<ui.TextField> {
+    let settings = a.front == 0 && a.page is .Settings
+    match line {
+        .To => if a.front == 0 && a.page is .Connect { .Some(a.to.clone()) } else { .None }
+        .Typed { tab } | .Hidden { tab } => {
+            let i = a.index_of(tab)?
+            let t = a.tabs[i]
+            let .Asking { chosen, .. } = t.face.stage else { return .None }
+            if chosen != line.is_masked() || t.own.is_none() && a.front != tab { return .None }
+            .Some(if chosen { t.hidden.dots.clone() } else { t.typed.clone() })
+        }
+        .Draft => if settings && a.choosing && a.show_draft { .Some(a.open_draft.clone()) } else { .None }
+        .DraftHidden => if settings && a.choosing && !a.show_draft { .Some(a.draft.dots.clone()) } else { .None }
+        .Server => if settings && a.naming { .Some(a.server_draft.clone()) } else { .None }
+        .Key => if settings && a.naming { .Some(a.key_draft.clone()) } else { .None }
+    }
+}
+
+/// Does to a field what the person did there.
+pub fn App.edit(mut a: App, line: Line, move change: ui.FieldChange) {
+    match line {
+        .To => { let _ = a.to.apply_change(change) }
+        .Typed { tab } => { if a.index_of(tab) is .Some(i) { let _ = a.tabs[i].typed.apply_change(change) } }
+        .Hidden { tab } => { if a.index_of(tab) is .Some(i) { a.tabs[i].hidden.edit(move change) } }
+        .Draft => {
+            if a.choosing && a.open_draft.apply_change(change) is .Changed { a.draft.set(a.open_draft.value.clone()) }
+        }
+        // Keep spaces the owner pastes, just as when the password is visible.
+        .DraftHidden => { if a.choosing { a.draft.edit(move change, false) } }
+        .Server => { if a.naming { let _ = a.server_draft.apply_change(change) } }
+        .Key => { if a.naming { let _ = a.key_draft.apply_change(change) } }
+    }
+}
+
+/// Opens the menu of a field for what is selected there. The press that asked for it made the window forget that.
+pub fn App.open_editing(mut a: App, e: Editing) {
+    let .Some(f) = a.field(e.line) else { return }
+    if a.marked.find_index({ m => m.id == e.id }) is .Some(i) {
+        f.select(a.marked[i].anchor, a.marked[i].caret)
+        a.edit(e.line, ui.FieldChange { operation: .Select, selection: f.selection })
+    }
+    a.editing = .Some(e)
+}
+
+/// Does what was picked in the menu of a field, and closes it.
+pub fn App.edit_with(mut a: App, what: Edit) needs { bd.native.Native } {
+    let .Some(e) = a.editing.take() else { return }
+    let .Some(f) = a.field(e.line) else { return }
+    let selection = f.selection
+    if what is .Cut | .Copy {
+        if e.line.is_masked() || selection.is_empty() { return }
+        let text = f.selected()
+        if !e.line.is_secret() {
+            bd.native.Native.clipboard_set(bd.native.HOST, text)
+        } else if bd.native.Native.clipboard_private(bd.native.Native.clipboard_revision(), text) == 0 {
+            // Cutting must not lose it.
+            a.trouble = "Couldn’t copy that. Try again."
+            return
+        }
+    }
+    match what {
+        .Copy => {}
+        .Cut => a.edit(e.line, ui.FieldChange { operation: .Cut, selection })
+        .Paste => {
+            if bd.native.clipboard_text(bd.terminal.PASTE_MAX) is .Some(text) && !text.is_empty() {
+                a.edit(e.line, ui.FieldChange { operation: .Paste, selection, text })
+            }
+        }
+        .SelectAll => {
+            f.select_all()
+            a.edit(e.line, ui.FieldChange { operation: .Select, selection: f.selection })
+        }
+    }
+}
+
+/// Closes the menu of a field that is gone.
+pub fn App.check_editing(mut a: App) { if a.editing is .Some(e) && a.field(e.line).is_none() { a.editing = .None } }
+
 priv fn App.look_at_monitors(mut a: App, now: u64) needs { bd.native.Native } {
     a.screens = screens_of(bd.native.displays()) { key => bd.native.display_name(key) }
     a.screens_us = now
@@ -1010,6 +1155,7 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native, std.sy
     if a.options is .Some(d) && !a.may_choose(d.tab) { a.options = .None }
     if a.front != 0 { a.offer = false }
     a.check_monitors()
+    a.check_editing()
     a.split(around)
     for k in 0..a.shelves.len() { a.carry_terminal(around, k) }
     let open = if a.options is .Some(d) { d.tab } else { 0 }
@@ -1718,12 +1864,15 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Resized { win, w, h } => match win {
             .Main => {
                 // Its button is somewhere else now.
-                if w != a.width || h != a.height { a.picking = .None }
+                if w != a.width || h != a.height { a.picking = .None; a.editing = .None }
                 a.width = w
                 a.height = h
             }
             .Visit { tab } => {
-                if a.index_of(tab) is .Some(i) && a.tabs[i].own is .Some(own) { a.tabs[i].own = .Some(Own { width: w, height: h, ..own }) }
+                if a.index_of(tab) is .Some(i) && a.tabs[i].own is .Some(own) {
+                    if (w != own.width || h != own.height) && a.editing is .Some(e) && e.line.tab() == tab { a.editing = .None }
+                    a.tabs[i].own = .Some(Own { width: w, height: h, ..own })
+                }
             }
             .Shell { tab, number } => {
                 if a.terminal_at(tab, number) is .Some(at) && a.shelves[at.0].own is .Some(own) { a.shelves[at.0].own = .Some(Own { width: w, height: h, ..own }) }
@@ -1841,21 +1990,27 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.page = .Settings
             a.choosing = true
         }
-        .RevealDraft => { if a.choosing { a.show_draft = !a.show_draft } }
-        // Keep spaces the owner pastes, just as when the password is visible.
-        .DraftHidden { change } => { if a.choosing { a.draft.edit(move change, false) } }
-        .Draft { text } => { if a.choosing { a.draft.set(move text) } }
+        .RevealDraft => {
+            if a.choosing {
+                a.show_draft = !a.show_draft
+                a.open_draft.set(if a.show_draft { a.draft.text.clone() } else { "" })
+            }
+        }
         .SaveOwn => a.save_own(desk, home)
         .ChangeServer => {
             a.cancel_draft()
             a.naming = true
-            a.server_draft = a.server.clone()
-            a.key_draft = a.server_key.clone()
+            a.server_draft.set(a.server)
+            a.key_draft.set(a.server_key)
         }
-        .ServerDraft { text } => { if a.naming { a.server_draft = move text } }
-        .KeyDraft { text } => { if a.naming { a.key_draft = move text } }
         .SaveServer => a.save_server(desk, home)
-        .To { text } => a.to = move text
+        .Edit { line, change } => a.edit(line, move change)
+        .EditMenu(e) => a.open_editing(e)
+        .EditWith(what) => {
+            if a.editing is .Some(e) { cmds.focus(e.id) }
+            a.edit_with(what)
+        }
+        .ShutEditMenu => { if a.editing.take() is .Some(e) { cmds.focus(e.id) } }
         .Visit { spot } => {
             a.gone_us = bd.link.now_us()
             a.visit(around, spot)
@@ -1915,8 +2070,6 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Leave { tab } => { if !a.is_stray(bd.link.now_us()) { a.close_tab(around, tab) } }
         // Home is there to stay. One press too many must not end the sharing.
         .CloseFront => { if a.front != 0 { a.close_tab(around, a.front) } }
-        .Typed { tab, text } => { if a.index_of(tab) is .Some(i) { a.tabs[i].typed = move text } }
-        .TypedHidden { tab, change } => { if a.index_of(tab) is .Some(i) { a.tabs[i].hidden.edit(move change) } }
         .GoOn { tab } => { if !a.is_stray(bd.link.now_us()) && a.index_of(tab) is .Some(i) { around.seats[a.tabs[i].seat].reply("") } }
         .Window { win, what } => {
             a.options = .None
@@ -2039,7 +2192,7 @@ pub fn App.is_stray(a: App, now_us: u64) -> bool { now_us < a.gone_us + TWICE_US
 
 /// Whether the current page has something to submit. Only the focused field or button takes Return.
 pub fn App.wants_go(a: App) -> bool {
-    if a.front != 0 { true } else if a.page is .Settings { a.choosing || a.naming } else { !a.to.trim().is_empty() }
+    if a.front != 0 { true } else if a.page is .Settings { a.choosing || a.naming } else { !a.to.value.trim().is_empty() }
 }
 
 /// The Return key.
@@ -2049,8 +2202,8 @@ priv fn App.go(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>
     if a.page is .Settings {
         if a.naming { a.save_server(desk, home) } else { a.save_own(desk, home) }
     } else {
-        let to = a.to.trim().clone()
-        a.to = ""
+        let to = a.to.value.trim().clone()
+        a.to.set("")
         let own = if a.invitation is .Ready { code, .. } { code.clone() } else { "" }
         if !own.is_empty() && bd.code.read(to) == .Some(own) {
             a.trouble = "That’s the code of this computer. Type it on the other one."
@@ -2067,10 +2220,10 @@ priv fn App.answer(mut a: App, around: Around, i: u64) needs { bd.native.Native 
     let at = a.tabs[i].seat
     match a.tabs[i].face.stage {
         .Asking { chosen, .. } => {
-            let text = if chosen { a.tabs[i].hidden.text.clone() } else { a.tabs[i].typed.trim().clone() }
+            let text = if chosen { a.tabs[i].hidden.text.clone() } else { a.tabs[i].typed.value.trim().clone() }
             if text.is_empty() { return }
             around.seats[at].reply(text)
-            a.tabs[i].typed = ""
+            a.tabs[i].typed.set("")
             a.tabs[i].hidden.clear()
         }
         .Ended { .. } => {
@@ -2189,17 +2342,18 @@ priv fn App.cancel_draft(mut a: App) {
     a.choosing = false
     a.show_draft = false
     a.draft.clear()
+    a.open_draft.set("")
     a.naming = false
-    a.server_draft = ""
-    a.key_draft = ""
+    a.server_draft.set("")
+    a.key_draft.set("")
 }
 
 /// The server the owner is typing and its key, or both empty for the one of BloodDesk. Nothing while they
 /// cannot be that.
 pub fn App.new_server(a: App) -> Option<(str, str)> {
     // The one of BloodDesk is for everyone.
-    if a.server_draft.trim().is_empty() { return .Some(("", "")) }
-    .Some((bd.code.read_server(a.server_draft)?, bd.code.read_key(a.key_draft)?))
+    if a.server_draft.value.trim().is_empty() { return .Some(("", "")) }
+    .Some((bd.code.read_server(a.server_draft.value)?, bd.code.read_key(a.key_draft.value)?))
 }
 
 /// A code that someone already has stays where it is.

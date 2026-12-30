@@ -11,9 +11,9 @@ test "the rest of a double click in the list presses nothing in the tab" {
 test "the Return key belongs to the page only where the page waits for it" {
     let a = App { name: "x" }
     assert !a.wants_go()
-    a.to = " "
+    a.to.set(" ")
     assert !a.wants_go()
-    a.to = "attic"
+    a.to.set("attic")
     assert a.wants_go()
     a.page = .Settings
     assert !a.wants_go()
@@ -252,9 +252,11 @@ test "going home discards an unfinished password" {
     a.draft.set("unfinished")
     let _ = a.go_home()
     assert a.draft.text.is_empty() && !a.choosing && !a.show_draft
-    let b = App { name: "Study", page: .Settings, naming: true, server_draft: "desk.", key_draft: "abc" }
+    let b = App { name: "Study", page: .Settings, naming: true }
+    b.server_draft.set("desk.")
+    b.key_draft.set("abc")
     let _ = b.go_home()
-    assert b.server_draft.is_empty() && b.key_draft.is_empty() && !b.naming
+    assert b.server_draft.value.is_empty() && b.key_draft.value.is_empty() && !b.naming
 }
 
 test "a server of one's own is kept with its key, and codes typed here lead there" {
@@ -273,8 +275,8 @@ test "a server of one's own is kept with its key, and codes typed here lead ther
                 (" ", key.clone(), .Some(("", ""))), ("", "too short", .Some(("", "")))
             ] {
                 a.naming = true
-                a.server_draft = typed.clone()
-                a.key_draft = with_key.clone()
+                a.server_draft.set(typed)
+                a.key_draft.set(with_key)
                 assert a.new_server() == wanted && a.wants_go()
                 a.save_server(desk, .Some("/home"))
                 assert a.naming == wanted.is_none()
@@ -408,4 +410,41 @@ test "monitors go by their names, from left to right, and two of a kind get numb
     assert named.map({ s => s.key }) == [11, 12, 13, 14]
     assert named.map({ s => s.name.clone() }) == ["DELL (1)", "Monitor 2", "LG", "DELL (2)"]
     assert named[1].w == 1_920 && named[1].at.x == 1_000
+}
+
+// Cutting, copying and pasting here would use the clipboard of whoever runs this.
+test "the menu of a field selects all of it, takes no dots, and goes with its field" {
+    provide { bd.native.Native } {
+        let a = App { name: "Study", page: .Settings, choosing: true }
+        a.draft.set("abcdefgh")
+        let menu = Editing { line: .DraftHidden, id: ui.key("x"), x: 0.0, y: 0.0 }
+        a.editing = .Some(menu)
+        a.edit_with(.SelectAll)
+        assert a.editing.is_none() && a.draft.dots.selected() == a.draft.dots.value
+        for what in [Edit.Cut, .Copy] {
+            a.editing = .Some(menu)
+            a.edit_with(what)
+            assert a.editing.is_none() && a.draft.text == "abcdefgh"
+        }
+        a.editing = .Some(menu)
+        a.check_editing()
+        assert a.editing.is_some()
+        a.show_draft = true
+        a.check_editing()
+        assert a.editing.is_none()
+    }
+}
+
+/// What the field reports when `op` happens where its cursor is.
+priv fn change(f: ui.TextField, op: ui.FieldOperation, text: str) -> ui.FieldChange { ui.FieldChange { operation: op, selection: f.selection, text: text.clone() } }
+
+test "a password typed in the open is the one that is saved, and hiding it keeps it" {
+    let a = App { name: "Study", page: .Settings, choosing: true, show_draft: true }
+    a.edit(.Draft, change(a.open_draft, .Type, "sword"))
+    a.edit(.Draft, change(a.open_draft, .Paste, " fish"))
+    assert a.draft.text == "sword fish" && a.draft.dots.value == "••••••••••"
+    a.edit(.Draft, change(a.open_draft, .Undo, ""))
+    assert a.draft.text == "sword"
+    let _ = a.go_home()
+    assert a.open_draft.value.is_empty()
 }

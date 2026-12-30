@@ -376,7 +376,7 @@ test "the button of a computer comes with the mouse, and one press on it is enou
         assert a.fingerprint == "Attic"
 
         // Even with a partly typed address, Return belongs to the computer that has focus.
-        a.to = "another"
+        a.to.set("another")
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
         for (key, name) in [(ui.KeyIn.Enter, "Barn"), (ui.KeyIn.Space, "Barn")] {
             a.fingerprint = ""
@@ -1129,7 +1129,7 @@ test "typing an address leaves the field and the Connect button in place" {
     let .Some(button) = w.rect_of(go) else { assert false; return }
     assert field.x + field.w < button.x && button.x + button.w <= MIN_W
     assert press(a, go, .None, .None) == ""
-    a.to = "192.168.1.23"
+    a.to.set("192.168.1.23")
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
     assert w.rect_of(address_id()) == .Some(field)
     assert w.rect_of(go) == .Some(button)
@@ -1162,7 +1162,8 @@ priv fn submit(mut a: bd.app.App) -> str {
 }
 
 test "Return works from the address, both password prompts, and retry" {
-    let a = bd.app.App { name: "Study", to: "other" }
+    let a = bd.app.App { name: "Study" }
+    a.to.set("other")
     assert submit(mut a) == "go"
     let b = bd.app.App { name: "Study", page: .Settings }
     b.draft.set("abcdefgh")
@@ -1171,7 +1172,7 @@ test "Return works from the address, both password prompts, and retry" {
     for chosen in [true, false] {
         let c = with_tabs(1, MIN_W)
         c.tabs[0].face.stage = .Asking { chosen, note: "", fingerprint: "" }
-        c.tabs[0].typed = "abc-def-ghj"
+        c.tabs[0].typed.set("abc-def-ghj")
         c.tabs[0].hidden.text = "abcdefgh"
         assert submit(mut c) == "go"
     }
@@ -1282,8 +1283,8 @@ test "the server for codes can be changed, but not to something that is none" {
         ("", "", "save server"), ("desk.example.com", "", ""), ("http://desk:8787", key.clone(), "save server"), ("ftp://desk", key, "")
         ("desk.example.com", "too short", "")
     ] {
-        a.server_draft = typed.clone()
-        a.key_draft = with_key.clone()
+        a.server_draft.set(typed)
+        a.key_draft.set(with_key)
         assert press(a, save, .None, .None) == said
     }
     assert press(a, card.child("key").child("cancel"), .None, .None) == "Page.Settings"
@@ -1684,6 +1685,9 @@ priv fn act(mut a: bd.app.App, move m: bd.app.Msg) {
         .Reveal { session, key } => { for s in mut a.sights { if s.session == session { s.screens.flip(key, here) } } }
         .ShareAll { who } => if who.is_none() { a.shared = bd.config.Screens {} } else { a.sights[0].screens = bd.config.Screens {} }
         .Open { page } => a.page = page
+        .Edit { line, change } => a.edit(line, move change)
+        .EditMenu(e) => a.open_editing(e)
+        .ShutEditMenu => a.editing = .None
         _ => {}
     }
 }

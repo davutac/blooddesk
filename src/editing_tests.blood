@@ -1,0 +1,211 @@
+namespace bd.face
+
+/// A window with fields in it, and what was picked in their menu.
+priv struct Desk {
+    a: bd.app.App
+    w: ui.Scene<bd.app.Msg>
+    sh: ui.FakeShell = ui.FakeShell {}
+    picked: str = ""
+    at_ns: u64 = 1_000_000_000
+}
+
+priv fn desk(move a: bd.app.App, win: bd.app.Win = .Main) -> Desk {
+    let d = Desk { w: ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height), a: move a }
+    d.w.prefer(.Instant)
+    d.show(win)
+    move d
+}
+
+priv fn Desk.show(mut d: Desk, win: bd.app.Win = .Main) {
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, { a, mut v => draw(win, a, mut v) })
+    d.a.marked = if bd.app.marked_in(d.w) is .Some(m) { [m] } else { [] }
+}
+
+/// Hands one input to the window, as the program would. Each comes long after the one before.
+priv fn Desk.give(mut d: Desk, ev: ui.Input, button: ui.Button = .Left, mods: ui.Mods = ui.Mods {}, win: bd.app.Win = .Main) {
+    d.at_ns += 2_000_000_000
+    let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button, mods, time_ns: d.at_ns })
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(win, d.a, mut d.w.draft)
+                pump = drv.after_draw(mut d.w)
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut d.w)
+                match msg {
+                    .Focus(id) => cmds.focus(id)
+                    .EditWith(what) => {
+                        d.picked.push("$what ")
+                        if d.a.editing.take() is .Some(e) { cmds.focus(e.id) }
+                    }
+                    .ShutEditMenu => { if d.a.editing is .Some(e) { cmds.focus(e.id) } }
+                    .Go { .. } => d.picked.push("go ")
+                    _ => {}
+                }
+                act(mut d.a, move msg)
+                ui.dispatch_enqueue(mut d.w, move cmds)
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show(win)
+}
+
+priv fn Desk.key(mut d: Desk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { d.give(.Key { key, mods }, .Left, mods) }
+
+/// Presses a button of the mouse in the middle of `id`, and lets it go.
+priv fn Desk.press(mut d: Desk, id: ui.Id, button: ui.Button = .Left, mods: ui.Mods = ui.Mods {}, win: bd.app.Win = .Main) {
+    let .Some(r) = d.w.rect_of(id) else { assert false; return }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    d.give(.Move { x, y }, button, mods, win)
+    d.give(.Down { x, y }, button, mods, win)
+    d.give(.Up { x, y }, button, mods, win)
+}
+
+priv fn panel_id() -> ui.Id { ui.key("window").child("editing").child("place").child("panel") }
+
+priv fn home() -> bd.app.App {
+    let a = bd.app.App { name: "Study", sharing: .On }
+    a.to.set("192.168.1.23")
+    a
+}
+
+test "the other mouse button opens the menu where it was pressed, and everything in it can be picked" {
+    for (what, wanted) in [(bd.app.Edit.Cut, "Edit.Cut "), (.Copy, "Edit.Copy "), (.Paste, "Edit.Paste "), (.SelectAll, "Edit.SelectAll ")] {
+        let d = desk(home())
+        d.a.to.select(0, 3)
+        d.show()
+        d.press(address_id(), .Right)
+        let (.Some(field), .Some(menu)) = (d.w.rect_of(address_id()), d.w.rect_of(panel_id())) else { assert false; return }
+        assert d.a.editing is .Some(e) && e.line == .To && e.id == address_id()
+        assert std.f32.abs(menu.x - field.x - field.w * 0.5) <= 1.0 && std.f32.abs(menu.y - field.y - field.h * 0.5) <= 1.0
+        // Letting go of the button picks nothing, and what was selected still is.
+        assert d.picked == "" && d.a.to.selected() == "192"
+        d.press(edit_id(what))
+        assert d.picked == wanted && d.a.editing.is_none() && d.w.rect_of(panel_id()).is_none()
+        assert d.w.focused() == address_id()
+    }
+}
+
+test "what was just selected with the keyboard is what the menu works on, and where the cursor went is where it pastes" {
+    for mods in [ui.Mods {}, ui.Mods { ctrl: std.os.target() is .MacOs }] {
+        let button: ui.Button = if mods.ctrl { .Left } else { .Right }
+        let d = desk(home())
+        d.press(address_id())
+        d.key(.End)
+        for _i in 0..2 { d.key(.Left, ui.Mods { shift: true }) }
+        // Only the window knows until then.
+        assert d.a.to.selected() == ""
+        d.press(address_id(), button, mods)
+        assert d.a.editing.is_some() && d.a.to.selected() == "23"
+        d.key(.Escape)
+        d.key(.Home)
+        d.press(address_id(), .Right)
+        assert d.a.to.selection.is_empty() && d.a.to.selection.caret == 0
+        d.key(.Escape)
+        d.give(.Commit { text: "4" })
+        assert d.a.to.value == "4192.168.1.23"
+    }
+}
+
+test "the menu closes without doing anything, and the field has the keyboard again" {
+    for way in 0u32..3 {
+        let d = desk(home())
+        d.press(address_id(), .Right)
+        assert d.w.rect_of(panel_id()).is_some()
+        if way == 0 { d.key(.Escape) } else {
+            let button: ui.Button = if way == 1 { .Left } else { .Right }
+            d.give(.Move { x: 5.0, y: HEIGHT - 5.0 }, button)
+            d.give(.Down { x: 5.0, y: HEIGHT - 5.0 }, button)
+            d.give(.Up { x: 5.0, y: HEIGHT - 5.0 }, button)
+        }
+        assert d.a.editing.is_none() && d.picked == "" && d.w.focused() == address_id()
+        d.give(.Commit { text: "4" })
+        assert d.a.to.value == "192.168.1.234"
+    }
+}
+
+test "while the menu is open the keyboard is for the menu" {
+    let d = desk(home())
+    d.press(address_id(), .Right)
+    d.give(.Commit { text: "4" })
+    d.key(.Backspace)
+    d.key(.Enter)
+    assert d.a.to.value == "192.168.1.23" && d.picked == ""
+    // Nothing is selected, so there is nothing to cut or copy.
+    d.key(.Down)
+    assert d.w.focused() == edit_id(.Paste)
+    d.key(.Down)
+    assert d.w.focused() == edit_id(.SelectAll)
+    d.key(.Down)
+    assert d.w.focused() == edit_id(.Paste)
+    d.key(.Up)
+    d.key(.Enter)
+    assert d.picked == "Edit.SelectAll " && d.w.focused() == address_id()
+}
+
+test "a click with Control opens it on a Mac, and a plain one never does" {
+    let d = desk(home())
+    d.press(address_id())
+    assert d.a.editing.is_none() && d.w.focused() == address_id()
+    d.press(address_id(), .Left, ui.Mods { ctrl: true })
+    assert d.a.editing.is_some() == (std.os.target() is .MacOs)
+}
+
+/// A visit that waits for a password.
+priv fn asking(chosen: bool) -> bd.app.App {
+    let a = with_tabs(1, WIDTH)
+    a.front = 1
+    a.tabs[0].face.stage = .Asking { chosen, note: "", fingerprint: "" }
+    a
+}
+
+test "every field has the menu, also in a window of its own" {
+    for chosen in [true, false] {
+        let line: bd.app.Line = if chosen { .Hidden { tab: 1 } } else { .Typed { tab: 1 } }
+        let d = desk(asking(chosen))
+        d.press(prompt_id(d.a), .Right)
+        assert d.a.editing is .Some(e) && e.line == line && d.w.rect_of(panel_id()).is_some()
+        let b = asking(chosen)
+        b.front = 0
+        b.tabs[0].own = .Some(bd.app.Own { size: ui.Size.new(WIDTH, HEIGHT), width: WIDTH, height: HEIGHT, opened: true })
+        let win = bd.app.Win.Visit { tab: 1 }
+        let o = desk(move b, win)
+        o.press(prompt_id(o.a, win), .Right, ui.Mods {}, win)
+        assert o.a.editing is .Some(e) && e.line == line && o.w.rect_of(panel_id()).is_some()
+        // It is not in the window with the tabs too.
+        let main = desk(move o.a)
+        assert main.w.rect_of(panel_id()).is_none()
+    }
+    for (shown, line) in [(true, bd.app.Line.Draft), (false, .DraftHidden)] {
+        let d = desk(bd.app.App { name: "Study", page: .Settings, choosing: true, show_draft: shown, height: 1_600.0 })
+        d.press(prompt_id(d.a), .Right)
+        assert d.a.editing is .Some(e) && e.line == line && d.w.rect_of(panel_id()).is_some()
+    }
+    let row = cards_id().child("online")
+    for (id, line) in [(row.child("name").child("server"), bd.app.Line.Server), (row.child("key").child("secret"), .Key)] {
+        let d = desk(bd.app.App { name: "Study", page: .Settings, naming: true, height: 1_600.0 })
+        d.press(id, .Right)
+        assert d.a.editing is .Some(e) && e.line == line && d.w.rect_of(panel_id()).is_some()
+    }
+}
+
+test "the menu stays in the window" {
+    for (width, height) in [(MIN_W, MIN_H), (OWN_MIN_W, OWN_MIN_H)] {
+        for (x, y) in [(0.0f32, 0.0f32), (width, 0.0), (0.0, height), (width, height), (width / 2.0, height / 2.0)] {
+            let (left, top) = editing_at(x, y, width, height)
+            assert left >= 0.0 && top >= 0.0 && left + EDIT_W <= width && top + EDIT_H <= height
+        }
+    }
+}
+
+test "dots cannot be taken along, and an empty field has only something to paste" {
+    let f = ui.TextField {}
+    assert edits(.To, f) == [bd.app.Edit.Paste] && edits(.DraftHidden, f) == [bd.app.Edit.Paste]
+    f.set("•••")
+    f.select_all()
+    assert edits(.Hidden { tab: 1 }, f) == [bd.app.Edit.Paste, .SelectAll]
+    assert edits(.Typed { tab: 1 }, f) == [bd.app.Edit.Cut, .Copy, .Paste, .SelectAll]
+}

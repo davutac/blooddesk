@@ -46,6 +46,9 @@ Command-W in it, ends the visit. Closing the window with the tabs closes the oth
 with Tab and press Enter. You can also type a computer name or IP address and press Enter. Click an
 address under your own computer's name to copy it. If several are shown, each copies separately.
 
+**Text fields.** A right click in a field opens a menu with Cut, Copy, Paste and Select all, and so does a click with
+Control on a Mac. The arrow keys, Enter and Escape work in it too. A password shown as dots cannot be cut or copied.
+
 **Waking.** A computer under "Recent connections" that sleeps can be woken from here (Wake-on-LAN). Hover over it and
 click Wake. BloodDesk calls it every 5 seconds until it finds it again or a visit to it begins, for up to 90 seconds.
 
