@@ -419,7 +419,7 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .Go { .. } => s.push("go")
                 .ChangeOwn => s.push("change")
                 .RevealDraft => s.push("reveal")
-                .ToggleOpenTailnet => s.push("open tailnet")
+                .OpenTailnet { account } => s.push("open tailnet to $account")
                 .ChangeServer => s.push("change server")
                 .SaveServer => s.push("save server")
                 .GoOn { .. } => s.push("confirm")
@@ -1217,7 +1217,7 @@ test "the owner's Tailscale devices are only spoken of where there is a tailnet,
         if shown {
             let said = w.a11y.speak(row)
             assert said.starts_with("No password for your Tailscale devices") && said.ends_with(", checked") == on
-            assert press(a, row, .None, .None) == "open tailnet"
+            assert press(a, row, .None, .None) == "open tailnet to ${if on { 0 } else { account }}"
         }
     }
 }

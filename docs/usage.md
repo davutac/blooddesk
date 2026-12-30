@@ -65,11 +65,10 @@ type a computer's Tailscale name or address.
     in your account.
   - Devices of other people, also those shared with you, still need the password. So do devices with a
     [tag](https://tailscale.com/docs/features/tags), because they belong to nobody, and all of them if this computer has one.
-  - A device you have just added is usually known within half a minute, and one you have removed no longer counts after
-    that. Turning the setting off does not end a visit that is already running.
-  - Everyone needs the password when it is not certain whose device it is: while Tailscale does not answer, while another
-    VPN on this computer uses addresses that start with 100.64 to 100.127 too, and while the network this computer is on
-    [draws such addresses to itself](https://tailscale.com/blog/tunnelvision-analysis).
+  - A device you have just added or removed is usually known within half a minute. Turning the setting off does not end a
+    visit that is already running.
+  - Everyone needs the password when it is not certain whose device it is: while Tailscale does not answer, while it
+    cannot reach its own servers, and while another VPN on this computer uses addresses that start with 100.64 to 100.127 too.
 - **Subnet routers.** If one on your own network lets the tailnet into it, whoever comes that way has the
   [address of the router](https://tailscale.com/docs/features/subnet-routers#disable-snat). To BloodDesk they are on your
   own network, and "No password on this network" lets them in without one.
@@ -84,8 +83,8 @@ type a computer's Tailscale name or address.
 - **If a computer is missing**, `blooddesk find` lists what BloodDesk finds, in a terminal. With more than 64 Macs and
   Windows computers online, some are never asked, but you can still type their name. BloodDesk needs Tailscale's IPv4
   addresses, and does not see a Tailscale in
-  [userspace networking mode](https://tailscale.com/docs/concepts/userspace-networking). On Windows, it looks for
-  Tailscale in `C:\Program Files\Tailscale`, and nowhere else.
+  [userspace networking mode](https://tailscale.com/docs/concepts/userspace-networking). On Windows, it only looks
+  for Tailscale in the folder where programs are installed, usually `C:\Program Files\Tailscale`.
 
 ### Over the internet
 

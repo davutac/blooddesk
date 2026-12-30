@@ -10,9 +10,7 @@ const ANSWER_SOON_US: u64 = 1_000_000
 /// Computers that are asked. The list on Home has no room for more.
 const MOST: u64 = 64
 
-/// Its program for the terminal. Only where nobody but an administrator puts one: this may be running as one.
-const ON_WINDOWS: [str; 1] = ["C:\\Program Files\\Tailscale\\tailscale.exe"]
-/// The app, and what comes without one.
+/// Its program for the terminal: that of the app, and what comes without one.
 const ON_MAC: [str; 3] = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"]
 
 /// The parts of `tailscale status --json` that matter here. It says of itself that it may change, so everything can be
@@ -26,6 +24,15 @@ struct Said {
     /// By their keys.
     @std.Json(rename: "Peer")
     others: Option<Map<str, Node>> = .None
+    @std.Json(rename: "CurrentTailnet")
+    tailnet: Option<Tailnet> = .None
+}
+
+@derive(std.Json)
+struct Tailnet {
+    /// What all names in it end with.
+    @std.Json(rename: "MagicDNSSuffix")
+    suffix: str = ""
 }
 
 @derive(std.Json)
@@ -108,6 +115,15 @@ priv fn Node.ipv4(n: Node) -> Option<std.sys.Ipv4Addr> {
     .None
 }
 
+/// Whose account it is, and where. Those who run a server like Tailscale's themselves count their accounts from 1, so
+/// the number alone could be somebody else's.
+priv fn Said.account(s: Said) -> i64 {
+    let me: view Node = s.me ?? return 0
+    if !me.is_personal() { return 0 }
+    let suffix = if s.tailnet is .Some(t) { t.suffix.clone() } else { "" }
+    (std.bytes.load_u64_le(std.crypto.sha256(std.bytes.of_str("${me.owner} $suffix")), 0) >> 1).to_i64()
+}
+
 /// What Tailscale said, if it is running.
 priv fn said_of(text: str) -> Option<Said> {
     let said: Said = std.json.decode(text) catch { _ => return .None }
@@ -117,8 +133,8 @@ priv fn said_of(text: str) -> Option<Said> {
 /// Who is there. Nothing if Tailscale is not running.
 pub fn read(text: str) -> Option<There> {
     let said = said_of(text)?
-    let (me, personal) = if said.me is .Some(n) { (n.owner, n.is_personal()) } else { (0i64, false) }
-    let out = There { account: if personal { me } else { 0 } }
+    let out = There { account: said.account() }
+    let me: i64 = if said.me is .Some(n) { n.owner } else { 0 }
     let .Some(others) = said.others else { return .Some(out) }
     for own in [true, false] {
         others.for_each { _key, n =>
@@ -129,13 +145,13 @@ pub fn read(text: str) -> Option<There> {
 }
 
 /// The computers that belong to whoever is signed in here, by what Tailscale said. These get in without a password, so
-/// in any doubt there are none. Nothing if Tailscale cannot say yet.
+/// in any doubt there are none. Nothing if Tailscale cannot say, also while it does not hear which ones were removed.
 pub fn read_own(text: str) -> Option<Own> {
     let said = said_of(text)?
-    let me = said.me?
-    let out = Own { at: me.ipv4()?.bits() }
-    if !me.is_personal() { return .Some(out) }
-    out.account = me.owner
+    let me: view Node = said.me?
+    if !me.online { return .None }
+    let out = Own { at: me.ipv4()?.bits(), account: said.account() }
+    if out.account == 0 { return .Some(out) }
     let .Some(others) = said.others else { return .Some(out) }
     others.for_each { _key, n =>
         if n.owner == me.owner && n.is_personal() && n.ipv4() is .Some(ip) { out.ips.push(ip) }
@@ -159,43 +175,51 @@ pub fn read_way(text: str, ip: std.sys.Ipv4Addr) -> Option<Way> {
 /// a tunnel.
 pub fn has(a: std.sys.SocketAddr) -> bool needs { bd.native.Native, bd.native.Routes } {
     let .V4 { ip, .. } = a else { return false }
-    is_one(ip) && bd.native.Routes.tailnet(0) != 0 && bd.native.Native.is_on_link(ip.bits()) == 0
+    is_one(ip) && bd.native.Routes.tailnet() != 0 && bd.native.Native.is_on_link(ip.bits()) == 0
 }
 
-/// Whether that is one of them, and they are of `account`. Another VPN may give the same addresses to other people, so
-/// there must be none, and this computer must still be where it was when Tailscale said so.
+/// Whether a packet from there, which came in on the interface `through`, was sent by one of them, and they are of
+/// `account`.
 ///
-/// Anyone can write any address on a packet. Only its owner gets the answer, and without that nobody gets in, but only if
-/// the answer goes through the tunnel. A network can send it elsewhere, by offering a way of its own to that address.
-pub fn Own.has(o: Own, a: std.sys.SocketAddr, account: i64) -> bool needs { bd.native.Native, bd.native.Routes } {
+/// Anyone can write any address on a packet, and a network can lead the answer astray. But Tailscale lets nothing out of
+/// its tunnel that was not encrypted by the computer with that address.
+pub fn Own.has(o: Own, a: std.sys.SocketAddr, through: u32, account: i64) -> bool needs { bd.native.Routes } {
     let .V4 { ip, .. } = a else { return false }
-    if account == 0 || o.account != account || !o.ips.contains(ip) || !has(a) { return false }
-    bd.native.Routes.tailnet(0) == o.at && bd.native.Routes.tailnet(o.at) == 0 && bd.native.Routes.source_to(ip.bits()) == o.at
+    if account == 0 || o.account != account || !is_one(ip) || !o.ips.contains(ip) { return false }
+    through != 0 && through == bd.native.Routes.tunnel(o.at)
 }
 
 /// Tailscale's addresses are all in 100.64.0.0/10.
 pub fn is_one(ip: std.sys.Ipv4Addr) -> bool { ip.bits() >> 22 == 0x191 }
 
 /// Asks Tailscale who is there. Nothing while this computer is in no tailnet.
-pub fn look() -> Option<There> needs { bd.native.Routes, std.sys.Clock, std.sys.Process } {
-    if bd.native.Routes.tailnet(0) == 0 { .None } else { read(ask(ANSWER_US)) }
+pub fn look() -> Option<There> needs { bd.native.Native, bd.native.Routes, std.sys.Clock, std.sys.Process } {
+    if bd.native.Routes.tailnet() == 0 { .None } else { read(ask(ANSWER_US)) }
 }
 
 /// Asks Tailscale which computers belong to whoever is signed in here.
-pub fn look_own() -> Option<Own> needs { bd.native.Routes, std.sys.Clock, std.sys.Process } {
-    if bd.native.Routes.tailnet(0) == 0 { .None } else { read_own(ask(ANSWER_US)) }
+pub fn look_own() -> Option<Own> needs { bd.native.Native, bd.native.Routes, std.sys.Clock, std.sys.Process } {
+    if bd.native.Routes.tailnet() == 0 { .None } else { read_own(ask(ANSWER_US)) }
 }
 
 /// Asks Tailscale how it gets to `a`.
-pub fn way(a: std.sys.SocketAddr) -> Option<Way> needs { std.sys.Clock, std.sys.Process } {
+pub fn way(a: std.sys.SocketAddr) -> Option<Way> needs { bd.native.Native, std.sys.Clock, std.sys.Process } {
     let .V4 { ip, .. } = a else { return .None }
     read_way(ask(ANSWER_SOON_US), ip)
 }
 
+/// Only where nobody but an administrator puts a program: this may be running as one.
+priv fn on_windows() -> Vec<str> needs { bd.native.Native } {
+    let buf: [u8; 1024] = [0; 1024]
+    let n = bd.native.Native.programs(mut buf).to_u64()
+    let folder = std.text.from_utf8_slice(buf[0..n]) catch { _ => return [] }
+    if folder.is_empty() { [] } else { ["$folder\\Tailscale\\tailscale.exe"] }
+}
+
 /// What Tailscale says about its state, or nothing. All its programs together have `limit_us` for that.
-priv fn ask(limit_us: u64) -> str needs { std.sys.Clock, std.sys.Process } {
+priv fn ask(limit_us: u64) -> str needs { bd.native.Native, std.sys.Clock, std.sys.Process } {
     let windows = std.os.target() is .Windows
-    let programs = if windows { ON_WINDOWS[0..].to_vec() } else { ON_MAC[0..].to_vec() }
+    let programs = if windows { on_windows() } else { ON_MAC[0..].to_vec() }
     let until_us = bd.link.now_us() + limit_us
     for program in programs {
         let now = bd.link.now_us()

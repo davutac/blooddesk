@@ -207,6 +207,18 @@ pub fn Ears.close(mut e: Ears) needs { std.sys.Poll } {
     let _ = try std.sys.Poll.close(mut e.poller)
 }
 
+/// The next packet on an IPv4 socket, if one is there, who sent it, and the number of the interface it came in on.
+pub fn receive_through(sock: std.os.Fd, mut into: std.bytes.Bytes) -> Option<(std.sys.SocketAddr, u32)> needs { bd.native.Routes } {
+    into.clear()
+    let raw: [u8; 2048] = [0; 2048]
+    let sender = bd.native.Sender {}
+    let got: i32 = -1
+    bd.native.with_socket(sock) { s => got = bd.native.Routes.receive(s, mut raw, mut sender) }
+    if got < 0 { return .None }
+    into.push_bytes(raw[0..got.to_u64()])
+    .Some((std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(sender.ipv4), sender.port.to_u16()), sender.through))
+}
+
 /// The next packet, if one is there, and who sent it.
 pub fn receive(sock: std.os.Fd, mut into: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
     into.clear()

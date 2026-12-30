@@ -1,9 +1,10 @@
 namespace bd.gateway
 
-pub layer Route(move profile: bd.native.Network): bd.native.Routes {
+pub layer Route(move profile: bd.native.Network): bd.native.Routes needs { bd.native.Native } {
     fn primary() -> bd.native.Network { profile }
-    fn tailnet(besides: u32) -> u32 { 0 }
-    fn source_to(ipv4: u32) -> u32 { 0 }
+    fn tailnet() -> u32 { 0 }
+    fn tunnel(at: u32) -> u32 { 0 }
+    fn receive(socket: u64, mut buf: [u8], mut out: bd.native.Sender) -> i32 { bd.native.Native.receive(socket, mut buf, mut out) }
 }
 
 test "the router client is idle without a request" {

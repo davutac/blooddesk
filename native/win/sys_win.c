@@ -1,10 +1,12 @@
 // Windows: reduced motion, network interfaces, clipboard.
 #include "bd_helper.h"
 #include <winsock2.h>
+#include <mswsock.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <mstcpip.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <initguid.h> // the GUIDs of the next one are defined, not just declared
 #include <wincodec.h>
 #ifndef SIO_UDP_CONNRESET
@@ -113,7 +115,7 @@ static Near near_by(uint32_t ip, ULONG prefer) {
 int32_t bd_is_on_link(uint32_t ip) { return ip >> 24 == 127 || near_by(ip, 0).index != 0; }
 
 // Tailscale's addresses are all in 100.64.0.0/10. Some providers give those out too, but not to a tunnel.
-uint32_t bd_tailnet(uint32_t besides) {
+uint32_t bd_tailnet(void) {
     uint32_t found = 0;
     IP_ADAPTER_ADDRESSES *all = adapters();
     for (IP_ADAPTER_ADDRESSES *a = all; a && !found; a = a->Next) {
@@ -121,17 +123,67 @@ uint32_t bd_tailnet(uint32_t besides) {
         for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u && !found; u = u->Next) {
             if (u->Address.lpSockaddr->sa_family != AF_INET) continue;
             uint32_t mine = ntohl(((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr);
-            if (mine >> 22 == 0x191 && mine != besides) found = mine;
+            if (mine >> 22 == 0x191) found = mine;
         }
     }
     free(all);
     return found;
 }
 
-uint32_t bd_source_to(uint32_t ip) {
-    SOCKADDR_INET to = {.Ipv4 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(ip)}}, from = {0};
-    MIB_IPFORWARD_ROW2 route;
-    return GetBestRoute2(NULL, 0, NULL, &to, 0, &route, &from) ? 0 : ntohl(from.Ipv4.sin_addr.s_addr);
+// Another VPN may use the same addresses, and a network can hand out one that is already ours.
+uint32_t bd_tunnel(uint32_t at) {
+    uint32_t found = 0, same = 0, others = 0;
+    IP_ADAPTER_ADDRESSES *all = adapters();
+    for (IP_ADAPTER_ADDRESSES *a = all; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (u->Address.lpSockaddr->sa_family != AF_INET) continue;
+            uint32_t mine = ntohl(((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr);
+            if (mine == at) {
+                same++;
+                if (is_tunnel(a)) found = a->IfIndex;
+            } else if (is_tunnel(a) && mine >> 22 == 0x191) others++;
+        }
+    }
+    free(all);
+    return same == 1 && !others ? found : 0;
+}
+
+// Windows need not be on C:, and then anyone may make a folder with that name there.
+uint32_t bd_programs(uint8_t *buf, size_t len) {
+    PWSTR all = NULL;
+    int n = 0;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, NULL, &all))) n = WideCharToMultiByte(CP_UTF8, 0, all, -1, (char *)buf, (int)len, NULL, NULL);
+    CoTaskMemFree(all);
+    return n > 0 ? (uint32_t)n - 1 : 0;
+}
+
+int32_t bd_receive(uint64_t socket, uint8_t *buf, size_t len, BdSender *out) {
+    static _Atomic(LPFN_WSARECVMSG) receive;
+    LPFN_WSARECVMSG get = receive;
+    *out = (BdSender){0};
+    if (!get) {
+        GUID which = WSAID_WSARECVMSG;
+        DWORD n = 0;
+        if (WSAIoctl((SOCKET)socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &which, sizeof which, &get, sizeof get, &n, NULL, NULL)) return -1;
+        receive = get;
+    }
+    struct sockaddr_in from = {0};
+    _Alignas(WSACMSGHDR) CHAR more[256];
+    WSABUF to = {.buf = (CHAR *)buf, .len = (ULONG)len};
+    WSAMSG m = {.name = (struct sockaddr *)&from, .namelen = sizeof from, .lpBuffers = &to, .dwBufferCount = 1, .Control = {.buf = more, .len = sizeof more}};
+    DWORD n = 0;
+    // Nothing of ours is that long.
+    if (get((SOCKET)socket, &m, &n, NULL, NULL)) return WSAGetLastError() == WSAEMSGSIZE ? 0 : -1;
+    if (m.dwFlags & MSG_TRUNC) return 0;
+    out->ipv4 = ntohl(from.sin_addr.s_addr), out->port = ntohs(from.sin_port);
+    for (WSACMSGHDR *c = WSA_CMSG_FIRSTHDR(&m); c; c = WSA_CMSG_NXTHDR(&m, c)) {
+        IN_PKTINFO info;
+        if (c->cmsg_level != IPPROTO_IP || c->cmsg_type != IP_PKTINFO || c->cmsg_len < WSA_CMSG_LEN(sizeof info)) continue;
+        memcpy(&info, WSA_CMSG_DATA(c), sizeof info);
+        out->through = info.ipi_ifindex;
+    }
+    return (int32_t)n;
 }
 
 // Pick the default routes using both metrics. In particular, do not look for a physical
@@ -232,6 +284,9 @@ void bd_tune_socket(uint64_t socket) {
     int in = 8 << 20, out = 4 << 20;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&in, sizeof in);
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&out, sizeof out);
+    // For `bd_receive`.
+    DWORD on = 1;
+    setsockopt(s, IPPROTO_IP, IP_PKTINFO, (const char *)&on, sizeof on);
     // Otherwise one computer that went away makes every receive fail.
     BOOL report = FALSE;
     DWORD n = 0;

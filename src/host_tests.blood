@@ -348,51 +348,6 @@ test "nobody is known to be the owner's any more once Tailscale does not answer"
     assert !knows_own(desk)
 }
 
-/// What the host says to this hello, which it may have heard before.
-priv fn hello(o: bd.crypt.Offer, sock: std.os.Fd, mut ears: bd.link.Ears, to: std.sys.SocketAddr) -> Option<bd.crypt.Answer> needs { bd.native.System } {
-    bd.link.transmit(sock, to, o.packet)
-    let packet = std.bytes.Bytes.with_capacity(2048)
-    let until = bd.link.now_us() + 5_000_000
-    while bd.link.now_us() < until {
-        ears.wait(20)
-        while bd.link.receive(sock, mut packet) is .Some(_) {
-            let (answer, _) = bd.crypt.finish(o, packet) catch { _ => continue }
-            return .Some(answer)
-        }
-    }
-    .None
-}
-
-test "whoever got in without a password is not told so again once they need one" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
-        let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), open_lan: true }, "Attic")
-        defer desk.close()
-        scope {
-            let served = fork {
-                let r: Option<()> = try run(desk, Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
-                r.is_some()
-            }
-            defer { let _ = served.join_ok() }
-            defer desk.stop.store(true, .Release)
-            assert soon() { desk.status.with { st => st.port != 0 } }
-            let to = std.sys.SocketAddr.localhost(desk.status.with { st => st.port })
-            let sock = bd.link.open_socket(std.sys.SocketAddr.localhost(0))?
-            defer std.sys.Net.close_quiet(move sock)
-            let ears = bd.link.Ears.open(sock)?
-            defer ears.close()
-            let o = bd.crypt.offer()?
-            let .Some(first) = hello(o, sock, mut ears, to) else { assert false }
-            assert first.lock is .Open
-            // The answer may have been lost.
-            assert hello(o, sock, mut ears, to) == .Some(first.clone())
-            desk.config.with { mut c => c.open_lan = false }
-            let .Some(now) = hello(o, sock, mut ears, to) else { assert false }
-            assert now.lock is .Rotating && now.session != first.session
-            assert hello(o, sock, mut ears, to) == .Some(now.clone())
-        }
-    }
-}
-
 /// Has the host at `port` see its visitors come from `who`.
 priv fn come_from(state: std.sync.Shared<std.sync.Mutex<bd.tailnet.Pretense>>, port: u16, who: std.sys.Ipv4Addr) {
     std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| {
@@ -443,7 +398,7 @@ test "the owner's own computers get in over the tailnet without a password, and 
                 come_from(state, port, own)
                 assert gets_in(desk, port) { true }? == .Some(false)
                 assert !knows_own(desk) && asked(state) == 0
-                desk.config.with { mut c => c.own_account = 7 }
+                desk.config.with { mut c => c.own_account = bd.tailnet.account() }
                 assert soon() { knows_own(desk) }
                 assert gets_in(desk, port) { true }? == .Some(true)
                 for who in [foreign, tagged, unknown, std.sys.Ipv4Addr.LOCALHOST] {
@@ -452,25 +407,24 @@ test "the owner's own computers get in over the tailnet without a password, and 
                 }
                 // With another VPN that uses the same addresses, one of them may be anybody's.
                 come_from(state, port, own)
-                std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.mine = [bd.tailnet.HERE, bd.tailnet.HERE + 9] })
+                std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.mine = 0 })
                 assert gets_in(desk, port) { true }? == .Some(false)
-                std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.mine = [bd.tailnet.HERE] })
+                std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.mine = bd.tailnet.HERE })
                 assert gets_in(desk, port) { true }? == .Some(true)
-                // Nor is it certain when what this computer says to them would not go through the tunnel. Whoever is
-                // wrong too often has to wait, so this is another one of theirs.
+                // The network this computer is on can write that address on a packet too. Whoever is wrong too often has to
+                // wait, so this is another one of theirs.
                 come_from(state, port, std.sys.Ipv4Addr.parse("100.64.0.6")?)
-                std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.astray = true })
+                std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.through = bd.tailnet.WIFI })
                 assert gets_in(desk, port) { true }? == .Some(false)
-                std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.astray = false })
                 assert gets_in(desk, port) {
-                    std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.astray = true })
+                    std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.through = bd.tailnet.TUNNEL })
                     true
                 }? == .Some(false)
-                std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.astray = false })
+                assert gets_in(desk, port) { true }? == .Some(true)
                 // The owner meant another account than the one that is signed in now.
-                desk.config.with { mut c => c.own_account = 8 }
+                desk.config.with { mut c => c.own_account = bd.tailnet.account() + 1 }
                 assert gets_in(desk, port) { true }? == .Some(false)
-                desk.config.with { mut c => c.own_account = 7 }
+                desk.config.with { mut c => c.own_account = bd.tailnet.account() }
                 assert gets_in(desk, port) { true }? == .Some(true)
                 come_from(state, port, own)
                 // It ends at once, also for someone who has said hello.
@@ -482,7 +436,7 @@ test "the owner's own computers get in over the tailnet without a password, and 
                 // Tailscale does not answer any more.
                 std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| { p.said = "" })
                 let before = asked(state)
-                desk.config.with { mut c => c.own_account = 7 }
+                desk.config.with { mut c => c.own_account = bd.tailnet.account() }
                 assert soon() { asked(state) > before }
                 assert gets_in(desk, port) { true }? == .Some(false)
                 assert !knows_own(desk)

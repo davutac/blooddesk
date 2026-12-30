@@ -204,6 +204,15 @@ pub struct Network {
     pub ipv6: [u8; 16] = [0; 16]
 }
 
+/// Where a packet came from.
+@repr(C) @derive(Copy, Eq, Show, abi.C)
+pub struct Sender {
+    pub ipv4: u32 = 0
+    /// The number of the interface it came in on. 0: the system did not say.
+    pub through: u32 = 0
+    pub port: u32 = 0
+}
+
 @derive(abi.C)
 pub shareable extern service Native {
     fn wait(side: u32, mut ev: Event, timeout_ms: u32) -> i32 = "bd_wait";
@@ -245,11 +254,15 @@ pub shareable extern service Native {
     fn display_name(key: u32, mut buf: [u8]) -> u32 = "bd_display_name";
     fn screen(mut out: Display) = "bd_screen";
     fn is_on_link(ipv4: u32) -> i32 = "bd_is_on_link";
-    /// The address that Tailscale gave this computer, or another VPN that uses the same ones, unless it is `besides`.
-    /// 0: there is none now.
-    fn tailnet(besides: u32) -> u32 = "bd_tailnet";
-    /// The address of this computer that packets to `ipv4` leave from now. 0: there is no way there.
-    fn source_to(ipv4: u32) -> u32 = "bd_source_to";
+    /// The address that Tailscale gave this computer, or another VPN that uses the same ones. 0: there is none now.
+    fn tailnet() -> u32 = "bd_tailnet";
+    /// The number of the tunnel that has this address. 0 if there is none or anything else has it too, if another tunnel
+    /// has an address like Tailscale's, or if the system does not say.
+    fn tunnel(at: u32) -> u32 = "bd_tunnel";
+    /// The folder on Windows where only administrators install programs. Nothing elsewhere.
+    fn programs(mut buf: [u8]) -> u32 = "bd_programs";
+    /// The next IPv4 packet, or -1 if there is none.
+    fn receive(socket: u64, mut buf: [u8], mut out: Sender) -> i32 = "bd_receive";
     fn network(mut out: Network) = "bd_network";
     fn tune_socket(socket: u64) = "bd_tune_socket";
     fn multicast_from(socket: u64, ipv4: u32) = "bd_multicast_from";
@@ -369,8 +382,9 @@ pub shareable extern service Native {
 pub shareable service Routes {
     fn primary() -> Network;
     /// As in `Native`.
-    fn tailnet(besides: u32) -> u32;
-    fn source_to(ipv4: u32) -> u32;
+    fn tailnet() -> u32;
+    fn tunnel(at: u32) -> u32;
+    fn receive(socket: u64, mut buf: [u8], mut out: Sender) -> i32;
 }
 
 pub layer LocalRoutes: Routes needs { Native } {
@@ -380,9 +394,11 @@ pub layer LocalRoutes: Routes needs { Native } {
         n
     }
 
-    fn tailnet(besides: u32) -> u32 { Native.tailnet(besides) }
+    fn tailnet() -> u32 { Native.tailnet() }
 
-    fn source_to(ipv4: u32) -> u32 { Native.source_to(ipv4) }
+    fn tunnel(at: u32) -> u32 { Native.tunnel(at) }
+
+    fn receive(socket: u64, mut buf: [u8], mut out: Sender) -> i32 { Native.receive(socket, mut buf, mut out) }
 }
 
 /// What a visitor does to this computer. Tests can substitute one that only writes it down. All as in `Native`.

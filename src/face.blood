@@ -2399,7 +2399,7 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         // Whoever turned it on must be able to turn it off, also while Tailscale is not there.
         if a.account != 0 || c.own_account != 0 {
             rule("rule10", mut v)
-            draw_switch("own", .Person, "No password for your Tailscale devices", "Devices signed in to your Tailscale account can connect without it.", a.opens_tailnet(), .ToggleOpenTailnet, mut v)
+            draw_switch("own", .Person, "No password for your Tailscale devices", "Devices signed in to your Tailscale account can connect without it.", a.opens_tailnet(), .OpenTailnet { account: if a.opens_tailnet() { 0 } else { a.account } }, mut v)
         }
         rule("rule2", mut v)
         draw_kind(a, mut v)

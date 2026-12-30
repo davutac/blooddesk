@@ -84,8 +84,8 @@ pub struct HostConfig {
     pub sharing: bool = true
     /// Lets computers on this network in without a password.
     pub open_lan: bool = false
-    /// Lets the computers that are signed in to this Tailscale account in without a password, over the tailnet. 0: none.
-    /// Someone else may sign in to Tailscale here, and theirs are not meant.
+    /// Lets the computers that are signed in to this Tailscale account in without a password, over the tailnet, as
+    /// `bd.tailnet.There.account`. 0: none. Someone else may sign in to Tailscale here, and theirs are not meant.
     pub own_account: i64 = 0
     /// What someone new may do, as `bd.wire.ALLOW_*`.
     pub allow: u8 = bd.wire.ALLOW_USUAL

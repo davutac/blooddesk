@@ -10,13 +10,16 @@ pub struct Pretense {
     pub asked: u64 = 0
     /// It does not even end.
     pub hangs: bool = false
-    /// The addresses of this computer on tunnels, as the system lists them.
-    pub mine: Vec<u32> = [HERE]
-    /// Another network has a way of its own to all of them.
-    pub astray: bool = false
+    /// The address of this computer there, if the system is certain which tunnel has it.
+    pub mine: u32 = HERE
+    /// The number of the interface that packets to the host come in on.
+    pub through: u32 = TUNNEL
 }
 
 pub const HERE: u32 = 0x6440_0001
+/// Its tunnel, and the network that this computer is on.
+pub const TUNNEL: u32 = 17
+pub const WIFI: u32 = 11
 
 /// Carries packets to and from addresses on the tailnet, all of which lead to this computer.
 pub layer Tunnel(move state: std.sync.Shared<std.sync.Mutex<Pretense>>): std.sys.Net needs { std.sys.Net } {
@@ -27,11 +30,9 @@ pub layer Tunnel(move state: std.sync.Shared<std.sync.Mutex<Pretense>>): std.sys
 
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
         let got = std.sys.Net.recv_from(fd, mut into, max)?
-        let (port, from) = std.sync.Shared.with_mutex<Pretense, (u16, std.sys.Ipv4Addr)>(state, |mut p: Pretense| -> (u16, std.sys.Ipv4Addr) { (p.port, p.from) })
+        let port = std.sync.Shared.with_mutex<Pretense, u16>(state, |mut p: Pretense| -> u16 { p.port })
         let source = got.addr.port()
-        if port != 0 && std.sys.Net.local_port(fd)? == port {
-            got.addr = std.sys.SocketAddr.v4(from, source)
-        } else if port != 0 && source == port {
+        if port != 0 && source == port {
             got.addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE), source)
         }
         got
@@ -39,15 +40,19 @@ pub layer Tunnel(move state: std.sync.Shared<std.sync.Mutex<Pretense>>): std.sys
     ..
 }
 
-pub layer Joined(move state: std.sync.Shared<std.sync.Mutex<Pretense>>): bd.native.Routes {
+pub layer Joined(move state: std.sync.Shared<std.sync.Mutex<Pretense>>): bd.native.Routes needs { bd.native.Native } {
     fn primary() -> bd.native.Network { bd.native.Network {} }
-    fn tailnet(besides: u32) -> u32 {
-        let mine = std.sync.Shared.with_mutex<Pretense, Vec<u32>>(state, |mut p: Pretense| -> Vec<u32> { p.mine.clone() })
-        for ip in mine { if ip != besides { return ip } }
-        0
-    }
-    fn source_to(ipv4: u32) -> u32 {
-        if std.sync.Shared.with_mutex<Pretense, bool>(state, |mut p: Pretense| -> bool { p.astray }) { 0xC0A8_0105 } else { HERE }
+    fn tailnet() -> u32 { std.sync.Shared.with_mutex<Pretense, u32>(state, |mut p: Pretense| -> u32 { p.mine }) }
+    fn tunnel(at: u32) -> u32 { if at != 0 && std.sync.Shared.with_mutex<Pretense, u32>(state, |mut p: Pretense| -> u32 { p.mine }) == at { TUNNEL } else { 0 } }
+    /// Only the host asks for this.
+    fn receive(socket: u64, mut buf: [u8], mut out: bd.native.Sender) -> i32 {
+        let n = bd.native.Native.receive(socket, mut buf, mut out)
+        let (port, from, through) = std.sync.Shared.with_mutex<Pretense, (u16, u32, u32)>(state, |mut p: Pretense| -> (u16, u32, u32) { (p.port, p.from.bits(), p.through) })
+        if n >= 0 && port != 0 {
+            out.ipv4 = from
+            out.through = through
+        }
+        n
     }
 }
 
@@ -76,12 +81,15 @@ priv fn node(ip: str, os: str, owner: u64, online: bool) -> str {
 }
 
 /// What Tailscale says when this computer is 100.64.0.1 and belongs to 7.
-pub fn status(state: str, others: str) -> str {
-    json("{'Version':'1.106.7','BackendState':'$state','Self':${node("100.64.0.1", "macOS", 7, true)},'Health':[],'Peer':$others}")
+pub fn status(state: str, others: str, suffix: str = "a.ts.net") -> str {
+    json("{'Version':'1.106.7','BackendState':'$state','Self':${node("100.64.0.1", "macOS", 7, true)},'Health':[],'CurrentTailnet':{'MagicDNSSuffix':'$suffix'},'Peer':$others}")
 }
 
 /// Who is there, or nobody if Tailscale cannot say.
 priv fn there_by(text: str) -> There { read(text) ?? There {} }
+
+/// The account that is signed in then.
+pub fn account() -> i64 { there_by(status("Running", "null")).account }
 
 /// Each of `nodes` under a key of its own, as Tailscale has them.
 pub fn others(nodes: [str]) -> str {
@@ -149,7 +157,7 @@ test "only what belongs to the person who is signed in here is theirs" {
 
 /// What Tailscale says of this computer, if that is all it says of who it is.
 priv fn as_me(more: str, there: str) -> Option<Vec<str>> {
-    own(json("{'BackendState':'Running','Self':{'TailscaleIPs':['100.64.0.1']$more},'Peer':$there}"))
+    own(json("{'BackendState':'Running','Self':{'Online':true,'TailscaleIPs':['100.64.0.1']$more},'Peer':$there}"))
 }
 
 test "when it is not certain who is signed in here, nothing is theirs" {
@@ -158,47 +166,70 @@ test "when it is not certain who is signed in here, nothing is theirs" {
     for more in ["", ",'UserID':0", ",'UserID':7,'Tags':['tag:server']", ",'UserID':7,'AltSharerUserID':8"] { assert as_me(more, there) == .Some([]) }
     // Tailscale cannot say yet.
     for state in ["Stopped", "Starting", "NeedsLogin", ""] { assert own(status(state, there)).is_none() }
+    // It does not hear any more who was removed.
+    assert own(status("Running", there).replace("\"Online\":true", "\"Online\":false")).is_none()
     for text in ["", "{}", "The Tailscale GUI failed to start", json("{'BackendState':'Running','Peer':$there}")] { assert own(text).is_none() }
     // One that nobody understands makes all of it doubtful.
     assert own(status("Running", others([theirs("100.64.0.2", 7), json("{'UserID':7,'Tags':'tag:server','TailscaleIPs':['100.64.0.3']}")]))).is_none()
 }
 
-test "nobody's account is signed in on a computer that belongs to nobody" {
-    assert there_by(status("Running", "null")).account == 7 && there_by(status("Stopped", "null")).account == 0
+test "an account is one person's, in one tailnet" {
+    assert account() > 0 && there_by(status("Stopped", "null")).account == 0
+    // Whoever else has the number 7 with another server.
+    assert there_by(status("Running", "null", "b.ts.net")).account != account()
+    assert read_own(status("Running", "null")) is .Some(o) && o.account == account()
     for more in ["", ",'UserID':0", ",'UserID':7,'Tags':['tag:server']"] {
         assert there_by(json("{'BackendState':'Running','Self':{'TailscaleIPs':['100.64.0.1']$more}}")) == There {}
     }
 }
 
-test "an address says nothing about whose computer it is once this one has another address there" {
+test "only what came out of Tailscale's tunnel was sent by whoever has that address" {
     let state = std.sync.Shared.new_mutex<Pretense>(Pretense {})
     defer std.sync.Shared.release_mutex<Pretense>(move state)
     let handle = state.share()
     let o = read_own(status("Running", others([theirs("100.64.0.2", 7)]))) ?? Own {}
-    let theirs = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE + 1), 47_800)
-    provide { bd.native.Native, Joined(move handle) } {
-        // The second is that of another VPN, or of another tailnet, wherever the system lists it.
-        for (mine, is_theirs) in [([HERE].to_vec(), true), ([HERE, HERE + 9].to_vec(), false), ([HERE + 9, HERE].to_vec(), false), ([HERE + 9].to_vec(), false), ([0u32].to_vec(), false)] {
-            std.sync.Shared.with_mutex<Pretense, ()>(state, |mut p: Pretense| { p.mine = mine.clone() })
-            assert o.has(theirs, 7) == is_theirs
+    let (them, ours) = (std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE + 1), 47_800), account())
+    provide { bd.native.Native } {
+        provide { Joined(move handle) } {
+            assert o.has(them, TUNNEL, ours)
+            // From the network this computer is on, or the system did not say.
+            assert !o.has(them, WIFI, ours) && !o.has(them, 0, ours)
+            // Only the account that is meant.
+            assert !o.has(them, TUNNEL, ours + 1) && !o.has(them, TUNNEL, 0) && !(Own { account: 0, ..o.clone() }).has(them, TUNNEL, 0)
+            // Somebody else's, and what cannot be from there, whatever Tailscale says.
+            assert !o.has(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE + 2), 47_800), TUNNEL, ours)
+            let odd = std.sys.Ipv4Addr.parse("198.51.100.7")?
+            assert !(Own { ips: [odd], ..o.clone() }).has(std.sys.SocketAddr.v4(odd, 47_800), TUNNEL, ours)
+            // This computer has another address there by now, or it is not certain which tunnel is Tailscale's.
+            for mine in [HERE + 9, 0] {
+                std.sync.Shared.with_mutex<Pretense, ()>(state, |mut p: Pretense| { p.mine = mine })
+                assert !o.has(them, TUNNEL, ours) && !o.has(them, 0, ours)
+            }
         }
-        std.sync.Shared.with_mutex<Pretense, ()>(state, |mut p: Pretense| { p.mine = [HERE] })
-        // Only the account that is meant.
-        assert o.has(theirs, 7) && !o.has(theirs, 8) && !o.has(theirs, 0) && !(Own { account: 0, ..o.clone() }).has(theirs, 0)
-        // Tailscale has no other addresses, whatever it says.
-        let odd = std.sys.Ipv4Addr.parse("198.51.100.7")?
-        assert !(Own { ips: [odd], ..o.clone() }).has(std.sys.SocketAddr.v4(odd, 47_800), 7)
-        // This network would get what is meant for them.
-        std.sync.Shared.with_mutex<Pretense, ()>(state, |mut p: Pretense| { p.astray = true })
-        assert !o.has(theirs, 7)
     }
 }
 
-test "the system says which address packets leave from" {
-    provide { bd.native.Native, bd.native.LocalRoutes } {
-        assert bd.native.Routes.source_to(0x7F00_0001) == 0x7F00_0001
-        // Nothing leaves for there.
-        assert bd.native.Routes.source_to(0xFFFF_FFFF) != 0x7F00_0001
+test "the system says which interface a packet came in on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes } {
+        let sock = bd.link.open_socket(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock)
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sock)?)
+        let ears = bd.link.Ears.open(sock)?
+        defer ears.close()
+        let packet = std.bytes.Bytes.with_capacity(2048)
+        assert bd.link.receive_through(sock, mut packet).is_none()
+        // One that is longer than any of ours counts for nothing, and the next one is heard all the same.
+        for size in [2_000u64, 3_000, 5] {
+            bd.link.transmit(sock, to, Vec.filled<u8>(size, 7))
+            ears.wait(2_000)
+            let .Some((from, through)) = bd.link.receive_through(sock, mut packet) else { assert false }
+            assert packet.len() == (if size > 2_048 { 0 } else { size })
+            assert size > 2_048 || from == to && through != 0
+        }
+        // That is no tunnel.
+        assert bd.native.Routes.tunnel(0x7F00_0001) == 0 && bd.native.Routes.tunnel(0) == 0
+        let buf: [u8; 1024] = [0; 1024]
+        assert (bd.native.Native.programs(mut buf) != 0) == (std.os.target() is .Windows)
     }
 }
 
@@ -206,7 +237,7 @@ test "a Tailscale that does not answer costs its time only once" {
     let state = std.sync.Shared.new_mutex<Pretense>(Pretense { hangs: true })
     defer std.sync.Shared.release_mutex<Pretense>(move state)
     let handle = state.share()
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native } {
         provide { Program(move handle) } {
             let began_us = bd.link.now_us()
             assert way(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE), 47_800)).is_none()

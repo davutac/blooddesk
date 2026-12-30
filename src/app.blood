@@ -375,7 +375,8 @@ pub enum Msg {
     Dismiss { session: u32 }
     ToggleSharing
     ToggleOpenLan
-    ToggleOpenTailnet
+    /// Lets the devices of this account in without a password, or of none.
+    OpenTailnet { account: i64 }
     ToggleExtra { which: Extra }
     ToggleLooks
     Look
@@ -1776,10 +1777,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.change(desk, home) { mut c => c.sharing = !c.sharing }
         }
         .ToggleOpenLan => a.change(desk, home) { mut c => c.open_lan = !c.open_lan }
-        .ToggleOpenTailnet => {
-            let account = if a.opens_tailnet() { 0 } else { a.account }
-            a.change(desk, home) { mut c => c.own_account = account }
-        }
+        .OpenTailnet { account } => a.change(desk, home) { mut c => c.own_account = account }
         .ToggleExtra { which } => {
             let on = match which {
                 .Monitor => a.monitor == bd.native.MONITOR_READY
