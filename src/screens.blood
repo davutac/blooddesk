@@ -10,10 +10,15 @@ priv fn mark(key: str, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Co
 
 const STAND_H: f32 = 14.0
 
+/// What everything on a small desktop is measured in: a hundredth of its height, or less where it stands upright.
+priv fn unit(w: f32, h: f32) -> f32 { std.num.min(h / 100.0, w / 120.0) }
+
+priv fn screen_radius(h: f32) -> f32 { std.f32.clamp(0.09 * h, 4.0, 12.0) }
+
 /// A desktop in miniature. Blood rises in it, up to `lit`: on hover, and for as long as a visit lasts.
 priv fn draw_screen(key: str, w: f32, h: f32, os: u8, lit: f32, mut v: ui.View<bd.app.Msg>, cursor: bool = false) {
-    let u = h / 100.0
-    let style = v.style(ui.Style { bg: .Some(rgb(if lit < 1.0 { 0x211C1D } else { 0x640E17 })), radius: std.f32.clamp(9.0 * u, 4.0, 12.0), clip_children: true })
+    let u = unit(w, h)
+    let style = v.style(ui.Style { bg: .Some(rgb(if lit < 1.0 { 0x211C1D } else { 0x640E17 })), radius: screen_radius(h), clip_children: true })
     v.stack(key, ui.Box { style, w: pt(w), h: pt(h) }) { mut v =>
         if lit < 1.0 { draw_desktop("empty", w, h, os, 0x211C1D, 0x352E2F, 0x151112, mut v) }
         if lit > 0.0 {
@@ -29,7 +34,7 @@ priv fn draw_screen(key: str, w: f32, h: f32, os: u8, lit: f32, mut v: ui.View<b
         if cursor {
             v.canvas_static("cursor", ui.Size { w, h }) { mut c =>
                 // The visitor's pointer, just over the edge of the window.
-                let tip = ui.canvas.Pt.new(w * 0.63, 53.0 * u)
+                let tip = ui.canvas.Pt.new(w * 0.63, h * 0.22 + 31.0 * u)
                 let notch = tip.translate(10.0 * u, 10.0 * u)
                 let ink = rgb(SOFT)
                 c.tri_solid(tip, tip.translate(6.5 * u, 18.5 * u), notch, ink, ui.engine.TRI_SHARP_CA)
@@ -42,7 +47,7 @@ priv fn draw_screen(key: str, w: f32, h: f32, os: u8, lit: f32, mut v: ui.View<b
 
 /// What is on it: a window, and the bars of its system. `soft` is what lies on `back`, and `hard` what is cut into it.
 priv fn draw_desktop(key: str, w: f32, h: f32, os: u8, back: u32, soft: u32, hard: u32, mut v: ui.View<bd.app.Msg>) {
-    let u = h / 100.0
+    let u = unit(w, h)
     let mac = os == bd.wire.OS_MAC
     v.stack(key, ui.Box { style: v.style(ui.Style { bg: .Some(rgb(back)) }), w: pt(w), h: pt(h) }) { mut v =>
         let x = w * 0.21
@@ -69,7 +74,7 @@ priv fn draw_desktop(key: str, w: f32, h: f32, os: u8, back: u32, soft: u32, har
                 path([(0.0, 3.0 * u), (w, 3.0 * u)], ui.canvas.StrokeStyle { width: 6.0 * u, ink: rgb(soft) }, mut c)
             }
             if mac || os == bd.wire.OS_WINDOWS {
-                let tray = if mac { 91.0 * u } else { 94.0 * u }
+                let tray = h - if mac { 9.0 * u } else { 6.0 * u }
                 let side = if mac { w * 0.5 - 26.0 * u } else { 0.0 }
                 path([(side, tray), (w - side, tray)], ui.canvas.StrokeStyle { width: 11.0 * u, ink: rgb(soft), caps: ui.CAP_ROUND }, mut c)
                 if h < 50.0 { return }
@@ -80,6 +85,43 @@ priv fn draw_desktop(key: str, w: f32, h: f32, os: u8, back: u32, soft: u32, har
             }
         }
     }
+}
+
+/// Where one of the monitors goes on a plan of them.
+@derive(Copy, Eq, Show)
+priv struct Plot { x: f32, y: f32, w: f32, h: f32 }
+
+/// Below this, in points, nobody can hit one any more.
+const PLOT_MIN: f32 = 18.0
+
+/// Lays the monitors out in a field of `w` by `h` as they stand on the desk, `gap` apart. Where that would leave one
+/// too small to hit, they stand side by side instead.
+priv fn plots(all: [bd.app.Screen], w: f32, h: f32, gap: f32) -> Vec<Plot> {
+    if all.is_empty() { return [] }
+    let (left, top, right, bottom) = (std.i32.MAX, std.i32.MAX, std.i32.MIN, std.i32.MIN)
+    for s in all {
+        left = std.num.min(left, s.at.x)
+        top = std.num.min(top, s.at.y)
+        right = std.num.max(right, s.at.x + s.at.w)
+        bottom = std.num.max(bottom, s.at.y + s.at.h)
+    }
+    let (wide, high) = (std.num.max((right - left).to_f32(), 1.0), std.num.max((bottom - top).to_f32(), 1.0))
+    // Half a gap is taken from every side of every one, also on the outside.
+    let k = std.num.min((w + gap) / wide, (h + gap) / high)
+    let (x, y) = ((w - wide * k) / 2.0, (h - high * k) / 2.0)
+    let out: Vec<Plot> = []
+    for s in all {
+        out.push(Plot {
+            x: x + (s.at.x - left).to_f32() * k + gap / 2.0, y: y + (s.at.y - top).to_f32() * k + gap / 2.0
+            w: s.at.w.to_f32() * k - gap, h: s.at.h.to_f32() * k - gap
+        })
+    }
+    if out.all({ p => p.w >= PLOT_MIN && p.h >= PLOT_MIN }) { return out }
+    let n = all.len().to_f32()
+    let each = std.num.min((w - gap * (n - 1.0)) / n, h * 1.6)
+    let from = (w - each * n - gap * (n - 1.0)) / 2.0
+    let tall = std.num.min(h, each / 1.6)
+    [Plot { x: from + i.to_f32() * (each + gap), y: (h - tall) / 2.0, w: each, h: tall } for i in 0..all.len()]
 }
 
 /// A narrow bezel around a desktop, leaving room below for a stand or keyboard.

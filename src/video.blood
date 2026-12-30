@@ -38,6 +38,8 @@ pub fn write_chunk(mut out: std.bytes.Bytes, h: Head, data: [u8]) {
 
 priv struct Sent {
     head: Head
+    /// The monitor it shows, as `bd.native.Display.key`.
+    screen: u32
     data: Vec<u8>
 }
 
@@ -49,8 +51,8 @@ pub struct History {
 
 const HISTORY: u64 = 48
 
-pub fn History.keep(mut h: History, head: Head, move data: Vec<u8>) {
-    let s = Sent { head, data: move data }
+pub fn History.keep(mut h: History, head: Head, move data: Vec<u8>, screen: u32 = bd.native.DISPLAY_UNKNOWN) {
+    let s = Sent { head, screen, data: move data }
     if h.frames.len() < HISTORY {
         h.frames.push(move s)
     } else {
@@ -60,8 +62,8 @@ pub fn History.keep(mut h: History, head: Head, move data: Vec<u8>) {
 }
 
 /// Writes a batch of packets to send, newest frame first in the search. An empty request means
-/// the whole frame. Returns how many buffers were filled and whether another batch follows.
-pub fn History.batch(h: History, frame: u32, wanted: [u16], from: u64, mut bodies: Vec<std.bytes.Bytes>) -> (u64, bool) requires !bodies.is_empty() {
+/// the whole frame. Returns how many buffers were filled, whether another batch follows, and which monitor all that shows.
+pub fn History.batch(h: History, frame: u32, wanted: [u16], from: u64, mut bodies: Vec<std.bytes.Bytes>) -> (u64, bool, u32) requires !bodies.is_empty() {
     let at = h.at
     for _i in 0..h.frames.len() {
         at = if at == 0 { h.frames.len() - 1 } else { at - 1 }
@@ -76,9 +78,9 @@ pub fn History.batch(h: History, frame: u32, wanted: [u16], from: u64, mut bodie
             write_chunk(mut bodies[n], Head { index, ..s.head }, s.data)
             n += 1
         }
-        return (n, to < count)
+        return (n, to < count, s.screen)
     }
-    (0, false)
+    (0, false, bd.native.DISPLAY_UNKNOWN)
 }
 
 priv struct Slot {

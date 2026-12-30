@@ -82,6 +82,8 @@ pub const ORDER_RESTART: u8 = 4
 pub const AWAY_NOT: u8 = 0
 pub const AWAY_SCREEN: u8 = 1
 pub const AWAY_INPUT: u8 = 2
+/// Nothing to do with Windows: everyone looks at a monitor that the owner keeps from this visitor.
+pub const AWAY_PRIVATE: u8 = 3
 
 // Codecs, as a bit set in `Msg.Auth.decodes` and as single values in `Msg.Stream.codec`.
 pub const CODEC_HEVC: u32 = 1
@@ -157,6 +159,14 @@ pub struct Visitor {
     pub id: str = ""
 }
 
+/// Which monitors one visitor may see. Apart from `Visitor`, whose layout older versions know.
+@derive(Eq, Show, bind.Pack)
+pub struct Sight {
+    /// `Visitor.session`.
+    pub session: u32
+    pub screens: bd.config.Screens
+}
+
 /// A message on the reliable, ordered channel. New ones go to the end: whoever does not know them yet
 /// passes over them.
 @derive(Eq, Show, bind.Pack)
@@ -216,6 +226,11 @@ pub enum Msg {
     Act { what: u8, on: bool }
     // Viewer to host: type this there, for where nothing can be pasted.
     Type(str)
+    // The BloodDesk in the background to the owner's window: which monitors each visitor may see, and which one
+    // they look at, as `bd.native.Display.key`. Before the `State` it belongs to. An older one never says so.
+    Sights { at: u32, all: Vec<Sight> }
+    // Back: the ones that a visitor may see from now on.
+    Reveal { session: u32, screens: bd.config.Screens }
 }
 
 /// Switches `bit`, which may be several that belong together. It counts as on when all of them are.

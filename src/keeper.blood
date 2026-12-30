@@ -7,6 +7,8 @@ namespace bd.keeper
 const SILENCE_US: u64 = 6_000_000
 /// How long it may take to answer at all.
 const ANSWER_US: u64 = 3_000_000
+/// How long the window waits for its last words to arrive.
+const FAREWELL_US: u64 = 500_000
 
 /// Stands in for `bd.host.run` for as long as something else shares this computer.
 pub fn run(desk: bd.host.Desk) needs { bd.native.System } {
@@ -56,11 +58,19 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
                     if what & bd.wire.ORDER_SAVED != 0 { desk.renewed.store(true, .Release) }
                 }
                 if m is .Invitation(status) { desk.status.with { mut st => st.invitation = status.clone() } }
+                if m is .Sights { at, all } {
+                    desk.status.with { mut st =>
+                        st.watched = at
+                        st.sights = all.clone()
+                        st.keeps_monitors = true
+                    }
+                }
                 if m is .State { password, viewers, access, askers } {
                     desk.status.with { mut st =>
                         st = bd.host.Status {
                             port, password: password.clone(), viewers: viewers.map { v => bd.wire.Visitor { session: v.session, name: bd.wire.printable(v.name), allow: v.allow, id: v.id.clone() } }
                             fingerprint: bd.crypt.fingerprint(me.public), background: true, access, invitation: st.invitation.clone()
+                            sights: st.sights.clone(), watched: st.watched, keeps_monitors: st.keeps_monitors
                         }
                     }
                     desk.askers.with { mut a =>
@@ -69,11 +79,27 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
                 }
             }
         }
-        let orders = take_orders(desk)
-        if orders != 0 { link.tell(sock, .Order(orders)) }
-        for m in desk.take_orders() { link.tell(sock, m) }
+        pass_on(desk, sock, mut link)
+    }
+    // The window may close right after a click, and what it decided still counts.
+    pass_on(desk, sock, mut link)
+    let until_us = bd.link.now_us() + FAREWELL_US
+    while !link.outbox.is_idle() && bd.link.now_us() < until_us {
+        ears.wait(5)
+        while bd.link.receive(sock.main, mut packet) is .Some(from) {
+            if from != to || opener.open(packet, mut plain).is_none() || plain.is_empty() { continue }
+            if plain.view_of()[0] == bd.wire.F_ACK { link.on_ack(sock, plain.view_of()[1..]) }
+        }
         link.flush(sock)
     }
+}
+
+/// Tells the one in the background what the owner wants.
+priv fn pass_on(desk: bd.host.Desk, sock: bd.link.Sockets, mut link: bd.link.Link) needs { bd.native.System } {
+    let orders = take_orders(desk)
+    if orders != 0 { link.tell(sock, .Order(orders)) }
+    for m in desk.take_orders() { link.tell(sock, m) }
+    link.flush(sock)
 }
 
 /// Waits until nobody is visiting the one in the background at `port`. If it does not answer either, there is

@@ -53,6 +53,11 @@ pub const POINT_DOWN: u32 = 1
 pub const POINT_MOVE: u32 = 2
 pub const POINT_UP: u32 = 3
 
+/// The system did not say which monitor it is.
+pub const DISPLAY_UNKNOWN: u32 = 0
+/// There is no monitor behind it, so it is only there for visitors, like our virtual one.
+pub const DISPLAY_NOBODYS: u32 = 1
+
 pub const CAN_CAPTURE: u32 = 1
 pub const CAN_CONTROL: u32 = 2
 /// Not a permission: the firewall keeps other computers out, or does so because this network counts as public.
@@ -129,6 +134,9 @@ pub struct Display {
     pub hz: u32 = 0
     /// 1: it shows HDR now, or for `screen` could.
     pub hdr: u32 = 0
+    /// From `displays`: which monitor it is, the same one tomorrow, or one of `DISPLAY_*`.
+    pub key: u32 = 0
+    pub at: Place = Place {}
 }
 
 /// A part of the desktop: in points on macOS, in pixels on Windows. `y` grows downwards on both.
@@ -164,6 +172,8 @@ pub struct Capture {
     pub audio: u32
     pub cursor: u32
     pub synthetic: u32
+    /// `Display.key` of that display. `display` only counts where there are no keys.
+    pub key: u32
 }
 
 @repr(C) @derive(Copy, abi.C)
@@ -223,6 +233,8 @@ pub shareable extern service Native {
     /// The system asks for less motion.
     fn is_calm() -> i32 = "bd_is_calm";
     fn displays(mut out: [Display]) -> u32 = "bd_displays";
+    /// What people call the monitor with this `Display.key`. Only from the main thread.
+    fn display_name(key: u32, mut buf: [u8]) -> u32 = "bd_display_name";
     fn screen(mut out: Display) = "bd_screen";
     fn is_on_link(ipv4: u32) -> i32 = "bd_is_on_link";
     fn network(mut out: Network) = "bd_network";
@@ -306,6 +318,8 @@ pub shareable extern service Native {
     fn view_scale(view: u32, scale: u32) = "bd_view_scale";
     fn view_allow(view: u32, bits: u32) = "bd_view_allow";
     fn view_video(view: u32, data: [u8], codec: u32, key: u32, ts: u32) = "bd_view_video";
+    /// Takes the last picture away, and shows black until a whole one comes.
+    fn view_clear(view: u32) = "bd_view_clear";
     /// Plays a block that came after `lost` ones that did not. An empty one says that silence follows.
     fn view_audio(view: u32, lost: u32, pcm: [u8]) = "bd_view_audio";
     fn sound_told(view: u32, mut out: Heard) = "bd_sound_told";
@@ -375,6 +389,13 @@ pub fn displays() -> Vec<Display> needs { Native } {
     let all: [Display; 16] = [Display {}; 16]
     let n = std.num.min(Native.displays(mut all), 16).to_u64()
     all[0..n].to_vec()
+}
+
+/// What people call a monitor, or nothing where the system does not say. Only from the main thread.
+pub fn display_name(key: u32) -> str needs { Native } {
+    let buf: [u8; 256] = [0; 256]
+    let n = std.num.min(Native.display_name(key, mut buf), 256).to_u64()
+    bd.wire.printable(std.text.from_utf8_lossy(buf[0..n]))
 }
 
 /// The sizes a display can take, the largest first. Empty where the system does not let one choose.

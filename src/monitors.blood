@@ -1,0 +1,307 @@
+/// The menu in which the owner chooses the monitors that visitors get to see. It is the same one for everyone new, in
+/// the settings, and for one of those who are here, on Home.
+namespace bd.face
+
+const PLAN_H: f32 = 140.0
+const LINE_H: f32 = 48.0
+/// With less than this the size goes next to the name.
+const LINE_LOW: f32 = 42.0
+const SIZE_W: f32 = 84.0
+const ALL_W: f32 = 74.0
+/// How far it stays from the edges of the window.
+const MARGIN: f32 = 8.0
+
+/// Which monitors the visitor `who` may see, or with none everyone new. Nobody knows that of a visitor who has left,
+/// or whom an older version in the background let in.
+pub fn screens_of(a: bd.app.App, who: Option<u32>) -> Option<bd.config.Screens> {
+    let .Some(session) = who else { return .Some(a.shared.clone()) }
+    let .Some(i) = a.sights.find_index({ s => s.session == session }) else { return .None }
+    .Some(a.sights[i].screens.clone())
+}
+
+/// Whether there is anything to choose, and whoever shares this computer keeps to it. With a single monitor there is not, except when it is a private one.
+pub fn can_choose(a: bd.app.App, who: Option<u32>) -> bool {
+    if !a.keeps_monitors { return false }
+    let .Some(screens) = screens_of(a, who) else { return false }
+    a.screens.len() > 1 || a.screens.len() == 1 && shown_of(a.screens, screens) == 0
+}
+
+priv fn shown_of(all: [bd.app.Screen], screens: bd.config.Screens) -> u64 {
+    let n: u64 = 0
+    for s in all { if screens.sees(s.key) { n += 1 } }
+    n
+}
+
+/// How many monitors someone sees, in a few words.
+pub fn shared_note(all: [bd.app.Screen], screens: bd.config.Screens) -> str {
+    let n = shown_of(all, screens)
+    if n == 0 { "None shared" } else if n == all.len() { "All shared" } else { "$n of ${all.len()} shared" }
+}
+
+/// The same next to the name of a visitor.
+pub fn guest_note(all: [bd.app.Screen], screens: bd.config.Screens) -> str {
+    let n = shown_of(all, screens)
+    if n == 0 { "No monitor" } else if n == all.len() { "All monitors" } else { "$n of ${all.len()} monitors" }
+}
+
+/// What the owner should know about the choice as it is.
+pub fn screens_hint(all: [bd.app.Screen], screens: bd.config.Screens) -> str {
+    match shown_of(all, screens) {
+        0 => "The shared monitors are not connected."
+        1 if all.len() > 1 => "At least one monitor stays shared."
+        _ => if screens.hidden.is_empty() { "Monitors you connect later are shared too." } else { "Monitors you connect later stay private." }
+    }
+}
+
+/// Opens the menu at the button before it, or closes it. The mouse and the keyboard say where that is. A screen reader
+/// does not.
+priv fn opens_monitors(who: Option<u32>, note: str, on: bool, mut v: ui.View<bd.app.Msg>) {
+    v.on_click(.Monitors { who, at: .None, keys: true })
+    v.on_drag { ev => if ev.kind is .Start { .Some(bd.app.Msg.Monitors { who, at: .Some(ev.rect), keys: false }) } else { .None } }
+    v.on_input_masked(ui.InputMask.of(.Key)) { move ev =>
+        match ev.kind {
+            .Key { key: .Enter, repeat } => if repeat { .Take } else { .Send(.Monitors { who, at: .Some(ev.rect), keys: true }) }
+            .Key { key: .Space, repeat } => if repeat { .Take } else { .Send(.Monitors { who, at: .Some(ev.rect), keys: true }) }
+            _ => .Pass
+        }
+    }
+    v.describe_label(note)
+    v.describe(if on { ui.EXPANDED } else { 0 }, "")
+}
+
+priv fn is_open(a: bd.app.App, who: Option<u32>) -> bool { a.picking is .Some(p) && p.who == who }
+
+/// The button for one visitor, next to what else they may do.
+priv fn draw_guest_monitors(a: bd.app.App, g: bd.wire.Visitor, mut v: ui.View<bd.app.Msg>) {
+    let who = Option<u32>.Some(g.session)
+    if !can_choose(a, who) { return }
+    let .Some(screens) = screens_of(a, who) else { return }
+    let (open, none) = (is_open(a, who), shown_of(a.screens, screens) == 0)
+    v.stack("Monitors", ui.Box { w: pt(32.0), h: pt(32.0) }) { mut v =>
+        let style = v.style(ui.Style {
+            radius: 8.0, bg: .Some(if open { rgb(FRAME) } else if none { ui.Color.clear() } else { rgb(PICKED) })
+            hover_bg: .Some(rgb(if open { FRAME } else { LIT })), pressed_bg: .Some(rgb(EDGE)), focus_for: v.scope_id().child("switch")
+        })
+        v.stack("switch", ui.Box { style, w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+            icon("icon", .Screen, if none { DIM } else { TEXT }, mut v)
+            if none { icon("bar", .Bar, DIM, mut v) }
+        }
+        opens_monitors(who, "Monitors for ${g.name}, ${shared_note(a.screens, screens)}", open, mut v)
+    }
+}
+
+/// The button for everyone new, under the other permissions and as wide as all of them.
+priv fn draw_new_monitors(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    if !can_choose(a, .None) { return }
+    let open = is_open(a, .None)
+    v.spacer("air3", pt(1.0), pt(8.0))
+    let style = v.style(ui.Style {
+        radius: 10.0, focus_for: v.scope_id().child("monitors"), bg: .Some(rgb(if open { LIT } else { PICKED })), hover_bg: .Some(rgb(LIT)), pressed_bg: .Some(rgb(EDGE))
+    })
+    let note = shared_note(a.screens, a.shared)
+    v.row("monitors", ui.Box { style, h: pt(44.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        icon("icon", .Screen, TEXT, mut v)
+        v.text_box("label", "Monitors", .Fill, .Hug, label(13.0, TEXT, mut v))
+        v.text_box("now", note, .Hug, .Hug, label(12.0, QUIET, mut v))
+        icon("more", .Down, DIM, mut v)
+    }
+    opens_monitors(.None, "Monitors for new visitors, $note", open, mut v)
+}
+
+/// How high the menu is for `n` monitors, each with a line of `line_h`.
+priv fn monitors_h(n: u64, line_h: f32, plan: bool) -> f32 {
+    2.0 * PANEL_PAD + PANEL_ROW + (if plan { PLAN_H + PANEL_PAD } else { 0.0 }) + n.to_f32() * line_h + PANEL_PAD + 1.0 + 34.0
+}
+
+/// How high the line of each of `n` monitors is where the menu may be `most` high, and whether there is room for the
+/// plan too. All of the switches have to be in sight: the keyboard cannot reach one that is not.
+pub fn monitors_fit(n: u64, most: f32) -> (f32, bool) {
+    if monitors_h(n, LINE_H, true) <= most { return (LINE_H, true) }
+    let room = most - monitors_h(n, 0.0, false)
+    (std.f32.floor(std.num.min(room / std.num.max(n, 1).to_f32(), LINE_H)), false)
+}
+
+/// Where the menu goes, `h` high, in a window of that size: its corner, and from how far below it arrives. On Home it
+/// is `beside` this computer's panel, level with the button `at`, so that it hides neither the visitors nor the
+/// password. In the settings it hangs under the button and ends where that ends, or stands on it without room below.
+pub fn monitors_at(at: Option<ui.Rect>, beside: bool, width: f32, height: f32, h: f32) -> (f32, f32, f32) {
+    let top = BAND + PANEL_AIR
+    let most = std.num.max(width - PANEL_W - MARGIN, MARGIN)
+    let low = std.num.max(height - h - MARGIN, top)
+    if beside {
+        let y = if at is .Some(r) { r.y + (r.h - h) / 2.0 } else { (top + low) / 2.0 }
+        return (std.num.min(SIDE_W + 1.0 + MARGIN, most), std.f32.floor(std.f32.clamp(y, top, low)), 0.0)
+    }
+    let .Some(r) = at else { return ((width - PANEL_W) / 2.0, (top + low) / 2.0, 0.0) }
+    let x = std.f32.clamp(r.x + r.w - PANEL_W, MARGIN, most)
+    let under = r.y + r.h + PANEL_AIR
+    if under <= low { return (x, under, -6.0) }
+    let over = r.y - PANEL_AIR - h
+    if over >= top { (x, over, 6.0) } else { (x, low, 0.0) }
+}
+
+/// What the keyboard can reach in the open menu, from the top: the switches, and before them what shares all.
+priv fn monitor_stops(a: bd.app.App, screens: bd.config.Screens) -> Vec<ui.Id> {
+    let list = ui.key("window").child("monitors").child("place").child("panel").child("all").child("list")
+    let all: Vec<ui.Id> = if screens.hidden.is_empty() { [] } else { [list.child("head").child("share")] }
+    for s in a.screens { all.push(list.child("line").index(s.key.to_u64())) }
+    all
+}
+
+/// Has Tab go from what was just drawn, number `i` of `stops`, to the next or the one before. The toolkit would also
+/// stop at the plan, which has the same switches again.
+priv fn on_tab(stops: [ui.Id], i: u64, mut v: ui.View<bd.app.Msg>) {
+    v.on_key(.Tab, ui.Mods {}, .Focus(stops[(i + 1) % stops.len()]))
+    v.on_key(.Tab, ui.Mods { shift: true }, .Focus(stops[(i + stops.len() - 1) % stops.len()]))
+}
+
+/// Where the keyboard goes on when the menu for `who` opens, which is its first switch, or closes, which is its button.
+pub fn monitors_focus(a: bd.app.App, who: Option<u32>) -> ui.Id {
+    if is_open(a, who) && !a.screens.is_empty() && screens_of(a, who) is .Some(screens) {
+        let stops = monitor_stops(a, screens)
+        return stops[stops.len() - a.screens.len()]
+    }
+    let .Some(session) = who else { return cards_id().child("visitors").child("new").child("monitors") }
+    me_id().child("guests").child("guest").index(session.to_u64()).child("do").child("may").child("Monitors").child("switch")
+}
+
+/// The menu itself: a plan of the monitors, and a switch for each. A click beside it closes it.
+priv fn draw_monitors(a: bd.app.App, p: bd.app.Picking, mut v: ui.View<bd.app.Msg>) {
+    let .Some(screens) = screens_of(a, p.who) else { return }
+    let name: str = if p.who is .Some(session) && a.viewers.find_index({ g => g.session == session }) is .Some(i) { a.viewers[i].name.clone() } else { "new visitors" }
+    let most = a.height - BAND - PANEL_AIR - MARGIN
+    let (line_h, plan) = monitors_fit(a.screens.len(), most)
+    let h = std.num.min(monitors_h(a.screens.len(), line_h, plan), most)
+    let stops = monitor_stops(a, screens)
+    let (x, y, enter_dy) = monitors_at(p.at, p.who.is_some(), a.width, a.height, h)
+    // Closed the way it was opened, so that the keyboard goes back to the button and the mouse leaves nothing behind.
+    let close = bd.app.Msg.Monitors { who: p.who, at: p.at, keys: p.keys }
+    v.stack("monitors", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        // From anywhere else.
+        if !stops.is_empty() {
+            v.key(.Tab, ui.Mods {}, .Focus(stops[0]))
+            v.key(.Tab, ui.Mods { shift: true }, .Focus(stops[stops.len() - 1]))
+        }
+        v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { w: pt(x + PANEL_W), h: pt(y + h), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(ui.Style { enter_dy, ..panel_style() }), w: pt(PANEL_W), h: pt(h) }) { mut v =>
+                v.scroll("all", ui.Box { h: .Fill }) { mut v =>
+                    v.col("list", ui.Box { pad: ui.Insets.all(PANEL_PAD) }) { mut v => draw_monitor_list(a, p.who, name, screens, stops, line_h, plan, mut v) }
+                }
+            }
+            v.describe_dialog()
+        }
+    }
+}
+
+priv fn draw_monitor_list(a: bd.app.App, who: Option<u32>, name: str, screens: bd.config.Screens, stops: [ui.Id], line_h: f32, plan: bool, mut v: ui.View<bd.app.Msg>) {
+    let here = v.scope_id()
+    let keys = [s.key for s in a.screens]
+    let room = PANEL_W - 2.0 * PANEL_PAD
+    let some = !screens.hidden.is_empty()
+    v.row("head", ui.Box { h: pt(PANEL_ROW), align: .Center, pad: inset(PANEL_PAD, 0.0, 0.0, 0.0) }) { mut v =>
+        let left = room - 2.0 * PANEL_PAD - if some { ALL_W } else { 0.0 }
+        v.text_box("title", cut("Monitors for $name", left, font(13.0, ui.FACE_SEMIBOLD), mut v), .Fill, .Hug, strong(13.0, TEXT, mut v))
+        v.describe_heading()
+        if some {
+            let style = v.style(ui.Style {
+                font: centred(12.0, ui.FACE_MEDIUM), text_trim: .Cap, color: .Some(rgb(SOFT)), hover_color: .Some(rgb(TEXT)), radius: 7.0, pad: ui.Insets.zero()
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(PICKED)), pressed_bg: .Some(rgb(LIT)), focus_for: here.child("head").child("share")
+            })
+            v.button_box("share", "Share all", pt(ALL_W), pt(28.0), style, .ShareAll { who })
+            on_tab(stops, 0, mut v)
+        }
+    }
+    // Whoever is about to turn off the last one reads below why that does not work.
+    let why = a.screens.any { s => screens.is_last(s.key, keys) && (v.is_hovered(here.child("line").index(s.key.to_u64())) || v.is_hovered(plot_id(here.child("plan"), s))) }
+    if plan {
+        v.stack("plan", ui.Box { style: recess(mut v), w: pt(room), h: pt(PLAN_H) }) { mut v =>
+            let at = plots(a.screens, room - 2.0 * BETWEEN, PLAN_H - 2.0 * BETWEEN, 6.0)
+            for k in 0..a.screens.len() {
+                let s: view bd.app.Screen = a.screens[k]
+                let on = screens.sees(s.key)
+                let lifted = v.is_hovered(here.child("line").index(s.key.to_u64()))
+                draw_plot(a, s, Plot { x: at[k].x + BETWEEN, y: at[k].y + BETWEEN, ..at[k] }, on, screens.is_last(s.key, keys), lifted, is_watched(a, who, on, s), turn(who, s.key), mut v)
+            }
+        }
+        v.spacer("air", pt(1.0), pt(PANEL_PAD))
+    }
+    for k in 0..a.screens.len() {
+        let s: view bd.app.Screen = a.screens[k]
+        let on = screens.sees(s.key)
+        draw_monitor_line(s, who, name, line_h, on, screens.is_last(s.key, keys), v.is_hovered(plot_id(here.child("plan"), s)), is_watched(a, who, on, s), mut v)
+        on_tab(stops, stops.len() - a.screens.len() + k, mut v)
+    }
+    v.spacer("air2", pt(1.0), pt(PANEL_PAD))
+    rule("rule", mut v)
+    v.row("foot", ui.Box { h: pt(34.0), align: .Center, pad: inset(PANEL_PAD, 4.0, PANEL_PAD, 0.0) }) { mut v =>
+        v.text_box("hint", screens_hint(a.screens, screens), .Fill, .Hug, label(12.0, if why { TEXT } else { QUIET }, mut v))
+    }
+}
+
+/// Whether the visitor `who` looks at the monitor `s` now.
+priv fn is_watched(a: bd.app.App, who: Option<u32>, on: bool, s: bd.app.Screen) -> bool { who.is_some() && on && s.key == a.watched }
+
+/// What shares a monitor or keeps it.
+priv fn turn(who: Option<u32>, key: u32) -> bd.app.Msg { if who is .Some(session) { .Reveal { session, key } } else { .ToggleScreen { key } } }
+
+/// The switch for one monitor. It lights up along with its place on the plan. The `last` one that is shared stays so.
+priv fn draw_monitor_line(s: bd.app.Screen, who: Option<u32>, name: str, line_h: f32, on: bool, last: bool, lifted: bool, watched: bool, mut v: ui.View<bd.app.Msg>) {
+    let id = v.scope_id().child("line").index(s.key.to_u64())
+    let clear = ui.Color.clear()
+    let style = v.style(ui.Style {
+        radius: 9.0, focus_for: id, bg: .Some(if lifted { rgb(PICKED) } else { clear }), hover_bg: .Some(rgb(PICKED)), pressed_bg: .Some(rgb(if last { PICKED } else { LIT }))
+    })
+    v.row_at("line", s.key.to_u64(), ui.Box { style, h: pt(line_h), align: .Center, gap: 12.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+        let low = line_h < LINE_LOW
+        let room = PANEL_W - 4.0 * PANEL_PAD - 12.0 - 34.0 - if low { SIZE_W + 12.0 } else { 0.0 }
+        let size = "${s.w} × ${s.h}"
+        v.col("words", ui.Box { gap: 6.0 }) { mut v =>
+            v.text_box("name", cut(s.name, room, font(13.0, ui.FACE_REGULAR), mut v), .Fill, .Hug, label(13.0, if on { TEXT } else { SOFT }, mut v))
+            if !low { v.text_box("size", if watched { "$size  ·  Viewing now" } else { size }, .Fill, .Hug, label(12.0, QUIET, mut v)) }
+        }
+        if low { v.text_box("size", if watched { "Viewing now" } else { size }, pt(SIZE_W), .Hug, label(12.0, QUIET, mut v)) }
+        v.row("end", ui.Box { style: v.style(ui.Style { opacity: if last { 0.45 } else { 1.0 } }), w: .Hug }) { mut v => toggle(on, mut v) }
+    }
+    // Pressing the last one changes nothing.
+    v.on_click(turn(who, s.key))
+    v.describe_label("${s.name} for $name${if last { ", the last one that is shared" } else if watched { ", viewing now" } else { "" }}")
+    v.describe_switch(on)
+}
+
+/// As much of a name as there is room for.
+priv fn cut(name: str, room: f32, face: ui.Font, mut v: ui.View<bd.app.Msg>) -> str {
+    if v.measure_text(name, face) <= room { return name.clone() }
+    let end = name.len()
+    while end > 0 {
+        end = name.floor_char_boundary(end - 1)
+        let short = "${name[0..end].trim()}…"
+        if v.measure_text(short, face) <= room { return short }
+    }
+    ""
+}
+
+/// One monitor on the plan, which answers to a click. Blood fills it while it is shared. `last`: it stays that way.
+/// `lifted`: the mouse is on its switch. `watched`: the visitor's pointer is on it. The switches say the same in words.
+priv fn draw_plot(a: bd.app.App, s: bd.app.Screen, at: Plot, on: bool, last: bool, lifted: bool, watched: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let rim: f32 = if at.h < 60.0 { 1.5 } else { 2.5 }
+    // In a stack nothing has a place of its own, so this one leaves room before it.
+    v.col_at("place", s.key.to_u64(), ui.Box { w: pt(at.x + at.w), h: pt(at.y + at.h), pad: inset(at.x, at.y, 0.0, 0.0) }) { mut v =>
+        let lit = v.spring("lit", if on { 1.0 } else { 0.0 }, even(0.4))
+        let style = v.style(ui.Style {
+            bg: .Some(rgb(if lifted { DIM } else { FRAME })), hover_bg: .Some(rgb(DIM)), pressed_bg: .Some(rgb(if last { DIM } else { QUIET }))
+            radius: screen_radius(at.h - 2.0 * rim) + rim, focus_for: v.scope_id().child("screen"), animate: true, transition: quick()
+        })
+        v.stack("screen", ui.Box { style, w: pt(at.w), h: pt(at.h), pad: ui.Insets.all(rim) }) { mut v =>
+            draw_screen("picture", at.w - 2.0 * rim, at.h - 2.0 * rim, if a.own_buttons { bd.wire.OS_WINDOWS } else { bd.wire.OS_MAC }, lit, mut v, watched)
+        }
+        v.on_click(move msg)
+        v.decorative()
+    }
+}
+
+/// Where `draw_plot` puts a monitor on a `plan`.
+priv fn plot_id(plan: ui.Id, s: bd.app.Screen) -> ui.Id { plan.child("place").index(s.key.to_u64()).child("screen") }

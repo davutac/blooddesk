@@ -10,6 +10,8 @@ namespace bd.host
 const SILENCE_US: u64 = 8_000_000
 /// How long someone may take to type a password.
 const PATIENCE_US: u64 = 120_000_000
+/// How often to look for a monitor that someone may see, while they see none.
+const MISSED_EVERY_US: u64 = 1_000_000
 /// How long to keep repeating a last message nobody acknowledges.
 const FAREWELL_US: u64 = 2_000_000
 const CALLERS_MAX: u64 = 16
@@ -48,6 +50,8 @@ const BATCH: u64 = 16
 const LOSSY_US: u64 = 10_000_000
 /// Between looks for someone who has used the code.
 const LOOK_EVERY_US: u64 = 2_000_000
+/// The first of the monitors that the test picture stands for.
+const TEST_KEY: u32 = 101
 pub const NO_EXCHANGE: str = "BloodDesk’s online service can’t be reached. Check your connection and try again."
 
 /// Why nobody gets or enters a code. `server` is the one in the settings, if any.
@@ -57,7 +61,6 @@ pub fn no_exchange(server: str, why: bd.code.Trouble = .Unreachable) -> str {
     "$server can’t be reached. Check your connection and the server in Settings."
 }
 
-@derive(Copy)
 pub struct Options {
     pub port: u16 = bd.wire.PORT
     pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED
@@ -67,6 +70,9 @@ pub struct Options {
     pub quiet: bool = false
     /// Ends once there is a BloodDesk in the background, which shares this computer then.
     pub gives_way: bool = false
+    /// Where the owner's window writes down what it decides, if that is another program. Whoever comes in gets what it
+    /// says there by then.
+    pub home: Option<str> = .None
 }
 
 /// What the owner sees.
@@ -78,6 +84,12 @@ pub struct Status {
     pub password: str = ""
     /// Who is connected.
     pub viewers: Vec<bd.wire.Visitor> = []
+    /// Which monitors each of them may see. Empty when an older BloodDesk in the background does not say.
+    pub sights: Vec<bd.wire.Sight> = []
+    /// The one they look at, as `bd.native.Display.key`.
+    pub watched: u32 = 0
+    /// The one in the background knows about private monitors. An older version would show them all.
+    pub keeps_monitors: bool = false
     pub fingerprint: str = ""
     /// All this comes from the BloodDesk in the background, which has this `access` to the computer.
     pub background: bool = false
@@ -196,6 +208,8 @@ pub fn Desk.flip_sharing(desk: Desk, home: str) needs { std.sys.Fs } {
         c.clone()
     }
     if (try bd.config.save_host(home, now)).is_ok() { desk.renewed.store(true, .Release) }
+    // Someone who came in just now may have had it read again from before that.
+    desk.saved.store(true, .Release)
 }
 
 /// Lets a visitor do something else from now on. `session` is `bd.wire.Visitor.session`, also in `dismiss`.
@@ -205,6 +219,16 @@ pub fn Desk.grant(desk: Desk, session: u32, allow: u8) {
     desk.status.with { mut st =>
         for v in mut st.viewers {
             if v.session == session { v.allow = allow }
+        }
+    }
+}
+
+/// The same for the monitors they may see.
+pub fn Desk.reveal(desk: Desk, session: u32, screens: bd.config.Screens) {
+    desk.orders.with { mut o => o.push(.Reveal { session, screens: screens.clone() }) }
+    desk.status.with { mut st =>
+        for v in mut st.sights {
+            if v.session == session { v.screens = screens.clone() }
         }
     }
 }
@@ -242,6 +266,16 @@ priv struct Caller {
     until_us: u64
     /// Was told to go. Stays only until that message is acknowledged.
     done: bool = false
+    /// May come in, but has not said yet who it is.
+    knock: Option<Knock> = .None
+}
+
+/// What `Msg.Auth` said.
+priv struct Knock {
+    proof: Vec<u8>
+    name: str
+    decodes: u32
+    want: bd.wire.Want
 }
 
 /// A viewer that is in.
@@ -249,8 +283,6 @@ priv struct Guest {
     session: u32
     /// The first session of this visit. The owner knows it by that, however often the connection is lost.
     visit: u32
-    /// They took it up again after the connection was lost.
-    returned: bool = false
     name: str
     /// As in `bd.wire.Visitor`.
     id: str = ""
@@ -264,6 +296,14 @@ priv struct Guest {
     /// What they were last told they may do, as `granted` says, and what they do of it.
     may: Option<u8> = .None
     gets: u8 = 0
+    /// Which monitors the owner lets them see. They know nothing of the others: not that there are any, and
+    /// neither what `Msg.Welcome` counts nor the numbers of `Msg.Looking` and `Want.display` include them.
+    screens: bd.config.Screens
+    /// How many there are for them, and which of those they look at, as they were last told.
+    count: u8
+    at: u8
+    /// Everyone looks at one that is not for them.
+    blind: bool = false
     lock: bd.password.Lock
     /// What they come back with, which stays the same for the whole visit, and the password they came in with.
     again: [u8; 32]
@@ -302,6 +342,7 @@ priv struct Absent {
     key: [u8; 32]
     id: str
     allow: u8
+    screens: bd.config.Screens
     until_us: u64 = 0
 }
 
@@ -312,7 +353,7 @@ priv fn Absent.fits(a: Absent, c: Caller, proof: [u8]) -> bool {
 }
 
 priv fn Guest.absent(g: Guest) -> Absent {
-    Absent { visit: g.visit, lock: g.lock, again: g.again, key: g.key, id: g.id.clone(), allow: g.allow }
+    Absent { visit: g.visit, lock: g.lock, again: g.again, key: g.key, id: g.id.clone(), allow: g.allow, screens: g.screens.clone() }
 }
 
 /// What all guests share.
@@ -320,8 +361,18 @@ priv struct Stage {
     /// Someone hears of what is copied here.
     clip: bool = false
     capture: Option<bd.native.Capture> = .None
-    /// The display they look at. Whoever chose last chose for everyone.
+    /// The display they look at, and its `bd.native.Display.key`. Whoever chose last chose for everyone.
     display: u8 = 0
+    key: u32 = bd.native.DISPLAY_UNKNOWN
+    /// The one somebody wished for last. They go back to it when it was gone for a while, or not for all of them.
+    chosen: u32 = bd.native.DISPLAY_UNKNOWN
+    /// The system names no display at all, like while they sleep. One may be there any moment.
+    asleep: bool = true
+    /// Nobody may see any of them.
+    dark: bool = false
+    /// All that there were at the last look, by their keys, and when that was.
+    there: Vec<u32> = []
+    looked_us: u64 = 0
     /// What they made of each display. Without a width: left as it is.
     sizes: [bd.wire.Size; 16] = [bd.wire.Size {}; 16]
     /// This computer has no monitor of its own.
@@ -339,6 +390,7 @@ priv struct Keeper {
     inbox: bd.channel.Inbox
     heard_us: u64
     told: Option<bd.wire.Msg> = .None
+    told_sights: Option<bd.wire.Msg> = .None
     told_us: u64 = 0
     invitation: bd.p2p.Status = .Idle
 }
@@ -347,6 +399,8 @@ priv struct Server {
     me: bd.crypt.Identity
     name: str
     synthetic: bool
+    /// As `Options.home`.
+    home: Option<str> = .None
     rotating: Secret
     /// It is time for a new one, which `renew` makes. Unlike `Desk.rotate` this shuts out nobody who may come back.
     turn: bool = false
@@ -426,6 +480,8 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
     let me = desk.config.with { mut c => c.identity()? }
     let port = std.sys.Net.local_port(sock.main)?
     desk.over.store(false, .Release)
+    // The frames are counted from the start again.
+    desk.history.with { mut h => h = bd.video.History {} }
     scope {
         let media = fork { pump(desk, sock) }
         defer media.join_ok()
@@ -573,7 +629,7 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
     // Asking the system takes a moment the first time. Better now than when someone connects.
     let _ = bd.native.Native.encoders()
     let s = Server {
-        me, synthetic: o.synthetic
+        me, synthetic: o.synthetic, home: o.home.clone()
         name: desk.name.clone()
         rotating: new_password(desk)?
     }
@@ -755,6 +811,8 @@ priv fn Server.on_caller(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u6
             heed(desk, m)
         } else if s.callers.find_index({ c => c.link.session == session && !c.done }) is .Some(k) {
             s.hear(desk, sock, k, m)
+            // That may have let them in, and this one is for whoever is in.
+            if m is .Uses(_) && s.guest_of(session) is .Some(g) { s.obey(desk, sock, g, m) }
         }
     }
 }
@@ -768,17 +826,27 @@ priv fn Server.cancel_invite(mut s: Server, why: str = "") {
 priv fn Server.hear(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m: bd.wire.Msg) needs { bd.native.System } {
     if m is .Keep(proof) { s.keep(desk, sock, i, proof) }
     if m is .Auth { proof, name, decodes, want } {
-        if !desk.config.with({ c => c.sharing }) { return }
-        if s.callers[i].link.invited && !(s.invitation.active() && s.invitation.fresh(bd.link.now_us(), bd.p2p.now_s())) { return }
-        let back = s.returns(i, proof)
-        let visit: Option<u32> = if back is .Some(b) { .Some(b.visit) } else { .None }
-        let why = s.judge(desk, i, proof, decodes, visit)
-        if why is .Some(refusal) {
-            s.refuse(sock, i, refusal)
-        } else {
-            s.admit(desk, sock, i, name, decodes, want, back)
-        }
+        if s.callers[i].knock.is_some() || !s.opens(desk, sock, i, proof, decodes) { return }
+        // What they may see depends on who they are, and every version says that right behind this, or says at least
+        // what comes after it. Before that nobody is in: they would get to see what someone new does.
+        s.callers[i].knock = .Some(Knock { proof: proof.clone(), name: name.clone(), decodes, want })
     }
+    let id: str = if m is .Me(raw) && raw.len() == 32 { std.enc.hex_str(raw) } else { "" }
+    if (!id.is_empty() || m is .Uses(_)) && s.callers[i].knock.take() is .Some(k) {
+        // By now it may be another password, or another owner's mind.
+        if s.opens(desk, sock, i, k.proof, k.decodes) { s.admit(desk, sock, i, k, id, s.returns(i, k.proof)) }
+    }
+}
+
+/// Whether caller `i` may come in now. If there is a reason why not, they are told.
+priv fn Server.opens(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, proof: [u8], decodes: u32) -> bool needs { bd.native.System } {
+    if s.home is .Some(dir) { desk.read_again(dir) }
+    if !desk.config.with({ c => c.sharing }) { return false }
+    if s.callers[i].link.invited && !(s.invitation.active() && s.invitation.fresh(bd.link.now_us(), bd.p2p.now_s())) { return false }
+    let visit: Option<u32> = if s.returns(i, proof) is .Some(b) { .Some(b.visit) } else { .None }
+    let .Some(refusal) = s.judge(desk, i, proof, decodes, visit) else { return true }
+    s.refuse(sock, i, refusal)
+    false
 }
 
 /// Lets the owner's window look, if it is one.
@@ -822,6 +890,7 @@ priv fn heed(desk: Desk, m: bd.wire.Msg) {
             if what & bd.wire.ORDER_RESTART != 0 { desk.restart.store(true, .Release) }
         }
         .Grant { session, allow } => desk.grant(session, allow)
+        .Reveal { session, screens } => desk.reveal(session, screens)
         .Dismiss(session) => desk.dismiss(session)
         .Invite(request) => desk.invite(request)
         _ => {}
@@ -841,12 +910,20 @@ priv fn Server.tell_keepers(mut s: Server, desk: Desk, sock: bd.link.Sockets) ne
     }
     let access = s.access
     let askers = desk.askers.with { mut a => a.recent(now).map { ip => ip.bits() } }
-    let news = desk.status.with { st => bd.wire.Msg.State { password: st.password.clone(), viewers: st.viewers.clone(), access, askers } }
+    let (news, sights) = desk.status.with { st =>
+        (bd.wire.Msg.State { password: st.password.clone(), viewers: st.viewers.clone(), access, askers },
+            bd.wire.Msg.Sights { at: st.watched, all: st.sights.clone() })
+    }
     for k in mut s.keepers {
         if renewed { k.link.tell(sock, .Order(bd.wire.ORDER_SAVED)) }
         if k.invitation != s.invitation.status {
             k.invitation = s.invitation.status.clone()
             k.link.tell(sock, .Invitation(k.invitation.clone()))
+        }
+        // Whoever reads that someone has come should know at once what they see.
+        if k.told_sights != .Some(sights.clone()) {
+            k.link.tell(sock, sights)
+            k.told_sights = .Some(sights.clone())
         }
         let same = if k.told is .Some(old) { old == news } else { false }
         if !same || now > k.told_us + TELL_EVERY_US {
@@ -931,12 +1008,117 @@ priv fn Server.common(s: Server) -> u32 {
     bits
 }
 
-priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, name: str, decodes: u32, asked: bd.wire.Want, returned: Option<Absent>) needs { bd.native.System } {
-    let want = asked
+/// The displays there are to share. The test picture has three, so that there is something to choose from.
+priv fn Server.displays(s: Server) -> Vec<bd.native.Display> needs { bd.native.Native } {
+    let all = bd.native.displays()
+    if !s.synthetic { return all }
+    let d = display_of(all, 0)
+    [bd.native.Display { key: TEST_KEY + i, ..d } for i in 0..3u32]
+}
+
+/// Which of the displays `keys` someone may see, by their places in there.
+pub fn visible(keys: [u32], screens: bd.config.Screens) -> Vec<u64> { [i for i in 0..keys.len() if screens.sees(keys[i])] }
+
+/// Which of the displays `keys` everyone looks at, by its place in there: the one somebody `wishes` for, or else the
+/// one they look at `now`, or else the first. If any are for all of `guests`, it is one of those. Otherwise nobody
+/// who sees something loses it to a wish. Nothing if nobody may see any.
+pub fn pick_display(keys: [u32], guests: [bd.config.Screens], now: Option<u64>, wish: Option<u64>) -> Option<u64> {
+    let good = [i for i in 0..keys.len() if guests.all({ g => g.sees(keys[i]) })]
+    if good.is_empty() && now is .Some(n) {
+        let lucky = [g.clone() for g in guests if g.sees(keys[n])]
+        if !lucky.is_empty() { good = [i for i in 0..keys.len() if lucky.all({ g => g.sees(keys[i]) })] }
+    }
+    if good.is_empty() { good = [i for i in 0..keys.len() if guests.any({ g => g.sees(keys[i]) })] }
+    if good.is_empty() { return .None }
+    for one in [wish, now] {
+        if one is .Some(i) && good.contains(i) { return .Some(i) }
+    }
+    .Some(good[0])
+}
+
+/// Picks the display for those with these `screens`. Answers whether that is another one than before.
+priv fn set_stage(mut st: Stage, all: [bd.native.Display], screens: [bd.config.Screens], wish: Option<u64>) -> bool {
+    let keys = [d.key for d in all]
+    let was = (st.key, st.dark, st.asleep)
+    let before = st.display.to_u64()
+    st.there = keys.clone()
+    // Displays that come and go change the places of the others.
+    let now: Option<u64> = if before < keys.len() && keys[before] == st.key { .Some(before) } else { keys.find_index({ k => k == st.key }) }
+    st.asleep = all.is_empty()
+    let chosen = keys.find_index { k => k == st.chosen && k > bd.native.DISPLAY_NOBODYS }
+    let at = pick_display(keys, screens, now, if wish.is_some() { wish } else { chosen })
+    if at is .Some(i) && wish == at { st.chosen = keys[i] }
+    st.dark = at.is_none() && !st.asleep
+    if at is .Some(i) {
+        st.display = i.to_u8()
+        st.key = keys[i]
+    } else if st.dark { st.key = bd.native.DISPLAY_UNKNOWN }
+    // Two of them can have the same key, or none.
+    was != (st.key, st.dark, st.asleep) || at is .Some(i) && i != before && now == .Some(before)
+}
+
+/// Whether what everyone looks at is not for someone who sees only `screens`. While the system names no display that is
+/// the last one there was, or an unknown one, which is only for those who may see all of them.
+priv fn is_closed(st: Stage, screens: bd.config.Screens) -> bool { st.dark || !screens.sees(st.key) }
+
+/// Settles anew which display everyone looks at, after something changed about them or about who may see what, and
+/// has all of that take effect. `wish` is a place in `all`. Answers whether they look at another one now.
+priv fn Server.restage(mut s: Server, desk: Desk, sock: bd.link.Sockets, all: [bd.native.Display], wish: Option<u64>) -> bool needs { bd.native.System } {
+    let moved = set_stage(mut s.stage, all, s.guests.map({ g => g.screens.clone() }), wish)
+    let keys = [d.key for d in all]
+    let woken: Vec<u32> = []
+    for i in 0..s.guests.len() {
+        let blind = is_closed(s.stage, s.guests[i].screens)
+        let session = s.guests[i].session
+        let seen = visible(keys, s.guests[i].screens)
+        // Older viewers take none for a mistake. That there is nothing to see they hear in another way.
+        let count = std.num.clamp(seen.len(), 1, 255).to_u8()
+        if count != s.guests[i].count {
+            s.guests[i].count = count
+            let m = bd.wire.Msg.Welcome { name: s.name.clone(), os: os_code(), displays: count }
+            desk.on_link(session) { mut l => l.tell(sock, m) }
+        }
+        let place = seen.find_index { k => k == s.stage.display.to_u64() }
+        if !blind && place is .Some(at) && at.to_u8() != s.guests[i].at {
+            s.guests[i].at = at.to_u8()
+            desk.on_link(session) { mut l => l.tell(sock, .Looking(at.to_u8())) }
+        }
+        if blind == s.guests[i].blind { continue }
+        // What they hold down belongs to what they saw.
+        if blind { s.let_go(i, bd.wire.ALLOW_ALL) }
+        s.guests[i].blind = blind
+        let away = if blind { bd.wire.AWAY_PRIVATE } else { (desk.away.load(.Acquire) & 0xFF).to_u8() }
+        desk.on_link(session) { mut l =>
+            l.blind = blind
+            l.tell(sock, .Away(away))
+        }
+        if !blind { woken.push(session) }
+    }
+    s.look_again()
+    for i in 0..s.guests.len() { let _ = s.review(desk, sock, i) }
+    s.follow_clip()
+    s.tell_who(desk)
+    let _ = s.apply(desk, sock)
+    // Only now is it the picture that is for them.
+    if s.stage.capture is .Some(p) {
+        for session in woken { desk.on_link(session) { mut l => l.tell(sock, .Stream { codec: p.codec, w: p.w, h: p.h, fps: p.fps }) } }
+    }
+    if !woken.is_empty() { bd.native.Native.key_frame() }
+    if (moved || !woken.is_empty()) && !s.synthetic { s.tell_sizes(desk, sock, .None) }
+    moved
+}
+
+priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, knock: Knock, id: str, returned: Option<Absent>) needs { bd.native.System } {
+    let (want, decodes) = (knock.want, knock.decodes)
     let .Some(c) = s.callers.try_remove(i) else { return }
     let Caller { link, opener, inbox, lock, again, secret, .. } = move c
     let back = returned.is_some()
-    let was = returned ?? Absent { visit: link.session, lock, again, key: secret.key, id: "", allow: desk.config.with { c => c.allow } }
+    let (allow, screens) = desk.config.with { c => (c.allow_for(id), c.screens_for(id)) }
+    let was = returned ?? Absent { visit: link.session, lock, again, key: secret.key, id: id.clone(), allow, screens: screens.clone() }
+    if back && was.id.is_empty() && !id.is_empty() {
+        // Someone who comes back gets nothing that they did not have.
+        was = Absent { id: id.clone(), allow: was.allow & allow, screens: was.screens.within(screens), ..was }
+    }
     let visit = was.visit
     s.absent.retain { a => a.visit != visit }
     let invited_from: Option<std.sys.SocketAddr> = if link.invited { .Some(link.peer) } else { .None }
@@ -948,26 +1130,30 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, n
     let now = bd.link.now_us()
     let first = s.guests.is_empty()
     if first {
+        s.stage = Stage {}
+        let there = s.displays()
+        let _ = set_stage(mut s.stage, there, [was.screens.clone()], place_of(there, was.screens, want.display))
         // Before anything else, because another display may belong to another graphics chip.
-        if !s.synthetic { let _ = suit(want, s.real_display(want.display), is_hdr(decodes)) }
-        s.stage = Stage { display: s.real_display(want.display), bare: bd.native.Native.is_bare() == 1 }
+        if !s.synthetic && !s.stage.dark { let _ = suit(want, s.stage.display, is_hdr(decodes)) }
+        s.stage.bare = bd.native.Native.is_bare() == 1
+        // That may have brought a virtual monitor.
+        let _ = set_stage(mut s.stage, s.displays(), [was.screens.clone()], .None)
     }
-    let all = bd.native.displays()
+    let all = s.displays()
     let d = display_of(all, s.stage.display)
     s.stage.hdr = s.is_bright(d)
     let session = link.session
     link.sound = want.audio
-    link.tell(sock, .Welcome { name: s.name.clone(), os: os_code(), displays: all.len().to_u8() })
-    if s.stage.display != want.display {
-        want.display = s.stage.display
-        link.tell(sock, .Looking(want.display))
-    }
+    link.screens = was.screens.clone()
+    let count = std.num.clamp(visible([x.key for x in all], was.screens).len(), 1, 255).to_u8()
+    link.tell(sock, .Welcome { name: s.name.clone(), os: os_code(), displays: count })
     let away = desk.away.load(.Acquire)
     if !first && away != 0 { link.tell(sock, .Away((away & 0xFF).to_u8())) }
     desk.links.with { mut l => l.push(move link) }
     s.guests.push(Guest {
-        session, visit, returned: back, name: bd.wire.printable(name), home: home.clone(), lock, invited_from
+        session, visit, name: bd.wire.printable(knock.name), home: home.clone(), lock, invited_from
         again: was.again, key: was.key, id: was.id.clone(), allow: was.allow
+        screens: was.screens.clone(), count, at: want.display
         opener: move opener
         inbox: move inbox
         governor: bd.rate.Governor.new(want, s.codec_for(decodes, want.profile), d.w, d.h, d.hz)
@@ -981,15 +1167,17 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, n
         s.end(desk, sock, old, .Some(.Replaced))
         stayed = true
     }
-    if s.guest_of(session) is .Some(k) { let _ = s.review(desk, sock, k) }
-    s.follow_clip()
-    s.tell_who(desk)
     // Nobody should be visited without seeing it. Someone whose connection had a hiccup never left.
     if !stayed && s.guest_of(session) is .Some(k) { s.announce(visit, s.guests[k].name, true) }
-    let told = s.apply(desk, sock)
+    // Also for the others, if they look at something that is not for this one.
+    let _ = s.restage(desk, sock, all, .None)
     if !first {
         // The others have the picture already. This one has to hear what it is, and see all of it.
-        if s.stage.capture is .Some(p) && !told { desk.on_link(session) { mut l => l.tell(sock, .Stream { codec: p.codec, w: p.w, h: p.h, fps: p.fps }) } }
+        if s.stage.capture is .Some(p) {
+            desk.on_link(session) { mut l =>
+                if !l.blind { l.tell(sock, .Stream { codec: p.codec, w: p.w, h: p.h, fps: p.fps }) }
+            }
+        }
         bd.native.Native.key_frame()
     }
     // A new encoder also starts with a key frame. Count from here, after display setup, so the
@@ -1015,12 +1203,19 @@ pub fn name_of(name: str) -> str { if name.is_empty() { "Visitor" } else { name.
 
 priv fn Server.tell_who(s: Server, desk: Desk) {
     let who = s.guests.map { g => bd.wire.Visitor { session: g.visit, name: g.name.clone(), allow: g.allow, id: g.id.clone() } }
-    desk.status.with { mut st => st.viewers = who.clone() }
+    let sights = s.guests.map { g => bd.wire.Sight { session: g.visit, screens: g.screens.clone() } }
+    let watched = if s.guests.is_empty() { bd.native.DISPLAY_UNKNOWN } else { s.stage.key }
+    desk.status.with { mut st =>
+        st.viewers = who.clone()
+        st.sights = sights.clone()
+        st.watched = watched
+    }
 }
 
-/// The display viewers asked for, or the first one if it is not there. A test picture has no display.
-priv fn Server.real_display(s: Server, i: u8) -> u8 needs { bd.native.Native } {
-    if s.synthetic || i.to_u64() < bd.native.displays().len() { i } else { 0 }
+/// Where in `all` the display is that a viewer with these `screens` calls number `i`, or the first one for them.
+priv fn place_of(all: [bd.native.Display], screens: bd.config.Screens, i: u8) -> Option<u64> {
+    let seen = visible([d.key for d in all], screens)
+    if i.to_u64() < seen.len() { .Some(seen[i.to_u64()]) } else if seen.is_empty() { .None } else { .Some(seen[0]) }
 }
 
 priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
@@ -1031,6 +1226,9 @@ pub fn granted(allow: u8, idle_ms: u32) -> u8 {
     if allow & bd.wire.ALLOW_MOUSE == 0 || idle_ms >= HAND_MS { return allow }
     (allow & ~bd.wire.ALLOW_MOUSE) | bd.wire.MOUSE_TAKEN
 }
+
+/// What the owner lets a viewer do right now. Nobody works on, or listens to, what they may not see.
+priv fn rights(g: Guest) -> u8 { if g.blind { g.allow & bd.wire.ALLOW_CLIPBOARD } else { g.allow } }
 
 /// What a visitor gets of `acts`, which is what this computer would do. The owner decides about that along with the
 /// mouse and the keyboard, with which most of it could be done by hand. `returns`: what let them in still does later.
@@ -1110,13 +1308,22 @@ priv fn Desk.on_links(desk: Desk, only: Option<u32>, f: |mut bd.link.Link| -> ()
 /// Makes the encoder follow the plan, and tells the viewers when the picture changes. Answers whether it did.
 priv fn Server.apply(mut s: Server, desk: Desk, sock: bd.link.Sockets) -> bool needs { bd.native.System } {
     if s.guests.is_empty() { return false }
-    let p = bd.rate.together(s.guests.map({ g => g.governor }), s.encodes(), s.common())
+    if s.stage.dark {
+        if s.stage.capture.is_some() { bd.native.Native.capture_stop() }
+        s.stage.capture = .None
+        return false
+    }
+    // Those who see nothing of it do not slow down the others. But a display that sleeps only wakes for a capture, and
+    // says who it is for once it is awake.
+    let lookers = [g.governor for g in s.guests if !g.blind || s.stage.asleep]
+    if lookers.is_empty() { return false }
+    let p = bd.rate.together(lookers, s.encodes(), s.common())
     let next = bd.native.Capture {
         display: s.stage.display.to_u32(), codec: p.codec, w: p.w, h: p.h, fps: p.fps, kbps: p.kbps
         audio: flag(s.guests.any({ g => g.governor.want.audio && g.gets & bd.wire.ALLOW_AUDIO != 0 }))
         // Someone who cannot move the pointer has none of their own to look at.
-        cursor: flag(s.guests.any({ g => g.gets & bd.wire.ALLOW_MOUSE == 0 }))
-        synthetic: flag(s.synthetic)
+        cursor: flag(s.guests.any({ g => !g.blind && g.gets & bd.wire.ALLOW_MOUSE == 0 }))
+        synthetic: flag(s.synthetic), key: s.stage.key
     }
     if s.stage.capture == .Some(next) { return false }
     let news = if s.stage.capture is .Some(old) {
@@ -1128,7 +1335,9 @@ priv fn Server.apply(mut s: Server, desk: Desk, sock: bd.link.Sockets) -> bool n
     if bd.native.Native.capture_start(next) == 0 { desk.capture_lost.store(true, .Release) }
     s.stage.capture = .Some(next)
     if news {
-        desk.on_links(.None) { mut l => l.tell(sock, .Stream { codec: p.codec, w: p.w, h: p.h, fps: p.fps }) }
+        desk.on_links(.None) { mut l =>
+            if !l.blind { l.tell(sock, .Stream { codec: p.codec, w: p.w, h: p.h, fps: p.fps }) }
+        }
     }
     news
 }
@@ -1184,6 +1393,8 @@ priv fn Server.on_guest(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64
             l.rtt_us = std.num.clamp(report.rtt_us, 200, 1_000_000).to_u64()
             if report.loss != 0 { l.lossy_until_us = now + LOSSY_US }
         }
+        // Nothing reaches them, which says nothing about the connection.
+        if s.guests[i].blind { return }
         if report.need_key && now > s.stage.key_frame_us + std.num.max(report.rtt_us.to_u64() * 2, 150_000) {
             s.stage.key_frame_us = now
             bd.native.Native.key_frame()
@@ -1204,11 +1415,13 @@ priv fn Server.on_guest(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64
 /// Tells one viewer, or all, which sizes the display they look at can take.
 priv fn Server.tell_sizes(s: Server, desk: Desk, sock: bd.link.Sockets, whom: Option<u32>) needs { bd.native.System } {
     let i = s.stage.display
-    if i >= 16 { return }
+    if i >= 16 || s.stage.dark { return }
     let all = bd.native.sizes(i.to_u32())
     if all.is_empty() { return }
     let m = bd.wire.Msg.Sizes { chosen: s.stage.sizes[i.to_u64()], all: move all }
-    desk.on_links(whom) { mut l => l.tell(sock, m) }
+    desk.on_links(whom) { mut l =>
+        if !l.blind { l.tell(sock, m) }
+    }
 }
 
 /// Gives the display the viewers look at the size that viewer `who` wants, or its own again.
@@ -1228,7 +1441,7 @@ priv fn Server.resize(mut s: Server, desk: Desk, sock: bd.link.Sockets, who: u64
 
 /// Plans for the display as it is now.
 priv fn Server.look_again(mut s: Server) needs { bd.native.Native } {
-    let d = display_of(bd.native.displays(), s.stage.display)
+    let d = display_of(s.displays(), s.stage.display)
     s.stage.hdr = s.is_bright(d)
     let encodes = s.encodes()
     for g in mut s.guests {
@@ -1254,7 +1467,7 @@ priv fn Server.idle(s: Server) -> u32 needs { bd.native.Hands } {
 priv fn Server.acts_of(s: Server, i: u64) -> u8 {
     let g: view Guest = s.guests[i]
     // Restarting ends the password that changes, and a code is only good for one connection.
-    acts_for(s.acts, g.allow & g.uses, g.invited_from.is_none() && !(g.lock is .Rotating))
+    acts_for(s.acts, rights(g) & g.uses, g.invited_from.is_none() && !(g.lock is .Rotating))
 }
 
 /// Has this computer do one of `bd.wire.ACT_*` for viewer `i`, or no longer.
@@ -1366,7 +1579,7 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
         .Point { down, x, y, seq } => {
             // Whoever has the mouse can show things with that.
             let has_mouse = s.guests[i].allow & s.guests[i].uses & bd.wire.ALLOW_MOUSE != 0
-            if if down { has_mouse } else { !s.guests[i].pointing } { return }
+            if if down { has_mouse || s.guests[i].blind } else { !s.guests[i].pointing } { return }
             if bd.wire.after(seq, s.guests[i].move_seq) { s.guests[i].move_seq = seq }
             s.guests[i].x = x
             s.guests[i].y = y
@@ -1395,37 +1608,22 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
                 }
             }
         }
-        .Want(asked) => {
-            let want = asked
-            want.display = s.real_display(want.display)
-            // Someone who only looks does not turn the others' heads.
-            if s.guests.len() > 1 && !s.may_arrange(i) { want.display = s.stage.display }
-            let moved = want.display != s.stage.display
-            if !moved && want.display != asked.display { desk.on_link(session) { mut l => l.tell(sock, .Looking(want.display)) } }
+        .Want(want) => {
             s.guests[i].governor.set_want(want, s.codec_for(s.guests[i].decodes, want.profile))
             desk.on_link(session) { mut l => l.sound = want.audio }
-            if moved {
-                s.stage.display = want.display
-                // Everyone hears it, also who chose it. If two choose at once, both end up with the last one.
-                desk.on_links(.None) { mut l => l.tell(sock, .Looking(want.display)) }
+            let all = s.displays()
+            // Someone who only looks does not turn the others' heads.
+            let wish: Option<u64> = if s.guests.len() > 1 && !s.may_arrange(i) { .None } else { place_of(all, s.guests[i].screens, want.display) }
+            // Everyone hears of another one, also who chose it. If two choose at once, both end up with the last one.
+            let moved = s.restage(desk, sock, all, wish)
+            if !moved && !s.guests[i].blind && want.display != s.guests[i].at {
+                let at = s.guests[i].at
+                desk.on_link(session) { mut l => l.tell(sock, .Looking(at)) }
             }
-            s.look_again()
-            let _ = s.apply(desk, sock)
-            if moved && !s.synthetic { s.tell_sizes(desk, sock, .None) }
         }
         .Resize(to) => {
             let barges = s.guests.len() > 1 && bd.link.now_us() < s.guests[i].came_us + MANNERS_US
-            if s.may_arrange(i) && !barges && !s.synthetic { s.resize(desk, sock, i, to) }
-        }
-        .Me(id) => {
-            if id.len() != 32 || !s.guests[i].id.is_empty() { return }
-            let known = std.enc.hex_str(id)
-            let allow = desk.config.with { c => c.allow_for(known) }
-            // Someone who comes back gets nothing that they did not have.
-            s.guests[i].allow = if s.guests[i].returned { s.guests[i].allow & allow } else { allow }
-            s.guests[i].id = move known
-            s.tell_who(desk)
-            s.settle(desk, sock)
+            if s.may_arrange(i) && !s.guests[i].blind && !barges && !s.synthetic { s.resize(desk, sock, i, to) }
         }
         .Decodes(bits) => {
             if !s.can_show(bits) { return }
@@ -1448,6 +1646,14 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
         }
         _ => {}
     }
+}
+
+/// Lets viewer `i` see these monitors from now on, and no others.
+priv fn Server.reveal(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, screens: bd.config.Screens) needs { bd.native.System } {
+    // First of all what is on its way already.
+    desk.on_link(s.guests[i].session) { mut l => l.screens = screens.clone() }
+    s.guests[i].screens = screens.clone()
+    let _ = s.restage(desk, sock, s.displays(), .None)
 }
 
 /// Shows the people here where viewer `i` points, or no longer, as `bd.native.POINT_*`.
@@ -1490,7 +1696,7 @@ priv fn Server.let_go(mut s: Server, i: u64, what: u8) needs { bd.native.Native,
 /// changed.
 priv fn Server.review(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64) -> bool needs { bd.native.System } {
     let g: view Guest = s.guests[i]
-    let may = granted(g.allow, s.idle())
+    let may = granted(rights(g), s.idle())
     let gets = may & g.uses
     let (session, news, lost) = (g.session, g.may != .Some(may), g.gets & ~gets)
     if !news && gets == g.gets { return false }
@@ -1552,6 +1758,12 @@ priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: bd.link.Sockets) n
                 s.guests[i].allow = allow & bd.wire.ALLOW_ALL
                 s.tell_who(desk)
             }
+        }
+        if m is .Reveal { session, screens } {
+            for a in mut s.absent {
+                if a.visit == session { a.screens = screens.clone() }
+            }
+            if s.guests.find_index({ g => g.visit == session }) is .Some(i) { s.reveal(desk, sock, i, screens) }
         }
         if m is .Dismiss(session) {
             s.absent.retain { a => a.visit != session }
@@ -1716,18 +1928,20 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
     s.settle(desk, sock)
     s.tell_acts(desk, sock, now)
     for i in 0..s.guests.len() { s.type_on(i, now) }
+    // The system may only speak up about displays during a capture. Whoever sees nothing should not wait for that.
+    if (s.stage.asleep || s.guests.any({ g => g.blind })) && now > s.stage.looked_us + MISSED_EVERY_US {
+        s.stage.looked_us = now
+        if s.displays().map({ d => d.key }) != s.stage.there { desk.displays_changed.store(true, .Release) }
+    }
     if desk.displays_changed.load(.Acquire) {
         desk.displays_changed.store(false, .Release)
         if !s.synthetic && bared(s.stage.bare, bd.native.Native.is_bare()) is .Some(bare) {
             // Someone who sits down at a monitor should not get a second, invisible one next to it.
             s.stage.bare = bare
-            if bare { let _ = suit(s.guests[0].governor.want, s.stage.display, is_hdr(s.guests[0].decodes)) } else { bd.native.Native.monitor_hide() }
+            if bare && !s.stage.dark { let _ = suit(s.guests[0].governor.want, s.stage.display, is_hdr(s.guests[0].decodes)) }
+            if !bare { bd.native.Native.monitor_hide() }
         }
-        s.look_again()
-        let _ = s.apply(desk, sock)
-        let m = bd.wire.Msg.Welcome { name: s.name.clone(), os: os_code(), displays: bd.native.displays().len().to_u8() }
-        desk.on_links(.None) { mut l => l.tell(sock, m) }
-        if !s.synthetic { s.tell_sizes(desk, sock, .None) }
+        if !s.restage(desk, sock, s.displays(), .None) && !s.synthetic { s.tell_sizes(desk, sock, .None) }
     }
     // The system stops a capture when a display sleeps or goes away. Keep trying, gently.
     if desk.capture_lost.load(.Acquire) && now > s.stage.restart_us + 1_000_000 {
@@ -1735,11 +1949,12 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
         s.stage.restart_us = now
         s.stage.capture = .None
         bd.native.Native.capture_stop()
+        // One that is not for them must not get their size.
+        let _ = set_stage(mut s.stage, s.displays(), s.guests.map({ g => g.screens.clone() }), .None)
         // A display that was asleep only says how large it is once it wakes. And a visit that began on the
         // lock screen could not choose a size yet.
-        if !s.synthetic && s.stage.sizes[std.num.min(s.stage.display, 15).to_u64()].w == 0 { let _ = suit(s.guests[0].governor.want, s.stage.display, is_hdr(s.guests[0].decodes)) }
-        s.look_again()
-        let _ = s.apply(desk, sock)
+        if !s.synthetic && !s.stage.dark && s.stage.sizes[std.num.min(s.stage.display, 15).to_u64()].w == 0 { let _ = suit(s.guests[0].governor.want, s.stage.display, is_hdr(s.guests[0].decodes)) }
+        let _ = s.restage(desk, sock, s.displays(), .None)
     }
     for g in mut s.guests {
         if !g.inbox.owes_ack { continue }
@@ -1778,8 +1993,8 @@ priv fn Server.end(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, why
         s.stage = Stage {}
         desk.away.store(0, .Release)
     } else {
-        s.follow_clip()
-        let _ = s.apply(desk, sock)
+        // There may be more now that all of them may see.
+        let _ = s.restage(desk, sock, s.displays(), .None)
     }
     // Whoever saw the password once should not be able to come back with it. Only a lost connection can be
     // taken up again, and that takes what the two computers agreed on during the visit.
@@ -1841,7 +2056,7 @@ priv fn pump(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
             frame = frame.wrapping_add(1)
             let head = bd.video.Head { key: ev.a != 0, codec: ev.b, frame, index: 0, count: count.to_u16(), ts: ev.ts }
             // A viewer can ask for a lost chunk before the whole frame has gone out.
-            desk.history.with { mut h => h.keep(head, move data) }
+            desk.history.with { mut h => h.keep(head, move data, ev.c) }
             send_chunks(desk, sock, .None, frame, [], mut batch)
         } else if ev.kind == bd.native.CLIPBOARD || ev.kind == bd.native.PICTURE {
             let all = bd.picture.messages(ev.kind, data)
@@ -1852,14 +2067,18 @@ priv fn pump(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
             }
         } else if ev.kind == bd.native.CURSOR {
             let m = cursor_message(ev, move data)
-            desk.on_links(.None) { mut l => l.tell(sock, m) }
+            desk.on_links(.None) { mut l =>
+                if !l.blind { l.tell(sock, m) }
+            }
         } else if ev.kind == bd.native.DISPLAYS {
             desk.displays_changed.store(true, .Release)
         } else if ev.kind == bd.native.CAPTURE_LOST {
             desk.capture_lost.store(true, .Release)
         } else if ev.kind == bd.native.AWAY {
             desk.away.store(ev.a, .Release)
-            desk.on_links(.None) { mut l => l.tell(sock, .Away((ev.a & 0xFF).to_u8())) }
+            desk.on_links(.None) { mut l =>
+                if !l.blind { l.tell(sock, .Away((ev.a & 0xFF).to_u8())) }
+            }
         }
     }
 }
@@ -1877,17 +2096,20 @@ priv fn video_buffers() -> Vec<std.bytes.Bytes> {
     [std.bytes.Bytes.with_capacity(bd.wire.BODY_MAX) for _i in 0..BATCH]
 }
 
-/// Sends a frame to everyone or repairs one viewer's losses. Each thread reuses its own buffers.
+/// Sends a frame to everyone who may see what it shows, or repairs one viewer's losses. This is where a monitor stays
+/// private, whatever the rest of this program thinks everyone looks at. Each thread reuses its own buffers.
 priv fn send_chunks(desk: Desk, sock: bd.link.Sockets, whom: Option<u32>, frame: u32, wanted: [u16], mut batch: Vec<std.bytes.Bytes>) needs { bd.native.System } {
     let started = bd.link.now_us()
     // Eight times the average rate, and never below 300 Mbit/s.
     let mbps = std.num.max(desk.kbps.load(.Relaxed).to_u64() * 8 / 1_000, 300)
     loop (from: u64 = 0) {
-        let (n, more) = desk.history.with { h => h.batch(frame, wanted, from, mut batch) }
+        let (n, more, screen) = desk.history.with { h => h.batch(frame, wanted, from, mut batch) }
         // No socket operation holds the history lock. Let sound and acknowledgements in between batches.
         if n != 0 {
             desk.on_links(whom) { mut l =>
-                for i in 0..n { l.send(sock, batch[i]) }
+                if l.screens.sees(screen) {
+                    for i in 0..n { l.send(sock, batch[i]) }
+                }
             }
         }
         if !more { break }

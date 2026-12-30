@@ -143,6 +143,7 @@ typedef struct {
     RECT at; // in the pixels of the whole desktop
     uint32_t hz;
     BOOL hdr;
+    uint32_t key; // as in BdDisplay
     WCHAR name[CCHDEVICENAME];
 } Screen;
 
@@ -163,6 +164,47 @@ static BOOL is_hdr(IDXGIOutput *o) {
     return on;
 }
 
+typedef struct {
+    WCHAR screen[CCHDEVICENAME]; // the display it is part of
+    WCHAR path[128];             // empty: there is no monitor
+    WCHAR name[64];
+} Monitor;
+
+// What is connected to the displays. While Windows does not say, as it may on another desktop, that is nothing.
+static uint32_t find_monitors(Monitor m[SCREENS]) {
+    UINT32 n = 0, k = 0;
+    uint32_t found = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &n, &k) != ERROR_SUCCESS || !n) return 0;
+    DISPLAYCONFIG_PATH_INFO *paths = calloc(n, sizeof *paths);
+    DISPLAYCONFIG_MODE_INFO *modes = calloc(k ? k : 1, sizeof *modes);
+    if (!paths || !modes || QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, paths, &k, modes, NULL) != ERROR_SUCCESS) n = 0;
+    for (UINT32 i = 0; found < SCREENS && i < n; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME s = {.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof s, paths[i].sourceInfo.adapterId, paths[i].sourceInfo.id}};
+        DISPLAYCONFIG_TARGET_DEVICE_NAME t = {.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof t, paths[i].targetInfo.adapterId, paths[i].targetInfo.id}};
+        if (DisplayConfigGetDeviceInfo(&s.header) != ERROR_SUCCESS || DisplayConfigGetDeviceInfo(&t.header) != ERROR_SUCCESS) continue;
+        Monitor *it = &m[found++];
+        memcpy(it->screen, s.viewGdiDeviceName, sizeof it->screen);
+        memcpy(it->path, t.monitorDevicePath, sizeof it->path);
+        memcpy(it->name, t.monitorFriendlyDeviceName, sizeof it->name);
+    }
+    free(paths);
+    free(modes);
+    return found;
+}
+
+// Where several monitors show the same, the first one stands for them.
+static const Monitor *monitor_of(const WCHAR *screen, const Monitor *m, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        if (!wcscmp(m[i].screen, screen)) return &m[i];
+    return NULL;
+}
+
+static uint32_t key_of(const Monitor *m) {
+    if (!m) return BD_DISPLAY_UNKNOWN;
+    if (!m->path[0] || wcsstr(m->path, BD_MONITOR_NAME)) return BD_DISPLAY_NOBODYS;
+    return bd_display_key((const uint8_t *)m->path, wcsnlen(m->path, ARRAYSIZE(m->path)) * sizeof *m->path);
+}
+
 // Every display, the main one first. Give them back with drop_screens.
 static uint32_t find_screens(Screen s[SCREENS]) {
     // Positions and sizes in real pixels, whatever this thread's windows are told.
@@ -170,6 +212,8 @@ static uint32_t find_screens(Screen s[SCREENS]) {
     IDXGIFactory1 *f = NULL;
     IDXGIAdapter1 *a = NULL;
     uint32_t n = 0;
+    Monitor monitors[SCREENS];
+    uint32_t known = find_monitors(monitors);
     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f))) f = NULL;
     for (UINT i = 0; f && SUCCEEDED(IDXGIFactory1_EnumAdapters1(f, i, &a)); i++) {
         IDXGIOutput *o = NULL;
@@ -180,6 +224,7 @@ static uint32_t find_screens(Screen s[SCREENS]) {
                 DEVMODEW m = {.dmSize = sizeof m};
                 it.adapter = a, it.at = d.DesktopCoordinates, it.hdr = is_hdr(o);
                 memcpy(it.name, d.DeviceName, sizeof it.name);
+                it.key = key_of(monitor_of(it.name, monitors, known));
                 it.hz = EnumDisplaySettingsW(d.DeviceName, ENUM_CURRENT_SETTINGS, &m) && m.dmDisplayFrequency > 1 ? m.dmDisplayFrequency : 60;
                 IDXGIAdapter1_AddRef(a);
                 s[n++] = it;
@@ -197,13 +242,27 @@ static uint32_t find_screens(Screen s[SCREENS]) {
 uint32_t bd_displays(BdDisplay *list, size_t max) {
     Screen s[SCREENS];
     uint32_t n = find_screens(s);
-    for (uint32_t i = 0; i < n && i < max; i++) list[i] = (BdDisplay){(uint32_t)(s[i].at.right - s[i].at.left), (uint32_t)(s[i].at.bottom - s[i].at.top), s[i].hz, s[i].hdr};
+    for (uint32_t i = 0; i < n && i < max; i++) {
+        BdPlace at = {s[i].at.left, s[i].at.top, s[i].at.right - s[i].at.left, s[i].at.bottom - s[i].at.top};
+        list[i] = (BdDisplay){(uint32_t)at.w, (uint32_t)at.h, s[i].hz, s[i].hdr, s[i].key, at};
+    }
     drop_screens(s, n);
     return n;
 }
 
+uint32_t bd_display_name(uint32_t key, uint8_t *buf, size_t len) {
+    Monitor m[SCREENS];
+    uint32_t n = find_monitors(m);
+    for (uint32_t i = 0; i < n; i++) {
+        if (key_of(&m[i]) != key || !m[i].name[0]) continue;
+        int got = WideCharToMultiByte(CP_UTF8, 0, m[i].name, (int)wcsnlen(m[i].name, ARRAYSIZE(m[i].name)), (char *)buf, (int)len, NULL, NULL);
+        return got > 0 ? (uint32_t)got : 0;
+    }
+    return 0;
+}
+
 void bd_screen(BdDisplay *d) {
-    BdDisplay all[SCREENS] = {{1920, 1080, 60, 0}};
+    BdDisplay all[SCREENS] = {{.w = 1920, .h = 1080, .hz = 60}};
     uint32_t n = bd_displays(all, SCREENS);
     *d = all[0];
     // The window can go to any of them.
@@ -233,7 +292,7 @@ uint32_t bd_sizes(uint32_t display, BdDisplay *list, size_t max) {
     DEVMODEW m = {.dmSize = sizeof m};
     for (DWORD i = 0; EnumDisplaySettingsW(name, i, &m); i++) {
         if (!is_usable(&m)) continue;
-        BdDisplay it = {m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency, 0};
+        BdDisplay it = {.w = m.dmPelsWidth, .h = m.dmPelsHeight, .hz = m.dmDisplayFrequency};
         uint32_t at = 0;
         while (at < n && (list[at].w > it.w || (list[at].w == it.w && list[at].h > it.h))) at++;
         if (at < n && list[at].w == it.w && list[at].h == it.h) {
@@ -327,6 +386,7 @@ typedef struct {
     IMFMediaEventGenerator *news;
     HANDLE listener;
     uint32_t codec, w, h, fps;
+    uint32_t key;         // of the display it is for
     volatile LONG room;   // frames it asked for
     volatile LONG inside; // frames it has not answered yet
     BdGpu *gpu;
@@ -365,7 +425,7 @@ static BOOL turn_knob(Encoder *e, const GUID *what, VARTYPE type, uint32_t value
 // Hands one encoded frame on: units with their length in front, instead of start codes between them.
 static void send_frame(Encoder *e, const uint8_t *data, size_t len, BOOL key, uint32_t ts) {
     if (e->codec & (BD_AV1 | BD_AV1_HDR)) {
-        bd_push(out, (BdEvent){.kind = BD_VIDEO, .a = key, .b = e->codec, .ts = ts}, data, len);
+        bd_push(out, (BdEvent){.kind = BD_VIDEO, .a = key, .b = e->codec, .c = e->key, .ts = ts}, data, len);
         return;
     }
     uint8_t head[1024];
@@ -392,7 +452,7 @@ static void send_frame(Encoder *e, const uint8_t *data, size_t len, BOOL key, ui
             p += 4 + n;
         }
     if (p == buf) free(buf);
-    else bd_push_owned(out, (BdEvent){.kind = BD_VIDEO, .a = key, .b = e->codec, .ts = ts, .len = (uint32_t)(p - buf)}, buf);
+    else bd_push_owned(out, (BdEvent){.kind = BD_VIDEO, .a = key, .b = e->codec, .c = e->key, .ts = ts, .len = (uint32_t)(p - buf)}, buf);
 }
 
 static void collect(Encoder *e) {
@@ -1038,6 +1098,8 @@ typedef struct {
     float white;                  // of ordinary windows in those, in nits
     uint32_t white_at;            // when to ask again
     WCHAR name[CCHDEVICENAME];
+    uint32_t key;                 // of the display, as in BdDisplay
+    uint32_t shows;               // of the one in `clean`. The helper says so itself
     ID3D11Texture2D *clean;       // the last picture, as the panel has it: a turned display's lies on its side
     ID3D11Texture2D *drawn;       // the same with the pointer on it
     RECT at;
@@ -1125,7 +1187,7 @@ static void go_far(Source *s, const BdCapture *c) {
     close_grab(&s->grab);
     DROP(s->copy);
     s->away = TRUE, s->seen = FALSE, s->since = bd_clock_us();
-    bd_helper_ask((BdEvent){.kind = HELP_LOOK, .a = 1, .b = c->display, .c = c->cursor});
+    bd_helper_ask((BdEvent){.kind = HELP_LOOK, .a = 1, .b = c->display, .c = c->cursor, .d = s->key});
 }
 
 static void come_back(Source *s) {
@@ -1147,25 +1209,39 @@ static BOOL make_pictures(Source *s, uint32_t w, uint32_t h, DXGI_FORMAT format)
     return TRUE;
 }
 
+// The display to share. Never another one than was asked for: whoever looks may not be allowed to see it.
+static Screen *pick_screen(Screen *all, uint32_t n, const BdCapture *c) {
+    BOOL keyed = FALSE;
+    // Several displays can be nobody's.
+    if (c->display < n && all[c->display].key && all[c->display].key == c->key) return &all[c->display];
+    for (uint32_t i = 0; i < n; i++) {
+        if (all[i].key && all[i].key == c->key) return &all[i];
+        keyed |= all[i].key != BD_DISPLAY_UNKNOWN;
+    }
+    if (!n || (keyed && c->key && !c->synthetic)) return NULL;
+    return &all[c->display < n ? c->display : 0];
+}
+
 static BOOL open_source(Source *s, const BdCapture *c) {
     Screen all[SCREENS];
     uint32_t n = find_screens(all);
-    Screen *it = &all[c->display < n ? c->display : 0];
-    BOOL ok = (n || c->synthetic) && bd_open_gpu(&s->gpu, n ? (IDXGIAdapter *)it->adapter : NULL);
+    Screen *it = pick_screen(all, n, c);
+    BOOL ok = (it || c->synthetic) && bd_open_gpu(&s->gpu, it ? (IDXGIAdapter *)it->adapter : NULL);
     s->turn = DXGI_MODE_ROTATION_IDENTITY;
     s->tick = s->white_at = bd_clock_us();
     s->white = 80, s->hdr = !bd_helping && c->codec & BD_HDR;
     if (ok && c->synthetic) {
-        s->hz = 1000;
+        s->hz = 1000, s->key = c->key;
         ok = make_pictures(s, c->w, c->h, DXGI_FORMAT_B8G8R8A8_UNORM);
     } else if (ok) {
-        s->output = it->output, s->at = it->at, s->hz = it->hz;
+        s->output = it->output, s->at = it->at, s->hz = it->hz, s->key = it->key;
         memcpy(s->name, it->name, sizeof s->name);
         IDXGIOutput1_AddRef(s->output);
         aim(s->at);
         ok = duplicate(s);
         if (!ok && !bd_helping && is_elsewhere()) go_far(s, c), ok = TRUE;
     }
+    s->shows = s->key;
     drop_screens(all, n);
     return ok;
 }
@@ -1198,6 +1274,7 @@ static BOOL keep(Source *s, ID3D11Texture2D *t) {
     BOOL deep = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     DXGI_FORMAT format = deep && s->hdr ? d.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
     if ((have.Width != d.Width || have.Height != d.Height || have.Format != format) && !make_pictures(s, d.Width, d.Height, format)) return FALSE;
+    s->shows = s->key;
     // The owner can make white brighter at any time.
     if (deep && !until(s->white_at)) s->white = bd_white(s->name), s->white_at = bd_clock_us() + 1000000;
     if (deep && !s->hdr) return bd_to_sdr(&s->gpu, &s->paint, t, s->white, s->clean);
@@ -1265,6 +1342,7 @@ static News look_far(Source *s, DWORD ms, uint32_t *ts) {
     if (!s->canvas || IDXGIKeyedMutex_AcquireSync(s->brush, 0, 100) != S_OK) return NOTHING;
     BOOL ok = keep(s, s->canvas);
     IDXGIKeyedMutex_ReleaseSync(s->brush, 0);
+    if (ok) s->shows = p.key;
     if (!ok) return NOTHING;
     s->seen = TRUE;
     *ts = made_at(p.ts);
@@ -1411,9 +1489,11 @@ static DWORD WINAPI capture(void *unused) {
         key_wanted = FALSE;
         ReleaseSRWLockExclusive(&orders);
         if (end) break;
-        if (!open || next.display != c.display || next.synthetic != c.synthetic || !(next.codec & BD_HDR) != !(c.codec & BD_HDR) || (next.synthetic && (next.w != c.w || next.h != c.h))) {
+        if (!open || next.display != c.display || next.key != c.key || next.synthetic != c.synthetic || !(next.codec & BD_HDR) != !(c.codec & BD_HDR) || (next.synthetic && (next.w != c.w || next.h != c.h))) {
             close_encoder(&e);
             close_source(&s);
+            // Nothing is left of the last picture, so none can be sent again.
+            ts = 0, fresh = FALSE, sharpen = 0;
             if (!next.synthetic) {
                 SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
                 wake_screen();
@@ -1422,6 +1502,8 @@ static DWORD WINAPI capture(void *unused) {
             if (!ok) break;
             due = bd_clock_us();
         }
+        // What it still has inside belongs to the display it was opened for.
+        if (e && e->key != s.shows) close_encoder(&e);
         // An encoder spends its bits per frame, so it has to know roughly how many there will be.
         if (e && (next.codec != e->codec || next.w != e->w || next.h != e->h || next.fps > e->fps || (next.fps >= 10 && next.fps * 2 < e->fps))) close_encoder(&e);
         if (e && (next.kbps != c.kbps || next.fps != c.fps)) turn_knob(e, &KNOB_RATE, VT_UI4, bits(e, &next));
@@ -1431,6 +1513,7 @@ static DWORD WINAPI capture(void *unused) {
         if (!e) {
             ok = (e = open_encoder(&s.gpu, &c, FALSE)) != NULL;
             if (!ok) break;
+            e->key = s.shows;
             key = TRUE, fresh = ts != 0;
         }
         if (asked) {
@@ -1470,12 +1553,15 @@ static DWORD WINAPI capture(void *unused) {
             ok = FALSE;
             break;
         }
+        // The one for this display starts with this picture.
+        if (e->key != s.shows) continue;
         uint32_t now = bd_clock_us();
         if (news == MOVED && c.cursor && ts) news = FRESH, ts = now;
         if (news == FRESH) fresh = TRUE, sharpen = 5;
         // Once the picture stops moving, send it again a few times so that it sharpens to full quality.
         BOOL again = !fresh && sharpen > 0 && ts && !until(sharpen_at);
-        if (!fresh && !again) {
+        if (!s.clean || (!fresh && !again)) {
+            fresh = FALSE;
             due = now; // or it would lie in the future once the clock has gone half way round
             continue;
         }
@@ -1706,8 +1792,8 @@ static BdEvent now_asked(void) {
     return e;
 }
 
-// Copies the last picture to where the one who asked can see it.
-static void show(Source *s, ID3D11Texture2D *from, uint32_t ts) {
+// Copies the last picture to where the one who asked can see it. `number`: as they asked.
+static void show(Source *s, ID3D11Texture2D *from, uint32_t ts, uint32_t number) {
     D3D11_TEXTURE2D_DESC d;
     if (s->canvas) ID3D11Texture2D_GetDesc(s->canvas, &d);
     if (!s->canvas || d.Width != s->w || d.Height != s->h) {
@@ -1725,12 +1811,12 @@ static void show(Source *s, ID3D11Texture2D *from, uint32_t ts) {
             drop_canvas(s);
             return;
         }
-        bd_helper_tell((BdEvent){.kind = HELP_CANVAS, .a = theirs, .b = s->turn}, NULL, 0);
+        bd_helper_tell((BdEvent){.kind = HELP_CANVAS, .a = theirs, .b = s->turn, .c = s->key, .d = number}, NULL, 0);
     }
     if (IDXGIKeyedMutex_AcquireSync(s->brush, 0, 100) != S_OK) return;
     ID3D11DeviceContext_CopyResource(s->gpu.context, (ID3D11Resource *)s->canvas, (ID3D11Resource *)from);
     IDXGIKeyedMutex_ReleaseSync(s->brush, 0);
-    bd_helper_tell((BdEvent){.kind = HELP_PICTURE, .ts = ts}, NULL, 0);
+    bd_helper_tell((BdEvent){.kind = HELP_PICTURE, .c = s->key, .d = number, .ts = ts}, NULL, 0);
 }
 
 // Copies one display of one desktop, until either changes or nobody wants it any more.
@@ -1739,14 +1825,14 @@ static DWORD WINAPI watch_desktop(void *unused) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HDESK desk = NULL;
     BdEvent e = now_asked();
-    BdCapture c = {.display = e.b, .cursor = e.c, .fps = 60};
+    BdCapture c = {.display = e.b, .cursor = e.c, .key = e.d, .fps = 60};
     Source s = {0};
-    uint32_t ts = 0, pointer_at = bd_clock_us();
+    uint32_t ts = 0, pointer_at = bd_clock_us(), number = e.a;
     pointer_hash = 0;
     BOOL ok = bd_follow(&desk) && open_source(&s, &c);
     while (ok) {
         e = now_asked();
-        if (!e.a || e.b != c.display || e.c != c.cursor) break;
+        if (e.a != number || e.b != c.display || e.c != c.cursor || e.d != c.key) break;
         if (!until(pointer_at)) {
             pointer_at = bd_clock_us() + 33000;
             if (bd_follow(&desk) != 1) break;
@@ -1755,7 +1841,7 @@ static DWORD WINAPI watch_desktop(void *unused) {
         News news = look(&s, &c, 16, &ts);
         if (news == LOST) break;
         if (news == MOVED && c.cursor && ts) news = FRESH, ts = bd_clock_us();
-        if (news == FRESH) show(&s, dress(&s, &c), ts);
+        if (news == FRESH) show(&s, dress(&s, &c), ts, number);
     }
     close_source(&s);
     return 0;

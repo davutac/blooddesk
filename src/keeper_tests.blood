@@ -53,6 +53,35 @@ test "the owner's window sees the one in the background, and tells it what to do
 }
 
 @tag("video")
+test "what the owner decides right before closing the window still counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+        let seed = std.enc.hex_str(bd.crypt.random32()?)
+        let back = desk_with(seed)
+        defer back.close()
+        let front = desk_with(seed)
+        defer front.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(back, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer back.stop.store(true, .Release)
+            assert soon() { back.status.with { st => st.port != 0 } }
+            let port = back.status.with { st => st.port }
+            let watched = fork { attend(front, port) }
+            defer watched.join_ok()
+            defer front.stop.store(true, .Release)
+            // It says so by itself that it can keep monitors private.
+            assert soon() { front.status.with { st => st.background && st.keeps_monitors } }
+            front.saved.store(true, .Release)
+            front.stop.store(true, .Release)
+            assert soon() { back.saved.load(.Acquire) }
+        }
+    }
+}
+
+@tag("video")
 test "someone with another seed learns nothing" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
         let back = desk_with(std.enc.hex_str(bd.crypt.random32()?))
@@ -116,6 +145,13 @@ test "the owner's window decides about visitors of the one in the background" {
             front.grant(ann.session, 0)
             assert soon() { seat.look().allow == 0 }
             assert soon() { back.status.with { st => st.viewers.len() == 1 && st.viewers[0].allow == 0 } }
+            // The same for monitors. The test picture stands for 101 to 103.
+            assert soon() { front.status.with { st => st.sights.len() == 1 && st.sights[0].session == ann.session && st.watched == 101 } }
+            let two = bd.config.Screens { hidden: [101], shown: [102, 103] }
+            front.reveal(ann.session, two)
+            assert soon() { back.status.with { st => st.sights.len() == 1 && st.sights[0].screens == two } }
+            assert soon() { front.status.with { st => st.sights.len() == 1 && st.sights[0].screens == two && st.watched == 102 } }
+            assert soon() { seat.look().displays == 2 }
             front.dismiss(ann.session)
             assert soon() { seat.look().stage is .Ended { .. } }
             assert soon() { front.status.with { st => st.viewers.is_empty() } }

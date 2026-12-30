@@ -19,6 +19,8 @@ const ACCESS_EVERY_US: u64 = 2_000_000
 /// How long it may take to hear anything about a new code.
 const CODE_US: u64 = 10_000_000
 const EXTRAS_EVERY_US: u64 = 1_000_000
+/// Between looks for monitors that came or went, while the window shows them.
+const SCREENS_EVERY_US: u64 = 1_000_000
 /// Between looks for a newer version.
 const NEWS_EVERY_US: u64 = 21_600_000_000
 /// How long the window is open before an older version in the background is brought up to date.
@@ -69,6 +71,19 @@ pub fn Choices.of(c: bd.config.HostConfig) -> Choices {
         sharing: c.sharing, open_lan: c.open_lan, allow: c.allow
         own: c.use_chosen && c.chosen.is_some(), has_own: c.chosen.is_some()
     }
+}
+
+/// A monitor of this computer, as people know it.
+@derive(Eq, Show)
+pub struct Screen {
+    /// `bd.native.Display.key`.
+    pub key: u32
+    pub name: str
+    /// In pixels.
+    pub w: u32
+    pub h: u32
+    /// Where it is among the others.
+    pub at: bd.native.Place
 }
 
 /// A computer one can visit.
@@ -195,6 +210,17 @@ pub struct Drawer {
     pub untyped: Option<Untyped> = .None
 }
 
+/// The menu with the monitors, while it is open.
+@derive(Copy)
+pub struct Picking {
+    /// The visitor it is for, or everyone new.
+    pub who: Option<u32>
+    /// Where the button is that opened it. A screen reader does not say.
+    pub at: Option<ui.Rect> = .None
+    /// It was opened without the mouse, so the keyboard goes there and back.
+    pub keys: bool = false
+}
+
 pub struct App {
     pub name: str
     /// The window's inside in points.
@@ -230,6 +256,17 @@ pub struct App {
     pub turns: u32 = 0
     /// Who is connected to this computer.
     pub viewers: Vec<bd.wire.Visitor> = []
+    /// Which monitors each of them may see, if whoever shares this computer says so, and the one they look at.
+    pub sights: Vec<bd.wire.Sight> = []
+    pub watched: u32 = bd.native.DISPLAY_UNKNOWN
+    /// Whoever shares this computer can keep a monitor private. An older version in the background cannot.
+    pub keeps_monitors: bool = true
+    /// The monitors here that the owner can share or keep, when that was last looked at, and which of them someone
+    /// new may see.
+    pub screens: Vec<Screen> = []
+    pub screens_us: u64 = 0
+    pub shared: bd.config.Screens = bd.config.Screens {}
+    pub picking: Option<Picking> = .None
     pub fingerprint: str = ""
     /// Someone else than this window shares this computer.
     pub background: bool = false
@@ -310,6 +347,15 @@ pub enum Msg {
     /// What someone new may do, or what one of those who are here may.
     ToggleAllow { bit: u8 }
     Grant { session: u32, bit: u8 }
+    /// The same for a monitor, by its key.
+    ToggleScreen { key: u32 }
+    Reveal { session: u32, key: u32 }
+    /// Shares all of them, also those that come later, with one visitor or everyone new.
+    ShareAll { who: Option<u32> }
+    /// Takes the keyboard there.
+    Focus(ui.Id)
+    /// Opens the menu with the monitors for a visitor, or for everyone new, or closes it. `at` is where its button is.
+    Monitors { who: Option<u32>, at: Option<ui.Rect>, keys: bool }
     Dismiss { session: u32 }
     ToggleSharing
     ToggleOpenLan
@@ -690,6 +736,12 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.now_s = bd.p2p.now_s()
     a.take_invitation(st.invitation, now)
     a.viewers = st.viewers.clone()
+    a.sights = st.sights.clone()
+    a.watched = st.watched
+    a.keeps_monitors = !st.background || st.keeps_monitors
+    if (a.page is .Settings || !a.viewers.is_empty()) && (a.screens_us == 0 || now > a.screens_us + SCREENS_EVERY_US) {
+        a.look_at_monitors(now)
+    }
     if st.background {
         a.access = st.access
         a.access_us = 0
@@ -714,6 +766,7 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     }
     a.tick_update(around, now)
     a.choices = desk.config.with { c => Choices.of(c) }
+    a.shared = desk.config.with { c => c.screens.clone() }
     a.server = desk.config.with { c => c.server.clone() }
     a.server_key = desk.config.with { c => c.server_key.clone() }
     a.take_code(st.password)
@@ -749,6 +802,57 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     }
     a.arrange(around)
 }
+
+/// The monitors among `all`, by what `call` says they are called. Those that nobody sits in front of, or that the
+/// system cannot tell apart, are nothing to decide about. They come as they stand on the desk, from left to right.
+pub fn screens_of(all: [bd.native.Display], call: |u32| -> str) -> Vec<Screen> {
+    let out: Vec<Screen> = []
+    for d in all {
+        if d.key > bd.native.DISPLAY_NOBODYS { out.push(Screen { key: d.key, name: call(d.key), w: d.w, h: d.h, at: d.at }) }
+    }
+    out.sort_by { x, y => if x.at.x != y.at.x { x.at.x.cmp(y.at.x) } else { x.at.y.cmp(y.at.y) } }
+    let names = [s.name.clone() for s in out]
+    for i in 0..out.len() {
+        // Two of the same kind get numbers.
+        let (nth, twins): (u64, u64) = (1, 0)
+        for k in 0..names.len() {
+            if names[k] != names[i] { continue }
+            twins += 1
+            if k < i { nth += 1 }
+        }
+        if names[i].is_empty() { out[i].name = "Monitor ${i + 1}" } else if twins > 1 { out[i].name = "${names[i]} ($nth)" }
+    }
+    out
+}
+
+/// Shows these monitors to one of those who are here, from now on.
+priv fn App.reveal(mut a: App, desk: bd.host.Desk, home: Option<str>, session: u32, screens: bd.config.Screens) needs { std.sys.Fs } {
+    let .Some(i) = a.viewers.find_index({ g => g.session == session }) else { return }
+    let (id, name) = (a.viewers[i].id.clone(), a.viewers[i].name.clone())
+    desk.reveal(session, screens)
+    a.change(desk, home) { mut c => c.reveal(id, name, screens) }
+}
+
+/// Opens the menu with the monitors for `who`, or closes it.
+pub fn App.toggle_monitors(mut a: App, who: Option<u32>, at: Option<ui.Rect>, keys: bool) {
+    let open = a.picking is .Some(p) && p.who == who
+    a.picking = if open { .None } else { .Some(Picking { who, at, keys }) }
+}
+
+/// Closes it once its button is gone.
+pub fn App.check_monitors(mut a: App) {
+    let .Some(p) = a.picking else { return }
+    let there = if p.who is .Some(session) { a.page is .Connect && a.viewers.any({ g => g.session == session }) } else { a.page is .Settings }
+    if a.front != 0 || !there || !bd.face.can_choose(a, p.who) { a.picking = .None }
+}
+
+priv fn App.look_at_monitors(mut a: App, now: u64) needs { bd.native.Native } {
+    a.screens = screens_of(bd.native.displays()) { key => bd.native.display_name(key) }
+    a.screens_us = now
+}
+
+/// The keys of the monitors that are here now.
+priv fn App.here(a: App) -> Vec<u32> { [s.key for s in a.screens] }
 
 priv fn App.tick_update(mut a: App, around: Around, now: u64) needs { bd.native.Native } {
     let trouble = around.update.with { mut u => std.mem.take(mut u.trouble) }
@@ -796,6 +900,7 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native } {
     // They belong to the button in the band, and to one visit.
     if a.options is .Some(d) && !a.may_choose(d.tab) { a.options = .None }
     if a.front != 0 { a.offer = false }
+    a.check_monitors()
     let open = if a.options is .Some(d) { d.tab } else { 0 }
     let side: u32 = 0
     // While a connection is lost, this program has something to say over the last picture.
@@ -1117,6 +1222,8 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         }
         .Resized { win, w, h } => match win {
             .Main => {
+                // Its button is somewhere else now.
+                if w != a.width || h != a.height { a.picking = .None }
                 a.width = w
                 a.height = h
             }
@@ -1157,7 +1264,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             desk.invite(.Cancel)
         }
         .NewPassword => desk.rotate.store(true, .Release)
-        .ToggleAllow { bit } => a.change(desk, home) { mut c => c.allow = bd.wire.flip(c.allow, bit) }
+        .ToggleAllow { bit } => a.change(desk, home) { mut c => c.allow_new(bd.wire.flip(c.allow, bit)) }
         .Grant { session, bit } => {
             if a.viewers.find_index({ g => g.session == session }) is .Some(i) {
                 let (id, name, allow) = (a.viewers[i].id.clone(), a.viewers[i].name.clone(), bd.wire.flip(a.viewers[i].allow, bit))
@@ -1165,6 +1272,30 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
                 a.change(desk, home) { mut c => c.decide(id, name, allow) }
             }
         }
+        .ToggleScreen { key } => {
+            // One may have been unplugged since the last look, and then this could be the last one that is shared.
+            a.look_at_monitors(bd.link.now_us())
+            let here = a.here()
+            if !a.shared.is_last(key, here) { a.change(desk, home) { mut c => c.screens.flip(key, here) } }
+        }
+        .Reveal { session, key } => {
+            a.look_at_monitors(bd.link.now_us())
+            let here = a.here()
+            if bd.face.screens_of(a, .Some(session)) is .Some(screens) && !screens.is_last(key, here) {
+                screens.flip(key, here)
+                a.reveal(desk, home, session, screens)
+            }
+        }
+        .ShareAll { who } => {
+            let all = bd.config.Screens {}
+            if who is .Some(session) { a.reveal(desk, home, session, all) } else { a.change(desk, home) { mut c => c.screens = all.clone() } }
+        }
+        .Monitors { who, at, keys } => {
+            a.toggle_monitors(who, at, keys)
+            // The mouse needs no help to find the switches.
+            if keys { cmds.focus(bd.face.monitors_focus(a, who)) }
+        }
+        .Focus(id) => cmds.focus(id)
         .Dismiss { session } => desk.dismiss(session)
         .ToggleSharing => {
             if a.choices.sharing { a.code_until_us = .None; desk.invite(.Cancel) }

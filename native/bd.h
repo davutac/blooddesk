@@ -6,7 +6,7 @@
 
 // Events the host side raises.
 enum {
-    BD_VIDEO = 1,       // a: key frame, b: codec, ts: capture time, payload: length-prefixed units
+    BD_VIDEO = 1,       // a: key frame, b: codec, c: key of the display, ts: capture time, payload: length-prefixed units
     BD_AUDIO = 2,       // payload: 5 ms of 48 kHz stereo s16, or nothing when silence follows. On BD_SOUND's queue
     BD_CLIPBOARD = 3,   // payload: UTF-8
     BD_CURSOR = 4,      // a: w << 16 | h, b: hot x << 16 | hot y, c: scale, payload: RGBA. w = 0 hides it
@@ -55,15 +55,27 @@ typedef struct {
     uint32_t kind, a, b, c, d, ts, len;
 } BdEvent;
 
-typedef struct {
-    uint32_t w, h, hz;
-    uint32_t hdr;         // it shows HDR now. From bd_screen: one of the screens here could
-} BdDisplay;
-
 // A part of the desktop: in points on macOS, in pixels on Windows. y grows downwards on both.
 typedef struct {
     int32_t x, y, w, h;
 } BdPlace;
+
+// What bd_displays calls a display, the same one tomorrow. UNKNOWN: the system did not say which monitor it is.
+// NOBODYS: there is no monitor behind it, so it is only there for visitors, like our virtual one.
+enum { BD_DISPLAY_UNKNOWN = 0, BD_DISPLAY_NOBODYS = 1 };
+typedef struct {
+    uint32_t w, h, hz;
+    uint32_t hdr;         // it shows HDR now. From bd_screen: one of the screens here could
+    uint32_t key;         // from bd_displays, as the rest
+    BdPlace at;
+} BdDisplay;
+
+// The key for what the system calls a monitor.
+static inline uint32_t bd_display_key(const uint8_t *id, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) h = (h ^ id[i]) * 16777619u;
+    return h > BD_DISPLAY_NOBODYS ? h : h + 2;
+}
 
 // A tab, in points.
 typedef struct {
@@ -83,6 +95,7 @@ typedef struct {
     uint32_t audio;       // capture sound too
     uint32_t cursor;      // draw the pointer into the picture
     uint32_t synthetic;   // a moving test picture instead of the screen
+    uint32_t key;         // of that display. `display` only counts where there are no keys
 } BdCapture;
 
 typedef struct {
@@ -117,6 +130,7 @@ void bd_leave(uint32_t status);                       // ends this program right
 uint32_t bd_name(uint8_t *buf, size_t len);           // what its owner calls this computer, in UTF-8. 0: the system does not say
 int32_t bd_is_calm(void);                             // the system asks for less motion
 uint32_t bd_displays(BdDisplay *out, size_t max);
+uint32_t bd_display_name(uint32_t key, uint8_t *buf, size_t len); // what people call that monitor, in UTF-8. 0: the system does not say
 void bd_screen(BdDisplay *out);                       // the screen this program is on
 int32_t bd_is_on_link(uint32_t ipv4);                 // in a subnet of one of our interfaces
 // The primary interfaces, from local OS tables only. IPv4 fields are in host order, IPv6 in
@@ -197,6 +211,7 @@ void bd_view_close(uint32_t view);
 void bd_view_scale(uint32_t view, uint32_t scale);
 void bd_view_allow(uint32_t view, uint32_t bits);     // 1: the mouse is that of the remote computer. 32: a click points at something
 void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t codec, uint32_t key, uint32_t ts);
+void bd_view_clear(uint32_t view); // takes the last picture away and shows black until another one comes, which has to be a whole one
 void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *pcm, size_t len); // after `lost` blocks that never came. Nothing: silence follows
 void bd_sound_told(uint32_t view, BdHeard *out);
 void bd_view_cursor(uint32_t view, uint32_t size, uint32_t hot, uint32_t scale, const uint8_t *rgba, size_t len);

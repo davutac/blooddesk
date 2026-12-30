@@ -348,3 +348,15 @@ test "the window with the tabs and each visit outside of it are declared" {
     shell(a, mut sh)
     assert sh.len() == before + 1
 }
+
+test "monitors go by their names, from left to right, and two of a kind get numbers" {
+    let all: Vec<bd.native.Display> = []
+    for (key, x) in [(14u32, 3_000i32), (12u32, 1_000i32), (11u32, 0i32), (bd.native.DISPLAY_NOBODYS, 4_000i32), (bd.native.DISPLAY_UNKNOWN, 5_000i32), (13u32, 2_000i32)] {
+        all.push(bd.native.Display { key, w: 1_920, h: 1_080, at: bd.native.Place { x, y: 0, w: 960, h: 540 } })
+    }
+    let named = screens_of(all) { key => if key == 12 { "" } else if key == 13 { "LG" } else { "DELL" } }
+    // Neither the virtual one nor one that the system cannot tell from others is there to choose.
+    assert named.map({ s => s.key }) == [11, 12, 13, 14]
+    assert named.map({ s => s.name.clone() }) == ["DELL (1)", "Monitor 2", "LG", "DELL (2)"]
+    assert named[1].w == 1_920 && named[1].at.x == 1_000
+}

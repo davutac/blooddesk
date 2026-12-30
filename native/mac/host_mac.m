@@ -33,6 +33,9 @@ static dispatch_queue_t work;
 static BdCapture want;
 static VTCompressionSessionRef encoder;
 static uint32_t enc_w, enc_h, enc_codec;
+static uint32_t shown;    // key of the display that is being captured
+static uint32_t shown_id; // atomic: what the system calls that one until it goes. 0: there is none
+static uint32_t enc_key; // atomic: and of the one in the encoder
 static uint32_t opened; // atomic: tells callbacks of an old encoder from the current one
 static CVPixelBufferRef last_frame;
 static BOOL waiting; // the last frame has yet to go into the encoder
@@ -55,6 +58,8 @@ static uint8_t *put_unit(uint8_t *p, const uint8_t *data, size_t len) {
 static void send_in(void *unused);
 
 static void on_encoded(void *ctx, void *src, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
+    // Before looking whether this encoder is still the one: the next one may be for another display.
+    uint32_t key_of = __atomic_load_n(&enc_key, __ATOMIC_ACQUIRE);
     if ((uintptr_t)ctx != __atomic_load_n(&opened, __ATOMIC_ACQUIRE)) return;
     // It started on this frame when that went in, or when the one before came out.
     uint32_t now = bd_clock_us(), alone = now - (uint32_t)((uintptr_t)src >> 32), after = now - __atomic_exchange_n(&busy_from_us, now, __ATOMIC_RELAXED);
@@ -84,7 +89,7 @@ static void on_encoded(void *ctx, void *src, OSStatus status, VTEncodeInfoFlags 
     if (!buf) return;
     for (size_t i = 0; i < sets; i++) p = put_unit(p, set[i], set_len[i]);
     CMBlockBufferCopyDataBytes(bb, 0, len, p);
-    BdEvent ev = {.kind = BD_VIDEO, .a = key, .b = enc_codec, .ts = (uint32_t)(uintptr_t)src, .len = (uint32_t)(extra + len)};
+    BdEvent ev = {.kind = BD_VIDEO, .a = key, .b = enc_codec, .c = key_of, .ts = (uint32_t)(uintptr_t)src, .len = (uint32_t)(extra + len)};
     bd_push_owned(out, ev, buf);
 }
 
@@ -123,6 +128,7 @@ static BOOL open_encoder(uint32_t w, uint32_t h) {
         return NO;
     }
     enc_w = w, enc_h = h, enc_codec = want.codec;
+    __atomic_store_n(&enc_key, shown, __ATOMIC_RELEASE);
 #define SET(k, v) VTSessionSetProperty(encoder, k, v)
     if (want.codec != BD_AV1) SET(kVTCompressionPropertyKey_ProfileLevel, profile_of(want.codec));
     SET(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
@@ -272,6 +278,30 @@ static uint32_t display_ids(CGDirectDisplayID *ids) {
     return n; // the main display is always first
 }
 
+static uint32_t key_of_display(CGDirectDisplayID id) {
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(id);
+    if (!uuid) return BD_DISPLAY_UNKNOWN;
+    CFUUIDBytes b = CFUUIDGetUUIDBytes(uuid);
+    CFRelease(uuid);
+    return bd_display_key((const uint8_t *)&b, sizeof b);
+}
+
+// The display to share. Never another one than was asked for: whoever looks may not be allowed to see it.
+static BOOL wanted_display(CGDirectDisplayID *id) {
+    CGDirectDisplayID ids[16];
+    uint32_t n = display_ids(ids);
+    BOOL keyed = NO;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t key = key_of_display(ids[i]);
+        *id = ids[i];
+        if (key && key == want.key) return YES;
+        keyed |= key != BD_DISPLAY_UNKNOWN;
+    }
+    if (!n || (keyed && want.key)) return NO;
+    *id = ids[want.display < n ? want.display : 0];
+    return YES;
+}
+
 // The narrow range is what a stream means when it does not say, so nobody can get it wrong.
 static OSType frame_format(void) {
     return want.codec == BD_HEVC_422 ? kCVPixelFormatType_32BGRA : want.codec == BD_HEVC_HDR ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -324,10 +354,11 @@ static void lost(uint32_t gen) {
 static void start_stream(void) {
     uint32_t gen = generation;
     stay_awake(YES);
-    CGDirectDisplayID ids[16];
-    uint32_t n = display_ids(ids);
-    if (!n) return lost(gen);
-    CGDirectDisplayID target = ids[want.display < n ? want.display : 0];
+    CGDirectDisplayID target = 0;
+    BOOL there = wanted_display(&target);
+    __atomic_store_n(&shown_id, there ? target : 0, __ATOMIC_RELEASE);
+    if (!there) return lost(gen);
+    shown = key_of_display(target);
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content, NSError *error) {
         dispatch_async(work, ^{
             if (gen != generation) return;
@@ -386,6 +417,7 @@ static void paint(CVPixelBufferRef frame, uint32_t n) {
 }
 
 static void start_synthetic(void) {
+    shown = want.key;
     NSDictionary *attrs = @{
         (id)kCVPixelBufferPixelFormatTypeKey : @(frame_format()),
         (id)kCVPixelBufferWidthKey : @(want.w),
@@ -521,7 +553,7 @@ int32_t bd_capture_start(const BdCapture *c) {
     if (!next.fps) next.fps = 60;
     dispatch_sync(work, ^{
         BOOL running = stream || ticker;
-        BOOL same_source = running && next.display == want.display && next.synthetic == want.synthetic && (next.codec == BD_HEVC_HDR) == (want.codec == BD_HEVC_HDR);
+        BOOL same_source = running && next.display == want.display && next.key == want.key && next.synthetic == want.synthetic && (next.codec == BD_HEVC_HDR) == (want.codec == BD_HEVC_HDR);
         BOOL same_picture = same_source && next.w == want.w && next.h == want.h && next.codec == want.codec && next.fps == want.fps && next.audio == want.audio && next.cursor == want.cursor;
         want = next;
         if (same_picture) {
@@ -611,10 +643,24 @@ uint32_t bd_displays(BdDisplay *list, size_t max) {
     for (uint32_t i = 0; i < n && i < max; i++) {
         CGDisplayModeRef m = CGDisplayCopyDisplayMode(ids[i]);
         double hz = m ? CGDisplayModeGetRefreshRate(m) : 0;
-        list[i] = (BdDisplay){m ? (uint32_t)CGDisplayModeGetPixelWidth(m) : 1920, m ? (uint32_t)CGDisplayModeGetPixelHeight(m) : 1080, hz > 1 ? (uint32_t)(hz + 0.5) : 60, goes_beyond_white(ids[i])};
+        list[i] = (BdDisplay){m ? (uint32_t)CGDisplayModeGetPixelWidth(m) : 1920, m ? (uint32_t)CGDisplayModeGetPixelHeight(m) : 1080, hz > 1 ? (uint32_t)(hz + 0.5) : 60, goes_beyond_white(ids[i]), key_of_display(ids[i])};
+        CGRect at = CGDisplayBounds(ids[i]);
+        list[i].at = (BdPlace){(int32_t)at.origin.x, (int32_t)at.origin.y, (int32_t)at.size.width, (int32_t)at.size.height};
         if (m) CGDisplayModeRelease(m);
     }
     return n;
+}
+
+uint32_t bd_display_name(uint32_t key, uint8_t *buf, size_t len) {
+    @autoreleasepool {
+        for (NSScreen *s in NSScreen.screens) {
+            if (key_of_display([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue]) != key) continue;
+            NSData *name = [s.localizedName dataUsingEncoding:NSUTF8StringEncoding];
+            memcpy(buf, name.bytes, name.length < len ? name.length : len);
+            return (uint32_t)name.length;
+        }
+    }
+    return 0;
 }
 
 // A Mac's display keeps the size its owner gave it.
@@ -664,23 +710,13 @@ static uint32_t click_at[5];
 static CGPoint click_where[5];
 static double wheel_x, wheel_y;
 
-static CGRect shared_bounds(void) {
-    CGDirectDisplayID ids[16];
-    uint32_t n = display_ids(ids);
-    return n ? CGDisplayBounds(ids[want.display < n ? want.display : 0]) : CGRectMake(0, 0, 1, 1);
-}
-
-static CGPoint at_position(uint32_t x, uint32_t y) {
-    CGRect b = shared_bounds();
-    // The last pixel is inside the display; its far edge is not.
-    return CGPointMake(b.origin.x + (b.size.width - 1) * x / 65535.0, b.origin.y + (b.size.height - 1) * y / 65535.0);
-}
-
 int bd_shared_place(uint32_t x, uint32_t y, CGPoint *at, CGRect *screen) {
-    if (want.synthetic) return 0;
-    *at = at_position(x, y);
-    *screen = shared_bounds();
-    return 1;
+    CGDirectDisplayID id = __atomic_load_n(&shown_id, __ATOMIC_ACQUIRE);
+    if (want.synthetic || !id) return 0;
+    CGRect b = *screen = CGDisplayBounds(id);
+    // The last pixel is inside the display; its far edge is not.
+    *at = CGPointMake(b.origin.x + (b.size.width - 1) * x / 65535.0, b.origin.y + (b.size.height - 1) * y / 65535.0);
+    return b.size.width > 0;
 }
 
 int bd_is_shared(void) { return want.fps && !want.synthetic; }
@@ -769,11 +805,14 @@ void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
     }
     if (kind == BD_KEY) press_key((uint32_t)a & 0xFF, b != 0);
     if (kind == BD_TYPED) type((uint32_t)a);
-    if (kind == BD_MOVE) move_to(at_position((uint32_t)c, (uint32_t)d));
+    CGPoint p;
+    CGRect screen;
+    BOOL there = (kind == BD_MOVE || kind == BD_BUTTON) && bd_shared_place((uint32_t)c, (uint32_t)d, &p, &screen);
+    if (kind == BD_MOVE && there) move_to(p);
     if (kind == BD_BUTTON) {
-        CGPoint p = at_position((uint32_t)c, (uint32_t)d);
-        if (p.x != pointer.x || p.y != pointer.y) move_to(p);
-        press_button((uint32_t)a, b != 0);
+        if (there && (p.x != pointer.x || p.y != pointer.y)) move_to(p);
+        // Without that display there is nothing to click on, but a button still has to come up.
+        if (there || !b) press_button((uint32_t)a, b != 0);
     }
     if (kind == BD_WHEEL) {
         wheel_x += a / 10.0, wheel_y += b / 10.0;

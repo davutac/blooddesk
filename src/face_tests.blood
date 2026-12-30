@@ -89,8 +89,6 @@ test "the plus finds the address field, and home has no cross" {
 /// Visitors with the sessions 1 to `n`, who may use everything.
 priv fn guests(n: u32) -> Vec<bd.wire.Visitor> { [bd.wire.Visitor { session: i, name: "Attic", allow: bd.wire.ALLOW_ALL } for i in 1..=n] }
 
-priv fn me_id() -> ui.Id { root_id().child("home").child("connect").child("split").child("this").child("all").child("me") }
-
 test "the password stays in sight while someone is connected" {
     for n in 1..=5u32 {
         let a = bd.app.App { name: "x", width: MIN_W, sharing: .Busy, viewers: guests(n) }
@@ -1123,4 +1121,268 @@ test "the level in the small screen only rises on the way in, and is gone when t
     for i in 1..way.len() { assert level(way[i]) > level(way[i - 1]) }
     assert level(way[0]) > 0.0 && level(.Live) == 1.0
     assert level(.Ended { title: "", text: "" }) == 0.0
+}
+
+// ---------------------------------------------------------------- monitors
+
+/// Three monitors on one desk, and Ann, who may see two of them.
+priv fn with_monitors(page: bd.app.Page) -> bd.app.App {
+    let all: Vec<bd.app.Screen> = []
+    for (key, name, x) in [(11u32, "Left", -1_920i32), (12u32, "Middle", 0i32), (13u32, "Right", 1_920i32)] {
+        all.push(bd.app.Screen { key, name: name.clone(), w: 3_840, h: 2_160, at: bd.native.Place { x, y: 0, w: 1_920, h: 1_080 } })
+    }
+    bd.app.App {
+        name: "Study", sharing: .Busy, page, screens: move all, viewers: [bd.wire.Visitor { session: 7, name: "Ann", allow: 15 }]
+        sights: [bd.wire.Sight { session: 7, screens: bd.config.Screens { hidden: [13], shown: [11, 12] } }]
+    }
+}
+
+priv fn with_open_monitors() -> bd.app.App {
+    let a = with_monitors(.Connect)
+    a.toggle_monitors(.Some(7), .None, false)
+    a
+}
+
+priv fn has_choice(a: bd.app.App) -> bool { can_choose(a, .None) || can_choose(a, .Some(7)) }
+
+/// Does what the window does about monitors, without a computer behind it.
+priv fn act(mut a: bd.app.App, move m: bd.app.Msg) {
+    let here = [s.key for s in a.screens]
+    match m {
+        .Monitors { who, at, keys } => a.toggle_monitors(who, at, keys)
+        .ToggleScreen { key } => a.shared.flip(key, here)
+        .Reveal { session, key } => { for s in mut a.sights { if s.session == session { s.screens.flip(key, here) } } }
+        .ShareAll { who } => if who.is_none() { a.shared = bd.config.Screens {} } else { a.sights[0].screens = bd.config.Screens {} }
+        .Open { page } => a.page = page
+        _ => {}
+    }
+}
+
+/// The colour that the words in `id` are drawn in.
+priv fn ink(w: ui.Scene<bd.app.Msg>, id: ui.Id) -> Option<ui.Color> {
+    let .Some(i) = w.slab.shown.find(id) else { return .None }
+    w.slab.shown.style[i].color
+}
+
+/// A click in the middle of `id`, and what comes of it.
+priv fn click(mut w: ui.Scene<bd.app.Msg>, mut a: bd.app.App, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    let events: [ui.Input] = [.Move { x, y }, .Down { x, y }, .Up { x, y }]
+    for ev in events { send(mut w, mut a, mut sh, ev) }
+}
+
+priv fn send(mut w: ui.Scene<bd.app.Msg>, mut a: bd.app.App, mut sh: ui.FakeShell, ev: ui.Input) {
+    w.input_with(mut a, ev, paint, { mut a, move m, move c =>
+        let menu: Option<Option<u32>> = if m is .Monitors { who, keys, .. } && keys { .Some(who) } else { .None }
+        if m is .Focus(id) { c.focus(id) }
+        act(mut a, move m)
+        if menu is .Some(who) { c.focus(monitors_focus(a, who)) }
+        c
+    })
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+}
+
+priv fn menu_id() -> ui.Id { ui.key("window").child("monitors").child("place").child("panel") }
+priv fn line_id(key: u64) -> ui.Id { menu_id().child("all").child("list").child("line").index(key) }
+
+test "each visitor and everyone new have a button that opens the monitors, and one press each shares or keeps one" {
+    for page in [bd.app.Page.Connect, .Settings] {
+        let home = page is .Connect
+        let who: Option<u32> = if home { .Some(7) } else { .None }
+        let a = with_monitors(page)
+        let w = ui.Scene.open<bd.app.Msg>(2_048, WIDTH, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let button = if home {
+            me_id().child("guests").child("guest").index(7).child("do").child("may").child("Monitors").child("switch")
+        } else { cards_id().child("visitors").child("new").child("monitors") }
+        assert w.rect_of(menu_id()).is_none()
+        click(mut w, mut a, mut sh, button)
+        assert a.picking is .Some(p) && p.who == who && p.at == w.rect_of(button)
+        let .Some(menu) = w.rect_of(menu_id()) else { assert false; return }
+        assert menu.x >= 0.0 && menu.x + menu.w <= WIDTH && menu.y >= BAND && menu.y + menu.h <= HEIGHT
+
+        // A switch, and the place of the same monitor on the plan.
+        let before = screens_of(a, who)
+        let was = before is .Some(s) && s.sees(12)
+        click(mut w, mut a, mut sh, line_id(12))
+        assert was && screens_of(a, who) is .Some(s) && !s.sees(12) && s.sees(11)
+        click(mut w, mut a, mut sh, plot_id(menu_id().child("all").child("list").child("plan"), a.screens[1]))
+        assert screens_of(a, who) is .Some(s) && s.sees(12)
+
+        // The last one stays, whatever is pressed.
+        for key in [11u64, 13] {
+            if screens_of(a, who) is .Some(s) && s.sees(key.to_u32()) { click(mut w, mut a, mut sh, line_id(key)) }
+        }
+        for id in [line_id(12), plot_id(menu_id().child("all").child("list").child("plan"), a.screens[1])] {
+            click(mut w, mut a, mut sh, id)
+            assert screens_of(a, who) is .Some(s) && shown_of(a.screens, s) == 1 && s.sees(12)
+        }
+        // It says why, to whoever points at it.
+        let hint = menu_id().child("all").child("list").child("foot").child("hint")
+        assert ink(w, hint) == .Some(rgb(TEXT))
+        send(mut w, mut a, mut sh, .Move { x: 4.0, y: HEIGHT - 4.0 })
+        assert ink(w, hint) == .Some(rgb(QUIET))
+        let .Some(r) = w.rect_of(line_id(12)) else { assert false; return }
+        send(mut w, mut a, mut sh, .Move { x: r.x + 20.0, y: r.y + 20.0 })
+        assert w.hovered() == line_id(12)
+        assert ink(w, hint) == .Some(rgb(TEXT))
+        // All of them at once, with those that come later.
+        click(mut w, mut a, mut sh, menu_id().child("all").child("list").child("head").child("share"))
+        assert screens_of(a, who) == .Some(bd.config.Screens {}) && w.rect_of(menu_id().child("all").child("list").child("head").child("share")).is_none()
+        // The other choice is as it was.
+        if home { assert a.shared == bd.config.Screens {} } else { assert a.sights[0].screens.hidden == [13] }
+
+        // A click beside it closes it, and so does Escape, which stays on the page.
+        send(mut w, mut a, mut sh, .Down { x: 4.0, y: HEIGHT - 4.0 })
+        send(mut w, mut a, mut sh, .Up { x: 4.0, y: HEIGHT - 4.0 })
+        // The mouse leaves no ring around the button.
+        assert a.picking.is_none() && w.rect_of(menu_id()).is_none() && !w.focus_visible()
+        click(mut w, mut a, mut sh, button)
+        assert a.picking.is_some()
+        send(mut w, mut a, mut sh, .Key { key: .Escape })
+        assert a.picking.is_none() && a.page == page
+    }
+}
+
+test "without a choice there is no button for monitors" {
+    let a = with_monitors(.Connect)
+    assert has_choice(a) && !can_choose(a, .Some(8))
+    a.screens.truncate(1)
+    assert !has_choice(a)
+    // It is private, so the owner must be able to share it.
+    a.sights[0].screens = bd.config.Screens { hidden: [11], shown: [12] }
+    assert can_choose(a, .Some(7)) && !can_choose(a, .None)
+    a.screens.clear()
+    assert !has_choice(a)
+    // An older version in the background says nothing about monitors.
+    let b = with_monitors(.Connect)
+    b.sights.clear()
+    assert !can_choose(b, .Some(7))
+}
+
+test "the menu with the monitors goes when its button does" {
+    let a = with_open_monitors()
+    a.check_monitors()
+    assert a.picking.is_some()
+    a.toggle_monitors(.Some(7), .None, false)
+    assert a.picking.is_none()
+    for what in 0..4u64 {
+        let b = with_open_monitors()
+        if what == 0 { b.viewers.clear() } else if what == 1 { b.page = .Settings } else if what == 2 { b.front = 3 } else { b.screens.truncate(1) }
+        b.check_monitors()
+        assert b.picking.is_none()
+    }
+}
+
+test "in the settings the menu hangs under its button, or stands on it where there is no room" {
+    let r = ui.Rect { x: 700.0, y: 100.0, w: 32.0, h: 32.0 }
+    assert monitors_at(.Some(r), false, WIDTH, HEIGHT, 300.0) == (732.0 - PANEL_W, 132.0 + PANEL_AIR, -6.0)
+    assert monitors_at(.Some(ui.Rect { y: 500.0, ..r }), false, WIDTH, HEIGHT, 300.0) == (732.0 - PANEL_W, 200.0 - PANEL_AIR, 6.0)
+}
+
+test "on Home the menu leaves the visitors and the password in sight, and it never leaves the window" {
+    let r = ui.Rect { x: 128.0, y: 300.0, w: 32.0, h: 32.0 }
+    let (x, y, _) = monitors_at(.Some(r), true, WIDTH, HEIGHT, 300.0)
+    assert x > SIDE_W && y + 150.0 == r.y + 16.0
+    for y in [60.0f32, 200.0, 300.0, 560.0] {
+        for h in [200.0f32, 400.0, MIN_H - BAND - PANEL_AIR - MARGIN] {
+            for at in [Option<ui.Rect>.None, .Some(ui.Rect { y, ..r })] {
+                for beside in [true, false] {
+                    let (x, top, _) = monitors_at(at, beside, MIN_W, MIN_H, h)
+                    assert x >= MARGIN && x + PANEL_W <= MIN_W - MARGIN && top >= BAND + PANEL_AIR && top + h <= MIN_H - MARGIN
+                    assert !beside || x > SIDE_W
+                }
+            }
+        }
+    }
+}
+
+test "the menu with the monitors works without a mouse" {
+    let a = with_monitors(.Connect)
+    let w = ui.Scene.open<bd.app.Msg>(2_048, WIDTH, HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let button = me_id().child("guests").child("guest").index(7).child("do").child("may").child("Monitors").child("switch")
+    for _i in 0..40u64 { if w.focused() != button { send(mut w, mut a, mut sh, .Key { key: .Tab }) } }
+    assert w.focused() == button
+    send(mut w, mut a, mut sh, .Key { key: .Enter })
+    assert a.picking is .Some(p) && p.who == .Some(7) && p.at == w.rect_of(button)
+    // It starts at the first switch, and the others follow.
+    let steps: Vec<ui.Id> = [w.focused()]
+    for _i in 0..2u64 {
+        send(mut w, mut a, mut sh, .Key { key: .Tab })
+        steps.push(w.focused())
+    }
+    assert steps == [line_id(11), line_id(12), line_id(13)]
+    // Round and round, both ways, and nowhere else: neither at the plan nor under the menu.
+    let share = menu_id().child("all").child("list").child("head").child("share")
+    for id in [share, line_id(11)] {
+        send(mut w, mut a, mut sh, .Key { key: .Tab })
+        assert w.focused() == id
+    }
+    for id in [share, line_id(13)] {
+        send(mut w, mut a, mut sh, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+        assert w.focused() == id
+    }
+    send(mut w, mut a, mut sh, .Key { key: .Enter })
+    assert a.sights[0].screens == bd.config.Screens {}
+    send(mut w, mut a, mut sh, .Key { key: .Tab })
+    assert w.focused() == line_id(11)
+    send(mut w, mut a, mut sh, .Key { key: .Escape })
+    assert a.picking.is_none() && w.focused() == button
+}
+
+test "every switch is in sight, however many monitors there are" {
+    let least = MIN_H - BAND - PANEL_AIR - MARGIN
+    assert monitors_fit(3, least) == (LINE_H, true)
+    for n in 1..=16u64 {
+        let (line_h, plan) = monitors_fit(n, least)
+        assert line_h >= 24.0 && monitors_h(n, line_h, plan) <= least
+    }
+    let a = with_monitors(.Connect)
+    for k in 14..21u32 { a.screens.push(bd.app.Screen { key: k, name: "More", w: 1_920, h: 1_080, at: bd.native.Place {} }) }
+    a.width = MIN_W
+    a.height = MIN_H
+    a.toggle_monitors(.Some(7), .None, true)
+    let w = ui.Scene.open<bd.app.Msg>(4_096, MIN_W, MIN_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let .Some(last) = w.rect_of(line_id(20)) else { assert false; return }
+    assert last.y + last.h < MIN_H - MARGIN
+}
+
+test "nobody chooses monitors for an older version in the background, which would show them all" {
+    let a = with_monitors(.Connect)
+    assert can_choose(a, .None) && can_choose(a, .Some(7))
+    a.keeps_monitors = false
+    assert !can_choose(a, .None) && !can_choose(a, .Some(7))
+}
+
+test "the words about monitors say what is shared" {
+    let all = with_monitors(.Connect).screens
+    let two = bd.config.Screens { hidden: [13], shown: [11, 12] }
+    let one = bd.config.Screens { hidden: [12, 13], shown: [11] }
+    let gone = bd.config.Screens { hidden: [11, 12, 13], shown: [14] }
+    assert shared_note(all, bd.config.Screens {}) == "All shared" && shared_note(all, two) == "2 of 3 shared" && shared_note(all, gone) == "None shared"
+    assert guest_note(all, bd.config.Screens {}) == "All monitors" && guest_note(all, two) == "2 of 3 monitors" && guest_note(all, gone) == "No monitor"
+    assert screens_hint(all, bd.config.Screens {}).contains("shared too") && screens_hint(all, two).contains("private")
+    assert screens_hint(all, one).contains("At least one") && screens_hint(all, gone).contains("not connected")
+}
+
+test "the plan shows monitors as they stand on the desk, and none too small to hit" {
+    let all = with_monitors(.Connect).screens
+    let at = plots(all, 300.0, 100.0, 6.0)
+    assert at[0].x < at[1].x && at[1].x < at[2].x && at[0].y == at[1].y && at[0].w == at[1].w
+    // One far away makes the others tiny on such a plan, so they stand side by side.
+    all[2].at.x = 60_000
+    let row = plots(all, 300.0, 100.0, 6.0)
+    for i in 0..3u64 {
+        assert row[i].w >= PLOT_MIN && row[i].h >= PLOT_MIN && row[i].x >= 0.0 && row[i].x + row[i].w <= 300.1
+        if i > 0 { assert row[i].x >= row[i - 1].x + row[i - 1].w }
+    }
+    assert plots([], 300.0, 100.0, 6.0).is_empty()
 }
