@@ -147,6 +147,7 @@ test "a visitor remembers how to wake the computer, also after the first visit" 
     }
 }
 
+@tag("video")
 test "two people see the same computer at once" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         // A test must leave this computer's clipboard alone. Without the mouse they could not choose a display.
