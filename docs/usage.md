@@ -295,13 +295,33 @@ signed in, and if someone was visiting at that moment, once they have left.
 Set your own password for this: nobody can read a new one off a screen they are not at. A computer that
 sleeps cannot be reached. `blooddesk service on` and `off` do the same.
 
-**Statistics.** "Statistics" under Options puts numbers over the picture: size and codec, frame
-rate, bitrate, delay, decoding time, round trip, network queue, packet loss and sound. Delay runs from
-the capture over there to the screen here. A frame is only sent when something changes, so a still
-screen shows close to 0 fps. Sound says how much of it waits to be played, and how often it ran out.
-During a visit over [Tailscale](#tailscale) they also say how it gets there: "direct" is the quickest, "through a
-peer relay" goes by way of another computer in the tailnet, and "relayed" through one of Tailscale's own servers, with
-the short name of its region. A visit often starts relayed and becomes direct after a moment.
+**Statistics.** "Statistics" under Options puts numbers over the picture, new ones every second. Where there
+are two, as in "18.0 ms, up to 31.2 ms", the first is the usual one and the second the worst of that second. A dash
+means that there was nothing to measure. Skipped frames and packet loss are a second behind, because what seems to be
+missing may only be late.
+
+| | |
+|---|---|
+| Picture | Its size and codec as it arrives, with "HDR" while that is on. A slow connection makes it smaller |
+| Frame rate | The frames that arrived, and the most there could be. A frame is only sent when something changes, so a still screen shows close to 0 fps. "Skipped" ones were replaced by a newer one before your screen could show them |
+| Bitrate | What the picture takes, and what the other computer thinks the connection carries. A busy picture that looks blurry while both are low means a slow connection |
+| Delay | From the capture over there to the screen here |
+| Encoding | The part of it until the other computer had the frame ready to be sent |
+| Transfer | From then until all of it was here, with what had to be sent again and the wait for earlier frames that were not complete |
+| Decoding | Until this computer had unpacked it |
+| Display | Until your screen showed it |
+| Round trip | To the other computer and back, for a tiny packet |
+| Route | "direct", or "relayed" through a [server of your own](self-hosting.md#the-relay) |
+| Network queue | How much longer packets take now than at best. It grows when the connection is full |
+| Packet loss | Of everything the other computer sent, how much did not arrive the first time |
+| Received | Everything that arrives, with sound and what else a visit needs, and how much that was since the visit began |
+| Sound | How much of it waits to be played, and how often it ran out since these numbers came up. "Silent" while nothing plays |
+
+Encoding, Transfer and the second number of the bitrate need a version on the other computer that knows about them.
+
+During a visit over [Tailscale](#tailscale) they say how that gets there in place of the route: "direct" is the
+quickest, "through a peer relay" goes by way of another computer in the tailnet, and "relayed" through one of
+Tailscale's own servers, with the short name of its region. A visit often starts relayed and becomes direct after a moment.
 
 **Sound.** The computer in front of you keeps about 30 ms of it in reserve, and more on a network that
 needs it. If each of two computers visits the other, only one of them can be heard at a time, because

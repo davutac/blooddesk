@@ -1555,6 +1555,29 @@ test "a visit in its own window has its name, the way back and its options in th
     }
 }
 
+test "all numbers and the longest news about the host fit over the picture in the smallest window" {
+    let a = outside(OWN_MIN_W, .Live)
+    let .Some(own) = a.tabs[1].own else { assert false; return }
+    a.tabs[1].own = .Some(bd.app.Own { under: true, ..own })
+    let m = bd.stats.Meter {}
+    // From here on it also has what the host takes.
+    m.hear(bd.wire.Made { kbps: 1 })
+    let numbers = m.tell(1, bd.stats.Known { tailnet: true, relayed: true }, [])
+    a.tabs[1].face.stats = "one\ntwo\nthree\nfour\nfive\n\n$numbers"
+    let w = ui.Scene.open<bd.app.Msg>(2_048, OWN_MIN_W, OWN_MIN_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(.Visit { tab: 2 }, a, mut v) })
+    let panel = root_id().child("open").child("stats")
+    let .Some(all) = w.rect_of(panel) else { assert false; return }
+    let (.Some(first), .Some(last)) = (w.rect_of(panel.child("Picture")), w.rect_of(panel.child("Sound"))) else { assert false; return }
+    // Nothing is squeezed, and what belongs together stands apart from the rest.
+    assert first.h == 18.0 && last.h == 18.0 && all.x + all.w <= OWN_MIN_W && all.y + all.h <= OWN_MIN_H
+    assert last.y + last.h <= all.y + all.h
+    let (.Some(rate), .Some(delay)) = (w.rect_of(panel.child("Bitrate")), w.rect_of(panel.child("Delay"))) else { assert false; return }
+    assert delay.y == rate.y + rate.h + 8.0
+}
+
 test "a password can be asked for in either window" {
     let a = outside(OWN_MIN_W, .Asking { chosen: false, note: "", fingerprint: "" })
     assert prompt_id(a).is_none() && !prompt_id(a, .Visit { tab: 2 }).is_none()

@@ -600,7 +600,7 @@ void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *data, size_t len
 
 void bd_sound_told(uint32_t view, BdHeard *out) {
     BdSound *s = &sounds[side_of(pane_of(view))];
-    *out = (BdHeard){bd_sound_get(&s->held) * 125 / 6, bd_sound_get(&s->gaps)};
+    *out = (BdHeard){bd_sound_held(s) * 125 / 6, bd_sound_get(&s->gaps)};
 }
 
 // ---------------------------------------------------------------- composition

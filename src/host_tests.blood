@@ -531,3 +531,15 @@ pub fn shells_of(desk: Desk, visit: u32) -> u64 {
         n
     }
 }
+
+test "nobody hears of a frame from a monitor they may not see, also after everyone went on to another one" {
+    let desk = Desk.new(bd.config.HostConfig {}, "Attic")
+    defer desk.close()
+    let (all, one) = (bd.config.Screens {}, bd.config.Screens { hidden: [101], shown: [102] })
+    assert latest(desk, all).is_none()
+    let made = bd.wire.Made { ts: 5, took_us: 4_000, kbps: 20_000 }
+    desk.made.with { mut m => m = .Some((101, made)) }
+    assert latest(desk, all) == .Some(made) && latest(desk, one).is_none()
+    desk.made.with { mut m => m = .Some((102, made)) }
+    assert latest(desk, one) == .Some(made)
+}

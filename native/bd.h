@@ -91,7 +91,7 @@ typedef struct {
     uint32_t shell;         // it is a terminal, and not a visit
 } BdTabAt;
 
-// How much sound from the other side waits to be played, and how often it has run out so far.
+// How much sound from the other side waits to be played, 0 while nothing plays, and how often it has run out so far.
 typedef struct {
     uint32_t held_us, gaps;
 } BdHeard;
@@ -228,8 +228,9 @@ void bd_view_clear(uint32_t view); // takes the last picture away and shows blac
 void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *pcm, size_t len); // after `lost` blocks that never came. Nothing: silence follows
 void bd_sound_told(uint32_t view, BdHeard *out);
 void bd_view_cursor(uint32_t view, uint32_t size, uint32_t hot, uint32_t scale, const uint8_t *rgba, size_t len);
-// Numbers over the picture, in lines of a name, a tab and a value. Where the program draws above the
-// picture, it shows them itself. Every frame raises BD_SHOWN until they are taken away with no text.
+// Numbers over the picture, in lines of a name, a tab and a value, with an empty line between groups. Where
+// the program draws above the picture, it shows them itself. Every frame raises BD_SHOWN until they are taken
+// away with no text.
 void bd_view_stats(uint32_t view, const uint8_t *text, size_t len);
 // And these from the main thread, where the windows live. They have numbers: 0 is the one with the tabs, and
 // a visit that was taken out of it has a window with the number of its view.

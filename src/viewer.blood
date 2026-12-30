@@ -143,6 +143,8 @@ pub struct Seat {
     /// Every frame of a visit that is measured.
     pub shown: std.sync.Mutex<Vec<bd.stats.Shown>>
     pub received: Atomic<u64>
+    /// Bytes of everything that came during this visit, also before the connection was lost.
+    total: Atomic<u64>
     order: std.sync.Mutex<Order>
     face: std.sync.Mutex<Face>
     /// What the person typed or decided: empty, or one. Consent to a changed computer is an empty text.
@@ -187,6 +189,7 @@ pub fn Seat.new(side: u32) -> Seat {
         stop: Atomic.new(false)
         shown: std.sync.Mutex.new([])
         received: Atomic.new(0)
+        total: Atomic.new(0)
         order: std.sync.Mutex.new(Order {})
         face: std.sync.Mutex.new(Face {})
         answer: std.sync.Mutex.new([])
@@ -234,6 +237,7 @@ pub fn Seat.begin(seat: Seat, order: Order) {
     seat.stop.store(false, .Release)
     seat.front.store(true, .Release)
     seat.received.store(0, .Relaxed)
+    seat.total.store(0, .Relaxed)
     seat.rtt_us.store(0, .Relaxed)
     seat.restart_us.store(0, .Release)
     seat.typing.with { mut t => t.clear() }
@@ -493,6 +497,8 @@ priv struct Session {
     away: u8 = bd.wire.AWAY_NOT
     told_away: u8 = bd.wire.AWAY_NOT
     meter: bd.stats.Meter = bd.stats.Meter {}
+    /// As they were last told.
+    numbers: str = ""
     /// The size this computer was given last time, until it can be given again.
     recall: bd.wire.Size = bd.wire.Size {}
     packet: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
@@ -1115,9 +1121,11 @@ priv fn Session.step(mut s: Session, seat: Seat, book: Book, sock: bd.link.Socke
         let .Some(from) = bd.link.receive(sock.main, mut s.packet) else { break }
         if s.invited_from is .Some(peer) && peer != from { continue }
         if bd.crypt.session_of(s.packet) != .Some(s.session) { continue }
-        if s.opener.open(s.packet, mut s.plain).is_none() || s.plain.is_empty() { continue }
+        let .Some(number) = s.opener.open(s.packet, mut s.plain) else { continue }
+        s.meter.arrive(number, s.packet.len())
+        let _ = seat.total.fetch_add(s.packet.len(), .Relaxed)
+        if s.plain.is_empty() { continue }
         s.heard_us = bd.link.now_us()
-        s.meter.bytes += s.plain.len()
         s.on_frame(seat, book, sock)
     }
     let now = bd.link.now_us()
@@ -1131,6 +1139,7 @@ priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: bd.link.S
     let body: [u8] = s.plain.view_of()[1..]
     if kind == bd.wire.F_VIDEO {
         s.bytes += body.len()
+        s.meter.video += body.len()
         s.frames.on_chunk(body, s.heard_us)
         // Show it before reading on: the next packet may be a millisecond away.
         s.show(seat)
@@ -1157,12 +1166,17 @@ priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: bd.link.S
         seat.on_link { mut l => l.on_ack(sock, body) }
     } else if kind == bd.wire.F_PONG && body.len() == 4 {
         let sent = std.bytes.load_u32_le(body, 0)
-        s.pulse.on_pong(clock32(s.heard_us).wrapping_sub(sent), s.heard_us)
+        let trip_us = clock32(s.heard_us).wrapping_sub(sent)
+        s.pulse.on_pong(trip_us, s.heard_us)
+        if s.counting { s.meter.echo(trip_us) }
         seat.rtt_us.store(s.pulse.rtt_us, .Relaxed)
         let rtt = s.pulse.rtt_us.to_u64()
         seat.on_link { mut l => l.rtt_us = rtt }
     } else if kind == bd.wire.F_CLOCK && body.len() == 8 {
         s.meter.compare(std.bytes.load_u32_le(body, 0), std.bytes.load_u32_le(body, 4), bd.native.Native.clock_us(), s.heard_us)
+    } else if kind == bd.wire.F_MADE && s.counting {
+        let r = std.bytes.Reader.new(body)
+        if bd.wire.Made.read(mut r) is .Some(one) { s.meter.hear(one) }
     }
 }
 
@@ -1179,7 +1193,7 @@ pub fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
         if s.away == bd.wire.AWAY_PRIVATE { continue }
         if f.key { s.wants_whole = false }
         let _ = seat.received.fetch_add(f.data.len(), .Relaxed)
-        if s.counting { s.meter.hand(f.ts, bd.native.Native.clock_us()) }
+        if s.counting { s.meter.hand(f.ts, bd.native.Native.clock_us(), seat.front.load(.Acquire)) }
         bd.native.Native.view_video(seat.side, f.data, f.codec, flag(f.key), f.ts)
     }
 }
@@ -1316,23 +1330,26 @@ priv fn away_words(what: u8) -> str {
 
 /// Keeps what is written over the picture up to date: numbers, for as long as someone wants them, and why
 /// there may be nothing to see.
-priv fn Session.tell_stats(mut s: Session, seat: Seat, now: u64) needs { bd.native.Native } {
+pub fn Session.tell_stats(mut s: Session, seat: Seat, now: u64) needs { bd.native.Native } {
     let on = seat.stats.load(.Acquire)
-    let news = s.away != s.told_away
-    if on == s.counting && !news && (!on || now < s.meter.from_us + bd.stats.WINDOW_US) { return }
+    let due = on != s.counting || on && now >= s.meter.from_us + bd.stats.WINDOW_US
+    if !due && s.away == s.told_away { return }
     s.told_away = s.away
-    if on && !s.counting { s.meter = bd.stats.Meter {} }
-    s.counting = on
-    let fresh = seat.fresh.with { mut v => std.mem.take(mut v) }
-    let text = if on {
-        let k = bd.stats.Known {
-            picture: s.picture.clone(), fps: s.fps, rtt_us: s.pulse.rtt_us, queue_us: s.pulse.queue_us()
-            relayed: s.relayed, tailnet: s.tailnet, way: seat.way.with { w => w.clone() }, received: s.frames.received, repaired: s.frames.repaired, sound: s.heard(seat)
-        }
-        s.meter.tell(now, k, fresh)
-    } else { "" }
+    // What is only news about the host does not cut the counting short.
+    if due {
+        if !s.counting { s.meter = bd.stats.Meter {} }
+        s.counting = on
+        let fresh = seat.fresh.with { mut v => std.mem.take(mut v) }
+        s.numbers = if on {
+            let k = bd.stats.Known {
+                picture: s.picture.clone(), fps: s.fps, queue_us: s.pulse.queue_us(), relayed: s.relayed, tailnet: s.tailnet
+                way: seat.way.with { w => w.clone() }, total: seat.total.load(.Relaxed), sound: s.heard(seat)
+            }
+            s.meter.tell(now, k, fresh)
+        } else { "" }
+    }
     let words = away_words(s.away)
-    if words != "" { text = if on { "$words\n$text" } else { words } }
+    let text = if words == "" { s.numbers.clone() } else if s.numbers == "" { words } else { "$words\n\n${s.numbers}" }
     bd.native.Native.view_stats(seat.side, text)
     seat.face.with { mut f => f.stats = text.clone() }
 }
