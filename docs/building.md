@@ -7,7 +7,7 @@
 | macOS 15+, Apple silicon | `scripts/package-mac.sh` | `dist/BloodDesk.app` |
 | Windows 10 or 11, x64 | `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` | `dist\BloodDesk.exe` |
 
-Both need Blood 0.0.26 and Clang 16 or newer. Windows also needs `lld-link`, the MSVC C++ Build Tools
+Both need Blood 0.0.27 and Clang 16 or newer. Windows also needs `lld-link`, the MSVC C++ Build Tools
 and a Windows SDK. Run `blood pkg fetch` once before the first build. The Windows version has been tried
 on Windows 11 with an NVIDIA card, in both directions with a Mac.
 
