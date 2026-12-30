@@ -175,6 +175,8 @@ static void hear(HANDLE from) {
         if (got && e.kind == HELP_PICTURE) bd_wake();
         if (got && e.kind == HELP_HAND) bd_hand_felt();
         if (got && e.kind == HELP_BLOCK) bd_blocked(e.a != 0);
+        // A pointer that is hidden comes without a picture.
+        if (got && !e.len && watches && e.kind == BD_CURSOR) bd_push_owned(&bd_queues[BD_HOST], e, NULL);
         if (!got || !e.len) continue;
         uint8_t *data = e.len <= CURSOR_MAX ? malloc(e.len) : NULL;
         if (!data || pass(from, data, e.len, FALSE, 2000) != 1) {
