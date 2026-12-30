@@ -40,6 +40,49 @@ test "versions are compared by their numbers" {
     for odd in ["", "1", "1.2", "1.2.3.4", "1.2.x", "v1.2.3", "1.2.3-beta"] { assert !is_newer(odd, "0.0.0") }
 }
 
+test "an update gets the latest version, not the one that the window heard of a while ago" {
+    let known = News.Newer { release: Release { version: "1.2.0", file: "x", size: 5, sum: "aa" } }
+    let latest = Release { version: "1.3.0", file: "x", size: 7, sum: "bb" }
+    let s = State { news: known.clone(), doing: .Loading }
+    assert s.pick(.Newer { release: latest.clone() }) == .Some(latest.clone())
+    assert s.news == .Newer { release: latest.clone() } && s.doing is .Loading
+    // Without an answer it says so, installs nothing, and leaves the button for another try.
+    s = State { news: known.clone(), doing: .Loading }
+    assert s.pick(.Failed { why: "x" }).is_none() && s.trouble == "x" && s.news == known && s.doing is .Nothing
+    // The newer one was withdrawn.
+    s = State { news: known.clone(), doing: .Loading }
+    assert s.pick(.Latest).is_none() && s.news is .Latest && s.doing is .Nothing && s.trouble.is_empty()
+}
+
+test "looking again keeps what is known" {
+    let newer = News.Newer { release: Release { version: "1.2.0", file: "x", size: 5, sum: "aa" } }
+    let latest = News.Newer { release: Release { version: "1.3.0", file: "x", size: 7, sum: "bb" } }
+    let s = State {}
+    assert s.next() is .Look && s.doing is .Looking && !s.is_busy()
+    s.end_look(.Failed { why: "x" })
+    assert s.news == .Failed { why: "x" } && s.doing is .Nothing
+    for (found, then) in [(newer.clone(), newer.clone()), (.Failed { why: "x" }, newer.clone()), (latest.clone(), latest.clone()), (.Latest, .Latest)] {
+        assert s.next() is .Look
+        s.end_look(found)
+        assert s.news == then && s.doing is .Nothing
+    }
+}
+
+test "a look never gets in the way of an update" {
+    let newer = News.Newer { release: Release { version: "1.2.0", file: "x", size: 5, sum: "aa" } }
+    let s = State { news: newer.clone() }
+    assert s.next() is .Look
+    s.ask()
+    // What this look finds counts for nothing any more, so the button is still there if the next one fails.
+    s.end_look(.Latest)
+    assert s.news == newer && s.is_busy() && s.next() is .Update
+    assert s.pick(.Failed { why: "x" }).is_none() && s.news == newer && s.doing is .Nothing
+    // Nothing starts over once the new version is in place.
+    s.doing = .Placed
+    s.ask()
+    assert s.doing is .Placed && s.next() is .Rest
+}
+
 test "only an older program in the background makes way for this one" {
     assert is_older(.Some("blooddesk 0.2.9\n")) && is_older(.Some("blooddesk 0.2.9\r\n"))
     assert !is_older(.Some("blooddesk $VERSION\n")) && !is_older(.Some("blooddesk 999.0.0\n"))

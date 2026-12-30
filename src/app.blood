@@ -25,7 +25,7 @@ const SCREENS_EVERY_US: u64 = 1_000_000
 const TAILNET_EVERY_US: u64 = 30_000_000
 const JOINED_EVERY_US: u64 = 3_000_000
 /// Between looks for a newer version.
-const NEWS_EVERY_US: u64 = 21_600_000_000
+const NEWS_EVERY_US: u64 = 600_000_000
 /// How long the window is open before an older version in the background is brought up to date.
 const FINISH_US: u64 = 1_500_000
 /// How long the program in the background may take to say its version.
@@ -541,6 +541,8 @@ pub enum Msg {
 pub struct Start {
     /// Where settings are kept. Without it nothing is remembered, and visits begin with `prefs`.
     pub home: Option<str> = .None
+    /// Who is using this computer, for the ones they visit.
+    pub person: str = ""
     pub prefs: bd.config.ViewerConfig = bd.config.ViewerConfig {}
     /// A computer to visit right away.
     pub visit: Option<bd.viewer.Order> = .None
@@ -573,8 +575,8 @@ pub struct Around {
     /// What to set up or to remove, and what came of that.
     fits: std.sync.Channel<Fit>
     fitted: std.sync.Mutex<Option<Fitted>>
-    /// A release to install, or nothing to look for one.
-    chores: std.sync.Channel<Option<bd.update.Release>>
+    /// That there is something to do for `keep_current`. What it is, `update` says.
+    chores: std.sync.Channel<()>
     update: std.sync.Mutex<bd.update.State>
 }
 
@@ -628,7 +630,7 @@ pub fn Around.close(move a: Around) {
 /// Opens the window and shares this computer until it closes.
 pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System, std.sys.Dns, ui.WindowHost } {
     let me = desk.config.with { mut c => (try c.identity()).ok() }
-    let around = Around.new(desk.name, me, start)
+    let around = Around.new(bd.host.visitor_name(start.person, desk.name), me, start)
     defer around.close()
     let out = Outcome {}
     scope {
@@ -783,18 +785,16 @@ priv fn background_says() -> Option<str> needs { bd.native.Native, std.sys.Proce
 /// Looks for newer versions and installs them, one thing at a time.
 priv fn keep_current(around: Around) needs { bd.native.Native } {
     loop {
-        let chore = around.chores.recv() catch { _ => break }
-        match move chore {
-            .None => {
-                around.update.with { mut u => u.doing = .Looking }
+        around.chores.recv() catch { _ => break }
+        match around.update.with({ mut u => u.next() }) {
+            .Rest => {}
+            .Look => {
                 let news = bd.update.look()
-                around.update.with { mut u =>
-                    u.news = news.clone()
-                    u.doing = .Nothing
-                }
+                around.update.with { mut u => u.end_look(news) }
             }
-            .Some(release) => {
-                around.update.with { mut u => u.doing = .Loading }
+            .Update => {
+                let news = bd.update.look()
+                let .Some(release) = around.update.with({ mut u => u.pick(news) }) else { continue }
                 let trouble = bd.update.install(release)
                 around.update.with { mut u =>
                     u.doing = if trouble.is_none() { .Placed } else { .Nothing }
@@ -864,8 +864,8 @@ pub fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
         sh.on_change { info => Msg.Resized { win, w: info.w, h: info.h } }
         sh.on_close(.EndTerminal { tab: s.tab, number: s.all[0].number })
     }
-    // A window that is let go over the tabs should not lie there for long.
-    let soon = out || a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking || t.face.stage is .Reconnecting }) || a.own_buttons && !a.under && a.has_picture()
+    // A window that is let go over the tabs should not lie there for long, and a newer version arrives within seconds.
+    let soon = out || a.update.doing is .Loading || a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking || t.face.stage is .Reconnecting }) || a.own_buttons && !a.under && a.has_picture()
     sh.every(if soon { "soon" } else { "tick" }, std.time.millis(if soon { SOON_MS } else { TICK_MS }), .Tick)
     if !a.shelves.is_empty() { sh.every("beat", std.time.millis(a.beat), .Beat) }
 }
@@ -1130,9 +1130,17 @@ priv fn App.tick_update(mut a: App, around: Around, now: u64) needs { bd.native.
 /// there it can wait for them to leave.
 pub fn App.may_finish(a: App) -> bool { a.own_buttons || !a.background || a.viewers.is_empty() }
 
-priv fn App.look(mut a: App, around: Around, now: u64) {
+pub fn App.look(mut a: App, around: Around, now: u64) {
     a.looked_us = now
-    if a.update.doing is .Nothing { let _ = around.chores.try_send(.None) }
+    if a.update.doing is .Nothing { let _ = around.chores.try_send(()) }
+}
+
+/// Has the latest version installed. A second click changes nothing.
+pub fn App.want_update(a: App, around: Around) {
+    if !(a.update.news is .Newer { .. }) { return }
+    around.update.with { mut u => u.ask() }
+    // Where there is no room, something wakes the worker already.
+    let _ = around.chores.try_send(())
 }
 
 /// Has something set up or removed, unless that is going on already.
@@ -1983,7 +1991,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.offer = false
             a.trouble = ""
             a.loaded = 0
-            if a.update.news is .Newer { release } && a.update.doing is .Nothing { let _ = around.chores.try_send(.Some(release.clone())) }
+            a.want_update(around)
         }
         .UseRotating => {
             a.cancel_draft()

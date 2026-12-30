@@ -127,6 +127,45 @@ test "a computer is called by its own name, not by its network's" {
     assert bd.host.short_name("DESKTOP-7QX") == "DESKTOP-7QX" && bd.host.short_name("") == "Computer"
 }
 
+test "a visitor is called by who they are and by their computer" {
+    assert bd.host.visitor_name("ann", "DESKTOP-7QX") == "ann (DESKTOP-7QX)"
+    assert bd.host.visitor_name(" ", "Attic") == "Attic" && bd.host.visitor_name("Attic", "Attic") == "Attic"
+    assert bd.host.visitor_name("a\u{202E}nn", "Attic") == "ann (Attic)"
+    // The other side cuts what is too long, and nothing is left to cut.
+    for (person, computer) in [("é".repeat(40), "办".repeat(40)), ("ann", "x".repeat(64)), ("a".repeat(64), "Attic")] {
+        let name = bd.host.visitor_name(person, computer)
+        assert name.len() <= 64 && name.ends_with(")") && bd.wire.printable(name) == name
+    }
+}
+
+test "the pointer of a visitor has room for the person only" {
+    for (person, computer) in [("ann", "DESKTOP-7QX"), ("Ann Lee", "Ann’s Mac (2)"), ("Ann (Work)", "DESKTOP"), ("办".repeat(9), "PC"), ("ann", "x".repeat(64))] {
+        assert bd.host.person_of(bd.host.visitor_name(person, computer)) == person
+    }
+    for alone in ["Attic", "", ")", "(Attic)", " (Attic)", "Attic (2", "Attic 2)", "Attic(2)"] { assert bd.host.person_of(alone) == alone }
+}
+
+test "a click on Update counts, also when a look is about to begin or going on" {
+    provide { std.sys.MemFs } {
+        let around = Around.new("x", .None, Start {})
+        defer around.close()
+        let release = bd.update.Release { version: "9.1.0", file: "x", size: 5, sum: "" }
+        let a = App { name: "x", update: bd.update.State { news: .Newer { release } } }
+        // The worker has not got to the look yet, which leaves no room for anything else.
+        a.look(around, 1)
+        assert around.chores.try_send(()).is_err()
+        a.want_update(around)
+        a.want_update(around)
+        assert around.chores.try_recv().is_ok() && around.update.with({ mut u => u.next() }) is .Update
+        assert around.chores.try_recv().is_err()
+        // It is busy looking, so what wakes it has to wait.
+        around.update.with { mut u => u.doing = .Looking }
+        a.want_update(around)
+        around.update.with { mut u => u.end_look(.Latest) }
+        assert around.chores.try_recv().is_ok() && around.update.with({ mut u => u.next() }) is .Update
+    }
+}
+
 test "trouble with what Windows has to allow says what happened" {
     assert extra_trouble(.Monitor, true, 1223) == extra_trouble(.Helper, false, 1223)
     assert extra_trouble(.Monitor, true, 0x800B_0109).ends_with("(error 800b0109).")

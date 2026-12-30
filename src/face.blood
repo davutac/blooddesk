@@ -255,7 +255,7 @@ priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             draw_loss(a.tabs[i], a.width, a.height, !a.full, mut v)
             draw_drawers(a, a.front, a.width, a.height, mut v)
         }
-        let offer = way("offer", a.offer && offers(a) is .Button && a.update.doing is .Nothing, mut v)
+        let offer = way("offer", a.offer && offers(a) is .Button && !a.update.is_busy(), mut v)
         if offer.shows() && a.update.news is .Newer { release } { draw_price(a, release.version, offer, mut v) }
         let monitors = way("monitors", a.picking.is_some() && a.front == 0, mut v)
         if monitors.shows() && a.front == 0 && (if a.picking.is_some() { a.picking } else { a.picked }) is .Some(p) { draw_monitors(a, p, monitors, mut v) }
@@ -589,7 +589,7 @@ priv fn offers(a: bd.app.App) -> Offer {
 /// Gets the newer version, or says first what that ends. While it is on its way, how far it is.
 priv fn draw_offer(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let .Newer { release } = a.update.news else { return }
-    let ready = a.update.doing is .Nothing && a.fitting.is_none()
+    let ready = !a.update.is_busy() && a.fitting.is_none()
     let text = match a.update.doing {
         .Loading => "${a.loaded * 100 / std.num.max(release.size, 1)} %"
         .Placed => "Starting…"
@@ -2668,7 +2668,7 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             if !a.fingerprint.is_empty() { draw_fingerprint(a, mut v) }
             if a.can_update {
                 if !a.fingerprint.is_empty() { rule("rule8", mut v) }
-                draw_switch("looks", .Renew, "Look for updates", "Checks GitHub every six hours, and asks first.", a.looks, .ToggleLooks, mut v)
+                draw_switch("looks", .Renew, "Look for updates", "Checks GitHub every 10 minutes, and asks first.", a.looks, .ToggleLooks, mut v)
                 rule("rule9", mut v)
                 draw_version(a, mut v)
             }
@@ -2678,11 +2678,11 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 
 /// What the settings say about newer versions.
 pub fn version_note(a: bd.app.App) -> str {
-    if a.update.doing is .Looking { return "Looking for a newer one." }
     match a.update.news {
+        .Newer { .. } => "${news(a)} ${if a.update.is_busy() { "" } else { price(a) }}".trim().clone()
+        _ if a.update.doing is .Looking => "Looking for a newer one."
         .Unknown => "Nobody has looked for a newer one yet."
         .Latest => "This is the latest one."
-        .Newer { .. } => "${news(a)} ${if a.update.doing is .Nothing { price(a) } else { "" }}".trim().clone()
         .Failed { why } => why.clone()
     }
 }
@@ -2691,10 +2691,10 @@ priv fn draw_version(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     v.row("version", setting_row()) { mut v =>
         icon("icon", .Info, QUIET, mut v)
         draw_words("BloodDesk ${bd.update.VERSION}", version_note(a), mut v)
-        if !(a.update.doing is .Nothing) { return }
+        if a.update.is_busy() { return }
         if a.update.news is .Newer { .. } {
-            main_button("update", "Update", 76.0, 32.0, true, .Update, mut v)
-        } else {
+            main_button("update", "Update", 76.0, 32.0, a.fitting.is_none(), .Update, mut v)
+        } else if !(a.update.doing is .Looking) {
             soft_button("look", "Look now", .Look, mut v)
         }
     }

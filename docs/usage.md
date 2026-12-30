@@ -9,11 +9,11 @@ Remove BloodDesk from the list with the minus button and allow it again. Builds 
 of the same team keep their permissions, and so do releases. `scripts/package-mac.sh` uses your "Apple
 Development" one if you have it.
 
-**Updates.** BloodDesk looks for a newer version on GitHub when it starts and every six hours. When there is
-one, "Update" appears in the title bar, next to Settings. It gets the new version, puts it in the place of
-this one and starts it. Nothing happens without that click. It ends open connections, so BloodDesk asks once
-more when there are any. With many tabs open there is a red dot on Settings instead, and the button is in
-there. Every release is signed, and one with a wrong signature is turned down. "Look for updates" in Settings turns the looking off, and
+**Updates.** BloodDesk looks for a newer version on GitHub when it starts and every 10 minutes. When there is
+one, "Update" appears in the title bar, next to Settings. It gets the latest version, even if that came out
+after BloodDesk last looked, puts it in the place of this one and starts it. Nothing happens without that
+click. It ends open connections, so BloodDesk asks once more when there are any. With many tabs open there is
+a red dot on Settings instead. The button in there says beside it what it ends, and does not ask. Every release is signed, and one with a wrong signature is turned down. "Look for updates" in Settings turns the looking off, and
 `blooddesk update` does it all in a terminal. BloodDesk has to be in a folder it may write to, so not in
 the disk image it came in.
 
@@ -115,11 +115,11 @@ Use the same version on both computers. Restart an older background host after u
 
 1. **Host** — Click **Get a code** on Home, and tell the visitor the code, such as `K7QF-2MPA`.
 2. **Visitor** — Type it into the Connect field and press Enter.
-3. **Host** — BloodDesk shows the visitor’s name. Click **Allow**.
+3. **Host** — BloodDesk shows the visitor’s user name and computer. Click **Allow**.
 
 There’s no password to type, because the host has just let the visitor in. This also goes for a host
-that normally asks for one. Click Allow only if you’re expecting that person: they choose the name
-their computer shows, so on its own it proves nothing.
+that normally asks for one. Click Allow only if you’re expecting that person: they choose the names
+their computer shows, so on their own these prove nothing.
 
 A code lasts five minutes and works for one visitor. **Cancel** ends it early, and **Decline** turns the
 visitor away. Nothing of the screen is sent before you click Allow. When BloodDesk shares in the
@@ -200,6 +200,11 @@ stays on your computer. Only what you copy during it reaches the other one.
 To set a password, choose "My own" in Settings. The eye shows or hides what you type. Save applies the
 change and Escape discards it. Once you have set a password, the pencil on Home opens the editor.
 
+**Who is visiting.** The computer you visit shows your user name along with the name of your computer, as in
+`ann (DESKTOP-7QX)`. It gets the user name you sign in to your computer with, and keeps that along with what
+its owner decides for you, such as permissions. Others on your network who look for computers only learn the
+name of yours. Someone with an older version shows up with the computer's name alone.
+
 **Several visitors.** Up to eight people can be in the same computer at once. They see the same picture,
 which is as large as the largest of their screens can use and as heavy as the slowest of their
 connections carries. They share one mouse and one keyboard, and choosing a display or a size changes it
@@ -252,9 +257,9 @@ mouse, and off again afterwards. Meanwhile the number pad moves the pointer when
 
 **Pointing.** A visitor who may not control the computer, or switched that off for themselves, can still show
 what they mean: click somewhere in the picture, or hold the button down and drag. Whoever sits at that computer
-sees a pointer there with the visitor's name, in a colour that this connection got at random. It disappears
-five seconds after the visitor lets go, or when someone there clicks on it. That click also reaches what is
-under the pointer. Both computers need a BloodDesk that knows about pointing.
+sees a pointer there with the visitor's user name, or both names if that computer has an older version, in a
+colour that this connection got at random. It disappears five seconds after the visitor lets go, or when
+someone there clicks on it. That click also reaches what is under the pointer. Both computers need a BloodDesk that knows about pointing.
 
 **Picture.** Fast favours speed, Quality favours sharp text, and Auto follows the connection. Auto sends 60
 pictures a second, and up to 120 when both screens show that many, the picture has at most five megapixels
