@@ -14,6 +14,55 @@ pub struct Chosen {
     pub key: str
 }
 
+/// Which monitors of this computer someone may see, by `bd.native.Display.key`. Until one is hidden that is all of
+/// them, also new ones. From then on it is only those that were shown when the owner decided.
+@derive(std.Json, Eq, Show, bind.Pack)
+pub struct Screens {
+    pub hidden: Vec<u32> = []
+    pub shown: Vec<u32> = []
+}
+
+/// Whether the monitor `key` may be seen. One that the owner has never seen on this list is private as soon as any is.
+pub fn Screens.sees(s: Screens, key: u32) -> bool {
+    // Nobody sits in front of that one. It is there for visitors.
+    if key == bd.native.DISPLAY_NOBODYS || s.hidden.is_empty() { return true }
+    !s.hidden.contains(key) && s.shown.contains(key)
+}
+
+/// Whether `key` is the only one of the monitors in `here` that may be seen.
+pub fn Screens.is_last(s: Screens, key: u32, here: [u32]) -> bool {
+    s.sees(key) && !here.any({ k => k != key && k > bd.native.DISPLAY_NOBODYS && s.sees(k) })
+}
+
+/// Shows the monitor `key` or hides it. The others in `here`, those that are connected now, stay as they are. The last
+/// one of them that is shown is not hidden: whoever is let in gets to see something.
+pub fn Screens.flip(mut s: Screens, key: u32, here: [u32]) {
+    if key <= bd.native.DISPLAY_NOBODYS || s.is_last(key, here) { return }
+    let on = !s.sees(key)
+    for k in here {
+        if k > bd.native.DISPLAY_NOBODYS && k != key { s.settle(k, s.sees(k)) }
+    }
+    s.settle(key, on)
+    if s.hidden.is_empty() { s.shown.clear() }
+}
+
+priv fn Screens.settle(mut s: Screens, key: u32, on: bool) {
+    s.hidden.retain { k => k != key }
+    s.shown.retain { k => k != key }
+    if on { s.shown.push(key) } else { s.hidden.push(key) }
+}
+
+/// Only what both of them show.
+pub fn Screens.within(s: Screens, other: Screens) -> Screens {
+    if s.hidden.is_empty() { return other.clone() }
+    if other.hidden.is_empty() { return s.clone() }
+    let hidden = s.hidden.clone()
+    for k in other.hidden {
+        if !hidden.contains(k) { hidden.push(k) }
+    }
+    Screens { hidden: move hidden, shown: [k for k in s.shown if other.sees(k)] }
+}
+
 /// What the owner decided for one visitor.
 @derive(std.Json, Eq, Show)
 pub struct Rule {
@@ -21,6 +70,10 @@ pub struct Rule {
     pub id: str
     pub name: str
     pub allow: u8
+    /// They may do what everyone new may, whatever `allow` says. The rule is here for their monitors.
+    pub usual: bool = false
+    /// Unless they see what everyone new does.
+    pub screens: Option<Screens> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -33,7 +86,9 @@ pub struct HostConfig {
     pub open_lan: bool = false
     /// What someone new may do, as `bd.wire.ALLOW_*`.
     pub allow: u8 = 15
-    /// Those who may do something else.
+    /// Which monitors someone new may see.
+    pub screens: Screens = Screens {}
+    /// Those for whom something else goes.
     pub visitors: Vec<Rule> = []
     pub chosen: Option<Chosen> = .None
     /// Ask for the chosen password rather than the rotating one.
@@ -216,19 +271,56 @@ pub fn ViewerConfig.note(mut c: ViewerConfig, identity: str, edit: |mut Known| -
     }
 }
 
+/// Changes what someone new may do, and with them those who may do the same. An older version only reads what their
+/// rule says.
+pub fn HostConfig.allow_new(mut c: HostConfig, allow: u8) {
+    c.allow = allow
+    for r in mut c.visitors {
+        if r.usual { r.allow = allow }
+    }
+}
+
 /// What the visitor `id` may do.
 pub fn HostConfig.allow_for(c: HostConfig, id: str) -> u8 {
     for r in c.visitors {
-        if r.id == id { return r.allow & bd.wire.ALLOW_ALL }
+        if r.id == id && !r.usual { return r.allow & bd.wire.ALLOW_ALL }
     }
     c.allow
 }
 
-/// Remembers what the owner decided for a visitor. Whoever may do the same as everyone new needs no rule.
+/// Which monitors the visitor `id` may see.
+pub fn HostConfig.screens_for(c: HostConfig, id: str) -> Screens {
+    for r in c.visitors {
+        if r.id == id && r.screens is .Some(own) { return own.clone() }
+    }
+    c.screens.clone()
+}
+
+/// Remembers what the owner decided for a visitor. Whoever may do the same as everyone new needs no rule for that.
 pub fn HostConfig.decide(mut c: HostConfig, id: str, name: str, allow: u8) {
+    let usual = allow == c.allow
+    c.change(id, name) { mut r =>
+        r.allow = allow
+        r.usual = usual
+    }
+}
+
+/// The same for the monitors they may see.
+pub fn HostConfig.reveal(mut c: HostConfig, id: str, name: str, screens: Screens) {
+    let own: Option<Screens> = if screens == c.screens { .None } else { .Some(screens.clone()) }
+    c.change(id, name) { mut r => r.screens = own.clone() }
+}
+
+/// Changes the rule for one visitor, and drops it when nothing special is left.
+priv fn HostConfig.change(mut c: HostConfig, id: str, name: str, edit: |mut Rule| -> ()) {
     if id.is_empty() { return }
+    let rule = Rule { id: id.clone(), name: name.clone(), allow: c.allow, usual: true }
+    for r in c.visitors {
+        if r.id == id { rule = Rule { name: name.clone(), ..r.clone() } }
+    }
+    edit(mut rule)
     let list: Vec<Rule> = []
-    if allow != c.allow { list.push(Rule { id: id.clone(), name: name.clone(), allow }) }
+    if !rule.usual || rule.screens.is_some() { list.push(move rule) }
     for r in c.visitors {
         if list.len() == RULES_MAX { break }
         if r.id != id { list.push(r.clone()) }

@@ -67,6 +67,34 @@ test "a moment without any picture changes nothing" {
     assert bared(false, -1).is_none()
 }
 
+/// Sees these, and none that comes later.
+priv fn only(some: [u32]) -> bd.config.Screens { bd.config.Screens { hidden: [99], shown: some.to_vec() } }
+
+test "everyone looks at a monitor that all of them may see, as long as there is one" {
+    let keys: Vec<u32> = [5, 6, 7]
+    let all = bd.config.Screens {}
+    assert visible(keys, all) == [0, 1, 2] && visible(keys, only([7])) == [2]
+    assert pick_display(keys, [all.clone()], .None, .None) == .Some(0)
+    assert pick_display(keys, [all.clone()], .Some(1), .None) == .Some(1)
+    assert pick_display(keys, [all.clone(), all.clone()], .Some(1), .Some(2)) == .Some(2)
+    // The second one may not see what the first one looks at, or wishes for.
+    assert pick_display(keys, [all.clone(), only([6, 7])], .Some(0), .None) == .Some(1)
+    assert pick_display(keys, [all.clone(), only([6, 7])], .Some(1), .Some(0)) == .Some(1)
+    assert pick_display(keys, [all.clone(), only([6, 7])], .Some(1), .Some(2)) == .Some(2)
+}
+
+test "without a monitor for all of them, nobody loses theirs to somebody else’s wish" {
+    let keys: Vec<u32> = [5, 6, 7]
+    let two = [only([5]), only([6, 7])]
+    assert pick_display(keys, two, .None, .None) == .Some(0)
+    assert pick_display(keys, two, .Some(1), .Some(0)) == .Some(1)
+    // This one takes nothing from anyone.
+    assert pick_display(keys, two, .Some(1), .Some(2)) == .Some(2)
+    assert pick_display(keys, [only([])], .Some(1), .Some(2)).is_none()
+    assert pick_display(keys, [only([]), only([7])], .Some(1), .None) == .Some(2)
+    assert pick_display([], two, .None, .Some(0)).is_none()
+}
+
 priv fn named(names: [str]) -> Vec<bd.wire.Visitor> { [bd.wire.Visitor { session: 0, name: n.clone(), allow: 0 } for n in names] }
 
 test "who is connected, in words" {
@@ -84,6 +112,22 @@ priv fn soon(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
         std.tasks.sleep(std.time.millis(20)) catch { _ => return false }
     }
     false
+}
+
+/// Whether the other side says within eight seconds that it has everything it was told.
+priv fn arrives(mut link: bd.link.Link, mut opener: bd.crypt.Opener, sock: bd.link.Sockets, mut ears: bd.link.Ears) -> bool needs { bd.native.System } {
+    let (packet, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let end_us = bd.link.now_us() + 8_000_000
+    while !link.outbox.is_idle() {
+        if bd.link.now_us() > end_us { return false }
+        ears.wait(20)
+        while bd.link.receive(sock.main, mut packet).is_some() {
+            if opener.open(packet, mut plain).is_none() || plain.is_empty() { continue }
+            if plain.view_of()[0] == bd.wire.F_ACK { link.on_ack(sock, plain.view_of()[1..]) }
+        }
+        link.flush(sock)
+    }
+    true
 }
 
 /// What the visitor `name` may do, as the owner's window shows it.
@@ -290,6 +334,68 @@ test "a password is good for nothing once there is a new one, also for someone w
                 desk.config.with { mut c => c.open_lan = false }
                 true
             }? is .Some(.Refused { why: .WrongPassword, .. })
+        }
+    }
+}
+
+test "while the computer names no monitor, nobody gets more than they had" {
+    let shown = [bd.native.Display { key: 101 }, bd.native.Display { key: 102 }]
+    let (first, second) = (only([101]), only([102]))
+    let st = Stage {}
+    // Before there is any, only those who may see all of them.
+    assert !is_closed(st, bd.config.Screens {}) && is_closed(st, first)
+    let _ = set_stage(mut st, shown, [first.clone(), second.clone()], .None)
+    assert st.key == 101 && !is_closed(st, first) && is_closed(st, second)
+    let _ = set_stage(mut st, [], [first.clone(), second.clone()], .None)
+    assert st.asleep && !is_closed(st, first) && is_closed(st, second)
+    // It comes back without the only one that anybody may see.
+    let _ = set_stage(mut st, [shown[1]], [first.clone()], .None)
+    assert st.dark && is_closed(st, first)
+    let _ = set_stage(mut st, [], [first.clone()], .None)
+    assert is_closed(st, first)
+}
+
+@tag("video")
+test "nobody is in before it is known who they are, and then they see what the owner last wrote down for them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+        let dir = std.r#test.TempDir.with_prefix("blooddesk")?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let (seed, ann) = (bd.crypt.random32()?, bd.crypt.Identity.from_seed([5; 32]))
+        let me = bd.crypt.Identity.from_seed(seed)
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(seed), allow: 0, open_lan: true }
+        let desk = Desk.new(config.clone(), "Attic")
+        defer desk.close()
+        // The test picture stands for 101 to 103. What this program has in mind is older than what the window wrote.
+        config.reveal(std.enc.hex_str(ann.known_to(me.public)), "Ann", bd.config.Screens { hidden: [101, 102], shown: [103] })
+        bd.config.save_host(home, config)?
+        scope {
+            let served = fork {
+                let r: Option<()> = try run(desk, Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true, home: .Some(home.clone()) })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert soon() { desk.status.with { st => st.port != 0 } }
+            let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?
+            defer sock.close()
+            let ears = bd.link.Ears.open(sock.main)?
+            defer ears.close()
+            let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, desk.status.with { st => st.port })
+            let stop = Atomic.new(false)
+            let .Some((answer, keys)) = bd.viewer.greet(stop, sock, mut ears, to) else { assert false; return }
+            let bd.crypt.Keys { sealer, opener, .. } = move keys
+            let link = bd.link.Link { session: answer.session, peer: to, sealer: move sealer }
+            link.tell(sock, .Auth { proof: [], name: "Ann", decodes: bd.wire.CODEC_HEVC, want: bd.wire.Want {} })
+            // It takes one message after the other, so once it has the second, it is done with the first.
+            assert arrives(mut link, mut opener, sock, mut ears)
+            link.tell(sock, .Want(bd.wire.Want {}))
+            assert arrives(mut link, mut opener, sock, mut ears)
+            assert desk.links.with({ l => l.is_empty() }) && desk.status.with({ st => st.viewers.is_empty() })
+            link.tell(sock, .Me(ann.known_to(me.public).to_vec()))
+            assert soon() { desk.links.with { l => l.len() == 1 } }
+            assert desk.links.with({ l => !l[0].screens.sees(101) && !l[0].screens.sees(102) && l[0].screens.sees(103) })
+            assert soon() { desk.status.with { st => st.viewers.len() == 1 && st.watched == 103 } }
         }
     }
 }

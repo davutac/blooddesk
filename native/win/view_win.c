@@ -152,10 +152,26 @@ static float white_here(Pane *p, const Win *w) {
     return p->white;
 }
 
+// Takes away what was drawn last. The lock is held.
+static void draw_black(Pane *p) {
+    static const float BLACK[4] = {0, 0, 0, 1};
+    ID3D11Texture2D *back = NULL;
+    ID3D11RenderTargetView *view = NULL;
+    if (SUCCEEDED(IDXGISwapChain1_GetBuffer(p->chain, 0, &IID_ID3D11Texture2D, (void **)&back)) && SUCCEEDED(ID3D11Device_CreateRenderTargetView(p->gpu.device, (ID3D11Resource *)back, NULL, &view))) {
+        ID3D11DeviceContext_ClearRenderTargetView(p->gpu.context, view, BLACK);
+        IDXGISwapChain1_Present(p->chain, 0, 0);
+    }
+    DROP(view);
+    DROP(back);
+}
+
 // Draws the latest picture. The lock is held.
 static void draw(Pane *p) {
     const Win *o = win_with(p);
-    if (!p->chain || !p->picture || !o) return;
+    if (!p->chain || !o) return;
+    // There was one, and `bd_view_clear` took it.
+    if (!p->picture && p->drawn) draw_black(p);
+    if (!p->picture) return;
     LONG w = o->room_w, h = o->room_h, top = o->room_top;
     if (w < 1 || h <= top) return;
     if (!suit_chain(p, w, h)) return;
@@ -437,6 +453,16 @@ void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t code
     // Start over at the next key frame.
     close_decoder(p);
     tell(p, BD_DECODE_FAILED, 0, 0, 0, 0);
+}
+
+void bd_view_clear(uint32_t view) {
+    Pane *p = pane_of(view);
+    if (p == panes) return;
+    close_decoder(p);
+    AcquireSRWLockExclusive(&p->lock);
+    drop_picture(p);
+    if (p->chain && p->drawn) draw_black(p);
+    ReleaseSRWLockExclusive(&p->lock);
 }
 
 static uint32_t can_decode;

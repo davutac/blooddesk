@@ -1133,6 +1133,8 @@ pub fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
             seat.bad_picture.store(true, .Release)
             continue
         }
+        // Those that were still on their way.
+        if s.away == bd.wire.AWAY_PRIVATE { continue }
         if f.key { s.wants_whole = false }
         let _ = seat.received.fetch_add(f.data.len(), .Relaxed)
         if s.counting { s.meter.hand(f.ts, bd.native.Native.clock_us()) }
@@ -1199,7 +1201,12 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
                 z.all = some.clone()
             }
         }
-        .Away(what) => s.away = what
+        .Away(what) => {
+            // What was there last must not look like what is there now. What comes back has to be whole.
+            if what == bd.wire.AWAY_PRIVATE && s.away != what { bd.native.Native.view_clear(seat.side) }
+            if what != bd.wire.AWAY_PRIVATE && s.away == bd.wire.AWAY_PRIVATE { s.wants_whole = true }
+            s.away = what
+        }
         .Looking(display) => {
             // Not a wish of its own: asking for it would undo what someone chose in the meantime.
             seat.want.with { mut w =>
@@ -1254,6 +1261,9 @@ priv fn away_words(what: u8) -> str {
         "An administrator prompt or the lock\nscreen is open there. To see it here,\nturn on “Administrator prompts” in the\nBloodDesk settings of that computer."
     } else if what == bd.wire.AWAY_INPUT {
         "The program in front there runs as\nadministrator and ignores your mouse\nand keyboard. To use it from here, turn\non “Administrator prompts” in the\nBloodDesk settings of that computer."
+    } else if what == bd.wire.AWAY_PRIVATE {
+        // Not why: whether there is a monitor at all is the owner's business.
+        "There is no picture right now.\nIt appears here as soon as there is one."
     } else {
         ""
     }

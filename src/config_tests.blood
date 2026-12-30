@@ -75,6 +75,91 @@ test "what the owner decided for one visitor stays theirs" {
     assert c.visitors.len() == RULES_MAX && c.visitors[0].id == "id299"
 }
 
+test "until a monitor is hidden all of them are shown, and from then on only those that were" {
+    let s = Screens {}
+    assert s.sees(5) && s.sees(6) && s.sees(bd.native.DISPLAY_UNKNOWN)
+    s.flip(6, [5, 6])
+    assert s == Screens { hidden: [6], shown: [5] }
+    // One that comes later, and one the system cannot name, may be anything. The virtual one is made for visitors.
+    assert s.sees(5) && !s.sees(6) && !s.sees(7) && !s.sees(bd.native.DISPLAY_UNKNOWN) && s.sees(bd.native.DISPLAY_NOBODYS)
+    // Now it is there, and the owner decides something else. It does not slip in with that.
+    s.flip(7, [5, 7])
+    s.flip(5, [5, 7])
+    assert s.sees(7) && !s.sees(5) && !s.sees(6)
+    for k in [5u32, 6] { s.flip(k, [5, 6, 7]) }
+    assert s == Screens {}
+    // Neither of these is one that somebody could choose.
+    for k in [bd.native.DISPLAY_UNKNOWN, bd.native.DISPLAY_NOBODYS] { s.flip(k, [k, 5]) }
+    assert s == Screens {}
+}
+
+test "the last monitor stays shared" {
+    let s = Screens {}
+    s.flip(5, [5])
+    assert s == Screens {} && s.is_last(5, [5])
+    s.flip(5, [5, 6])
+    let before = s.clone()
+    assert s.is_last(6, [5, 6]) && !s.is_last(5, [5, 6])
+    s.flip(6, [5, 6])
+    assert s == before
+    // The virtual one does not count, since it is not there for long.
+    s.flip(6, [bd.native.DISPLAY_NOBODYS, 5, 6])
+    assert s == before
+    // The shared one is unplugged. That does not show the other one, but the owner can.
+    assert !s.sees(5) && !s.is_last(5, [5])
+    s.flip(5, [5])
+    assert s.sees(5) && s.sees(6)
+}
+
+test "whoever comes back sees no more than before, and no more than they may now" {
+    let (all, five, six) = (Screens {}, Screens { hidden: [6], shown: [5] }, Screens { hidden: [5], shown: [6, 7] })
+    assert all.within(all) == all && all.within(five) == five && five.within(all) == five && five.within(five) == five
+    for both in [five.within(six), six.within(five)] {
+        for k in [bd.native.DISPLAY_UNKNOWN, 5u32, 6, 7, 8] { assert !both.sees(k) }
+    }
+    assert six.within(Screens { hidden: [6], shown: [5, 7] }).sees(7)
+}
+
+test "which monitors a visitor sees and what they may do are two decisions" {
+    let c = HostConfig { allow: 15 }
+    let (five, six) = (Screens { hidden: [6], shown: [5] }, Screens { hidden: [5], shown: [6] })
+    c.reveal("aa", "Ann", five)
+    assert c.screens_for("aa") == five && c.screens_for("bb") == Screens {} && c.allow_for("aa") == 15
+    // Only the monitors are hers. For the rest she is still like everyone new.
+    c.allow = 3
+    assert c.allow_for("aa") == 3
+    c.decide("aa", "Ann", 4)
+    assert c.allow_for("aa") == 4 && c.screens_for("aa") == five
+    c.decide("bb", "Bob", 1)
+    c.screens = six.clone()
+    assert c.screens_for("bb") == six && c.screens_for("aa") == five
+    c.reveal("aa", "Ann", six)
+    assert c.allow_for("aa") == 4 && c.screens_for("aa") == six
+    c.screens = Screens {}
+    assert c.screens_for("aa") == Screens {}
+    c.reveal("aa", "Ann", five)
+    c.decide("aa", "Ann", 3)
+    assert c.allow_for("aa") == 3 && c.screens_for("aa") == five
+    c.reveal("aa", "Ann", Screens {})
+    assert c.visitors.map({ r => r.id.clone() }) == ["bb"]
+    // Nobody can tell who that was.
+    c.reveal("", "Someone", five)
+    assert c.visitors.len() == 1
+}
+
+test "the monitors stay as they were left" {
+    provide { std.sys.MemFs } {
+        let c = HostConfig { screens: Screens { hidden: [6], shown: [0xFFFF_FFFF] } }
+        c.reveal("aa", "Ann", Screens { hidden: [7], shown: [6] })
+        save_host("/home", c)?
+        assert load_host("/home") == c
+        // From before there was a choice.
+        std.sys.write_text("/home/host.json", "{\"seed\":\"ab\",\"allow\":3,\"visitors\":[{\"id\":\"aa\",\"name\":\"Ann\",\"allow\":4}]}")?
+        let old = load_host("/home")
+        assert old.screens == Screens {} && old.allow_for("aa") == 4 && old.screens_for("aa") == Screens {}
+    }
+}
+
 test "settings stay as they were left, and survive a damaged file" {
     provide { std.sys.MemFs } {
         save_host("/home", HostConfig { sharing: false, open_lan: true, allow: 7, visitors: [Rule { id: "aa", name: "Ann", allow: 4 }] })?
@@ -153,4 +238,15 @@ test "saving again replaces the file, leaves nothing next to it and lets nobody 
         assert std.sys.Fs.list(home)?.map({ e => e.name.clone() }) == ["host.json"]
         assert std.sys.Fs.stat(std.path.join(home, "host.json"))?.mode & 0o777 == 0o600
     }
+}
+
+test "someone whose rule is only about monitors may do what everyone new may, also for an older version" {
+    let c = HostConfig {}
+    c.reveal("ann", "Ann", Screens { hidden: [1], shown: [2] })
+    c.decide("bob", "Bob", 3)
+    c.allow_new(0)
+    assert c.allow_for("ann") == 0 && c.allow_for("bob") == 3
+    // That one goes by what is written there.
+    let .Some(i) = c.visitors.find_index({ r => r.id == "ann" }) else { assert false; return }
+    assert c.visitors[i].usual && c.visitors[i].allow == 0
 }

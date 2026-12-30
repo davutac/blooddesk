@@ -12,11 +12,11 @@ enum {
     // To the helper, along with BD_KEY, BD_TYPED, BD_BUTTON, BD_MOVE and BD_WHEEL. Positions are pixels of the desktop.
     HELP_RELEASE = 100, // a: let go of the mouse buttons (1), the keys (2) or both (3)
     HELP_WAKE = 101,    // the screen may be asleep
-    HELP_LOOK = 102,    // a: copy the other desktop, or stop. b: display, c: draw the pointer
+    HELP_LOOK = 102,    // a: copy the other desktop, by a number of its own for each time this is asked, or 0 to stop. b: display, c: draw the pointer, d: key of the display
     HELP_DO = 103,      // a: BD_ACT_*, b: do it, or stop
     // From the helper, along with BD_CURSOR.
-    HELP_CANVAS = 110,  // a: a shared texture, as a handle of the one who asked. b: how it is turned
-    HELP_PICTURE = 111, // there is a new picture in it. ts: when it was made
+    HELP_CANVAS = 110,  // a: a shared texture, as a handle of the one who asked. b: how it is turned. c, d: as below
+    HELP_PICTURE = 111, // there is a new picture in it. ts: when it was made, c: key of the display it shows, d: `a` of the HELP_LOOK it answers
     HELP_HAND = 112,    // someone here is using the mouse
     HELP_BLOCK = 113    // a: the mouse and the keyboard here do nothing
 };
@@ -24,6 +24,7 @@ enum {
 typedef struct {
     HANDLE canvas; // a new one, which the caller has to close, or NULL
     uint32_t turn, ts;
+    uint32_t key;  // of the display it shows, as in BdDisplay
 } BdHelped;
 
 // For the program that serves the visitor.

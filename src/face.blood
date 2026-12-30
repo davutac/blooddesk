@@ -211,6 +211,7 @@ priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         if a.front_tab() is .Some(i) && a.tabs[i].face.stage is .Reconnecting { draw_lost(a.tabs[i], a.width, a.height, !a.full, mut v) }
         if a.options is .Some(d) && d.tab == a.front { draw_options(a, d, a.width, a.height, mut v) }
         if a.offer && offers(a) is .Button && a.update.doing is .Nothing { draw_price(a, mut v) }
+        if a.picking is .Some(p) && a.front == 0 { draw_monitors(a, p, mut v) }
     }
 }
 
@@ -219,6 +220,9 @@ priv fn root_id() -> ui.Id { ui.key("window").child("root") }
 
 /// What Home has beside this computer.
 priv fn others_id() -> ui.Id { root_id().child("home").child("connect").child("split").child("others") }
+
+/// This computer, in the panel beside it.
+priv fn me_id() -> ui.Id { root_id().child("home").child("connect").child("split").child("this").child("all").child("me") }
 
 /// What the settings have under their title.
 priv fn cards_id() -> ui.Id { root_id().child("home").child("settings").child("all").child("list") }
@@ -250,7 +254,7 @@ pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
 const ICON: f32 = 16.0
 
 @derive(Copy)
-priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person }
+priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person }
 
 /// Lines on a grid of 16, all as thin as the type beside them.
 priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
@@ -325,6 +329,7 @@ priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
             }
             .Back => path([(9.8, 3.8), (5.6, 8.0), (9.8, 12.2)], s, mut c)
             .On => path([(6.2, 3.8), (10.4, 8.0), (6.2, 12.2)], s, mut c)
+            .Down => path([(3.8, 6.2), (8.0, 10.4), (12.2, 6.2)], s, mut c)
             .Copy => {
                 frame(2.2, 5.3, 8.5, 8.5, 2.0, s, mut c)
                 // The sheet behind it, as far as it shows.
@@ -1104,7 +1109,7 @@ priv fn rights() -> [Right; 3] {
 priv fn Right.is_in(r: Right, bits: u8) -> bool { bits & r.bit == r.bit }
 
 /// What someone new may do. Whoever is here already keeps what they have.
-priv fn draw_new(allow: u8, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_new(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     v.col("new", ui.Box { pad: inset(0.0, 14.0, 0.0, 16.0) }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             icon("icon", .Person, QUIET, mut v)
@@ -1112,12 +1117,13 @@ priv fn draw_new(allow: u8, mut v: ui.View<bd.app.Msg>) {
         }
         v.spacer("air", pt(1.0), pt(12.0))
         v.row("one", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
-            for r in rights()[0..1] { draw_right(r, r.is_in(allow), true, .ToggleAllow { bit: r.bit }, mut v) }
+            for r in rights()[0..1] { draw_right(r, r.is_in(a.choices.allow), true, .ToggleAllow { bit: r.bit }, mut v) }
         }
         v.spacer("air2", pt(1.0), pt(8.0))
         v.row("two", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
-            for r in rights()[1..3] { draw_right(r, r.is_in(allow), true, .ToggleAllow { bit: r.bit }, mut v) }
+            for r in rights()[1..3] { draw_right(r, r.is_in(a.choices.allow), true, .ToggleAllow { bit: r.bit }, mut v) }
         }
+        draw_new_monitors(a, mut v)
     }
 }
 
@@ -1157,18 +1163,23 @@ priv fn draw_guests(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     if !(a.sharing is .Busy) { return }
     part("guests-part", mut v)
     v.col("guests", ui.Box { style: enter_style(mut v), gap: BETWEEN }) { mut v =>
-        for g in a.viewers { draw_guest(g, mut v) }
+        for g in a.viewers { draw_guest(a, g, mut v) }
     }
 }
 
 /// One visitor, what they may do, and the way to end that.
-priv fn draw_guest(g: bd.wire.Visitor, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_guest(a: bd.app.App, g: bd.wire.Visitor, mut v: ui.View<bd.app.Msg>) {
     v.col_at("guest", g.session.to_u64(), ui.Box { style: enter_style(mut v), gap: NEAR }) { mut v =>
         // The icons have no room for words. Whoever points at one gets them here.
         let hint = ""
         let place = v.scope_id().child("do").child("may")
         for r in rights() {
             if v.is_hovered(place.child(r.name).child("switch")) { hint = if r.is_in(g.allow) { "${r.name} is on" } else { "${r.name} is off" } }
+        }
+        // That not all monitors are shared is worth a word at any time.
+        if can_choose(a, .Some(g.session)) && screens_of(a, .Some(g.session)) is .Some(screens) {
+            let note = guest_note(a.screens, screens)
+            if v.is_hovered(place.child("Monitors").child("switch")) || hint.is_empty() && shown_of(a.screens, screens) < a.screens.len() { hint = move note }
         }
         v.row("who", ui.Box { h: pt(18.0), align: .Center, gap: NEAR }) { mut v =>
             v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(FRESH)), radius: 3.5 }), w: pt(7.0), h: pt(7.0) })
@@ -1178,6 +1189,7 @@ priv fn draw_guest(g: bd.wire.Visitor, mut v: ui.View<bd.app.Msg>) {
         v.row("do", ui.Box { align: .Center }) { mut v =>
             v.row("may", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
                 for r in rights() { draw_grant(g, r, mut v) }
+                draw_guest_monitors(a, g, mut v)
             }
             v.spacer("free", .Fill, pt(1.0))
             stop_button("act", "Disconnect", .Dismiss { session: g.session }, mut v)
@@ -2039,7 +2051,7 @@ pub fn waiting(a: bd.app.App) -> str {
 }
 
 priv fn draw_settings(a: bd.app.App, shift: f32, mut v: ui.View<bd.app.Msg>) {
-    if !a.offer { v.key(.Escape, ui.Mods {}, .Open { page: if a.choosing || a.naming { .Settings } else { .Connect } }) }
+    if !a.offer && a.picking.is_none() { v.key(.Escape, ui.Mods {}, .Open { page: if a.choosing || a.naming { .Settings } else { .Connect } }) }
     let side = std.f32.floor((a.width - std.num.min(a.width - 2.0 * ROOM, LIST_W)) / 2.0)
     v.scroll("all", ui.Box { h: .Fill }) { mut v =>
         v.col("list", ui.Box { pad: inset(side + shift, APART, side - shift, APART) }) { mut v =>
@@ -2070,7 +2082,7 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     }
     v.spacer("gap", pt(1.0), pt(INSIDE))
     v.col("visitors", card) { mut v =>
-        draw_new(c.allow, mut v)
+        draw_new(a, mut v)
         if a.helper != bd.native.HELPER_NONE {
             let on = a.helper == bd.native.HELPER_READY
             let note = if a.fitting == .Some(.Helper) || a.fitting == .Some(.Version) && a.helper == bd.native.HELPER_OLD {

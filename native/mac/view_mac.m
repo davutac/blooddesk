@@ -30,6 +30,7 @@ typedef struct {
     uint32_t picture_ts, picture_at; // when it was made there, and decoded here
     BOOL picture_hdr;
     double picture_w, picture_h;
+    BOOL cleared;             // the last picture was taken away, so without one there is black
     int draw_pending;         // atomic
     CAMetalLayer *layer;      // only `drawing` uses it, and the next
     int crowded;              // how many pictures in a row had to wait for a surface
@@ -178,13 +179,29 @@ static void leave_out(Pane *v, uint32_t ts) {
     });
 }
 
+static void draw_black(CAMetalLayer *layer) {
+    CGSize size = layer.drawableSize;
+    id<CAMetalDrawable> d = size.width > 0 ? [layer nextDrawable] : nil;
+    if (!d) return;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+    pass.colorAttachments[0].texture = d.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [commands commandBuffer];
+    [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+    [cb presentDrawable:d];
+    [cb commit];
+}
+
 static void draw_now(Pane *v) {
     CAMetalLayer *layer = v->layer;
     if (!layer) return;
     pthread_mutex_lock(&v->lock);
-    BOOL any = v->picture != NULL, hdr = v->picture_hdr;
+    BOOL any = v->picture != NULL, hdr = v->picture_hdr, black = !any && v->cleared;
     uint32_t ts = v->picture_ts;
     pthread_mutex_unlock(&v->lock);
+    if (black) draw_black(layer);
     if (!any) return;
     if (v->crowded > 1) return leave_out(v, ts);
     suit_layer(layer, hdr);
@@ -377,6 +394,17 @@ void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t code
         CFRelease(sb);
     }
     CFRelease(bb);
+}
+
+void bd_view_clear(uint32_t view) {
+    Pane *v = pane_of(view);
+    // After this no picture comes any more that was on its way.
+    close_decoder(v);
+    pthread_mutex_lock(&v->lock);
+    if (v->picture) CVPixelBufferRelease(v->picture);
+    v->picture = NULL, v->cleared = YES;
+    pthread_mutex_unlock(&v->lock);
+    draw_soon(v);
 }
 
 uint32_t bd_decoders(void) {
@@ -1284,7 +1312,7 @@ void bd_view_close(uint32_t view) {
     p->format = NULL;
     pthread_mutex_lock(&p->lock);
     if (p->picture) CVPixelBufferRelease(p->picture);
-    p->picture = NULL;
+    p->picture = NULL, p->cleared = NO;
     pthread_mutex_unlock(&p->lock);
     if (p->view.hidden || !drawing) return;
     dispatch_sync(drawing, ^{

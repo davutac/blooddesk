@@ -4,13 +4,16 @@ namespace bd.native
 /// any difference between the two. A structure that is missing here does too, once a function takes it.
 priv fn compared() -> str {
     let types = abi.c_header("BD_TYPES", [
-        Event.c_decl(.None), Display.c_decl(.None), Place.c_decl(.None), TabAt.c_decl(.None),
+        Event.c_decl(.None), Place.c_decl(.None), Display.c_decl(.None), TabAt.c_decl(.None),
         Capture.c_decl(.None), View.c_decl(.None), Heard.c_decl(.None), Network.c_decl(.None),
     ])
     let out: str = """
 #include "bd.h"
 #define SAME(T, f) _Static_assert(sizeof(T) == sizeof(Bd##T) && offsetof(T, f) == offsetof(Bd##T, f) && \\
     __builtin_types_compatible_p(__typeof__(((T *)0)->f), __typeof__(((Bd##T *)0)->f)), "Bd" #T "." #f " differs")
+#define SAME_PLACE(T, f) _Static_assert(sizeof(T) == sizeof(Bd##T) && offsetof(T, f) == offsetof(Bd##T, f) && \\
+    __builtin_types_compatible_p(__typeof__(((T *)0)->f), Place) && \\
+    __builtin_types_compatible_p(__typeof__(((Bd##T *)0)->f), BdPlace), "Bd" #T "." #f " differs")
 
 """
     out.push(types)
@@ -19,7 +22,8 @@ priv fn compared() -> str {
         // One for each field: offsetof(Event, kind)
         if line.starts_with("_Static_assert(offsetof(") {
             let field = line.split("offsetof(")[1].split(")")[0]
-            out.push("SAME($field);\n")
+            // To C two structures are never the same type. `Place` itself is compared on its own.
+            out.push(if field == "Display, at" { "SAME_PLACE($field);\n" } else { "SAME($field);\n" })
             let name = field.split(",")[0]
             if !names.contains(name) { names.push(name.clone()) }
         }

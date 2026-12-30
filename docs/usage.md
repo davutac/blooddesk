@@ -139,8 +139,9 @@ change and Escape discards it. Once you have set a password, the pencil on Home 
 **Several visitors.** Up to eight people can be in the same computer at once. They see the same picture,
 which is as large as the largest of their screens can use and as heavy as the slowest of their
 connections carries. They share one mouse and one keyboard, and choosing a display or a size changes it
-for everyone. Home shows who is there, each with a "Disconnect" of their own. So does the menu of the drop in the
-menu bar, or next to the clock on Windows, while BloodDesk shares in the background.
+for everyone. It shows a monitor that all of them may see, if there is one. Home shows who is there, each
+with a "Disconnect" of their own. So does the menu of the drop in the menu bar, or next to the clock on
+Windows, while BloodDesk shares in the background.
 
 **Who comes and goes.** When someone connects or disconnects, a drop of blood at the bottom of the screen
 spreads into a pill that says so for a few seconds, whatever program is in front and whether BloodDesk has a
@@ -159,6 +160,22 @@ their mouse, and for a second after, the visitor's mouse does nothing there.
 Versions up to 0.6.2 had one switch for the mouse and one for the keyboard. Where only one of them was on,
 Control is off after the update. Where both were on, Control is on, also for visitors you decided about before,
 and they can now use the actions too, such as a restart. Switch Control off for whoever should not.
+
+**Monitors.** With more than one monitor, the computer being visited also decides which of
+them a visitor sees. "Monitors" under the permissions in Settings opens a menu for everyone new: a plan of the
+monitors as they stand on the desk, and a switch for each. A click on the plan does the same. While someone is
+connected, the button with the monitor next to their other permissions on Home opens the same menu just for them,
+and BloodDesk remembers that too. There it also says which one they are viewing now. It takes effect at once, and a
+visitor does not even learn that there are others.
+
+- At least one monitor always stays shared. The last one cannot be switched off.
+- As long as all of them are shared, one you connect later is shared too. Once any is private, a new one stays
+  private until you share it. "Share all" goes back to sharing everything, also what comes later. On Windows a
+  monitor can count as a new one after it was plugged into another port.
+- If you unplug the only monitor that someone may see, the others do not take its place. The visitor gets no picture
+  and no sound and controls nothing, until you share another one or that one is back.
+- When several visitors have no monitor in common, those who may not see the one on show wait in the same way.
+- The virtual monitor is made for visitors, so it is always shared.
 
 While another program is in front, the click that brings BloodDesk back only does that. The remote computer
 gets the ones after it.
@@ -292,7 +309,8 @@ takes a new one.
 - The clipboard carries text up to 4 MB and pictures up to 16 MB as PNG, but no files. When something copied is
   both, such as cells of a table, only the text goes along. Versions up to 0.6.2 only exchange text.
 - What you decide for one visitor is a convenience, not a lock. BloodDesk knows them again by their
-  settings, so after deleting those they count as new. Keep someone out with the password.
+  settings, so after deleting those they count as new. Keep someone out with the password, and switch a monitor
+  that has to stay private off for everyone new.
 - Shortcuts that the system keeps for itself, such as Command-Tab or the Windows key, stay on your side.
 - Some versions of Windows need the HEVC or AV1 Video Extension from the Microsoft Store.
 - Without "Share in the background", nobody can visit after a restart until someone has signed in and

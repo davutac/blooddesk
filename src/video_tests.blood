@@ -46,7 +46,7 @@ priv fn play(frames: u32, loss_pct: u64, mut t: std.Tape) -> Run {
             }
             for q in asked {
                 loop (from: u64 = 0) {
-                    let (n, more) = hist.batch(q.0, q.1, from, mut batch)
+                    let (n, more, _) = hist.batch(q.0, q.1, from, mut batch)
                     for i in 0..n { air.push(batch[i].view_of().to_vec()) }
                     if !more { break }
                     continue(from + batch.len())
@@ -72,14 +72,15 @@ test "every frame plays, in order, on a clean link" {
 
 @budget(max_heap_allocs: 0)
 priv fn fill_batch(h: History, frame: u32, wanted: [u16], from: u64, mut bodies: Vec<std.bytes.Bytes>) -> (u64, bool) {
-    h.batch(frame, wanted, from, mut bodies)
+    let (n, more, _) = h.batch(frame, wanted, from, mut bodies)
+    (n, more)
 }
 
 test "batches reuse their buffers, including for repairs after the history wraps" {
     let hist = History {}
     let bodies = [std.bytes.Bytes.with_capacity(bd.wire.BODY_MAX) for _i in 0..3u64]
     let scratch = std.bytes.Bytes.new()
-    assert hist.batch(0, [], 0, mut bodies) == (0, false)
+    assert hist.batch(0, [], 0, mut bodies) == (0, false, 0)
     for frame in 0..(HISTORY * 2 + 1) {
         let data = std.rand.stream_bytes(frame, bd.wire.CHUNK * 4 + 1)
         let head = Head { key: frame == 0, codec: bd.wire.CODEC_HEVC, frame: frame.to_u32(), index: 0, count: 5, ts: 10 }
@@ -93,7 +94,7 @@ test "batches reuse their buffers, including for repairs after the history wraps
             }
         }
         if frame >= HISTORY {
-            assert hist.batch((frame - HISTORY).to_u32(), [], 0, mut bodies) == (0, false)
+            assert hist.batch((frame - HISTORY).to_u32(), [], 0, mut bodies) == (0, false, 0)
         }
     }
     // A request can reach back into history, and a bad index does not displace a good one.
@@ -228,4 +229,18 @@ test "AV1 units are checked before native code sees them" {
     assert !units_ok([0x36], av1)
     assert !units_ok([0x32, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], av1)
     assert !units_ok([0x30, 1, 7], av1)
+}
+
+test "a frame goes out with the monitor that it shows, also when its number was there before" {
+    let hist = History {}
+    let bodies = [std.bytes.Bytes.new() for _i in 0..3u64]
+    let head = Head { key: false, codec: bd.wire.CODEC_HEVC, frame: 0, index: 0, count: 1, ts: 0 }
+    for f in 0..60u32 { hist.keep(Head { frame: f, ..head }, [1], if f < 30 { 101 } else { 102 }) }
+    for (frame, screen) in [(59u32, 102u32), (30, 102), (29, 101)] { assert hist.batch(frame, [], 0, mut bodies) == (1, false, screen) }
+    // The first ones have made room, and the next one is not there yet.
+    for frame in [0u32, 60] { assert hist.batch(frame, [], 0, mut bodies) == (0, false, 0) }
+    hist.keep(Head { frame: 59, ..head }, [2], 103)
+    assert hist.batch(59, [], 0, mut bodies) == (1, false, 103)
+    let last = bodies[0].view_of()
+    assert last[last.len() - 1] == 2
 }

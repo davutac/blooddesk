@@ -12,6 +12,10 @@ pub struct Link {
     pub outbox: bd.channel.Outbox = bd.channel.Outbox {}
     /// What the viewer may do right now and wants to, as `bd.wire.ALLOW_*`.
     pub gets: u8 = 0
+    /// Only on the host: the monitors this viewer may see. No picture of another one goes out here, whoever asks.
+    pub screens: bd.config.Screens = bd.config.Screens {}
+    /// Everyone looks at one of those others. They were told, with `bd.wire.AWAY_PRIVATE`.
+    pub blind: bool = false
     /// The viewer wants to hear this computer.
     pub sound: bool = true
     /// Packets get lost on the way there, or did until this time. Sound goes out twice then: nobody can wait

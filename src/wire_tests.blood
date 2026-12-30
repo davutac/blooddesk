@@ -33,6 +33,8 @@ test "messages survive a round trip" {
         .Invitation(.Failed("Try again")), .Invitation(.Idle),
         .Point { down: true, x: 65535, y: 7, seq: 9 },
         .Can(ACT_LOCK | ACT_RETURNS), .Act { what: ACT_BLOCK, on: true }, .Type("pässword\n"),
+        .Sights { at: 5, all: [Sight { session: 7, screens: bd.config.Screens { hidden: [5], shown: [6, 0xFFFF_FFFF] } }, Sight { session: 8, screens: bd.config.Screens {} }] },
+        .Reveal { session: 7, screens: bd.config.Screens { hidden: [5] } }, .Away(AWAY_PRIVATE),
     ]
     for m in all {
         assert decode(encode(m))? == m

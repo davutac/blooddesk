@@ -54,6 +54,9 @@ test "a choice shows at once, without waiting for the visit" {
 
 test "why nothing happens over there" {
     assert away_words(bd.wire.AWAY_NOT) == ""
+    // Nobody learns that there is something they may not see.
+    let words = away_words(bd.wire.AWAY_PRIVATE)
+    assert words.contains("no picture") && !words.contains("private") && !words.contains("monitor")
     // From a newer version, which may know more reasons.
     assert away_words(200) == ""
     let (screen, input) = (away_words(bd.wire.AWAY_SCREEN), away_words(bd.wire.AWAY_INPUT))
@@ -131,6 +134,89 @@ test "two people see the same computer at once" {
             assert within(8_000) { desk.status.with { st => st.password != password } }
             two.leave()
             assert within(8_000) { desk.status.with { st => st.viewers.is_empty() } }
+        }
+    }
+}
+
+/// What the visitors `names` see, as the owner decides while they are here.
+priv fn show(desk: bd.host.Desk, name: str, shown: [u32]) {
+    let at = desk.status.with { st => st.viewers.find_index { v => v.name == name } }
+    let .Some(i) = at else { return }
+    desk.reveal(desk.status.with({ st => st.viewers[i].session }), bd.config.Screens { hidden: [1_000], shown: shown.to_vec() })
+}
+
+priv fn watched(desk: bd.host.Desk) -> u32 { desk.status.with { st => st.watched } }
+
+/// No picture arrives any more, after those that were on their way.
+priv fn is_dark(seat: Seat) -> bool needs { std.tasks.Tasks } {
+    within(8_000) {
+        let before = frames(seat)
+        !within(400) { frames(seat) != before }
+    }
+}
+
+@tag("video")
+test "a monitor that is kept from a visitor never reaches them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+        // The test picture stands for the monitors 101 to 103. Without the clipboard, which is this computer's.
+        let screens = bd.config.Screens { hidden: [101], shown: [102, 103] }
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE, screens }
+        let desk = bd.host.Desk.new(move config, "Attic")
+        defer desk.close()
+        let (ann, bob) = (Book.new("Ann", .None, bd.config.ViewerConfig {}, .None), Book.new("Bob", .None, bd.config.ViewerConfig {}, .None))
+        defer ann.close()
+        defer bob.close()
+        let (one, two) = (Seat.new(6), Seat.new(7))
+        defer one.close()
+        defer two.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert within(8_000) { desk.status.with { st => st.port != 0 } }
+            let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+            let order = Order { to: "127.0.0.1:$port", password: .Some(password.clone()), hidden: true, measure: true }
+            one.begin(order)
+            let first = fork { one.serve(ann) }
+            defer first.join_ok()
+            defer one.leave()
+            assert within(8_000) { frames(one) > 5 }
+            // She does not even learn that there is another one.
+            assert watched(desk) == 102 && one.look().displays == 2 && display(one).0 == 0
+            one.want.with { mut w => w.now.display = 1 }
+            assert within(8_000) { watched(desk) == 103 }
+            // Gone from under her eyes. The other one gets a new number with that.
+            show(desk, "Ann", [102])
+            assert within(8_000) { watched(desk) == 102 && one.look().displays == 1 && display(one) == (0, 0) }
+            one.want.with { mut w => w.now.display = 2 }
+            assert within(8_000) { display(one) == (0, 0) }
+            assert watched(desk) == 102
+            two.begin(order)
+            let second = fork { two.serve(bob) }
+            defer second.join_ok()
+            defer two.leave()
+            assert within(8_000) { frames(two) > 5 }
+            // Nothing is left that both may see. Whoever sees something goes on seeing it.
+            show(desk, "Bob", [101])
+            assert within(8_000) { two.look().stats.contains("no picture") && two.look().allow == 0 }
+            assert is_dark(two)
+            assert watched(desk) == 102 && one.look().allow == bd.wire.ALLOW_MOUSE
+            let before = frames(one)
+            assert within(8_000) { frames(one) > before + 5 }
+            // Nobody sees anything.
+            show(desk, "Ann", [])
+            assert within(8_000) { watched(desk) == 101 }
+            show(desk, "Bob", [])
+            assert within(8_000) { watched(desk) == 0 }
+            assert is_dark(one) && is_dark(two)
+            // Both again.
+            let (hers, his) = (frames(one), frames(two))
+            for name in ["Ann", "Bob"] { show(desk, name, [103]) }
+            assert within(8_000) { watched(desk) == 103 && frames(one) > hers + 5 && frames(two) > his + 5 }
+            assert within(8_000) { two.look().stats.is_empty() && two.look().allow == bd.wire.ALLOW_MOUSE }
         }
     }
 }

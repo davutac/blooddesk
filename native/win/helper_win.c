@@ -72,9 +72,21 @@ static int ask(BdEvent e) {
     return !stuck;
 }
 
+static void drop_canvas(void) {
+    if (helped.canvas) CloseHandle(helped.canvas);
+    helped = (BdHelped){0}, fresh = FALSE;
+}
+
 int bd_helper_ask(BdEvent e) {
     AcquireSRWLockExclusive(&line);
-    if (e.kind == HELP_LOOK) looking = e, fresh = FALSE;
+    if (e.kind == HELP_LOOK) {
+        // What is still on its way answers an earlier question, and may show another display.
+        static uint32_t times;
+        if (e.a && !++times) times++;
+        if (e.a) e.a = times;
+        looking = e;
+        drop_canvas();
+    }
     int ok = ask(e);
     ReleaseSRWLockExclusive(&line);
     return ok;
@@ -93,11 +105,6 @@ int bd_helper_picture(BdHelped *p) {
     if (ok) *p = helped, helped.canvas = NULL, fresh = FALSE;
     ReleaseSRWLockExclusive(&line);
     return ok;
-}
-
-static void drop_canvas(void) {
-    if (helped.canvas) CloseHandle(helped.canvas);
-    helped = (BdHelped){0}, fresh = FALSE;
 }
 
 // Has Windows start a helper, and waits for it at a door of our own.
@@ -156,11 +163,13 @@ static void hear(HANDLE from) {
         }
         AcquireSRWLockExclusive(&line);
         BOOL on = got >= 0 && !stuck && is_wanted(), watches = looking.a != 0;
-        if (on && got && e.kind == HELP_CANVAS) {
-            drop_canvas();
-            helped.canvas = (HANDLE)(uintptr_t)e.a, helped.turn = e.b;
+        BOOL asked = looking.a && got > 0 && e.d == looking.a;
+        if (got > 0 && e.kind == HELP_CANVAS) {
+            // It is ours to close, also when nobody wants it any more.
+            if (on && asked) drop_canvas(), helped.canvas = (HANDLE)(uintptr_t)e.a, helped.turn = e.b, helped.key = e.c;
+            else CloseHandle((HANDLE)(uintptr_t)e.a);
         }
-        if (on && got && e.kind == HELP_PICTURE) helped.ts = e.ts, fresh = TRUE;
+        if (on && asked && e.kind == HELP_PICTURE) helped.ts = e.ts, helped.key = e.c, fresh = TRUE;
         ReleaseSRWLockExclusive(&line);
         if (!on) return;
         if (got && e.kind == HELP_PICTURE) bd_wake();

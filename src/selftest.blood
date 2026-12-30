@@ -67,7 +67,7 @@ priv fn in_window(desk: bd.host.Desk, host: bd.host.Options, o: Options) -> std.
     }
     let port: u16 = if host.port == 0 { 47_899 } else { host.port }
     let order = bd.viewer.Order { to: o.via.clone() ?? "127.0.0.1:$port", password: .Some(password), measure: true, hdr: o.hdr, once: true }
-    let m = bd.app.run(desk, bd.app.Start { prefs: bd.config.ViewerConfig { profile: o.profile, hdr: o.hdr }, visit: .Some(order), host: bd.host.Options { port, ..host }, seconds: .Some(o.seconds) })
+    let m = bd.app.run(desk, bd.app.Start { prefs: bd.config.ViewerConfig { profile: o.profile, hdr: o.hdr }, visit: .Some(order), host: bd.host.Options { port, ..host.clone() }, seconds: .Some(o.seconds) })
     if m.opened { .Ok(move m) } else { .Err("no window could be opened") }
 }
 

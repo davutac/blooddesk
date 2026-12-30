@@ -117,7 +117,7 @@ priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std
     scope {
         let served = fork {
             while !desk.stop.load(.Acquire) {
-                let _r: Option<()> = try bd.host.run(desk, bd.host.Options {})
+                let _r: Option<()> = try bd.host.run(desk, bd.host.Options { home: .Some(home.clone()) })
                 // A window that shares by itself still has the port, and is about to give way.
                 std.tasks.sleep(std.time.millis(300)) catch { _ => break }
             }
