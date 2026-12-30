@@ -31,6 +31,9 @@ const FINISH_US: u64 = 1_500_000
 /// How long the program in the background may take to say its version.
 const ANSWER_NS: u64 = 10_000_000_000
 const RECENT_MAX: u64 = 12
+/// Between calls to a computer that is to wake up, because one can get lost, and how long that may take.
+const CALL_EVERY_US: u64 = 5_000_000
+const WAKE_US: u64 = 90_000_000
 /// What Windows answers when its question was declined.
 const DECLINED: u32 = 1223
 /// How far a hand may move while it clicks, and how far from the band a tab gets a window of its own.
@@ -102,6 +105,19 @@ pub struct Spot {
     pub addr: str
     /// It is here over the tailnet only.
     pub tailnet: bool = false
+    /// It is not here, but this computer knows how to wake it.
+    pub wakes: bool = false
+}
+
+/// A computer that was called and has not been heard of since.
+pub struct Waking {
+    /// As in `Spot`.
+    pub key: str
+    pub name: str
+    cards: Vec<u8>
+    since_us: u64
+    /// When it was last called.
+    called_us: u64 = 0
 }
 
 /// The one with the tabs, that of a visit that was taken out of them, or that of one of its terminals.
@@ -282,6 +298,7 @@ pub struct App {
     /// Here now, and visited before but not here now.
     pub spots: Vec<Spot> = []
     pub recent: Vec<Spot> = []
+    pub waking: Vec<Waking> = []
     /// Who is signed in to Tailscale here, as `bd.tailnet.There.account`.
     pub account: i64 = 0
     pub page: Page = .Connect
@@ -397,6 +414,7 @@ pub enum Msg {
     SaveServer
     To { text: str }
     Visit { spot: Spot }
+    Wake { spot: Spot }
     /// The Return key: whatever the page of a tab is waiting for. 0 is home.
     Go { tab: u32 }
     Open { page: Page }
@@ -873,6 +891,7 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.account = around.account.load(.Acquire)
     let known = around.book.prefs.with { p => p.known.clone() }
     a.recent = recent(known, a.spots)
+    a.call(now)
     for t in mut a.tabs {
         t.take(around.seats[t.seat].look(), now)
         if t.is_over() && !t.hidden.text.is_empty() { t.hidden.clear() }
@@ -1599,7 +1618,7 @@ pub fn recent(known: [bd.config.Known], here: [Spot]) -> Vec<Spot> {
     for k in known {
         if out.len() == RECENT_MAX { break }
         if k.addr.is_empty() || here.any({ s => s.key == k.identity }) { continue }
-        out.push(Spot { key: k.identity.clone(), name: k.name.clone(), os: k.os, addr: plain(k.addr) })
+        out.push(Spot { key: k.identity.clone(), name: k.name.clone(), os: k.os, addr: plain(k.addr), wakes: !k.cards.is_empty() })
     }
     out
 }
@@ -1843,6 +1862,11 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.page = page
             a.cancel_draft()
         }
+        .Wake { spot } => {
+            let now = bd.link.now_us()
+            a.wake(around, spot, now)
+            a.call(now)
+        }
         .Allow { what } => {
             bd.native.Native.ask_access(what)
             a.asked |= what
@@ -2081,6 +2105,38 @@ pub fn App.visit(mut a: App, around: Around, s: Spot) {
     } else {
         a.open(around, bd.viewer.Order { to: s.addr.clone() }, s.name, s.os)
     }
+}
+
+/// Has `s` be called until it is here.
+pub fn App.wake(mut a: App, around: Around, s: Spot, now: u64) {
+    a.trouble = ""
+    if a.waking.any({ w => w.key == s.key }) { return }
+    let cards = around.book.prefs.with { p => bd.wake.read(p.about(s.key).cards) }
+    if !cards.is_empty() { a.waking.push(Waking { key: s.key.clone(), name: s.name.clone(), cards: move cards, since_us: now }) }
+}
+
+/// Whom to call now, as `bd.wake.call` takes it. Forgets those who are here, and those who will not come any more.
+pub fn App.due(mut a: App, now: u64) -> Vec<u8> {
+    let here = [w.key.clone() for w in a.waking if a.spots.any({ s => s.key == w.key }) || a.tabs.any({ t => t.face.stage is .Live && t.face.whom == w.key })]
+    a.waking.retain { w => !here.contains(w.key) }
+    for w in a.waking {
+        if now >= w.since_us + WAKE_US { a.trouble = "${w.name} did not wake up. It has to be on this network, and set up to wake for network access." }
+    }
+    a.waking.retain { w => now < w.since_us + WAKE_US }
+    let out: Vec<u8> = []
+    for w in mut a.waking {
+        if w.called_us != 0 && now < w.called_us + CALL_EVERY_US { continue }
+        w.called_us = now
+        for b in w.cards { out.push(b) }
+    }
+    out
+}
+
+priv fn App.call(mut a: App, now: u64) needs { std.sys.Net, bd.native.Native } {
+    let cards = a.due(now)
+    if cards.is_empty() || bd.wake.call(cards) { return }
+    a.waking.clear()
+    a.trouble = "This computer is not on a network, so it cannot wake another one."
 }
 
 /// Starts a visit in a new tab.

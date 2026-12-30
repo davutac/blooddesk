@@ -1196,6 +1196,11 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
     link.screens = was.screens.clone()
     let count = std.num.clamp(visible([x.key for x in all], was.screens).len(), 1, 255).to_u8()
     link.tell(sock, .Welcome { name: s.name.clone(), os: os_code(), displays: count })
+    // Nobody can wake this computer over the internet, so whoever came with a code does not hear how.
+    if !link.invited {
+        let cards = bd.wake.mine()
+        if !cards.is_empty() { link.tell(sock, .Cards(cards)) }
+    }
     let away = desk.away.load(.Acquire)
     if !first && away != 0 { link.tell(sock, .Away((away & 0xFF).to_u8())) }
     desk.links.with { mut l => l.push(move link) }

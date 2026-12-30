@@ -53,6 +53,31 @@ test "computers that are here are not also listed as visited before" {
     assert recent(many, here).len() == RECENT_MAX
 }
 
+test "a computer is called until it is here, or for as long as that can take" {
+    provide { std.sys.MemFs } {
+        let one = bd.config.Known { cards: "020000000001", ..known("10.0.0.2:47800", "aa") }
+        let prefs = bd.config.ViewerConfig { known: [move one, known("10.0.0.3:47800", "bb")] }
+        let around = Around.new("x", .None, Start { prefs })
+        defer around.close()
+        let a = App { name: "x" }
+        let all = around.book.prefs.with { p => p.known.clone() }
+        a.recent = recent(all, [])
+        assert a.recent.map({ s => s.wakes }) == [true, false]
+        // Nobody knows how to wake the other one. Asking twice changes nothing.
+        for i in [0u64, 0, 1] { a.wake(around, a.recent[i], 1_000) }
+        assert a.waking.map({ w => w.key.clone() }) == ["aa"]
+        assert a.due(1_000) == [2, 0, 0, 0, 0, 1]
+        assert a.due(1_000 + CALL_EVERY_US - 1).is_empty()
+        assert a.due(1_000 + CALL_EVERY_US).len() == 6
+        a.spots = [Spot { key: "aa", name: "Attic", os: 2, addr: "10.0.0.9" }]
+        assert a.due(1_000 + 2 * CALL_EVERY_US).is_empty() && a.waking.is_empty() && a.trouble.is_empty()
+
+        a.spots.clear()
+        a.wake(around, a.recent[0], 1_000)
+        assert a.due(1_000 + WAKE_US).is_empty() && a.waking.is_empty() && !a.trouble.is_empty()
+    }
+}
+
 test "the wheels turn once per new password" {
     let a = App { name: "x" }
     a.take_code("abc-def-ghj")

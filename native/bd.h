@@ -152,6 +152,8 @@ void bd_network(BdNetwork *out);
 void bd_tune_socket(uint64_t socket);
 void bd_multicast_from(uint64_t socket, uint32_t ipv4); // send multicast through this interface
 void bd_aim(uint64_t socket, uint32_t ipv4);         // what follows goes there. 0: nowhere yet, for a new socket
+uint32_t bd_cards(uint8_t *out, size_t room);         // the hardware addresses of the network cards in use, six bytes each. How many bytes that are
+uint32_t bd_broadcast(uint64_t socket, uint32_t port, const uint8_t *data, size_t len); // to everyone on each of our networks. On how many it went out
 #define BD_CLIP_CHANGES_ONLY 2u
 void bd_clipboard_watch(uint32_t side, uint32_t on);  // a view hears of changes only while it is in front
 void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len);

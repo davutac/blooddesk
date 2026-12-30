@@ -114,6 +114,39 @@ priv fn display(seat: Seat) -> (u8, u8) { seat.want.with { w => (w.now.display, 
 priv fn names(desk: bd.host.Desk) -> Vec<str> { desk.status.with { st => st.viewers.map { v => v.name.clone() } } }
 
 @tag("video")
+test "a visitor remembers how to wake the computer, also after the first visit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let folder = std.r#test.TempDir.with_prefix("bd-wake")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        let home = folder.join("ann")?
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
+        let desk = bd.host.Desk.new(move config, "Attic")
+        defer desk.close()
+        let ann = Book.new("Ann", .None, bd.config.ViewerConfig {}, .Some(home.clone()))
+        defer ann.close()
+        let one = Seat.new(1)
+        defer one.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert within(8_000) { desk.status.with { st => st.port != 0 } }
+            let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+            one.begin(Order { to: "127.0.0.1:$port", password: .Some(password), hidden: true, measure: true })
+            let visit = fork { one.serve(ann) }
+            defer visit.join_ok()
+            defer one.leave()
+            assert within(8_000) { frames(one) > 0 }
+            // Nothing at all where this computer is on no network.
+            let cards = std.enc.hex_str(bd.wake.mine())
+            assert within(8_000) { bd.config.load_viewer(home).known.map({ k => k.cards.clone() }) == [cards.clone()] }
+        }
+    }
+}
+
 test "two people see the same computer at once" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         // A test must leave this computer's clipboard alone. Without the mouse they could not choose a display.

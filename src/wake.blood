@@ -1,0 +1,62 @@
+/// Waking a computer that sleeps. Its network card stays awake for a packet that has the card's own hardware address in
+/// it sixteen times. Nobody can ask a computer for that address while it sleeps, so a host says it during a visit.
+namespace bd.wake
+
+/// Bytes in the address of one card.
+const CARD: u64 = 6
+/// More cards than that say nothing about where to find a computer.
+const CARDS_MAX: u64 = 4
+/// Nobody listens there, which is what everyone uses for this.
+const PORT: u32 = 9
+
+/// The addresses in `raw` that can belong to a card, each once. They come from another computer.
+pub fn clean(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..raw.len() / CARD {
+        let card = raw[i * CARD..i * CARD + CARD].to_vec()
+        // An odd first byte means a group of computers.
+        if card[0] & 1 != 0 || !card.any({ b => b != 0 }) || has(out, card) { continue }
+        if out.len() == CARDS_MAX * CARD { break }
+        for b in card { out.push(b) }
+    }
+    out
+}
+
+priv fn has(cards: [u8], card: [u8]) -> bool {
+    for i in 0..cards.len() / CARD {
+        if cards[i * CARD..i * CARD + CARD] == card { return true }
+    }
+    false
+}
+
+/// The addresses as they are written down, one after the other as hex.
+pub fn read(hex: str) -> Vec<u8> { clean((try std.enc.hex_decode_vec(hex)).ok() ?? []) }
+
+/// What wakes one card.
+pub fn packet(card: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(CARD, 0xFF)
+    for _i in 0..16u64 {
+        for b in card { out.push(b) }
+    }
+    out
+}
+
+/// The cards that connect this computer to a network now.
+pub fn mine() -> Vec<u8> needs { bd.native.Native } {
+    let raw: [u8; 96] = [0; 96]
+    let n = std.num.min(bd.native.Native.cards(mut raw), 96).to_u64()
+    clean(raw[0..n])
+}
+
+/// Wakes whoever has one of `cards`, on every network this computer is part of. Answers whether there was one to send
+/// anything to. Whether somebody woke up, nobody says.
+pub fn call(cards: [u8]) -> bool needs { std.sys.Net, bd.native.Native } {
+    let sock = bd.link.open_socket(std.sys.SocketAddr.unspecified(0)) catch { _ => return false }
+    defer std.sys.Net.close_quiet(move sock)
+    let sent: u32 = 0
+    for i in 0..cards.len() / CARD {
+        let p = packet(cards[i * CARD..i * CARD + CARD])
+        bd.native.with_socket(sock) { s => sent += bd.native.Native.broadcast(s, PORT, p) }
+    }
+    sent > 0
+}

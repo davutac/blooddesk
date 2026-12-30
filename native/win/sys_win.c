@@ -80,7 +80,7 @@ static IP_ADAPTER_ADDRESSES *adapters(void) {
         free(all);
         all = malloc(size);
         if (!all) return NULL;
-        r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, all, &size);
+        r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS, NULL, all, &size);
     }
     if (!r) return all;
     free(all);
@@ -307,6 +307,47 @@ void bd_multicast_from(uint64_t socket, uint32_t ip) {
     struct in_addr a;
     a.s_addr = htonl(ip);
     setsockopt((SOCKET)socket, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&a, sizeof a);
+}
+
+// Hyper-V can put a virtual card in front of the real one, with the same hardware address. That one leads to a router,
+// and those that only lead to virtual machines do not.
+static BOOL is_card(const IP_ADAPTER_ADDRESSES *a) {
+    if (a->OperStatus != IfOperStatusUp || !a->FirstUnicastAddress || a->PhysicalAddressLength != 6) return FALSE;
+    if (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211) return FALSE;
+    MIB_IF_ROW2 row = {.InterfaceLuid = a->Luid};
+    return a->FirstGatewayAddress || (!GetIfEntry2(&row) && row.InterfaceAndOperStatusFlags.HardwareInterface);
+}
+
+uint32_t bd_cards(uint8_t *out, size_t room) {
+    size_t n = 0;
+    IP_ADAPTER_ADDRESSES *all = adapters();
+    for (IP_ADAPTER_ADDRESSES *a = all; a && room - n >= 6; a = a->Next) {
+        if (!is_card(a)) continue;
+        memcpy(out + n, a->PhysicalAddress, 6);
+        n += 6;
+    }
+    free(all);
+    return (uint32_t)n;
+}
+
+uint32_t bd_broadcast(uint64_t socket, uint32_t port, const uint8_t *data, size_t len) {
+    uint32_t sent = 0;
+    BOOL on = TRUE;
+    if (setsockopt((SOCKET)socket, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof on)) return 0;
+    IP_ADAPTER_ADDRESSES *all = adapters();
+    for (IP_ADAPTER_ADDRESSES *a = all; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || is_tunnel(a)) continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            // The last two sizes of a network have no address for everyone.
+            if (u->Address.lpSockaddr->sa_family != AF_INET || !u->OnLinkPrefixLength || u->OnLinkPrefixLength > 30) continue;
+            struct sockaddr_in to = *(struct sockaddr_in *)u->Address.lpSockaddr;
+            to.sin_addr.s_addr |= htonl(~(~0u << (32 - u->OnLinkPrefixLength)));
+            to.sin_port = htons((uint16_t)port);
+            if (sendto((SOCKET)socket, (const char *)data, (int)len, 0, (struct sockaddr *)&to, sizeof to) == (int)len) sent++;
+        }
+    }
+    free(all);
+    return sent;
 }
 
 // ---------------------------------------------------------------- clipboard

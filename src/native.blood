@@ -267,6 +267,10 @@ pub shareable extern service Native {
     fn tune_socket(socket: u64) = "bd_tune_socket";
     fn multicast_from(socket: u64, ipv4: u32) = "bd_multicast_from";
     fn aim(socket: u64, ipv4: u32) = "bd_aim";
+    /// The hardware addresses of the network cards that this computer uses now, six bytes each. Answers how many bytes.
+    fn cards(mut out: [u8]) -> u32 = "bd_cards";
+    /// Sends `data` to everyone on each network this computer is part of. Answers on how many it went out.
+    fn broadcast(socket: u64, port: u32, data: [u8]) -> u32 = "bd_broadcast";
     fn clipboard_watch(side: u32, on: u32) = "bd_clipboard_watch";
     fn clipboard_set(side: u32, text: [u8]) = "bd_clipboard_set";
     /// `png` as it is, and for Windows its pixels too.

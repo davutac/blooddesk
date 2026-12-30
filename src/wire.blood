@@ -270,6 +270,8 @@ pub enum Msg {
     // Both ways. Whoever hears it says so with the same message, and the host answers that with `Closed`. Until then
     // it is said again after a lost connection.
     TerminalOver { number: u32, why: TerminalEnd }
+    // Host to viewer: what wakes this computer when it sleeps, as `bd.wake` has it. An older host never says so.
+    Cards(Vec<u8>)
 }
 
 /// Switches `bit`, which may be several that belong together. It counts as on when all of them are.

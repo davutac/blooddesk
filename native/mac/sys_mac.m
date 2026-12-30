@@ -10,6 +10,7 @@
 #import <fcntl.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <net/if_dl.h>
 #import <netinet/in.h>
 #import <netinet/ip.h>
 #import <netinet6/in6_var.h>
@@ -419,6 +420,40 @@ void bd_multicast_from(uint64_t s, uint32_t ip) {
 
 // macOS reaches the computers around it directly, whatever a VPN offers.
 void bd_aim(uint64_t s, uint32_t ip) { (void)s, (void)ip; }
+
+// macOS calls the real ones en0, en1 and so on. Bridges to virtual machines have addresses too, but wake nobody.
+uint32_t bd_cards(uint8_t *out, size_t room) {
+    struct ifaddrs *all = NULL;
+    size_t n = 0;
+    if (getifaddrs(&all)) return 0;
+    for (struct ifaddrs *i = all; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_LINK || !(i->ifa_flags & IFF_UP) || strncmp(i->ifa_name, "en", 2)) continue;
+        const struct sockaddr_dl *card = (const struct sockaddr_dl *)i->ifa_addr;
+        BOOL used = NO;
+        for (struct ifaddrs *k = all; k && !used; k = k->ifa_next)
+            used = k->ifa_addr && k->ifa_addr->sa_family == AF_INET && !strcmp(k->ifa_name, i->ifa_name);
+        if (!used || card->sdl_alen != 6 || room - n < 6) continue;
+        memcpy(out + n, LLADDR(card), 6);
+        n += 6;
+    }
+    freeifaddrs(all);
+    return (uint32_t)n;
+}
+
+uint32_t bd_broadcast(uint64_t s, uint32_t port, const uint8_t *data, size_t len) {
+    struct ifaddrs *all = NULL;
+    uint32_t sent = 0;
+    int on = 1;
+    if (setsockopt((int)s, SOL_SOCKET, SO_BROADCAST, &on, sizeof on) || getifaddrs(&all)) return 0;
+    for (struct ifaddrs *i = all; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_BROADCAST) || !i->ifa_broadaddr) continue;
+        struct sockaddr_in to = *(struct sockaddr_in *)i->ifa_broadaddr;
+        to.sin_port = htons((uint16_t)port);
+        if (sendto((int)s, data, len, 0, (struct sockaddr *)&to, sizeof to) == (ssize_t)len) sent++;
+    }
+    freeifaddrs(all);
+    return sent;
+}
 
 // ---------------------------------------------------------------- clipboard
 
