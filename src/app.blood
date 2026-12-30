@@ -1866,9 +1866,8 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.cancel_draft()
         }
         .Wake { spot } => {
-            let now = bd.link.now_us()
-            a.wake(around, spot, now)
-            a.call(now)
+            // The call goes out below, with everything else that is due.
+            a.wake(around, spot, bd.link.now_us())
         }
         .Allow { what } => {
             bd.native.Native.ask_access(what)
@@ -2118,8 +2117,8 @@ pub fn App.wake(mut a: App, around: Around, s: Spot, now: u64) {
     if !cards.is_empty() { a.waking.push(Waking { key: s.key.clone(), name: s.name.clone(), cards: move cards, since_us: now }) }
 }
 
-/// Whom to call now, as `bd.wake.call` takes it. Forgets those who are here, and those who will not come any more.
-pub fn App.due(mut a: App, now: u64) -> Vec<u8> {
+/// Whom to call now, by their keys. Forgets those who are here, and those who will not come any more.
+pub fn App.due(mut a: App, now: u64) -> Vec<str> {
     let here = [w.key.clone() for w in a.waking if a.spots.any({ s => s.key == w.key }) || a.tabs.any({ t => t.face.stage is .Live && t.face.whom == w.key })]
     a.waking.retain { w => !here.contains(w.key) }
     for w in a.waking {
@@ -2129,21 +2128,16 @@ pub fn App.due(mut a: App, now: u64) -> Vec<u8> {
         } else { "This computer is not on a network, so it cannot wake ${w.name}." }
     }
     a.waking.retain { w => now < w.since_us + WAKE_US }
-    let out: Vec<u8> = []
-    for w in mut a.waking {
-        if w.called_us != 0 && now < w.called_us + CALL_EVERY_US { continue }
-        w.called_us = now
-        for b in w.cards { out.push(b) }
-    }
-    out
+    [w.key.clone() for w in a.waking if w.called_us == 0 || now >= w.called_us + CALL_EVERY_US]
 }
 
 priv fn App.call(mut a: App, now: u64) needs { std.sys.Net, bd.native.Native } {
-    let cards = a.due(now)
-    // Without a network it tries again next time: there may be one by then.
-    if cards.is_empty() || !bd.wake.call(cards) { return }
+    let due = a.due(now)
     for w in mut a.waking {
-        if w.called_us == now { w.called = true }
+        if !due.contains(w.key) { continue }
+        w.called_us = now
+        // Without a network it tries again next time: there may be one by then.
+        if bd.wake.call(w.cards) { w.called = true }
     }
 }
 

@@ -66,16 +66,17 @@ test "a computer is called until it is here, or for as long as that can take" {
         // Nobody knows how to wake the other one. Asking twice changes nothing.
         for i in [0u64, 0, 1] { a.wake(around, a.recent[i], 1_000) }
         assert a.waking.map({ w => w.key.clone() }) == ["aa"]
-        assert a.due(1_000) == [2, 0, 0, 0, 0, 1]
+        assert a.due(1_000) == ["aa"] && a.waking[0].cards == [2, 0, 0, 0, 0, 1]
+        a.waking[0].called_us = 1_000
         assert a.due(1_000 + CALL_EVERY_US - 1).is_empty()
-        assert a.due(1_000 + CALL_EVERY_US).len() == 6
+        assert a.due(1_000 + CALL_EVERY_US) == ["aa"]
         a.spots = [Spot { key: "aa", name: "Attic", os: 2, addr: "10.0.0.9" }]
         assert a.due(1_000 + 2 * CALL_EVERY_US).is_empty() && a.waking.is_empty() && a.trouble.is_empty()
 
         a.spots.clear()
         a.wake(around, a.recent[0], 1_000)
         // No call got out so far. That may change until the end.
-        assert a.due(1_000).len() == 6 && a.waking.len() == 1 && a.trouble.is_empty()
+        assert a.due(1_000) == ["aa"] && a.waking.len() == 1 && a.trouble.is_empty()
         assert a.due(1_000 + WAKE_US).is_empty() && a.waking.is_empty() && a.trouble.contains("not on a network")
         a.wake(around, a.recent[0], 1_000)
         a.waking[0].called = true
