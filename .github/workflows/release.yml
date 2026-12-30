@@ -13,9 +13,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: 0.0.26
-  BLOOD_MACOS_SHA256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
-  BLOOD_WINDOWS_SHA256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+  BLOOD_VERSION: 0.0.27
+  BLOOD_MACOS_SHA256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+  BLOOD_WINDOWS_SHA256: 38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051
 
 # Some of these jobs hold the signing keys, so actions are named by commit: a tag can be moved.
 jobs:
