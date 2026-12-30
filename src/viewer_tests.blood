@@ -228,6 +228,43 @@ test "whoever waits for a display holds up nobody, and gets in once it is there"
 }
 
 @tag("video")
+test "whoever waits for a display that never comes, or while they stop being welcome, does not get in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        for what in ["nothing", "password", "sharing"] {
+            let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
+            let desk = bd.host.Desk.new(move config, "Attic")
+            defer desk.close()
+            let ann = Book.new("Ann", .None, bd.config.ViewerConfig {}, .None)
+            defer ann.close()
+            let one = Seat.new(1)
+            defer one.close()
+            // The display comes after a second, or not within the time that somebody waits.
+            let dawn_us: u64 = if what == "nothing" { 60_000_000 } else { 1_000_000 }
+            scope {
+                let served = fork {
+                    let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true, dawn_us, patience_us: 1_500_000 })
+                    r.is_some()
+                }
+                defer { let _ = served.join_ok() }
+                defer desk.stop.store(true, .Release)
+                assert within(8_000) { desk.status.with { st => st.port != 0 } }
+                let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+                one.begin(Order { to: "127.0.0.1:$port", password: .Some(password), hidden: true, measure: true })
+                let visit = fork { one.serve(ann) }
+                defer visit.join_ok()
+                defer one.leave()
+                assert !within(500) { !names(desk).is_empty() }
+                if what == "password" { desk.rotate.store(true, .Release) }
+                if what == "sharing" { desk.config.with { mut c => c.sharing = false } }
+                assert !within(2_000) { !names(desk).is_empty() || one.look().stage is .Live }
+                // Those who should know why hear it.
+                if what != "sharing" { assert one.look().stage is .Ended { .. } }
+            }
+        }
+    }
+}
+
+@tag("video")
 test "two people see the same computer at once" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         // A test must leave this computer's clipboard alone. Without the mouse they could not choose a display.

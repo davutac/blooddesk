@@ -118,6 +118,7 @@ void bd_poke(uint32_t side);
 
 // System.
 uint32_t bd_clock_us(void);
+void bd_encoders_forget(void); // the next bd_encoders tries them all again
 uint32_t bd_encoders(void);
 uint32_t bd_decoders(void);
 uint32_t bd_access(void);

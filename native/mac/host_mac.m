@@ -595,6 +595,7 @@ void bd_key_frame(void) {
     });
 }
 
+void bd_encoders_forget(void) {}
 uint32_t bd_encoders(void) {
     static uint32_t found;
     static dispatch_once_t once;

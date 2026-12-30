@@ -220,6 +220,8 @@ pub shareable extern service Native {
     fn poke(side: u32) = "bd_poke";
     fn clock_us() -> u32 = "bd_clock_us";
     fn encoders() -> u32 = "bd_encoders";
+    /// Has the next `encoders` try them all again, which takes a moment. Some come later than others after a start.
+    fn encoders_forget() = "bd_encoders_forget";
     fn decoders() -> u32 = "bd_decoders";
     fn access() -> u32 = "bd_access";
     fn ask_access(what: u32) = "bd_ask_access";

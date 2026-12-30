@@ -680,33 +680,40 @@ static uint32_t try_encoders(IDXGIAdapter *on) {
     return found;
 }
 
+static SRWLOCK trying = SRWLOCK_INIT; // guards these
+static struct {
+    LUID chip;
+    uint32_t codecs;
+    ULONGLONG retry_at;
+} known[8];
+static uint32_t known_count;
+
+void bd_encoders_forget(void) {
+    AcquireSRWLockExclusive(&trying);
+    known_count = 0;
+    ReleaseSRWLockExclusive(&trying);
+}
+
 // Those of the graphics chip that draws the main display, which changes when a display on another chip
 // takes its place. Windows can start the host at the sign-in screen before the driver is ready.
 // Keep working encoders, but let a later connection retry a failed probe on the very same chip.
 uint32_t bd_encoders(void) {
-    static SRWLOCK trying = SRWLOCK_INIT;
-    static struct {
-        LUID chip;
-        uint32_t codecs;
-        ULONGLONG retry_at;
-    } known[8];
-    static uint32_t count;
     AcquireSRWLockExclusive(&trying);
     if (!wake) wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     Screen s[SCREENS];
     uint32_t n = find_screens(s), i = 0;
     DXGI_ADAPTER_DESC1 d = {0};
     if (n) IDXGIAdapter1_GetDesc1(s[0].adapter, &d);
-    while (i < count && memcmp(&known[i].chip, &d.AdapterLuid, sizeof(LUID))) i++;
-    uint32_t codecs = i < count ? known[i].codecs : 0;
-    if (i == count || (known[i].retry_at && GetTickCount64() >= known[i].retry_at)) {
+    while (i < known_count && memcmp(&known[i].chip, &d.AdapterLuid, sizeof(LUID))) i++;
+    uint32_t codecs = i < known_count ? known[i].codecs : 0;
+    if (i == known_count || (known[i].retry_at && GetTickCount64() >= known[i].retry_at)) {
         codecs = try_encoders(n ? (IDXGIAdapter *)s[0].adapter : NULL);
         if (i < ARRAYSIZE(known)) {
             known[i].chip = d.AdapterLuid;
             known[i].codecs = codecs;
             // Every visit needs a codec that also works with HDR off.
             known[i].retry_at = codecs & (BD_HEVC | BD_AV1) ? 0 : GetTickCount64() + 1000;
-            if (i == count) count++;
+            if (i == known_count) known_count++;
         }
     }
     drop_screens(s, n);

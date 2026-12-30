@@ -95,9 +95,16 @@ static HANDLE wisher, enough;
 static BdWish wished;
 
 // The driver forgets a wish that is not repeated.
-static DWORD WINAPI keep_wishing(void *door) {
-    while (WaitForSingleObject(enough, BD_MONITOR_HOLD / 4) == WAIT_TIMEOUT) wish(door, wished);
-    CloseHandle(door);
+static DWORD WINAPI keep_wishing(void *first) {
+    HANDLE door = first;
+    while (WaitForSingleObject(enough, BD_MONITOR_HOLD / 4) == WAIT_TIMEOUT) {
+        if (door != INVALID_HANDLE_VALUE && wish(door, wished)) continue;
+        // The driver may have started anew.
+        if (door != INVALID_HANDLE_VALUE) CloseHandle(door);
+        door = open_door();
+        if (door != INVALID_HANDLE_VALUE) wish(door, wished);
+    }
+    if (door != INVALID_HANDLE_VALUE) CloseHandle(door);
     return 0;
 }
 

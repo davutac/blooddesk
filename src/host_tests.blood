@@ -74,15 +74,21 @@ test "the virtual monitor comes up for a visitor only where there is no other on
 
 test "a visitor waits until there is a display with an encoder" {
     for bare in [1i32, -1] {
-        // The monitor is there, but the driver is not, or the other way round.
-        assert !Sight.is_ready(Sight { bare, displays: 1, encodes: false }, true)
-        assert !Sight.is_ready(Sight { bare, displays: 0, encodes: true }, false)
-        assert Sight.is_ready(Sight { bare, displays: 1, encodes: true }, true)
+        // The monitor is there but the driver is not, or the other way round.
+        assert advise(Sight { bare, displays: 1, encodes: false }, true, false) == .Wait
+        assert advise(Sight { bare, displays: 0, encodes: true }, false, false) == .Wait
+        assert advise(Sight { bare, displays: 1, encodes: true }, true, false) == .Go
+        // An encoder alone shows nothing.
+        assert advise(Sight { bare, displays: 0, encodes: true }, false, true) == .GiveUp
+        // A visitor with other codecs says nothing against the monitor.
+        assert advise(Sight { bare, displays: 1, encodes: false }, true, true) == .Go
     }
     // This is still the display that Windows makes up.
-    assert !Sight.is_ready(Sight { bare: 1, displays: 1, encodes: true }, false)
+    assert advise(Sight { bare: 1, displays: 1, encodes: true }, false, false) == .Wait
     // At the sign-in screen nobody says which one it is.
-    assert Sight.is_ready(Sight { bare: -1, displays: 1, encodes: true }, false)
+    assert advise(Sight { bare: -1, displays: 1, encodes: true }, false, false) == .Go
+    // Someone has connected a monitor.
+    assert advise(Sight { bare: 0, displays: 1, encodes: false }, false, false) == .Go
 }
 
 test "a moment without any picture changes nothing" {
