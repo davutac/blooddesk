@@ -57,7 +57,8 @@ click Wake. BloodDesk calls it every 5 seconds until it is back under "On this n
   options of Battery. On Windows, allow the network card to wake the computer in Device Manager, under Power Management,
   and turn on Wake-on-LAN in the BIOS if it has a setting for that. A cable works best: over Wi-Fi many computers do not wake.
 - Some computers can also be turned on that way, but BloodDesk only shows up again once it runs there. On Windows
-  "Share in the background" sees to that before anyone signs in.
+  "Share in the background" sees to that before anyone signs in. One without a monitor may need the
+  virtual one from Settings too.
 - A Mac that uses another private Wi-Fi address than during your last visit does not hear the call until you visit it again.
 
 ### Tailscale
@@ -271,8 +272,9 @@ a monitor takes the size that suits your screen by itself. Changing it needs the
 
 **Virtual monitor.** Windows draws only 12 to 28 pictures a second for a computer without a monitor.
 Settings there offers a virtual one: it appears when someone visits, in the size of their screen, and
-goes away seconds after they leave, or once a real monitor is connected. Until a visit needs it, Windows
-does not see a second graphics adapter. Turning it on installs BloodDesk's own display driver, so Windows
+goes away seconds after they leave, or once a real monitor is connected. A computer that was started without a
+monitor may need it to be visited at all, because Windows may not use the graphics chip until then. Until a visit
+needs it, Windows does not see a second graphics adapter. Turning it on installs BloodDesk's own display driver, so Windows
 asks for an administrator. The driver is not signed by a company. BloodDesk makes a certificate for it
 on that computer, has Windows trust it, and throws the key away, so nothing else can be signed with it.
 Turning it off removes the driver and the certificate. `blooddesk monitor on` and `off` do the same.

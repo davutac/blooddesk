@@ -62,6 +62,14 @@ test "a virtual monitor makes room for a real one" {
     assert bared(false, 0).is_none()
 }
 
+test "the virtual monitor comes up for a visitor only where there is no other one" {
+    assert is_unlit(1, 1) && is_unlit(1, 0)
+    // Right after a start there can be no display at all, and then Windows does not say.
+    assert is_unlit(-1, 0)
+    // Someone's monitor, or a moment in which the system cannot tell.
+    assert !is_unlit(0, 1) && !is_unlit(0, 0) && !is_unlit(-1, 1)
+}
+
 test "a moment without any picture changes nothing" {
     assert bared(true, -1).is_none()
     assert bared(false, -1).is_none()

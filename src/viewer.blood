@@ -1110,7 +1110,7 @@ priv fn refusal(why: bd.wire.Refusal, host: str) -> Parting {
     match why {
         .WrongPassword => Parting { title: "Wrong password" }
         .LockedOut => Parting { title: "Too many wrong passwords", text: "$host is not taking more guesses from here for a while." }
-        .NoCodec => Parting { title: "No common video codec", text: "BloodDesk needs HEVC or AV1 in hardware on both computers." }
+        .NoCodec => Parting { title: "No common video codec", text: "BloodDesk needs HEVC or AV1 in hardware on both computers. If $host runs Windows without a monitor, it may also need the virtual one from Settings there." }
         .Full => Parting { title: "$host is full", text: "As many people are connected as BloodDesk lets in at once." }
         .NoCapture => Parting { title: "$host may not record its screen", text: "Its owner has to allow BloodDesk under Screen Recording in System Settings." }
     }

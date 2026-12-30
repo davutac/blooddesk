@@ -55,6 +55,11 @@ const OWN_EVERY_US: u64 = 30_000_000
 const OWN_SOON_US: u64 = 1_000_000
 /// The first of the monitors that the test picture stands for.
 const TEST_KEY: u32 = 101
+/// How long a graphics chip may take to be ready once the desktop has moved to it. Viewers wait for 8 seconds in all, and
+/// the virtual monitor can take four of them.
+const READY_US: u64 = 2_000_000
+/// How long the virtual monitor waits for the visitor it was brought up for.
+const LIT_US: u64 = 5_000_000
 pub const NO_EXCHANGE: str = "BloodDesk’s online service can’t be reached. Check your connection and try again."
 
 /// Why nobody gets or enters a code. `server` is the one in the settings, if any.
@@ -437,6 +442,8 @@ priv struct Server {
     callers: Vec<Caller> = []
     guests: Vec<Guest> = []
     stage: Stage = Stage {}
+    /// When the virtual monitor came up for someone who is not in yet. 0: it did not.
+    lit_us: u64 = 0
     /// What this computer would do for a visitor, as `bd.wire.ACT_*`, and when that is worth another look.
     acts: u8 = 0
     acts_us: u64 = 0
@@ -875,7 +882,7 @@ priv fn Server.cancel_invite(mut s: Server, why: str = "") {
 priv fn Server.hear(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m: bd.wire.Msg) needs { bd.native.System } {
     if m is .Keep(proof) { s.keep(desk, sock, i, proof) }
     if m is .Auth { proof, name, decodes, want } {
-        if s.callers[i].knock.is_some() || !s.opens(desk, sock, i, proof, decodes) { return }
+        if s.callers[i].knock.is_some() || !s.opens(desk, sock, i, proof, decodes, want) { return }
         // What they may see depends on who they are, and every version says that right behind this, or says at least
         // what comes after it. Before that nobody is in: they would get to see what someone new does.
         s.callers[i].knock = .Some(Knock { proof: proof.clone(), name: name.clone(), decodes, want })
@@ -883,19 +890,56 @@ priv fn Server.hear(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
     let id: str = if m is .Me(raw) && raw.len() == 32 { std.enc.hex_str(raw) } else { "" }
     if (!id.is_empty() || m is .Uses(_)) && s.callers[i].knock.take() is .Some(k) {
         // By now it may be another password, or another owner's mind.
-        if s.opens(desk, sock, i, k.proof, k.decodes) { s.admit(desk, sock, i, k, id, s.returns(i, k.proof)) }
+        if s.opens(desk, sock, i, k.proof, k.decodes, k.want) { s.admit(desk, sock, i, k, id, s.returns(i, k.proof)) }
     }
 }
 
 /// Whether caller `i` may come in now. If there is a reason why not, they are told.
-priv fn Server.opens(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, proof: [u8], decodes: u32) -> bool needs { bd.native.System } {
+priv fn Server.opens(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, proof: [u8], decodes: u32, want: bd.wire.Want) -> bool needs { bd.native.System } {
     if s.home is .Some(dir) { desk.read_again(dir) }
     if !desk.config.with({ c => c.sharing }) { return false }
     if s.callers[i].link.invited && !(s.invitation.active() && s.invitation.fresh(bd.link.now_us(), bd.p2p.now_s())) { return false }
     let visit: Option<u32> = if s.returns(i, proof) is .Some(b) { .Some(b.visit) } else { .None }
     let .Some(refusal) = s.judge(desk, i, proof, decodes, visit) else { return true }
+    if refusal is .NoCodec && s.light_up(want, decodes) {
+        let .Some(other) = s.judge(desk, i, proof, decodes, visit) else { return true }
+        refusal = other
+    }
     s.refuse(sock, i, refusal)
     false
+}
+
+/// Without a monitor, as after a start without one, Windows has the desktop on a chip that may have no encoder, or
+/// nowhere. The virtual monitor takes it to one that can have some. Answers whether there is a picture for `decodes` now.
+priv fn Server.light_up(mut s: Server, want: bd.wire.Want, decodes: u32) -> bool needs { bd.native.System } {
+    if s.synthetic || !s.guests.is_empty() || decodes & (bd.wire.CODEC_HEVC | bd.wire.CODEC_AV1) == 0 { return false }
+    if !is_unlit(bd.native.Native.is_bare(), bd.native.displays().len()) || !light(want) { return false }
+    let until = bd.link.now_us() + READY_US
+    let ready = s.can_show(decodes)
+    while !ready && bd.link.now_us() < until {
+        std.tasks.sleep(std.time.millis(200)) catch { _ => break }
+        ready = s.can_show(decodes)
+    }
+    s.lit_us = bd.link.now_us()
+    if !ready { s.put_out() }
+    ready
+}
+
+/// Takes the virtual monitor away again if whoever it came up for is not in.
+priv fn Server.put_out(mut s: Server) needs { bd.native.Native } {
+    if s.lit_us == 0 { return }
+    s.lit_us = 0
+    bd.native.Native.monitor_hide()
+}
+
+/// Whether nobody can look at this computer where it stands. `bare` is what `Native.is_bare` says, which cannot tell
+/// while there are no displays at all.
+priv fn is_unlit(bare: i32, displays: u64) -> bool { bare == 1 || bare < 0 && displays == 0 }
+
+/// Brings up the virtual monitor, if this computer has one, in the size that suits the visitor.
+priv fn light(want: bd.wire.Want) -> bool needs { bd.native.Native } {
+    let ideal = bd.rate.ideal_size(want.screen_w, want.screen_h)
+    bd.native.Native.monitor_show(ideal.w, ideal.h, std.num.clamp(want.hz, 60, 120)) != 0
 }
 
 /// Lets the owner's window look, if it is one.
@@ -1162,6 +1206,8 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
     let .Some(c) = s.callers.try_remove(i) else { return }
     let Caller { link, opener, inbox, lock, again, secret, .. } = move c
     let back = returned.is_some()
+    // From here on the virtual monitor goes with the last visitor.
+    s.lit_us = 0
     let (allow, screens) = desk.config.with { c => (c.allow_for(id), c.screens_for(id)) }
     let was = returned ?? Absent { visit: link.session, lock, again, key: secret.key, id: id.clone(), allow, screens: screens.clone() }
     if back && was.id.is_empty() && !id.is_empty() {
@@ -1332,8 +1378,7 @@ priv fn suit(want: bd.wire.Want, display: u8, hdr: bool) -> bool needs { bd.nati
     let i = display.to_u32()
     if bd.native.Native.is_bare() == 1 {
         // Better still is a virtual monitor, if this computer has one: it comes in the right size.
-        let ideal = bd.rate.ideal_size(want.screen_w, want.screen_h)
-        if i == 0 && bd.native.Native.monitor_show(ideal.w, ideal.h, std.num.clamp(want.hz, 60, 120)) != 0 {
+        if i == 0 && light(want) {
             bd.native.Native.monitor_hdr(flag(hdr))
             return bd.native.Native.resize(i, 0, 0) != 0
         }
@@ -2035,6 +2080,7 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
     }
     s.settle(desk, sock)
     end_shells(desk, sock) { visit => s.has_shells(visit) }
+    if now > s.lit_us + LIT_US { s.put_out() }
     if s.guests.is_empty() { return }
     s.tell_acts(desk, sock, now)
     for i in 0..s.guests.len() { s.type_on(i, now) }
@@ -2077,6 +2123,7 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
 
 priv fn Server.end_all(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
     while !s.guests.is_empty() { s.end(desk, sock, 0, .Some(.HostEnded)) }
+    s.put_out()
 }
 
 /// Ends the visit of viewer `i`. `why` is told to them unless they left by themselves.
