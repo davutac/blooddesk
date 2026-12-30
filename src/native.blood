@@ -304,6 +304,8 @@ pub shareable extern service Native {
     fn sizes(display: u32, mut out: [Display]) -> u32 = "bd_sizes";
     fn resize(display: u32, w: u32, h: u32) -> i32 = "bd_resize";
     fn resize_undo() = "bd_resize_undo";
+    /// Turns the screen on for a moment, where the system turned it off to save power.
+    fn screen_on() = "bd_screen_on";
     /// 1: no monitor is attached. -1: the system cannot tell right now.
     fn is_bare() -> i32 = "bd_is_bare";
     fn monitor_state() -> u32 = "bd_monitor_state";

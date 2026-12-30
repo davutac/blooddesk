@@ -210,6 +210,8 @@ test "whoever waits for a display holds up nobody, and gets in once it is there"
             let second = fork { two.serve(bob) }
             defer second.join_ok()
             assert !within(1_500) { !names(desk).is_empty() }
+            // The program must not make room for another one now.
+            assert desk.expects.load(.Acquire)
             // Somebody else gets an answer at once.
             let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?
             defer sock.close()
@@ -222,7 +224,7 @@ test "whoever waits for a display holds up nobody, and gets in once it is there"
             two.leave()
             assert within(12_000) { frames(one) > 5 }
             assert names(desk) == ["Ann"]
-            assert !within(600) { names(desk) != ["Ann"] }
+            assert !within(600) { names(desk) != ["Ann"] || desk.expects.load(.Acquire) }
         }
     }
 }

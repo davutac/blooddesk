@@ -185,6 +185,7 @@ uint32_t bd_sizes(uint32_t display, BdDisplay *out, size_t max);
 // before. 0: it stays as it is.
 int32_t bd_resize(uint32_t display, uint32_t w, uint32_t h);
 void bd_resize_undo(void);                            // every display as it was before
+void bd_screen_on(void);                              // for a moment, where the system turned it off to save power
 int32_t bd_is_bare(void);                             // 1: no monitor is attached, so nobody minds what size it is. -1: cannot tell now
 // A virtual monitor for computers without one, which then draw at the full rate and in any size.
 uint32_t bd_monitor_state(void);

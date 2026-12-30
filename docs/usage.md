@@ -274,7 +274,7 @@ a monitor takes the size that suits your screen by itself. Changing it needs the
 Settings there offers a virtual one: it appears when someone visits, in the size of their screen, and
 goes away seconds after they leave, or once Windows reports that a real monitor is connected. A computer that was
 started without a monitor may need it to be visited at all, because Windows may not use the graphics chip until then.
-The first visitor waits for it for up to 12 seconds. Until a visit needs it, Windows does not see a second graphics adapter. Turning it on installs BloodDesk's own display driver, so Windows
+The first visitor waits for it for up to 12 seconds, and is turned away if there is no display at all by then. Until a visit needs it, Windows does not see a second graphics adapter. Turning it on installs BloodDesk's own display driver, so Windows
 asks for an administrator. The driver is not signed by a company. BloodDesk makes a certificate for it
 on that computer, has Windows trust it, and throws the key away, so nothing else can be signed with it.
 Turning it off removes the driver and the certificate. `blooddesk monitor on` and `off` do the same.

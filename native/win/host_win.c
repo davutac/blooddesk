@@ -1611,6 +1611,11 @@ static DWORD WINAPI capture(void *unused) {
     return 0;
 }
 
+void bd_screen_on(void) {
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    wake_screen();
+}
+
 int32_t bd_capture_start(const BdCapture *c) {
     if (!bd_encoders()) return 0;
     AcquireSRWLockExclusive(&starting);
