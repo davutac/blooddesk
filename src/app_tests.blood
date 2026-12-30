@@ -74,7 +74,12 @@ test "a computer is called until it is here, or for as long as that can take" {
 
         a.spots.clear()
         a.wake(around, a.recent[0], 1_000)
-        assert a.due(1_000 + WAKE_US).is_empty() && a.waking.is_empty() && !a.trouble.is_empty()
+        // No call got out so far. That may change until the end.
+        assert a.due(1_000).len() == 6 && a.waking.len() == 1 && a.trouble.is_empty()
+        assert a.due(1_000 + WAKE_US).is_empty() && a.waking.is_empty() && a.trouble.contains("not on a network")
+        a.wake(around, a.recent[0], 1_000)
+        a.waking[0].called = true
+        assert a.due(1_000 + WAKE_US).is_empty() && a.waking.is_empty() && a.trouble.contains("did not wake up")
     }
 }
 

@@ -118,6 +118,8 @@ pub struct Waking {
     since_us: u64
     /// When it was last called.
     called_us: u64 = 0
+    /// A call went out to some network.
+    called: bool = false
 }
 
 /// The one with the tabs, that of a visit that was taken out of them, or that of one of its terminals.
@@ -891,11 +893,12 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.account = around.account.load(.Acquire)
     let known = around.book.prefs.with { p => p.known.clone() }
     a.recent = recent(known, a.spots)
-    a.call(now)
     for t in mut a.tabs {
         t.take(around.seats[t.seat].look(), now)
         if t.is_over() && !t.hidden.text.is_empty() { t.hidden.clear() }
     }
+    // A visit that has just begun also means that the computer is awake.
+    a.call(now)
     if a.twins() is .Some((first, second)) {
         let seen = a.front == second || a.tabs.any({ t => t.id == second && t.own.is_some() })
         a.close_tab(around, second)
@@ -2120,7 +2123,10 @@ pub fn App.due(mut a: App, now: u64) -> Vec<u8> {
     let here = [w.key.clone() for w in a.waking if a.spots.any({ s => s.key == w.key }) || a.tabs.any({ t => t.face.stage is .Live && t.face.whom == w.key })]
     a.waking.retain { w => !here.contains(w.key) }
     for w in a.waking {
-        if now >= w.since_us + WAKE_US { a.trouble = "${w.name} did not wake up. It has to be on this network, and set up to wake for network access." }
+        if now < w.since_us + WAKE_US { continue }
+        a.trouble = if w.called {
+            "${w.name} did not wake up. It has to be on this network, and set up to wake for network access."
+        } else { "This computer is not on a network, so it cannot wake ${w.name}." }
     }
     a.waking.retain { w => now < w.since_us + WAKE_US }
     let out: Vec<u8> = []
@@ -2134,9 +2140,11 @@ pub fn App.due(mut a: App, now: u64) -> Vec<u8> {
 
 priv fn App.call(mut a: App, now: u64) needs { std.sys.Net, bd.native.Native } {
     let cards = a.due(now)
-    if cards.is_empty() || bd.wake.call(cards) { return }
-    a.waking.clear()
-    a.trouble = "This computer is not on a network, so it cannot wake another one."
+    // Without a network it tries again next time: there may be one by then.
+    if cards.is_empty() || !bd.wake.call(cards) { return }
+    for w in mut a.waking {
+        if w.called_us == now { w.called = true }
+    }
 }
 
 /// Starts a visit in a new tab.
