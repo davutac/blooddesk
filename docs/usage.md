@@ -57,10 +57,10 @@ type a computer's Tailscale name or address.
   that is on your own network too is only listed there, because that way is shorter. It usually takes about ten seconds
   until one shows up, and half a minute if it has only just joined the tailnet.
 - **Passwords.** A tailnet can have other people in it, so it does not count as your own network, and they need the
-  password. "No password on Tailscale" in Settings lets people in without one. It is off until you turn it on, and only
-  there while Tailscale is running. It only counts for the account that is signed in when you turn it on, not for
-  another one that is signed in here later. Under it you choose whom you mean, on the computer that is visited:
-  - "Only my devices" are those signed in to the same Tailscale account as this computer. Devices of other people still
+  password. "No password on Tailscale" in Settings lets people in without one, on the computer that they visit. It is off
+  until you choose whom you mean, and only there while Tailscale is running. It only counts for the account that is
+  signed in when you choose, not for another one that is signed in here later.
+  - "My devices" are those signed in to the same Tailscale account as this computer. Devices of other people still
     need the password. So do devices with a [tag](https://tailscale.com/docs/features/tags), because they belong to nobody.
   - "Everyone" is every device in your tailnet, whoever it belongs to and also with a tag. That includes those added
     later. Only devices [shared](https://tailscale.com/docs/features/sharing) with you from another tailnet still need
@@ -83,7 +83,7 @@ type a computer's Tailscale name or address.
   open. Then it asks up to 64 of those computers directly, your own first, whether BloodDesk is there. In the same way
   your computer tells its name to whoever asks it on UDP 47801. Visits need UDP 47800. The tailnet's
   [access rules](https://tailscale.com/docs/features/access-control/acls) decide who may reach the two. While
-  "No password on Tailscale" is on, BloodDesk also asks Tailscale's program every 30 seconds whose devices are there,
+  "No password on Tailscale" is not off, BloodDesk also asks Tailscale's program every 30 seconds whose devices are there,
   without a window too. During a visit over the tailnet it asks every 5 seconds for the statistics, while they are on.
 - **If a computer is missing**, `blooddesk find` lists what BloodDesk finds, in a terminal. With more than 64 Macs and
   Windows computers online, some are never asked, but you can still type their name. BloodDesk needs Tailscale's IPv4
