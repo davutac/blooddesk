@@ -85,7 +85,7 @@ priv fn names(desk: bd.host.Desk) -> Vec<str> { desk.status.with { st => st.view
 
 @tag("video")
 test "two people see the same computer at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         // A test must leave this computer's clipboard alone. Without the mouse they could not choose a display.
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE }
         let desk = bd.host.Desk.new(move config, "Attic")
@@ -157,7 +157,7 @@ priv fn is_dark(seat: Seat) -> bool needs { std.tasks.Tasks } {
 
 @tag("video")
 test "a monitor that is kept from a visitor never reaches them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         // The test picture stands for the monitors 101 to 103. Without the clipboard, which is this computer's.
         let screens = bd.config.Screens { hidden: [101], shown: [102, 103] }
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE, screens }

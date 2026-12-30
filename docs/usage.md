@@ -149,10 +149,11 @@ window open or not. Several of them stack up, the newest at the bottom. They tak
 keyboard, and only fade when the system asks for less motion. While the computer is locked, they wait until
 someone unlocks it.
 
-**Permissions.** The computer being visited decides whether a visitor may control it, share the clipboard
-and hear its sound. Control is the mouse, the keyboard and the [actions](#actions) together. Settings has the
-three switches for everyone new. While someone is connected, Home has the same three just for them, and
-BloodDesk remembers that for their next visit. A visitor can switch any of them off for themselves under
+**Permissions.** The computer being visited decides whether a visitor may control it, share the clipboard,
+hear its sound and open a [terminal](#terminal) on it. Control is the mouse, the keyboard and the
+[actions](#actions) together. Settings has the four switches for everyone new. Terminal is off there until you
+turn it on, also after an update. While someone is connected, Home has the same four just for them, and
+BloodDesk remembers that for their next visit. A visitor can switch the first three off for themselves under
 Options, which is remembered for each computer, but nobody gets more than the other computer allows. An eye in
 the tab of a visit means that you can only watch. Whoever sits at that computer comes first: while they use
 their mouse, and for a second after, the visitor's mouse does nothing there.
@@ -296,6 +297,42 @@ After a restart BloodDesk tries for five minutes to connect again, and may ask f
 Windows computer with "Share in the background" on, visited by name or address, and either a password its owner
 chose or none at all. Otherwise someone has to be there before you can connect again. A visit with a code always
 takes a new one.
+
+### Terminal
+
+"Terminal" in the title bar opens a terminal of the other computer below its picture. It is only there where that
+computer allows it: "Terminal" is a permission of its own, needs no Control, and is off until its owner turns it
+on. Both computers need a version that knows about terminals.
+
+It runs the shell of whoever shares the computer: the one they use on a Mac, and Windows PowerShell on Windows.
+Every visitor gets terminals of their own, up to eight, which nobody at that computer sees.
+
+- **Tabs.** The plus in the strip opens another one, and pulling a tab sideways puts it in another place. A tab is
+  called what the program in it calls itself.
+- **Windows of their own.** Pull a tab out of the strip and let go to give that terminal a window. Drop the window
+  on the strip, or press "Attach" in its title bar, to make it a tab again. Closing the window ends the terminal.
+  Up to seven can have one at a time. In full screen the tabs stay in the strip.
+- **Size.** Pull the edge between the picture and the terminals up or down.
+- **Hiding.** "Terminal" in the title bar hides them and shows them again, and so does the one under Options. What
+  runs in them goes on. The cross on a tab ends that one, along with what runs in it, and so does `exit`.
+- **Keyboard.** A click into the terminal or into the picture decides which of the two gets the keys. In the
+  terminal, Command-T opens another one and Command-W ends the one in front. On Windows those are Ctrl+Shift+T and
+  Ctrl+Shift+W. Ctrl+Tab goes to the next one on both, and with Shift to the one before.
+- **Copy, paste and find** are Command-C, V and F on a Mac, and Ctrl+Shift+C, V and F on Windows. They use the
+  clipboard of the computer in front of you, so they need no permission. Pasting several lines asks first. A
+  program over there can only put something on your clipboard by itself while the clipboard is shared.
+- **Links** open in the browser on your own computer, but only those to websites.
+
+Terminals end with the visit, and at once when the owner takes the permission back. "Terminal disabled" then lies
+over what they said last. That can still be read, scrolled and copied, and whatever you type goes nowhere. If only
+the [connection drops](#passwords-and-permissions), they go on and show what they missed once the visit is back.
+
+Whoever has a terminal can do whatever the person who shares the computer could do there, such as read and
+delete their files, without anything of it on the screen. Give it to people you trust with that, and think twice
+before you turn it on for everyone new while others get in without a password. On Windows it never has the
+rights of an administrator just because "Administrator prompts" or "Share in the background" is on, only if you
+start BloodDesk itself as administrator. Before anyone has signed in there is no terminal, nor in a visit that
+began then, until all visitors have left once.
 
 `blooddesk --help` lists what it can do in a terminal, such as sharing without a window.
 `blooddesk connect CODE` visits over the internet, like typing the code on Home.

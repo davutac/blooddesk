@@ -1,0 +1,451 @@
+/// Terminals for visitors: which ones are open, and the shells in them. A shell runs on this computer as whoever
+/// shares it, and belongs to one visitor, who can have several.
+///
+/// `serve` in `bd.host` decides who has one, and writes down here what they type. A task for each shell runs it, so
+/// that nothing else waits when it starts slowly or does not want to end.
+namespace bd.shell
+
+/// The most that waits to be typed. A shell that is busy reads nothing.
+const TYPED_MAX: u64 = 4_194_304
+/// The visitor says how much they have taken in after this much of it, which is well before the shell has to wait.
+const TELL_EVERY: u64 = 32_768
+/// And they hear how much of what they typed arrived after this much. Until then they keep it.
+const TELL_TYPED: u64 = 4_096
+/// No shell has the visitor keep more than this. One that tries is cut off.
+const SAID_MAX: u64 = 1_048_576
+const COLS_MAX: u16 = 1_000
+const ROWS_MAX: u16 = 500
+/// How long to wait for the shell to say more: right after it said something or was told something, and otherwise.
+const SOON_US: u64 = 2_000
+const LATER_US: u64 = 10_000
+/// How long it counts as busy after that.
+const BUSY_US: u64 = 200_000
+
+/// The program that a terminal here starts, and where.
+@derive(Eq, Show)
+pub struct Program {
+    pub path: str
+    pub args: Vec<str> = []
+    /// The folder it starts in.
+    pub home: str = ""
+    /// What it finds in its environment besides what is there anyway.
+    pub env: Vec<(str, str)> = []
+}
+
+/// The shell of whoever runs this program, or none if that is the system itself or not certain: nobody gets that much
+/// from here.
+/// Only before there are threads, because of the environment.
+pub fn Program.here() -> Option<Program> needs { std.sys.Env, std.sys.Fs, bd.native.Native } {
+    if bd.native.Native.is_person() == 0 { return .None }
+    if std.os.target() is .Windows { return .Some(for_windows()) }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let path = std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh"
+    // A program without a window is not told which language it is in, and a shell then takes every letter outside of
+    // ASCII for several.
+    let told = ["LC_ALL", "LC_CTYPE", "LANG"].any { name => std.sys.Env.var_non_empty(name).is_some() }
+    // As in a window of Terminal: with the files that set it up, which also know where programs are.
+    .Some(Program { path, args: ["-l"], home, env: if told { [] } else { [("LANG", "en_US.UTF-8")] } })
+}
+
+priv fn for_windows() -> Program needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+    let root = std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"
+    let power = "$root\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    if std.sys.Fs.exists(power) catch { _ => false } { return Program { path: power, args: ["-NoLogo"], home } }
+    Program { path: std.sys.Env.var_non_empty("ComSpec") ?? "$root\\System32\\cmd.exe", home }
+}
+
+/// One terminal, between `serve` and the task that runs its shell.
+priv struct Line {
+    /// Whose it is, as `bd.wire.Visitor.session`, and the connection that they have right now.
+    visit: u32
+    session: u32
+    number: u32
+    cols: u16
+    rows: u16
+    /// A task runs its shell.
+    runs: bool = false
+    /// What was typed, and the shell has not got yet.
+    typed: Vec<u8> = []
+    /// How much was typed since the start, and how much of that the visitor knows to have arrived.
+    heard: u64 = 0
+    told: u64 = 0
+    /// They wait to be told, as at the start and on every new connection.
+    asks: bool = true
+    /// What the shell said, from byte `seen` on. The visitor has taken in everything before that.
+    kept: Vec<u8> = []
+    seen: u64 = 0
+    /// The visitor was sent everything before this one.
+    sent: u64 = 0
+    over: Option<bd.wire.TerminalEnd> = .None
+    /// That was sent, too.
+    sent_over: bool = false
+}
+
+/// There is something to send.
+priv fn Line.waits(l: Line) -> bool {
+    l.asks || l.heard >= l.told + TELL_TYPED || l.sent < l.seen + l.kept.len() || l.over.is_some() && !l.sent_over
+}
+
+/// All terminals that are open here.
+pub struct Board { lines: Vec<Line> = [] }
+
+/// What the task of a shell has to do next.
+pub struct Turn {
+    pub cols: u16
+    pub rows: u16
+    pub typed: Vec<u8>
+    /// How much the shell may say now.
+    pub room: u64
+}
+
+priv fn Board.at(b: Board, visit: u32, number: u32) -> Option<u64> { b.lines.find_index { l => l.visit == visit && l.number == number } }
+
+/// Opens terminal `number` for a visitor, next to those they have. They ask again when the connection was lost before
+/// they knew that it is there. Answers false where they have as many as anyone gets.
+pub fn Board.open(mut b: Board, visit: u32, session: u32, number: u32, cols: u16, rows: u16) -> bool {
+    if b.at(visit, number).is_some() {
+        b.resize(visit, number, cols, rows)
+        return true
+    }
+    let theirs: u64 = 0
+    for l in b.lines { if l.visit == visit { theirs += 1 } }
+    if theirs >= bd.wire.TERMINALS_MAX { return false }
+    b.lines.push(Line { visit, session, number, cols: std.num.clamp(cols, 2, COLS_MAX), rows: std.num.clamp(rows, 1, ROWS_MAX) })
+    true
+}
+
+pub fn Board.resize(mut b: Board, visit: u32, number: u32, cols: u16, rows: u16) {
+    if b.at(visit, number) is .Some(i) {
+        b.lines[i].cols = std.num.clamp(cols, 2, COLS_MAX)
+        b.lines[i].rows = std.num.clamp(rows, 1, ROWS_MAX)
+    }
+}
+
+/// Half of what was pasted could be another command, so what is too much is left out as a whole.
+pub fn Board.type(mut b: Board, visit: u32, number: u32, data: [u8]) {
+    let .Some(i) = b.at(visit, number) else { return }
+    if b.lines[i].typed.len() + data.len() <= TYPED_MAX { b.lines[i].typed.push_bytes(data) }
+    b.lines[i].heard += data.len()
+}
+
+/// The visitor has taken in everything before byte `bytes`. On another connection than before, they get the rest
+/// again, and hear how much of what they typed arrived. Answers whether there is such a terminal.
+pub fn Board.seen(mut b: Board, visit: u32, session: u32, number: u32, bytes: u64) -> bool {
+    let .Some(i) = b.at(visit, number) else { return false }
+    let l: view Line = b.lines[i]
+    let end = l.seen + l.kept.len()
+    // They cannot have seen what nobody said yet, nor give back what they took.
+    let seen = std.num.clamp(bytes, l.seen, end)
+    let moved = l.session != session
+    let gone = seen - l.seen
+    let rest = l.kept[gone..].to_vec()
+    b.lines[i].kept = rest
+    b.lines[i].seen = seen
+    if moved {
+        b.lines[i].session = session
+        b.lines[i].asks = true
+        b.lines[i].sent_over = false
+    }
+    if moved || b.lines[i].sent < seen { b.lines[i].sent = seen }
+    true
+}
+
+pub fn Board.close(mut b: Board, visit: u32, number: u32) { b.lines.retain { l => l.visit != visit || l.number != number } }
+
+/// Ends the terminals of those who may not have one: `may` answers that for a visitor. Answers which ones those were,
+/// as the connection they had and the number.
+pub fn Board.keep_only(mut b: Board, may: |u32| -> bool) -> Vec<(u32, u32)> {
+    let out = [(l.session, l.number) for l in b.lines if !may(l.visit)]
+    if !out.is_empty() { b.lines.retain { l => !out.contains((l.session, l.number)) } }
+    out
+}
+
+/// The terminals that nobody runs yet, as visitor and number. From now on whoever asked does.
+pub fn Board.take_new(mut b: Board) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for l in mut b.lines {
+        if !l.runs { out.push((l.visit, l.number)) }
+        l.runs = true
+    }
+    out
+}
+
+/// What to do for this terminal now. None once nobody wants it any more. What was typed stays here until the shell is
+/// `ready` for it.
+pub fn Board.turn(mut b: Board, visit: u32, number: u32, ready: bool) -> Option<Turn> {
+    let i = b.at(visit, number)?
+    let typed: Vec<u8> = if ready { std.mem.take(mut b.lines[i].typed) } else { [] }
+    let l: view Line = b.lines[i]
+    let waiting = l.kept.len()
+    .Some(Turn { cols: l.cols, rows: l.rows, typed, room: if waiting < bd.wire.TERMINAL_AHEAD { bd.wire.TERMINAL_AHEAD - waiting } else { 0 } })
+}
+
+/// The shell said something.
+pub fn Board.say(mut b: Board, visit: u32, number: u32, data: [u8]) {
+    if b.at(visit, number) is .Some(i) { b.lines[i].kept.push_bytes(data) }
+}
+
+/// The shell has ended.
+pub fn Board.finish(mut b: Board, visit: u32, number: u32, why: bd.wire.TerminalEnd) {
+    if b.at(visit, number) is .Some(i) { b.lines[i].over = .Some(why) }
+}
+
+/// The connection that something is there to be sent through for this terminal.
+pub fn Board.waits(b: Board, visit: u32, number: u32) -> Option<u32> {
+    let l: view Line = b.lines[b.at(visit, number)?]
+    if l.waits() { .Some(l.session) } else { .None }
+}
+
+/// What to send next for this terminal, and through which connection. The end comes after everything that was said.
+/// The terminal stays until the visitor knows of it, as all of this may get lost with the connection.
+pub fn Board.next(mut b: Board, visit: u32, number: u32) -> Option<(u32, bd.wire.Msg)> {
+    let i = b.at(visit, number)?
+    let l: view Line = b.lines[i]
+    let session = l.session
+    if l.asks || l.heard >= l.told + TELL_TYPED {
+        let bytes = l.heard
+        b.lines[i].asks = false
+        b.lines[i].told = bytes
+        return .Some((session, .TerminalSeen { number, bytes }))
+    }
+    let from = l.sent - l.seen
+    if from < l.kept.len() {
+        let data = l.kept[from..].to_vec()
+        b.lines[i].sent += data.len()
+        return .Some((session, .TerminalBytes { number, data }))
+    }
+    if l.sent_over { return .None }
+    let why = l.over?
+    b.lines[i].sent_over = true
+    .Some((session, .TerminalOver { number, why }))
+}
+
+/// The visitor's end of a terminal, between the window and the connection: what is on its way in both directions. It
+/// outlives a connection that is lost.
+pub struct Pipe {
+    pub number: u32
+    /// Neither side has ended it.
+    open: bool = true
+    /// The other computer was asked for it, and it said something about it since.
+    asked: bool = false
+    known: bool = false
+    cols: u16 = 80
+    rows: u16 = 24
+    /// The other computer does not know this size yet.
+    resized: bool = false
+    /// What was typed, from byte `arrived` on. The other computer has everything before that.
+    typed: Vec<u8> = []
+    arrived: u64 = 0
+    /// How much of `typed` is on its way through this connection.
+    passed: u64 = 0
+    /// Whether some of it still arrived through the last connection is not known yet.
+    unsure: bool = false
+    /// What arrived, and the window has not taken yet.
+    said: Vec<u8> = []
+    /// How much arrived and how much of that the window took, since the start, and what the other computer knows of it.
+    came: u64 = 0
+    taken: u64 = 0
+    told_taken: u64 = 0
+    /// It is over, and the other computer has not said yet that it is there, too. `parted`: it was told so.
+    ending: bool = false
+    parted: bool = false
+    /// Why it ended there, until the window knows.
+    over: Option<bd.wire.TerminalEnd> = .None
+}
+
+/// Those of one visit.
+pub struct Pipes {
+    /// The number of the last one that was opened. No other one gets it, also in the next visit.
+    last: u32 = 0
+    all: Vec<Pipe> = []
+}
+
+/// Opens a new terminal and answers its number.
+pub fn Pipes.start(mut p: Pipes, cols: u16, rows: u16) -> u32 {
+    p.last += 1
+    p.all.push(Pipe { number: p.last, cols, rows })
+    p.last
+}
+
+/// Forgets them when a visit is over.
+pub fn Pipes.reset(mut p: Pipes) { p.all.clear() }
+
+/// Does something with one of them, if it is still there.
+pub fn Pipes.at(mut p: Pipes, number: u32, what: |mut Pipe| -> ()) {
+    if p.all.find_index({ x => x.number == number }) is .Some(i) { what(mut p.all[i]) }
+}
+
+pub fn Pipe.resize(mut p: Pipe, cols: u16, rows: u16) {
+    if (cols, rows) == (p.cols, p.rows) { return }
+    p.resized = true
+    p.cols = cols
+    p.rows = rows
+}
+
+pub fn Pipe.type(mut p: Pipe, data: [u8]) {
+    if p.open && p.typed.len() + data.len() <= TYPED_MAX { p.typed.push_bytes(data) }
+}
+
+/// The other computer has got everything that was typed before byte `bytes`. The rest goes there again on a new
+/// connection.
+pub fn Pipe.reach(mut p: Pipe, bytes: u64) {
+    p.known = true
+    let gone = std.num.clamp(bytes, p.arrived, p.arrived + p.typed.len()) - p.arrived
+    let rest = p.typed[gone..].to_vec()
+    p.typed = rest
+    p.arrived += gone
+    p.passed = if p.unsure { 0 } else { p.passed - std.num.min(gone, p.passed) }
+    p.unsure = false
+}
+
+/// Nobody here wants it any more, nor what it still had to say.
+pub fn Pipe.stop(mut p: Pipe) {
+    p.over = .None
+    p.said.clear()
+    p.leave()
+}
+
+priv fn Pipe.leave(mut p: Pipe) {
+    if !p.open { return }
+    p.open = false
+    p.typed.clear()
+    // One that the other computer never heard of is no news.
+    p.ending = p.asked
+}
+
+/// Takes in what the shell said.
+pub fn Pipe.hear(mut p: Pipe, data: [u8]) {
+    p.known = true
+    if !p.open { return }
+    if p.said.len() + data.len() > SAID_MAX {
+        p.stop()
+        p.over = .Some(.Failed)
+        return
+    }
+    p.said.push_bytes(data)
+    p.came += data.len()
+}
+
+/// The other computer says that it is over. It keeps that in mind until it hears that this arrived, and then answers
+/// with `Closed`.
+pub fn Pipe.end(mut p: Pipe, why: bd.wire.TerminalEnd) {
+    if p.open {
+        p.leave()
+        p.over = .Some(why)
+    } else if why is .Closed { p.ending = false }
+}
+
+/// There is nothing left to say about it, on either side.
+priv fn Pipe.is_done(p: Pipe) -> bool { !p.open && !p.ending && p.over.is_none() }
+
+priv fn Pipe.owes(p: Pipe) -> bool { p.open && p.taken >= p.told_taken + TELL_EVERY }
+
+/// What the shell said since the last time, for the window, and why it is over, once it is.
+pub fn Pipes.take(mut p: Pipes, number: u32) -> (Vec<u8>, Option<bd.wire.TerminalEnd>) {
+    let .Some(i) = p.all.find_index({ x => x.number == number }) else { return ([], .None) }
+    let said = std.mem.take(mut p.all[i].said)
+    p.all[i].taken += said.len()
+    let over = p.all[i].over.take()
+    p.all.retain { x => !x.is_done() }
+    (said, over)
+}
+
+/// The other computer may be waiting to hear how much of something was taken.
+pub fn Pipes.owe(p: Pipes) -> bool { p.all.any { x => x.owes() } }
+
+/// What to tell the other computer now. `again` is for the first time on a new connection: the terminals go on there
+/// with what did not arrive before.
+pub fn Pipes.news(mut p: Pipes, again: bool) -> Vec<bd.wire.Msg> {
+    let out: Vec<bd.wire.Msg> = []
+    for x in mut p.all { x.tell(again, mut out) }
+    p.all.retain { x => !x.is_done() }
+    out
+}
+
+priv fn Pipe.tell(mut p: Pipe, again: bool, mut out: Vec<bd.wire.Msg>) {
+    let (number, cols, rows) = (p.number, p.cols, p.rows)
+    if !p.open {
+        if p.ending && (again || !p.parted) { out.push(.TerminalOver { number, why: .Closed }) }
+        p.parted = true
+        return
+    }
+    // What was under way when the connection was lost may have arrived or not, also the wish for a terminal.
+    let back = again && p.asked
+    if !p.asked || back || p.resized { out.push(.Terminal { number, cols, rows, opens: !p.known && (back || !p.asked) }) }
+    if back {
+        p.told_taken = p.came
+        out.push(.TerminalSeen { number, bytes: p.came })
+        p.unsure = true
+    }
+    p.asked = true
+    p.resized = false
+    if !p.unsure && p.passed < p.typed.len() {
+        out.push(.TerminalBytes { number, data: p.typed[p.passed..].to_vec() })
+        p.passed = p.typed.len()
+    }
+    if p.owes() {
+        p.told_taken = p.taken
+        out.push(.TerminalSeen { number, bytes: p.taken })
+    }
+}
+
+/// Runs the shell of one terminal until it ends or nobody wants it any more. `turn` is `Board.turn`, and `say` takes
+/// what the shell says and passes it on. Answers why it ended.
+pub fn run(p: Program, turn: |bool| -> Option<Turn>, say: |[u8]| -> ()) -> bd.wire.TerminalEnd needs { bd.native.System } {
+    let .Some(first) = turn(true) else { return .Closed }
+    let size = (first.cols, first.rows)
+    let .Some(shell) = start(p, size) else { return .Failed }
+    defer { let _ = shell.kill_and_close() }
+    let typed = move first.typed
+    let heard = std.bytes.Bytes.new()
+    let stirred_us = bd.link.now_us()
+    loop {
+        // A shell that takes nothing any more is about to end, and may still have something to say.
+        if (try shell.send(typed)).is_err() { shell.clear_tx() }
+        let .Some(now) = turn(!shell.has_pending_tx()) else { return .Closed }
+        if (now.cols, now.rows) != size {
+            size = (now.cols, now.rows)
+            let _ = try shell.resize(grid(size), .None)
+        }
+        let room = now.room
+        while room > 0 {
+            heard.clear()
+            let got = shell.poll_read(mut heard) catch { _ => ui.terminal.PollRead.Eof }
+            if !heard.is_empty() {
+                say(heard)
+                stirred_us = bd.link.now_us()
+                room = if room > heard.len() { room - heard.len() } else { 0 }
+            }
+            match got {
+                .Ready(_) => {}
+                .Pending => break
+                .Eof => return .Finished
+            }
+        }
+        typed = move now.typed
+        if !typed.is_empty() {
+            stirred_us = bd.link.now_us()
+            continue
+        }
+        let nap = if bd.link.now_us() < stirred_us + BUSY_US { SOON_US } else { LATER_US }
+        std.tasks.sleep(std.time.nanos(nap * 1_000)) catch { _ => return .Closed }
+    }
+}
+
+priv fn grid(size: (u16, u16)) -> vt.GridSize { vt.GridSize.new(size.1.to_u64(), size.0.to_u64()) }
+
+/// A folder that is gone is no reason to have no shell.
+priv fn start(p: Program, size: (u16, u16)) -> Option<ui.terminal.LocalSession> needs { pty.PtySys, std.os.Libc } {
+    match start_in(p, p.home, size) {
+        .Some(shell) => .Some(shell)
+        .None => start_in(p, "", size)
+    }
+}
+
+priv fn start_in(p: Program, home: str, size: (u16, u16)) -> Option<ui.terminal.LocalSession> needs { pty.PtySys, std.os.Libc } {
+    // What is meant for this program is nothing to a shell, and one of them is a password. The others are about the
+    // terminal that this program may have been started in.
+    let not_these: Vec<str> = ["BLOODDESK_PASSWORD", "BLOODDESK_HOME", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID"]
+    (try ui.terminal.LocalSession.spawn_with_env(p.path, p.args, home, grid(size), p.env, .None, move not_these)).ok()
+}

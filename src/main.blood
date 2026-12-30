@@ -22,7 +22,7 @@ BLOODDESK_HOME, when set, is where settings are kept.
 """
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Online, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Online, ui.WindowHost } {
         let args = std.os.args()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
         if verb == "" {
@@ -95,7 +95,7 @@ priv fn open_host_config(home: str) -> bd.config.HostConfig needs { std.sys.Fs, 
 priv fn window(move start: bd.app.Start) -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
     let home = start.home.take() ?? bd.config.folder()
     let config = open_host_config(home) catch { _ => return say("cannot write to $home") }
-    let desk = bd.host.Desk.new(move config, bd.host.computer_name())
+    let desk = bd.host.Desk.new(move config, bd.host.computer_name(), bd.shell.Program.here())
     defer desk.close()
     start.home = .Some(home)
     start.host.gives_way = true
@@ -111,7 +111,7 @@ priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std
     let config = bd.config.load_host(home)
     // Without its identity this would be another computer to everyone who knows it. The window makes one.
     if bd.config.bytes32(config.seed).is_none() { return 1 }
-    let desk = bd.host.Desk.new(move config, bd.host.computer_name())
+    let desk = bd.host.Desk.new(move config, bd.host.computer_name(), bd.shell.Program.here())
     defer desk.close()
     let round: u64 = 0
     scope {
@@ -190,7 +190,7 @@ priv fn update() -> u8 needs { bd.native.Native, std.sys.Process, std.sys.Stdio 
 priv fn host() -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Env, std.sys.Stdio } {
     bd.native.Native.stay_hidden(0)
     let config = open_host_config(bd.config.folder()) catch { _ => return say("cannot write to ${bd.config.folder()}") }
-    let desk = bd.host.Desk.new(move config, bd.host.computer_name())
+    let desk = bd.host.Desk.new(move config, bd.host.computer_name(), bd.shell.Program.here())
     defer desk.close()
     let failed = false
     scope {

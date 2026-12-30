@@ -43,7 +43,12 @@ pub const ALLOW_MOUSE: u8 = 1
 pub const ALLOW_KEYBOARD: u8 = 2
 pub const ALLOW_CLIPBOARD: u8 = 4
 pub const ALLOW_AUDIO: u8 = 8
-pub const ALLOW_ALL: u8 = 15
+/// A shell, as whoever shares the computer. It is not among what `Msg.Uses` leaves out: whoever wants none opens none.
+pub const ALLOW_TERMINAL: u8 = 128
+pub const ALLOW_ALL: u8 = 143
+/// What someone new may do until the owner decides. Not the terminal: a command can do more than one sees, and what it
+/// did stays after the visit.
+pub const ALLOW_USUAL: u8 = 15
 /// People switch these two as one, and what `Msg.Act` and `Msg.Type` ask for comes along. They stay two bits,
 /// because older versions know them as such, and because the mouse alone can be taken.
 pub const ALLOW_CONTROL: u8 = 3
@@ -98,6 +103,12 @@ pub const CODECS_HDR: u32 = 24
 pub const OS_MAC: u8 = 1
 pub const OS_WINDOWS: u8 = 2
 
+/// How much of what a shell says goes out before the viewer has taken it in. More would only be in the way of
+/// everything else on the reliable channel, and of Ctrl+C.
+pub const TERMINAL_AHEAD: u64 = 131_072
+/// How many terminals one visitor can have at a time.
+pub const TERMINALS_MAX: u64 = 8
+
 /// Longest text the clipboard sync carries.
 pub const CLIP_MAX: u64 = 4_194_304
 /// Longest reliable message either side accepts.
@@ -139,6 +150,21 @@ pub enum Ending {
     Replaced
     /// The host has not heard from the viewer for a while. It may come back.
     Lost
+}
+
+/// Why there is no terminal any more, or none to begin with.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum TerminalEnd {
+    /// The shell has ended, as after `exit`.
+    Finished
+    /// The visitor does not want it any more.
+    Closed
+    /// The owner does not allow it.
+    Denied
+    /// The shell does not start.
+    Failed
+    /// Nobody there knows of it, as after a restart.
+    Gone
 }
 
 /// Of a display, in pixels. Without a width it stands for the display's own size.
@@ -231,6 +257,17 @@ pub enum Msg {
     Sights { at: u32, all: Vec<Sight> }
     // Back: the ones that a visitor may see from now on.
     Reveal { session: u32, screens: bd.config.Screens }
+    // Viewer to host: how large one of its terminals is. With `opens` it wants a new one, whose number is higher than
+    // that of any before.
+    Terminal { number: u32, cols: u16, rows: u16, opens: bool }
+    // Both ways: what is typed in it, and what the shell says.
+    TerminalBytes { number: u32, data: Vec<u8> }
+    // Both ways: how much of those arrived, counted from the start. After a lost connection both go on from there,
+    // the viewer first.
+    TerminalSeen { number: u32, bytes: u64 }
+    // Both ways. Whoever hears it says so with the same message, and the host answers that with `Closed`. Until then
+    // it is said again after a lost connection.
+    TerminalOver { number: u32, why: TerminalEnd }
 }
 
 /// Switches `bit`, which may be several that belong together. It counts as on when all of them are.
@@ -323,7 +360,7 @@ pub fn after(a: u32, b: u32) -> bool {
 
 /// Whether a character only steers the ones around it, or does not show at all. With these one name could look
 /// like another, or turn around the words that follow it.
-priv fn is_unseen(c: u32) -> bool {
+pub fn is_unseen(c: u32) -> bool {
     c < 0x20 || c >= 0x7F && c < 0xA0 || c == 0xAD || c == 0x61C || c == 0x180E || c >= 0x200B && c <= 0x200F ||
         c >= 0x2028 && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c == 0x3164 || c == 0xFEFF || c >= 0xFFF9 && c <= 0xFFFB ||
         c >= 0xE0000 && c <= 0xE0FFF

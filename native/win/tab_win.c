@@ -84,7 +84,7 @@ static BOOL is_late(double now) {
 
 // Its place in the band.
 static BOOL find_home(void) {
-    HWND w = bd_tabs_window();
+    HWND w = bd_window_at(at.window);
     POINT corner = {0, 0};
     if (at.w <= 0 || !w || !IsWindowVisible(w) || IsIconic(w) || !ClientToScreen(w, &corner)) return FALSE;
     k = GetDpiForWindow(w) / 96.0;
@@ -173,9 +173,9 @@ uint32_t bd_tab(uint32_t what, const BdTabAt *to, const uint8_t *text, size_t le
         }
         scale = 0;
     }
-    if (wcscmp(title, called) || look.wide != wide || look.live != (to->live != 0) || look.minutes != to->minutes) scale = 0;
+    if (wcscmp(title, called) || look.wide != wide || look.live != (to->live != 0) || look.shell != (to->shell != 0) || look.minutes != to->minutes) scale = 0;
     wcscpy(title, called);
-    look.wide = wide, look.live = to->live != 0, look.minutes = to->minutes, at = *to;
+    look.wide = wide, look.live = to->live != 0, look.shell = to->shell != 0, look.minutes = to->minutes, at = *to;
     if (what != doing) turn_to(what);
     if (comes) {
         shows = TRUE;

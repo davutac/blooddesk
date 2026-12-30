@@ -50,6 +50,13 @@ uint32_t bd_as_admin(const WCHAR *words) {
     return code;
 }
 
+void bd_open_link(const uint8_t *url, size_t len) {
+    WCHAR to[2048];
+    int n = len && len < ARRAYSIZE(to) ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)url, (int)len, to, ARRAYSIZE(to) - 1) : 0;
+    to[n] = 0;
+    if (n) ShellExecuteW(NULL, L"open", to, NULL, NULL, SW_SHOWNORMAL);
+}
+
 // The network's name for it is the only one Windows has.
 uint32_t bd_name(uint8_t *buf, size_t len) {
     (void)buf, (void)len;

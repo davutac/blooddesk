@@ -71,10 +71,10 @@ struct Visual { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Visua
 struct Target { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Target *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Target *); ULONG (STDMETHODCALLTYPE *Release)(Target *); HRESULT (STDMETHODCALLTYPE *SetRoot)(Target *, Visual *); } *lpVtbl; };
 struct Composer { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Composer *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Composer *); ULONG (STDMETHODCALLTYPE *Release)(Composer *); HRESULT (STDMETHODCALLTYPE *Commit)(Composer *); void *others[2]; HRESULT (STDMETHODCALLTYPE *CreateTargetForHwnd)(Composer *, HWND, BOOL, Target **); HRESULT (STDMETHODCALLTYPE *CreateVisual)(Composer *, Visual **); } *lpVtbl; };
 
-// A window of the toolkit, with what this file adds to it. Other threads read the first four.
+// A window of the toolkit, with what this file adds to it. Other threads read the first five.
 typedef struct {
     HWND window;
-    volatile LONG room_w, room_h, room_top; // its inside, and how much of that the band takes
+    volatile LONG room_w, room_h, room_top, room_low; // its inside, and how much of that is above and under the picture
     uint32_t front;                // the view in front, or 0
     Target *under;
     Visual *visual;
@@ -83,6 +83,9 @@ typedef struct {
     BOOL toolkit_presses, over_picture;
     BOOL untouched;                // the view in front has not been clicked since it came there
     BOOL covered;                  // the toolkit shows something over it, and has the mouse and the keyboard
+    uint32_t below;                // what the picture leaves to the toolkit under it, in points
+    BOOL typing;                   // what is there has the keyboard
+    BOOL taken_back;               // a click into the picture took it, and nobody knows yet
     POINT pressed_at;              // the last left click that went to the toolkit, and when
     LONG pressed_ms;
     HWND corner;                   // the button that leaves full screen
@@ -92,13 +95,14 @@ typedef struct {
     ULONGLONG corner_at, corner_until;
     BOOL moved;                    // by its owner, just now
     RECT moved_from;
-    LONG dropped;                  // where it was let go over the tabs, and one more
+    uint32_t home, home_top, home_high; // where it may be let go to become a tab again: in which window, and there, in points
+    LONG dropped;                  // where that was, and one more
 } Win;
 
-static Win wins[BD_VIEWS + 1]; // the first has the tabs
+static Win wins[BD_WINDOWS]; // the first has the tabs
 
 static Win *win_of(HWND w) {
-    for (uint32_t i = 0; w && i <= BD_VIEWS; i++)
+    for (uint32_t i = 0; w && i < BD_WINDOWS; i++)
         if (wins[i].window == w) return &wins[i];
     return NULL;
 }
@@ -172,12 +176,12 @@ static void draw(Pane *p) {
     // There was one, and `bd_view_clear` took it.
     if (!p->picture && p->drawn) draw_black(p);
     if (!p->picture) return;
-    LONG w = o->room_w, h = o->room_h, top = o->room_top;
-    if (w < 1 || h <= top) return;
+    LONG w = o->room_w, h = o->room_h, top = o->room_top, room = h - top - o->room_low;
+    if (w < 1 || room < 1) return;
     if (!suit_chain(p, w, h)) return;
-    BdRect r = rect_in(p, w, h - top);
+    BdRect r = rect_in(p, w, room);
     if (r.w < 1 || r.h < 1) return;
-    double x0 = fmax(r.x, 0), y0 = fmax(r.y, 0), x1 = fmin(r.x + r.w, w), y1 = fmin(r.y + r.h, h - top);
+    double x0 = fmax(r.x, 0), y0 = fmax(r.y, 0), x1 = fmin(r.x + r.w, w), y1 = fmin(r.y + r.h, room);
     double kx = p->picture_w / r.w, ky = p->picture_h / r.h;
     ID3D11Texture2D *back = NULL;
     if (FAILED(IDXGISwapChain1_GetBuffer(p->chain, 0, &IID_ID3D11Texture2D, (void **)&back))) return;
@@ -716,7 +720,7 @@ static void on_key(Pane *p, HWND w, UINT msg, WPARAM vk, LPARAM lp) {
 
 // A window over the picture. bd_corner.h says when it shows.
 static Win *win_under(HWND corner) {
-    for (uint32_t i = 0; i <= BD_VIEWS; i++)
+    for (uint32_t i = 0; i < BD_WINDOWS; i++)
         if (wins[i].corner == corner) return &wins[i];
     return NULL;
 }
@@ -849,7 +853,7 @@ static void settle_corner(Win *o) {
 
 static BOOL locate(const Win *o, Pane *p, int px, int py, uint32_t *x, uint32_t *y) {
     AcquireSRWLockExclusive(&p->lock);
-    double w = o->room_w, h = o->room_h - o->room_top;
+    double w = o->room_w, h = o->room_h - o->room_top - o->room_low;
     p->mouse_x = px, p->mouse_y = py - o->room_top;
     BdRect r = rect_in(p, w, h);
     if (p->view.scale >= 10 && (r.w > w || r.h > h)) draw(p);
@@ -874,10 +878,17 @@ static BOOL is_stray(const Win *o, uint32_t b, POINT at) {
         && abs(at.x - o->pressed_at.x) <= GetSystemMetrics(SM_CXDOUBLECLK) && abs(at.y - o->pressed_at.y) <= GetSystemMetrics(SM_CYDOUBLECLK);
 }
 
+// Who composes characters. Over there the other computer does.
+static void settle_ime(const Win *o) { ImmAssociateContextEx(o->window, NULL, o->front && !o->typing ? 0 : IACE_DEFAULT); }
+
 static void on_button(Win *o, Pane *p, uint32_t b, BOOL down, LPARAM lp) {
     if (down) {
         if (is_stray(o, b, (POINT){GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return;
         o->untouched = FALSE;
+        if (o->typing) {
+            o->typing = FALSE, o->taken_back = TRUE;
+            settle_ime(o);
+        }
     }
     uint32_t x = 0, y = 0;
     BOOL inside = locate(o, p, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &x, &y);
@@ -893,16 +904,18 @@ static void on_button(Win *o, Pane *p, uint32_t b, BOOL down, LPARAM lp) {
     }
 }
 
-// The click that brings the window to the front is meant for the window, and does nothing over there. The
-// band takes it as always.
-static BOOL is_first_click(const Win *o, POINT at) { return o->front && GetForegroundWindow() != o->window && at.y >= o->room_top; }
+static BOOL is_over_picture(const Win *o, POINT at) { return at.y >= o->room_top && at.y < o->room_h - o->room_low; }
+
+// The click that brings the window to the front is meant for the window, and does nothing over there. What is
+// above and under the picture takes it as always.
+static BOOL is_first_click(const Win *o, POINT at) { return o->front && GetForegroundWindow() != o->window && is_over_picture(o, at); }
 
 // Mouse messages that belong to the picture. Answers whether this was one.
 static BOOL on_mouse(Win *o, Pane *p, UINT msg, WPARAM wp, LPARAM lp) {
     POINT at = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     BOOL wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
     if (wheel) ScreenToClient(o->window, &at);
-    BOOL mine = p->buttons || (!o->toolkit_presses && at.y >= o->room_top);
+    BOOL mine = p->buttons || (!o->toolkit_presses && is_over_picture(o, at));
     if (mine && !o->over_picture) CallWindowProcW(theirs, o->window, WM_MOUSELEAVE, 0, 0); // or a tab stays lit
     o->over_picture = mine;
     if (!mine) return FALSE;
@@ -931,8 +944,9 @@ static void measure(Win *o) {
     if (IsIconic(w) || !GetClientRect(w, &r)) return;
     InterlockedExchange(&o->room_w, r.right);
     InterlockedExchange(&o->room_h, r.bottom);
-    // Full screen has no band: the picture gets everything.
+    // Full screen has no band: the picture gets everything but what is under it.
     InterlockedExchange(&o->room_top, is_full(w) ? 0 : (LONG)lround(band * unit(o)));
+    InterlockedExchange(&o->room_low, (LONG)lround(o->below * unit(o)));
     settle_corner(o);
 }
 
@@ -1012,18 +1026,23 @@ static BOOL is_seen(HWND w) {
     return IsWindowVisible(w) && !IsIconic(w) && !cloaked && !(GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT);
 }
 
-// Where the mouse is on the band of tabs, in points, unless another window than `moving` lies over it there.
+void bd_window_home(uint32_t window, uint32_t home, uint32_t top, uint32_t high) {
+    if (window < BD_WINDOWS && home < BD_WINDOWS) wins[window].home = home, wins[window].home_top = top, wins[window].home_high = high;
+}
+
+// Where the mouse is among the tabs that `moving` belongs to, in points, unless another window lies over them there.
 // -1: elsewhere.
-static LONG over_tabs(HWND moving) {
-    Win *tabs = &wins[0];
+static LONG over_tabs(const Win *moving) {
+    const Win *tabs = &wins[moving->home];
     POINT at, in;
     RECT r;
-    if (!tabs->window || !is_seen(tabs->window) || !GetCursorPos(&at)) return -1;
+    if (!moving->home_high || !tabs->window || !is_seen(tabs->window) || !GetCursorPos(&at)) return -1;
     in = at;
     ScreenToClient(tabs->window, &in);
-    if (in.x < 0 || in.x >= tabs->room_w || in.y < 0 || in.y >= tabs->room_top) return -1;
+    double y = in.y / unit(tabs) - moving->home_top;
+    if (in.x < 0 || in.x >= tabs->room_w || y < 0 || y >= moving->home_high) return -1;
     for (HWND w = GetTopWindow(NULL); w; w = GetWindow(w, GW_HWNDNEXT)) {
-        if (w == moving || !is_seen(w) || !GetWindowRect(w, &r) || !PtInRect(&r, at)) continue;
+        if (w == moving->window || !is_seen(w) || !GetWindowRect(w, &r) || !PtInRect(&r, at)) continue;
         return w == tabs->window ? (LONG)lround(in.x / unit(tabs)) : -1;
     }
     return -1;
@@ -1033,17 +1052,17 @@ static void put_down(Win *o) {
     RECT now;
     if (o == wins || !o->moved || !GetWindowRect(o->window, &now)) return;
     // Escape brings it back to where it was.
-    if (now.left != o->moved_from.left || now.top != o->moved_from.top) o->dropped = over_tabs(o->window) + 1;
+    if (now.left != o->moved_from.left || now.top != o->moved_from.top) o->dropped = over_tabs(o) + 1;
 }
 
 int32_t bd_window_dropped(uint32_t window) {
-    if (window > BD_VIEWS) return -1;
+    if (window >= BD_WINDOWS) return -1;
     int32_t at = (int32_t)wins[window].dropped - 1;
     wins[window].dropped = 0;
     return at;
 }
 
-HWND bd_tabs_window(void) { return wins[0].window; }
+HWND bd_window_at(uint32_t window) { return window < BD_WINDOWS ? wins[window].window : NULL; }
 
 // The system shows how a window closes by itself.
 void bd_window_fold(uint32_t window) { (void)window; }
@@ -1073,7 +1092,7 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     Pane *p = o->front && !o->covered ? &panes[o->front] : NULL;
     switch (msg) {
         case SHOW:
-            for (uint32_t i = 0; i <= BD_VIEWS; i++) bring_forward(&wins[i]);
+            for (uint32_t i = 0; i < BD_WINDOWS; i++) bring_forward(&wins[i]);
             return 0;
         case CURSOR: {
             Pane *q = pane_of((uint32_t)wp);
@@ -1120,11 +1139,11 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!(lp & 1 << 30)) toggle_full(o);
                 return 0;
             }
-            if (!p) break;
+            if (!p || o->typing) break;
             on_key(p, w, msg, wp, lp);
             return 0;
         case WM_CHAR: case WM_SYSCHAR: case WM_DEADCHAR: case WM_SYSDEADCHAR: case WM_UNICHAR:
-            if (!p) break;
+            if (!p || o->typing) break;
             return 0;
         case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK: case WM_MOUSEMOVE: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
         case WM_RBUTTONDBLCLK: case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK: case WM_XBUTTONDOWN: case WM_XBUTTONUP: case WM_XBUTTONDBLCLK:
@@ -1245,7 +1264,7 @@ static BOOL settle_in(Win *o) {
 }
 
 void bd_window_new(uint32_t window, uint32_t at_mouse) {
-    if (!window || window > BD_VIEWS || !settle_in(wins)) return;
+    if (!window || window >= BD_WINDOWS || !settle_in(wins)) return;
     look(wins[0].window);
     forget(&wins[window]);
     awaited = &wins[window], awaited_by_mouse = at_mouse != 0;
@@ -1253,7 +1272,7 @@ void bd_window_new(uint32_t window, uint32_t at_mouse) {
 }
 
 int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
-    if (window > BD_VIEWS) return 0;
+    if (window >= BD_WINDOWS) return 0;
     if (view > BD_VIEWS) view = 0;
     Win *o = &wins[window];
     if (!settle_in(o)) return 0;
@@ -1269,7 +1288,7 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
         if (other) {
             put_away(view);
             other->front = 0;
-            ImmAssociateContextEx(other->window, NULL, IACE_DEFAULT);
+            settle_ime(other);
             // One picture cannot be on two layers.
             bring_forward(other);
             settle_corner(other);
@@ -1278,10 +1297,27 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
         if (view) InterlockedExchange(&panes[view].at, (LONG)window + 1);
         o->over_picture = FALSE;
         o->untouched = TRUE;
-        // The other computer composes its own characters.
-        ImmAssociateContextEx(o->window, NULL, view ? 0 : IACE_DEFAULT);
+        settle_ime(o);
     }
     return bring_forward(o);
+}
+
+int32_t bd_view_split(uint32_t window, uint32_t below, uint32_t typing) {
+    if (window >= BD_WINDOWS || !settle_in(&wins[window])) return -1;
+    Win *o = &wins[window];
+    if (o->below != below) {
+        o->below = below;
+        measure(o);
+        if (o->front) draw_again(&panes[o->front]);
+    }
+    // The click came first, and the program is only now told of it.
+    BOOL now = typing && !o->taken_back;
+    o->taken_back = FALSE;
+    if (o->typing == now) return now;
+    o->typing = now;
+    if (o->front && now) let_go(&panes[o->front]);
+    settle_ime(o);
+    return now;
 }
 
 void bd_view_pick(uint32_t view, uint32_t what, uint32_t value) {
@@ -1295,7 +1331,7 @@ BOOL bd_view_in_front(uint32_t view) {
 
 int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to) {
     band = height;
-    if (window > BD_VIEWS) return 0;
+    if (window >= BD_WINDOWS) return 0;
     Win *o = &wins[window];
     o->strip_from = from, o->strip_to = to;
     if (!settle_in(o)) return 0;
@@ -1304,7 +1340,7 @@ int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to) {
 }
 
 void bd_window(uint32_t window, uint32_t what) {
-    if (window > BD_VIEWS || !settle_in(&wins[window])) return;
+    if (window >= BD_WINDOWS || !settle_in(&wins[window])) return;
     Win *o = &wins[window];
     HWND w = o->window;
     if (what == BD_RAISE) {

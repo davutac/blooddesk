@@ -399,6 +399,12 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
         w.input_with(mut said, ev, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
             match m {
                 .Options { sheet, .. } => s.push("menu $sheet")
+                .Terminal { tab } => s.push("terminal $tab")
+                .MoveTerminal { tab, number, ev } => { if ev.kind is .Start { s.push("pick $tab $number") } }
+                .NewTerminal { tab } => s.push("new terminal $tab")
+                .PickTerminal { tab, number } => s.push("pick $tab $number")
+                .EndTerminal { tab, number } => s.push("end $tab $number")
+                .ClearTerminals { tab, number } => s.push("clear $tab $number")
                 .Copy { item } => match item {
                     .Address { index } => s.push("address $index")
                     .Password => s.push("password")
@@ -623,6 +629,429 @@ test "whoever restarts a computer hears what that costs, and it fits" {
             assert text.y + text.h + 8.0 <= buttons.y
         }
     }
+}
+
+priv fn with_terminal(width: f32, height: f32, n: u32 = 1) -> bd.app.App {
+    let a = with_tabs(1, width)
+    a.height = height
+    a.front = 1
+    a.tabs[0].face = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_ALL }
+    let high = bd.terminal.first_high(a.inside(0).h)
+    let s = bd.terminal.Shelf { tab: 1, height: high }
+    for number in 1..=n { s.add(bd.terminal.Terminal.new(number, ui.Size.new(width, high - bd.terminal.HEAD), ui.terminal.CellMetrics.default_mono())) }
+    s.all[0].typing = true
+    a.shelves.push(move s)
+    a
+}
+
+test "the button for the terminal is there for whoever may have one, and as long as one is open" {
+    let button = root_id().child("band").child("Terminal")
+    let a = with_tabs(1, WIDTH)
+    a.front = 1
+    a.tabs[0].face = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_ALL }
+    assert press(a, button, .None, .None) == "terminal 1"
+    let with = right_w(a)
+    a.tabs[0].face.allow = bd.wire.ALLOW_USUAL
+    assert !w_has(a, button) && right_w(a) == with - ACTIONS_W
+    let open = with_terminal(WIDTH, HEIGHT)
+    open.tabs[0].face.allow = bd.wire.ALLOW_USUAL
+    assert press(open, button, .None, .None) == "terminal 1"
+    assert said(open, button).contains("Hide")
+    // The tabs never have to make way for it, and the options have it too.
+    for own_buttons in [false, true] {
+        for n in 1..=8u32 {
+            let many = with_tabs(n, MIN_W)
+            many.own_buttons = own_buttons
+            many.front = 1
+            many.tabs[0].face = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_ALL }
+            let (from, to) = free_strip(many)
+            assert MIN_W - from - to >= 24.0
+        }
+    }
+}
+
+test "the options open the terminal, where the other computer allows it" {
+    let row = list_id().child("three").child("Terminal")
+    assert press(with_options(bd.viewer.Options {}, HEIGHT), row, .None, .None) == "terminal 1"
+    let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_USUAL }, HEIGHT)
+    assert press(a, row, .None, .None) == "" && said(a, row).contains("not allowed there")
+}
+
+test "the terminal lies right under the picture, and leaves room for it" {
+    for (width, height) in [(MIN_W, MIN_H), (WIDTH, HEIGHT), (2_400.0f32, 1_600.0f32)] {
+        for wish in [0.0f32, 250.0, 9_000.0] {
+            let a = with_terminal(width, height)
+            a.shelves[0].height = wish
+            let w = ui.Scene.open<bd.app.Msg>(4_096, width, height)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+            let (.Some(all), .Some(pane)) = (w.rect_of(root_id().child("terminal")), w.rect_of(terminal_id())) else { assert false; return }
+            // Where the native side ends the picture.
+            assert all.h == a.shelves[0].high(a.inside(0).h) && all.y + all.h == height && all.w == width
+            assert all.y >= BAND + bd.terminal.PICTURE && all.h >= bd.terminal.LOW
+            assert pane.y == all.y + bd.terminal.HEAD && pane.h == all.h - bd.terminal.HEAD
+        }
+    }
+}
+
+test "on its way up the terminal is as large as ever, and is not of use while it leaves" {
+    let button = root_id().child("band").child("Terminal")
+    for (shown, up) in [(true, 0.0f32), (true, 0.4), (false, 0.4), (false, 0.0)] {
+        let a = with_terminal(WIDTH, HEIGHT)
+        a.shelves[0].shown = shown
+        a.shelves[0].up = up
+        let high = a.shelves[0].high(a.inside(0).h)
+        let w = ui.Scene.open<bd.app.Msg>(4_096, WIDTH, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        assert said(a, button).contains(if shown { "Hide" } else { "Terminal" })
+        assert a.typing_in(0).is_some() == shown
+        if !shown && up == 0.0 {
+            assert w.rect_of(terminal_id()).is_none()
+            continue
+        }
+        let (.Some(all), .Some(pane)) = (w.rect_of(root_id().child("terminal")), w.rect_of(terminal_id())) else { assert false; return }
+        // The picture ends where it starts, and what is further down is below the window.
+        assert all.h == std.f32.floor(high * up) && all.y == HEIGHT - all.h
+        assert pane.y == all.y + bd.terminal.HEAD && pane.h == high - bd.terminal.HEAD
+        if shown {
+            assert a.caret(.Main) is .Some(at) && at.y >= pane.y && at.y < pane.y + pane.h
+        }
+    }
+}
+
+priv fn shelf_tab(number: u32) -> ui.Id { root_id().child("terminal").child("head").child("tabs").child("place$number").child("shell$number") }
+
+test "the strip has a tab for each terminal, also for one that has ended" {
+    let head = root_id().child("terminal").child("head")
+    let a = with_terminal(WIDTH, HEIGHT, 3)
+    assert press(a, shelf_tab(2), .None, .None) == "pick 1 2"
+    assert press(a, shelf_tab(1).child("End Terminal"), .None, .None) == "end 1 1"
+    assert press(a, head.child("New terminal"), .None, .None) == "new terminal 1"
+    // The cross of one in the back comes with the mouse.
+    assert !w_has(a, shelf_tab(2).child("End Terminal 2")) && !w_has(a, head.child("say"))
+    a.shelves[0].front = 1
+    a.shelves[0].all[1].title = "vim"
+    a.shelves[0].all[1].end(.Denied, 1)
+    assert said(a, shelf_tab(2)).contains("vim")
+    assert press(a, shelf_tab(2).child("End vim"), .None, .None) == "end 1 2"
+    // There is no other one for whoever may not have any.
+    a.tabs[0].face.allow = bd.wire.ALLOW_USUAL
+    assert !w_has(a, head.child("New terminal"))
+    a.shelves[0].sink(true, 1)
+    assert !w_has(a, head)
+}
+
+test "as many terminals as one can have fit into the strip, next to what it has to say" {
+    let head = root_id().child("terminal").child("head")
+    let most = bd.wire.TERMINALS_MAX.to_u32()
+    for width in [MIN_W, WIDTH] {
+        for n in 1..=most {
+            let a = with_terminal(width, HEIGHT, n)
+            a.shelves[0].all[0].note = "That is too long to paste"
+            let w = ui.Scene.open<bd.app.Msg>(4_096, width, HEIGHT)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+            let (.Some(last), .Some(say)) = (w.rect_of(shelf_tab(n)), w.rect_of(head.child("say"))) else { assert false; return }
+            let end = if w.rect_of(head.child("New terminal")) is .Some(plus) { plus.x + plus.w } else { last.x + last.w }
+            assert w.rect_of(head.child("New terminal")).is_some() == (n < most)
+            assert last.w >= 48.0 && end <= say.x && say.x + say.w <= width
+        }
+    }
+}
+
+/// Hands inputs to a window with `n` terminals, as the program would, and answers what became of them.
+priv fn in_shelf(move a: bd.app.App, events: [ui.Input], win: bd.app.Win = .Main, wide: Option<f32> = .None) -> Hand {
+    let size = if win is .Main { ui.Size.new(a.width, a.height) } else { ui.Size.new(SHELL_W, SHELL_H) }
+    let w = ui.Scene.open<bd.app.Msg>(4_096, size.w, size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let h = Hand { a: move a }
+    for ev in events {
+        let _ = w.step_with(h.a, mut sh, ui.OutlineText {}) { a, mut v => draw(win, a, mut v) }
+        w.input_with(mut h, ev, { h, mut v => draw(win, h.a, mut v) }, { mut h, move m, move c =>
+            let room = h.a.inside(0).h
+            match m {
+                .MoveTerminal { number, ev, .. } => {
+                    if ev.kind is .Start && h.a.shelves[0].at(number) is .Some(j) { h.a.shelves[0].front = j }
+                    if h.a.shelves[0].carry(number, ev, SHELF_PAD, ev.rect.w + TAB_GAP, wide) { h.said.push("out $number") }
+                }
+                .PullTerminal { ev, .. } => h.a.shelves[0].pull(ev, room)
+                .OnEdge { on, .. } => h.a.shelves[0].edge = on
+                .PickTerminal { number, .. } => h.said.push("pick $number")
+                .EndTerminal { number, .. } => h.said.push("end $number")
+                .ClearTerminals { number, .. } => h.said.push("clear $number")
+                .NewTerminal { .. } => h.said.push("new")
+                .DockTerminal { number, .. } => h.said.push("dock $number")
+                .AnswerPaste { yes, .. } => h.said.push(if yes { "paste" } else { "no" })
+                .CloseFront => h.said.push("leave")
+                .NewTab => h.said.push("tab")
+                .InTerminal { .. } => {}
+                _ => h.said.push("else")
+            }
+            c
+        })
+    }
+    move h
+}
+
+/// Takes terminal `number` out of the strip, into a window of its own.
+priv fn apart(mut a: bd.app.App, number: u32) {
+    let .Some(t) = a.shelves[0].take(a.shelves[0].at(number) ?? 9) else { return }
+    t.typing = true
+    a.shelves.push(bd.terminal.Shelf.apart(1, move t, bd.app.Own { size: ui.Size.new(SHELL_W, SHELL_H), width: SHELL_W, height: SHELL_H, opened: true }, bd.native.VIEWS + 1))
+}
+
+priv fn order(a: bd.app.App) -> Vec<u32> { [t.number for t in a.shelves[0].all] }
+
+priv fn rect_in(a: bd.app.App, id: ui.Id) -> ui.Rect {
+    let w = ui.Scene.open<bd.app.Msg>(4_096, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    w.rect_of(id) ?? ui.Rect.new(-1.0, -1.0, 0.0, 0.0)
+}
+
+test "terminals change places while one is pulled past the others" {
+    let (one, two) = (rect_in(with_terminal(WIDTH, HEIGHT, 3), shelf_tab(1)), rect_in(with_terminal(WIDTH, HEIGHT, 3), shelf_tab(2)))
+    let step = two.x - one.x
+    let (x, y) = (one.x + 20.0, one.y + 10.0)
+    assert one.x == SHELF_PAD && step == one.w + TAB_GAP
+    // A hand that shakes only clicks.
+    let h = in_shelf(with_terminal(WIDTH, HEIGHT, 3), [.Move { x, y }, .Down { x, y }, .Move { x: x + 3.0, y }])
+    assert order(h.a) == [1, 2, 3] && h.a.shelves[0].hand is .Some(d) && !d.moved
+    let far = x + step * 1.8
+    let h = in_shelf(with_terminal(WIDTH, HEIGHT, 3), [.Move { x, y }, .Down { x, y }, .Move { x: x + step * 0.7, y }, .Move { x: far, y }, .Up { x: far, y }])
+    assert order(h.a) == [2, 3, 1] && h.a.shelves[0].front == 2 && h.a.shelves[0].hand.is_none() && h.said == ""
+    // However far the mouse goes, it stays in the strip.
+    let last = x + 2.0 * step
+    let h = in_shelf(with_terminal(WIDTH, HEIGHT, 3), [.Move { x: last, y }, .Down { x: last, y }, .Move { x: -50.0, y: 5.0 }, .Up { x: -50.0, y: 5.0 }])
+    assert order(h.a) == [3, 1, 2] && h.a.shelves[0].front == 0
+    // The strip is no higher for it.
+    assert h.a.shelves[0].height == with_terminal(WIDTH, HEIGHT, 3).shelves[0].height
+}
+
+test "a terminal that is pulled out of the strip hangs from the mouse, and the others close the gap" {
+    let step = rect_in(with_terminal(WIDTH, HEIGHT, 3), shelf_tab(2)).x - SHELF_PAD
+    let at = rect_in(with_terminal(WIDTH, HEIGHT, 3), shelf_tab(1))
+    let (x, y) = (at.x + 20.0, at.y + 10.0)
+    for (dx, dy) in [(0.0f32, -200.0f32), (0.0, 80.0), (30.0, -500.0)] {
+        let out: Vec<ui.Input> = [.Move { x, y }, .Down { x, y }, .Move { x: x + dx * 0.5, y: y + dy * 0.5 }, .Move { x: x + dx, y: y + dy }]
+        let h = in_shelf(with_terminal(WIDTH, HEIGHT, 3), out, .Main, .Some(WIDTH))
+        assert h.a.shelves[0].hand is .Some(d) && d.away && order(h.a) == [1, 2, 3] && h.said == ""
+        assert rect_in(h.a, shelf_tab(2)).x == SHELF_PAD && rect_in(h.a, shelf_tab(3)).x == SHELF_PAD + step
+        out.push(.Up { x: x + dx, y: y + dy })
+        assert in_shelf(with_terminal(WIDTH, HEIGHT, 3), out, .Main, .Some(WIDTH)).said == "out 1"
+    }
+}
+
+test "a terminal in a window of its own has all of it, with its keys and the way back" {
+    let win: bd.app.Win = .Shell { tab: 1, number: 2 }
+    let a = with_terminal(WIDTH, HEIGHT, 2)
+    apart(mut a, 2)
+    assert a.windows() == [.Main, win] && order(a) == [1] && a.shelf_of(1) == .Some(0)
+    assert a.typing_on(win) == .Some(1) && a.typing_in(0) == .Some(0) && prompt_id(a, win) == shell_id()
+    let w = ui.Scene.open<bd.app.Msg>(4_096, SHELL_W, SHELL_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}) { a, mut v => draw(win, a, mut v) }
+    let band = root_id().child("band")
+    let (.Some(pane), .Some(back), .Some(caret)) = (w.rect_of(shell_id()), w.rect_of(band.child("Attach")), a.caret(win)) else { assert false; return }
+    assert pane.y == BAND && pane.h == SHELL_H - BAND && pane.w == SHELL_W
+    assert caret.y >= pane.y && caret.y < pane.y + pane.h && a.pointer(win) is .Default
+    // The window can be moved by all of the band but its buttons.
+    let own = a.shelves[1].own ?? bd.app.Own { size: ui.Size.new(0.0, 0.0), width: 0.0, height: 0.0 }
+    let (from, to) = shell_strip(a, own)
+    assert from < 100.0 && SHELL_W - to <= back.x && SHELL_W - to > back.x - 20.0
+    assert w.a11y.speak(band.child("name").child("title")).contains("Terminal 2 on ")
+
+    let (x, y) = (back.x + 9.0, back.y + 9.0)
+    let close: ui.Input = .Key { key: .Char { ch: 'w' }, mods: bd.terminal.wish_mods() }
+    assert in_shelf(move a, [.Move { x, y }, .Down { x, y }, .Up { x, y }], win).said == "dock 2"
+    for (over, typing) in [(false, true), (true, true), (true, false)] {
+        let a = with_terminal(WIDTH, HEIGHT, 2)
+        apart(mut a, 2)
+        // What is left of a shell that is gone can be closed as well.
+        if over { a.shelves[1].all[0].end(.Denied, 1) }
+        a.shelves[1].all[0].typing = typing
+        let key: ui.Input = if typing { close.clone() } else { .Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } } }
+        assert in_shelf(move a, [move key], win).said == "end 2"
+    }
+}
+
+test "a terminal that has ended says why in the middle of its pane, however low that is" {
+    let panel = root_id().child("terminal").child("under").child("ended").child("place").child("panel")
+    assert !w_has(with_terminal(WIDTH, HEIGHT), panel)
+    for (why, title, text) in [(bd.wire.TerminalEnd.Denied, "Terminal disabled", "It was turned off on Attic."), (.Failed, "Terminal stopped", ""), (.Gone, "Terminal ended", "")] {
+        for height in [0.0f32, 160.0, 9_000.0] {
+            for width in [MIN_W, WIDTH] {
+                let a = with_terminal(width, HEIGHT)
+                a.tabs[0].face.host = "Attic"
+                a.shelves[0].height = height
+                a.shelves[0].all[0].end(why, 1)
+                let w = ui.Scene.open<bd.app.Msg>(4_096, width, HEIGHT)
+                w.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+                let (.Some(pane), .Some(card)) = (w.rect_of(terminal_id()), w.rect_of(panel)) else { assert false; return }
+                assert card.y >= pane.y + NEAR && card.y + card.h <= pane.y + pane.h - NEAR && card.x >= NEAR && card.x + card.w <= width - NEAR
+                assert w.a11y.speak(panel.child("words").child("title")).contains(title) && w.a11y.speak(panel.child("words").child("text")).contains(text)
+            }
+        }
+    }
+    // The same in a window of its own.
+    let a = with_terminal(WIDTH, HEIGHT, 2)
+    apart(mut a, 2)
+    a.shelves[1].all[0].end(.Denied, 1)
+    let w = ui.Scene.open<bd.app.Msg>(4_096, SHELL_W, SHELL_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}) { a, mut v => draw(.Shell { tab: 1, number: 2 }, a, mut v) }
+    assert w.a11y.speak(root_id().child("under").child("ended").child("place").child("panel").child("words").child("title")).contains("Terminal disabled")
+}
+
+test "whoever types while their terminal ends presses nothing with that, and closes it with the mouse" {
+    let a = with_terminal(WIDTH, HEIGHT, 2)
+    for t in mut a.shelves[0].all { t.end(.Denied, 1) }
+    assert a.typing_in(0) == .Some(0) && prompt_id(a) == terminal_id()
+    let pane = rect_in(a, terminal_id())
+    let button = rect_in(a, root_id().child("terminal").child("under").child("ended").child("place").child("panel").child("close"))
+    let (x, y) = (pane.x + 20.0, pane.y + 20.0)
+    let keys: Vec<ui.Input> = [.Move { x, y }, .Down { x, y }, .Up { x, y }, .Commit { text: "rm" }, .Key { key: .Space }, .Key { key: .Tab }, .Key { key: .Enter }, .Key { key: .Tab }, .Key { key: .Space }, .Key { key: .Escape }]
+    let h = in_shelf(move a, keys)
+    assert h.said == ""
+    let close: ui.Input = .Key { key: .Char { ch: 'w' }, mods: bd.terminal.wish_mods() }
+    let (x, y) = (button.x + 6.0, button.y + 6.0)
+    assert in_shelf(move h.a, [close, .Move { x, y }, .Down { x, y }, .Up { x, y }]).said == "end 1clear 1"
+}
+
+/// Terminal 2 is in a window of its own and asks before a paste, while the visit is at `stage`.
+priv fn asking_apart(move stage: bd.viewer.Stage) -> bd.app.App {
+    let a = with_terminal(WIDTH, HEIGHT, 2)
+    apart(mut a, 2)
+    let _ = a.shelves[1].all[0].paste("one\ntwo\n", 1)
+    a.tabs[0].face.stage = move stage
+    a
+}
+
+test "a terminal in a window of its own asks there before a paste, and waits with the visit" {
+    let win: bd.app.Win = .Shell { tab: 1, number: 2 }
+    let enter: ui.Input = .Key { key: .Enter }
+    assert in_shelf(asking_apart(.Live), [enter.clone()], win).said == "paste"
+    assert in_shelf(asking_apart(.Live), [.Key { key: .Escape }], win).said == "no"
+    // The options of the visit are in another window.
+    let a = asking_apart(.Live)
+    a.options = .Some(bd.app.Drawer { tab: 1 })
+    assert a.typing_on(win) == .Some(1)
+    let lost = asking_apart(.Reconnecting)
+    assert lost.typing_on(win).is_none() && prompt_id(lost, win).is_none() && in_shelf(move lost, [enter.clone()], win).said == ""
+}
+
+test "all terminals of a visit count, wherever they are" {
+    let most = bd.wire.TERMINALS_MAX.to_u32()
+    let plus = root_id().child("terminal").child("head").child("New terminal")
+    let a = with_terminal(WIDTH, HEIGHT, most)
+    apart(mut a, most)
+    assert !a.has_room(1) && !w_has(a, plus)
+    a.shelves[1].done = true
+    assert a.has_room(1) && w_has(a, plus) && a.windows() == [.Main]
+    // The last one leaves an empty strip behind, that goes down.
+    let a = with_terminal(WIDTH, HEIGHT)
+    apart(mut a, 1)
+    a.shelves[0].done = true
+    a.shelves[0].shown = false
+    a.shelves[0].up = 0.5
+    assert w_has(a, root_id().child("terminal").child("head")) && !w_has(a, terminal_id()) && a.typing_in(0).is_none()
+}
+
+test "the edge above the terminals shows that it can be pulled, and can be, however many there are" {
+    for n in [1u32, bd.wire.TERMINALS_MAX.to_u32()] {
+        let a = with_terminal(WIDTH, HEIGHT, n)
+        let before = a.shelves[0].height
+        let grip = rect_in(a, root_id().child("terminal").child("grip"))
+        assert grip.w == WIDTH && grip.h == bd.terminal.GRIP
+        let (x, y) = (grip.x + 300.0, grip.y + 5.0)
+        assert a.pointer(.Main) is .Default
+        let h = in_shelf(move a, [.Move { x, y }])
+        assert h.a.pointer(.Main) is .ResizeNS
+        let h = in_shelf(move h.a, [.Move { x, y }, .Down { x, y }, .Move { x, y: y - 60.0 }])
+        assert h.a.shelves[0].height == before + 60.0 && h.a.pointer(.Main) is .ResizeNS
+        let h = in_shelf(with_terminal(WIDTH, HEIGHT, n), [.Move { x, y }, .Down { x, y }, .Move { x, y: y + 40.0 }, .Up { x, y: y + 40.0 }, .Move { x, y: 200.0 }])
+        assert h.a.shelves[0].height == before - 40.0 && h.a.pointer(.Main) is .Default && h.said == ""
+    }
+}
+
+test "no key ends the visit while a terminal has the keyboard, also when it asks something" {
+    let (enter, close): (ui.Input, ui.Input) = (.Key { key: .Enter }, .Key { key: .Char { ch: 'w' }, mods: bd.terminal.wish_mods() })
+    let a = with_terminal(WIDTH, HEIGHT, 2)
+    assert in_shelf(move a, [close.clone()]).said == "end 1"
+    let asking = with_terminal(WIDTH, HEIGHT, 2)
+    let _ = asking.shelves[0].all[0].paste("one\ntwo\n", 1)
+    assert asking.shelves[0].all[0].asks()
+    assert in_shelf(move asking, [enter.clone(), close.clone(), .Key { key: .Escape }]).said == "pasteend 1no"
+    // While the connection is lost, too, but what it asks is not there to see then.
+    let lost = with_terminal(WIDTH, HEIGHT, 2)
+    let _ = lost.shelves[0].all[0].paste("one\ntwo\n", 1)
+    lost.tabs[0].face.stage = .Reconnecting
+    lost.tabs[0].face.allow = 0
+    assert in_shelf(move lost, [enter.clone(), close.clone(), .Key { key: .Escape }]).said == "end 1"
+    // Over the picture they are for the visit again.
+    let away = with_terminal(WIDTH, HEIGHT, 2)
+    away.shelves[0].all[0].typing = false
+    assert in_shelf(move away, [enter, .Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } }]).said == "leave"
+}
+
+test "the question before a paste fits into the pane, with whole lines, however low that is" {
+    let ask = root_id().child("terminal").child("under").child("ask")
+    let panel = ask.child("place").child("panel")
+    for height in [0.0f32, 160.0, 180.0, 200.0, 235.0, 260.0, 300.0, 9_000.0] {
+        for n in [1u64, 2, 3, 6, 7, 5_000] {
+            for width in [MIN_W, WIDTH] {
+                let a = with_terminal(width, HEIGHT)
+                a.shelves[0].height = height
+                a.shelves[0].all[0].question = .Some(bd.terminal.Question.of(std.text.repeat("echo one\n", n), n == 2))
+                let w = ui.Scene.open<bd.app.Msg>(4_096, width, HEIGHT)
+                w.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+                let (.Some(pane), .Some(card), .Some(yes)) = (w.rect_of(terminal_id()), w.rect_of(panel), w.rect_of(panel.child("do").child("yes"))) else { assert false; return }
+                assert card.y >= pane.y + NEAR && card.y + card.h <= pane.y + pane.h - NEAR
+                assert yes.h == 32.0 && yes.y + yes.h <= card.y + card.h - UNDER
+                // Each line is there, or how many are not.
+                let shown: u64 = 0
+                while w.rect_of(panel.child("lines").child("line$shown")).is_some() { shown += 1 }
+                assert (shown == n || shown == 0) != w.rect_of(panel.child("lines").child("more")).is_some()
+                assert pane.h < 150.0 || shown > 0 || n > 1
+            }
+        }
+    }
+}
+
+test "the question before a paste is answered with its buttons, or a click beside it" {
+    let ask = root_id().child("terminal").child("under").child("ask")
+    let does = ask.child("place").child("panel").child("do")
+    for (id, meant) in [(does.child("yes"), "paste"), (does.child("no"), "no"), (ask.child("beside"), "no")] {
+        let a = with_terminal(WIDTH, HEIGHT)
+        let _ = a.shelves[0].all[0].paste("one\ntwo\n", 1)
+        let at = rect_in(a, id)
+        let (x, y) = (at.x + 6.0, at.y + 6.0)
+        assert in_shelf(move a, [.Move { x, y }, .Down { x, y }, .Up { x, y }]).said == meant
+    }
+}
+
+test "what is typed goes to the terminal, unless something lies over it" {
+    let a = with_terminal(WIDTH, HEIGHT)
+    assert a.typing_in(0) == .Some(0) && prompt_id(a) == terminal_id()
+    let (.Some(caret), true) = (a.caret(.Main), a.caret(.Visit { tab: 9 }).is_none()) else { assert false; return }
+    assert caret.y > HEIGHT - a.shelves[0].high(a.inside(0).h) + bd.terminal.HEAD && caret.y < HEIGHT
+    a.options = .Some(bd.app.Drawer { tab: 1 })
+    assert a.typing_in(0).is_none() && a.caret(.Main).is_none() && prompt_id(a).is_none()
+    a.options = .None
+    a.shelves[0].all[0].typing = false
+    assert a.typing_in(0).is_none()
 }
 
 test "the options are as high as what is in them, and never higher than the window" {

@@ -111,7 +111,7 @@ static BOOL is_late(double now) {
 
 // Its place in the band.
 static BOOL find_home(NSPoint *out) {
-    NSWindow *w = bd_tabs_window();
+    NSWindow *w = bd_window_at(at.window);
     if (at.w <= 0 || !w.visible || w.miniaturized) return NO;
     *out = NSMakePoint(NSMinX(w.frame) + at.x, NSMaxY(w.frame) - at.y);
     return YES;
@@ -185,8 +185,8 @@ uint32_t bd_tab(uint32_t what, const BdTabAt *to, const uint8_t *text, size_t le
         frames = [NSScreen.mainScreen displayLinkWithTarget:[BdTabMover new] selector:@selector(frame:)];
         [frames addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
-    if (![title isEqual:called] || look.wide != wide || look.live != (to->live != 0) || look.minutes != to->minutes) scale = 0;
-    title = called, look.wide = wide, look.live = to->live != 0, look.minutes = to->minutes, at = *to;
+    if (![title isEqual:called] || look.wide != wide || look.live != (to->live != 0) || look.shell != (to->shell != 0) || look.minutes != to->minutes) scale = 0;
+    title = called, look.wide = wide, look.live = to->live != 0, look.shell = to->shell != 0, look.minutes = to->minutes, at = *to;
     if (what == BD_TAB_OPENS) since = now;
     if (what != doing) turn_to(what);
     if (frames && !panel.visible) {

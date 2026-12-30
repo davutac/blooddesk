@@ -172,6 +172,8 @@ pub struct Seat {
     restart_us: Atomic<u64>
     /// What they want typed there: empty, or one text.
     typing: std.sync.Mutex<Vec<str>>
+    /// Their terminals there.
+    pipes: std.sync.Mutex<bd.shell.Pipes>
 }
 
 pub fn Seat.new(side: u32) -> Seat {
@@ -201,11 +203,13 @@ pub fn Seat.new(side: u32) -> Seat {
         bad_picture: Atomic.new(false)
         restart_us: Atomic.new(0)
         typing: std.sync.Mutex.new([])
+        pipes: std.sync.Mutex.new(bd.shell.Pipes {})
     }
 }
 
 pub fn Seat.close(move s: Seat) {
-    let Seat { shown, fresh, order, face, answer, link, whom, want, sizes, typing, .. } = move s
+    let Seat { shown, fresh, order, face, answer, link, whom, want, sizes, typing, pipes, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move pipes)
     let _ = std.sync.Mutex.into_inner(move typing)
     let _ = std.sync.Mutex.into_inner(move whom)
     let _ = std.sync.Mutex.into_inner(move sizes)
@@ -227,6 +231,7 @@ pub fn Seat.begin(seat: Seat, order: Order) {
     seat.rtt_us.store(0, .Relaxed)
     seat.restart_us.store(0, .Release)
     seat.typing.with { mut t => t.clear() }
+    seat.pipes.with { mut p => p.reset() }
     seat.shown.with { mut v => v.clear() }
     seat.answer.with { mut a => a.clear() }
     seat.order.with { mut o => o = order.clone() }
@@ -337,6 +342,29 @@ pub fn Seat.type(seat: Seat, text: str) needs { bd.native.Native } {
     let plain = text.replace("\r\n", "\n").replace("\r", "\n")
     seat.typing.with { mut t => t = [plain.clone()] }
     bd.native.Native.poke(seat.side)
+}
+
+/// Opens a terminal there, next to those of this visit, and answers its number.
+pub fn Seat.open_terminal(seat: Seat, cols: u16, rows: u16) -> u32 needs { bd.native.Native } {
+    let number = seat.pipes.with { mut p => p.start(cols, rows) }
+    bd.native.Native.poke(seat.side)
+    number
+}
+
+/// Does something with one of them, such as typing in it. The host hears of it at once.
+pub fn Seat.terminal(seat: Seat, number: u32, what: |mut bd.shell.Pipe| -> ()) needs { bd.native.Native } {
+    seat.pipes.with { mut p => p.at(number, what) }
+    bd.native.Native.poke(seat.side)
+}
+
+/// What the shell in one of them said since the last time, and why it is over, once it is.
+pub fn Seat.hear_terminal(seat: Seat, number: u32) -> (Vec<u8>, Option<bd.wire.TerminalEnd>) needs { bd.native.Native } {
+    let (said, over, owe) = seat.pipes.with { mut p =>
+        let (said, over) = p.take(number)
+        (said, over, p.owe())
+    }
+    if owe { bd.native.Native.poke(seat.side) }
+    (said, over)
 }
 
 /// Whether the host may be gone because the person here had it restart.
@@ -1214,6 +1242,9 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
                 w.asked.display = display
             }
         }
+        .TerminalBytes { number, data } => seat.pipes.with { mut p => p.at(number) { mut x => x.hear(data) } }
+        .TerminalSeen { number, bytes } => seat.terminal(number) { mut p => p.reach(bytes) }
+        .TerminalOver { number, why } => seat.terminal(number) { mut p => p.end(why) }
         .Bye(why) => s.phase = .Over(why)
         // The rest only goes the other way.
         _ => {}
@@ -1365,6 +1396,7 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
     let body = std.bytes.Bytes.new()
     // They hold the button down to show something.
     let pointing = false
+    let again = true
     while !seat.over.load(.Acquire) {
         if seat.wish() is .Some(w) { seat.on_link { mut l => l.tell(sock, .Want(w)) } }
         let uses = seat.uses.load(.Acquire)
@@ -1382,6 +1414,9 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
             seat.on_link { mut l => l.tell(sock, .Decodes(now)) }
         }
         if seat.typing.with({ mut t => (try t.pop()).ok() }) is .Some(text) { seat.on_link { mut l => l.tell(sock, .Type(text.clone())) } }
+        let news = seat.pipes.with { mut p => p.news(again) }
+        again = false
+        for m in news { seat.on_link { mut l => l.tell(sock, m) } }
         if bd.native.Native.wait(seat.side, mut ev, 250) == 0 { continue }
         let shows = seat.face.with { f => points(f) }
         if ev.kind == bd.native.BLUR { pointing = false }

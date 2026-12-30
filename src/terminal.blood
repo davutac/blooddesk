@@ -1,0 +1,614 @@
+/// The terminals under the picture of a visit, as the window has them: what they show, how high they are, and what
+/// the keyboard and the mouse mean there. The shells themselves run on the other computer, and `bd.shell.Pipe` is the
+/// way to one.
+namespace bd.terminal
+
+/// The strip above it, with the edge over that, which the mouse pulls.
+pub const HEAD: f32 = 40.0
+pub const GRIP: f32 = 9.0
+/// The least it is high with its strip, and the least it leaves of the picture.
+pub const LOW: f32 = 142.0
+pub const PICTURE: f32 = 160.0
+/// How much of the room it takes at first.
+const SHARE: f32 = 0.4
+/// Lines that have left at the top and can be looked at again.
+const KEPT_LINES: u64 = 5_000
+/// More on the clipboard than this is not meant for a terminal.
+pub const PASTE_MAX: u64 = 1_048_576
+
+/// So many lines of what is about to be pasted are there to see at most, and so many letters of each.
+pub const PEEK: u64 = 6
+const PEEK_WIDE: u64 = 120
+
+/// How far a hand moves during a click.
+const SHAKE: f32 = 5.0
+/// How far the mouse takes a tab from the strip until it leaves it.
+const AWAY: f32 = 16.0
+
+const TYPE_SIZE: f32 = 13.0
+const AIR_X: f32 = 12.0
+const AIR_Y: f32 = 8.0
+/// How often to look for something new, in milliseconds: while something happens, a while after that, and while
+/// nobody sees it.
+const BUSY_MS: i64 = 16
+const IDLE_MS: i64 = 100
+const HIDDEN_MS: i64 = 250
+const BUSY_US: u64 = 1_000_000
+/// The same while it comes up or leaves, which is once for each frame of a fast screen.
+const MOVING_MS: i64 = 8
+/// How long it takes to come up and to leave, in seconds.
+const RISE_S: f32 = 0.28
+const SINK_S: f32 = 0.22
+/// How much later than a new size of the picture a new drawing gets to the screen.
+const LATE_US: u64 = 24_000
+
+const ON_MAC: bool = std.os.target() is .MacOs
+
+/// The terminals of one visit. They share the room under its picture, and one of them is in front. One that was taken out
+/// of there is alone on a shelf that is a window.
+pub struct Shelf {
+    /// The tab with the visit.
+    pub tab: u32
+    /// The window it is, and what the native side calls that.
+    pub own: Option<bd.app.Own> = .None
+    pub window: u32 = 0
+    /// At least one, except for a moment.
+    pub all: Vec<Terminal> = []
+    /// The place of the one in front.
+    pub front: u64 = 0
+    /// How high the person wants it, with its strip.
+    pub height: f32
+    /// It is there to see, or on its way up. The shells go on without that.
+    pub shown: bool = true
+    /// Its last terminal has ended. It is only there until it has left.
+    pub done: bool = false
+    /// How much of it has come up from below the window, from 0 to 1.
+    pub up: f32 = 1.0
+    /// And how much of it the screen has shown at least since the last drawing.
+    pub sure: f32 = 1.0
+    way: ui.motion.Track = ui.motion.Track.rest(1.0)
+    /// How high it was when the mouse took hold of it, while it has.
+    held: Option<f32> = .None
+    /// The mouse is on the edge.
+    pub edge: bool = false
+    /// The one that the mouse is pulling along the strip.
+    pub hand: Option<Hand> = .None
+}
+
+@derive(Copy)
+pub struct Hand {
+    pub number: u32
+    /// Its left edge, from where the first one starts.
+    pub left: f32 = 0.0
+    /// Where the mouse has it, from its top left corner, and where that was in the window.
+    pub hold: f32
+    pub hold_y: f32 = 0.0
+    top: f32 = 0.0
+    /// From one tab to the next.
+    pub step: f32 = 0.0
+    /// It has gone further than a hand shakes during a click.
+    pub moved: bool = false
+    /// Out of the strip. It hangs from the mouse, and gets a window of its own when it is let go.
+    pub away: bool = false
+}
+
+pub struct Terminal {
+    /// What both computers call it.
+    pub number: u32
+    /// And what it is called here until a program in it has something better: the first, the second.
+    pub nth: u64 = 1
+    pub pane: ui.terminal.PaneState
+    /// It has the keyboard, and not the picture or another one. That stays so when its shell ends: whoever is in the
+    /// middle of a command must not type the rest of it somewhere else.
+    pub typing: bool = false
+    /// Why the shell is gone, once it is.
+    pub over: Option<bd.wire.TerminalEnd> = .None
+    /// What the program in it calls itself.
+    pub title: str = ""
+    /// Something to say about the last thing the person did.
+    pub note: str = ""
+    /// What waits to be pasted until the person has seen it.
+    pub question: Option<Question> = .None
+    /// How large the pane was at the last look.
+    size: ui.Size
+    /// Parts of a line that were scrolled.
+    scrolled: f32 = 0.0
+    stirred_us: u64 = 0
+}
+
+/// Something from the clipboard that is more than one line, or has more in it than letters.
+pub struct Question {
+    text: str
+    pub lines: u64
+    /// The first of them, as they can be shown.
+    pub first: Vec<str>
+    /// There are control characters in it, which can do in a terminal what the keys can.
+    pub risky: bool
+}
+
+/// What the person wants of the shelf with a key, and not of the shell.
+@derive(Copy, Eq, Show)
+pub enum Wish { New, Close, Next, Back }
+
+/// How high it is where there is so much room for it and the picture. In whole points: the picture ends where it starts.
+pub fn Shelf.high(s: Shelf, room: f32) -> f32 { fit(s.height, room) }
+
+/// How much of that is there to see at the moment, in whole points, as the native side has them.
+pub fn Shelf.seen(s: Shelf, room: f32) -> f32 { std.f32.floor(s.high(room) * s.up) }
+
+/// How much the picture leaves free for it. On the way up that is a little less, or there would be a gap between the two
+/// until the drawing is there.
+pub fn Shelf.free(s: Shelf, room: f32) -> f32 { std.f32.floor(s.high(room) * s.sure) }
+
+/// There is something of it in the window, or will be.
+pub fn Shelf.is_there(s: Shelf) -> bool { s.shown || s.up > 0.0 }
+
+/// Has it come up from below the window, from wherever it is. With `still` it is there at once.
+pub fn Shelf.rise(mut s: Shelf, still: bool, now_us: u64) {
+    s.shown = true
+    s.head_for(1.0, if still { 0.0 } else { RISE_S }, now_us)
+}
+
+/// Has it go back there. With `still` it is gone at once.
+pub fn Shelf.sink(mut s: Shelf, still: bool, now_us: u64) {
+    s.shown = false
+    s.held = .None
+    s.hand = .None
+    s.edge = false
+    s.head_for(0.0, if still { 0.0 } else { SINK_S }, now_us)
+}
+
+priv fn Shelf.head_for(mut s: Shelf, up: f32, takes: f32, now_us: u64) {
+    let way: ui.motion.Curve = if takes == 0.0 { .Snap } else { .Spring(motion.Spring { duration: takes, bounce: 0.0 }) }
+    s.way.retarget(up, way, now_us * 1_000)
+    s.go_on(now_us)
+}
+
+/// A window with nothing on it but `t`.
+pub fn Shelf.apart(tab: u32, move t: Terminal, own: bd.app.Own, window: u32) -> Shelf { Shelf { tab, all: [move t], height: 0.0, own: .Some(own), window } }
+
+/// One that was not there before, below the window.
+pub fn Shelf.below(tab: u32, height: f32) -> Shelf { Shelf { tab, height, shown: false, up: 0.0, sure: 0.0, way: ui.motion.Track.rest(0.0) } }
+
+/// Lets the time pass on its way.
+pub fn Shelf.go_on(mut s: Shelf, now_us: u64) {
+    s.up = std.f32.clamp(s.way.sample(now_us * 1_000).x, 0.0, 1.0)
+    s.sure = std.f32.clamp(s.way.sample((now_us - std.num.min(LATE_US, now_us)) * 1_000).x, 0.0, s.up)
+}
+
+/// The window it is, unless it is about to close.
+pub fn Shelf.win(s: Shelf) -> Option<bd.app.Win> {
+    if s.own.is_none() || s.done || s.all.is_empty() { return .None }
+    .Some(.Shell { tab: s.tab, number: s.all[0].number })
+}
+
+/// How high a new one is there.
+pub fn first_high(room: f32) -> f32 { fit(room * SHARE, room) }
+
+priv fn fit(height: f32, room: f32) -> f32 { std.f32.floor(std.f32.clamp(height, LOW, std.num.max(room - PICTURE, LOW))) }
+
+/// The mouse pulls the strip above it. Every way up makes it higher.
+pub fn Shelf.pull(mut s: Shelf, ev: ui.DragEvent, room: f32) {
+    if ev.kind is .Start { s.held = .Some(s.high(room)) }
+    let .Some(before) = s.held else { return }
+    s.height = if ev.kind is .Cancel { before } else { fit(before - ev.dy, room) }
+    if ev.kind is .Cancel || ev.kind is .End { s.held = .None }
+}
+
+/// The mouse shows there that it can pull.
+pub fn Shelf.pulls(s: Shelf) -> bool { s.shown && (s.edge || s.held.is_some()) }
+
+/// The mouse pulls one of them along the strip, where they start at `from` and one is `step` after the other. In a window
+/// that is `wide` it can also leave the strip. Answers whether it was let go out there.
+pub fn Shelf.carry(mut s: Shelf, number: u32, ev: ui.DragEvent, from: f32, step: f32, wide: Option<f32> = .None) -> bool {
+    if ev.kind is .Start { s.hand = .Some(Hand { number, hold: ev.start_x - ev.rect.x, hold_y: ev.start_y - ev.rect.y, top: ev.rect.y, step }) }
+    let .Some(h) = s.hand else { return false }
+    if h.number != number || ev.kind is .Start { return false }
+    if !(ev.kind is .Move) {
+        s.hand = .None
+        return h.away && ev.kind is .End
+    }
+    if !h.moved && std.f32.abs(ev.dx) < SHAKE && std.f32.abs(ev.dy) < SHAKE || step <= 0.0 { return false }
+    // At the edge it does not go back and forth.
+    let far = if h.away { 0.0 } else { AWAY }
+    let away = if wide is .Some(w) { ev.y < h.top - far || ev.y > h.top + ev.rect.h + far || ev.x < -far || ev.x > w + far } else { false }
+    let left = std.f32.clamp(ev.x - h.hold - from, 0.0, (s.all.len() - 1).to_f32() * step)
+    s.hand = .Some(Hand { left, moved: true, away, ..h })
+    if !away { s.move_to(number, std.f32.floor(left / step + 0.5).to_u64()) }
+    false
+}
+
+/// Puts one of them in another place. The same one stays in front.
+pub fn Shelf.move_to(mut s: Shelf, number: u32, place: u64) {
+    let .Some(i) = s.at(number) else { return }
+    if place == i || place >= s.all.len() { return }
+    let front = s.all[s.front].number
+    let .Some(t) = s.all.try_remove(i) else { return }
+    s.all.insert(place, move t) catch { _ => {} }
+    s.front = s.at(front) ?? 0
+}
+
+/// The one in front has the keyboard.
+pub fn Shelf.typing(s: Shelf) -> bool { s.front < s.all.len() && s.all[s.front].typing }
+
+pub fn Shelf.at(s: Shelf, number: u32) -> Option<u64> { s.all.find_index { t => t.number == number } }
+
+/// Adds one at the end, with the first name that is free here and among `others`.
+pub fn Shelf.add(mut s: Shelf, move t: Terminal, others: Vec<u64> = []) {
+    let nth: u64 = 1
+    while others.contains(nth) || s.all.any({ x => x.nth == nth }) { nth += 1 }
+    t.nth = nth
+    s.all.push(move t)
+}
+
+/// Puts one that has a name in its place, or behind the last one. The same one stays in front.
+pub fn Shelf.put(mut s: Shelf, place: u64, move t: Terminal) {
+    let at = std.num.min(place, s.all.len())
+    if at <= s.front && !s.all.is_empty() { s.front += 1 }
+    s.all.insert(at, move t) catch { _ => {} }
+}
+
+/// Takes one away, and brings the one after it to the front if it was there, or the last one if there is none.
+pub fn Shelf.take(mut s: Shelf, i: u64) -> Option<Terminal> {
+    let t = s.all.try_remove(i)
+    if t.is_some() && (i < s.front || s.front > 0 && s.front == s.all.len()) { s.front -= 1 }
+    t
+}
+
+/// Ends one, and answers whether the next one in front should have the keyboard: if the one before had it.
+pub fn Shelf.drop(mut s: Shelf, i: u64) -> bool {
+    if i >= s.all.len() { return false }
+    let keys = i == s.front && s.all[i].typing
+    let _ = s.take(i)
+    keys && !s.all.is_empty()
+}
+
+/// The place of the one after that in front, or before it. After the last one comes the first.
+pub fn Shelf.next(s: Shelf, back: bool) -> u64 {
+    let n = std.num.max(s.all.len(), 1)
+    (s.front + if back { n - 1 } else { 1 }) % n
+}
+
+/// A new one, in a pane of that size, with letters as large as `cell`.
+pub fn Terminal.new(number: u32, size: ui.Size, cell: ui.terminal.CellMetrics) -> Terminal {
+    let grid = cell.grid_for(size.w, size.h)
+    let pane = ui.terminal.PaneState.with_scrollback(grid.rows, grid.cols, .Dark, KEPT_LINES, ui.terminal.HostPlatform.current())
+    pane.set_custom_theme(theme(), .Dark)
+    pane.set_metrics(cell, TYPE_SIZE)
+    Terminal { number, pane: move pane, size }
+}
+
+/// What to call it. Windows names a new one after the file of its program.
+pub fn Terminal.name(t: Terminal) -> str {
+    let name = t.title.trim()
+    if name.is_empty() { return if t.nth == 1 { "Terminal" } else { "Terminal ${t.nth}" } }
+    let end = name.len()
+    if end < 5 || !name.is_char_boundary(end - 4) || !std.text.eq_ignore_ascii_case(name[end - 4..], ".exe") { return name.clone() }
+    let file = name[0..end - 4].clone()
+    let parts = file.split("\\")
+    parts[parts.len() - 1].clone()
+}
+
+/// Columns and rows, for the shell.
+pub fn Terminal.grid(t: Terminal) -> (u16, u16) { grid_of(t.pane.term.size()) }
+
+/// Columns and rows of a pane, as they go over the wire.
+pub fn grid_of(size: vt.GridSize) -> (u16, u16) { (short(size.cols), short(size.rows)) }
+
+priv fn short(n: u64) -> u16 { std.num.clamp(n, 1, 1_000).to_u16() }
+
+/// The colours around it, and softer ones than usual on them.
+priv fn theme() -> ui.terminal.Theme {
+    let t = ui.terminal.Theme.dark()
+    t.fg = vt.Rgb { r: 0xEA, g: 0xE5, b: 0xE4 }
+    t.bg = vt.Rgb { r: 0x11, g: 0x0E, b: 0x0F }
+    t.cursor = vt.Rgb { r: 0xE5, g: 0x23, b: 0x2B }
+    t.cursor_text = t.bg
+    t
+}
+
+/// How large the letters come out in the window `host`. They stand in columns, so a guess would not do.
+pub fn measure(host: u64) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let usual = ui.terminal.CellMetrics.default_mono()
+    let ends: [f32; 1] = [0.0]
+    let tall: [f32; 4] = [0.0; 4]
+    let row = "MMMMMMMMMMMMMMMMMMMM"
+    let face = ui.FACE_MONO.to_u64()
+    if ui.WindowHost.field_offsets(host, row, TYPE_SIZE, face, [row.len()], mut ends) != 1 { return usual }
+    if ui.WindowHost.font_metrics(host, TYPE_SIZE, face, mut tall) != 4 { return usual }
+    cell_of(ends[0] / row.len().to_f32(), tall[0], tall[1]) ?? usual
+}
+
+/// A cell for letters of that size, with some air between the lines.
+pub fn cell_of(wide: f32, above: f32, below: f32) -> Option<ui.terminal.CellMetrics> {
+    let tall = above + below
+    if !(wide >= 1.0 && wide < 100.0 && above > 0.0 && below >= 0.0 && tall < 100.0) { return .None }
+    let cell_h = std.f32.ceil(tall * 1.12)
+    let more = (cell_h - tall) / 2.0
+    .Some(ui.terminal.CellMetrics { cell_w: wide, cell_h, ascent: above + more, descent: below + more, pad_x: AIR_X, pad_y: AIR_Y })
+}
+
+/// The pane is that large now. The shell hears of it once that has come to rest.
+pub fn Terminal.resize(mut t: Terminal, size: ui.Size, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    if size == t.size { return [] }
+    t.size = size
+    t.stirred_us = now_us
+    t.give(.Resize { width_pt: size.w, height_pt: size.h }, now_us)
+}
+
+/// Shows what the shell said. What comes back are answers for it, and what the program there would like to do here.
+pub fn Terminal.show(mut t: Terminal, said: [u8], now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let out: Vec<ui.terminal.PaneAction> = []
+    if said.len > 0 {
+        t.stirred_us = now_us
+        t.pane.feed(said, now_us * 1_000, mut out)
+    }
+    out
+}
+
+/// Lets the time pass in it: the cursor blinks, and a change of size goes out.
+pub fn Terminal.tick(mut t: Terminal, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let out: Vec<ui.terminal.PaneAction> = []
+    t.pane.tick(now_us * 1_000, mut out)
+    out
+}
+
+/// It gets the keyboard, or loses it.
+pub fn Terminal.focus(mut t: Terminal, on: bool, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    if t.typing == on { return [] }
+    t.typing = on
+    // Without a shell it keeps the keys to itself, and does not look as if one could type there.
+    if t.over.is_some() { [] } else { t.give(.Focus(on), now_us) }
+}
+
+/// The shell is gone. What it said stays there to read.
+pub fn Terminal.end(mut t: Terminal, why: bd.wire.TerminalEnd, now_us: u64) {
+    if t.over.is_some() { return }
+    t.over = .Some(why)
+    t.question = .None
+    t.note = ""
+    let _ = t.give(.Focus(false), now_us)
+}
+
+/// What to say once there is nothing to type in any more. The person ended the other ones, and those just go.
+pub fn Terminal.trouble(t: Terminal) -> str {
+    match t.over {
+        .Some(.Denied) => "Terminal disabled"
+        .Some(.Failed) => "Terminal stopped"
+        .Some(.Gone) => "Terminal ended"
+        _ => ""
+    }
+}
+
+/// And why that is so on the computer `host`.
+pub fn Terminal.reason(t: Terminal, host: str) -> str {
+    match t.over {
+        .Some(.Denied) => "It was turned off on $host."
+        .Some(.Failed) => "The shell could not start or go on."
+        .Some(.Gone) => "It ended while the connection was lost."
+        _ => ""
+    }
+}
+
+/// Those on the shelf that ended for the same reason as number `number`, which it is one of.
+pub fn Shelf.fellows(s: Shelf, number: u32) -> Vec<u32> {
+    let .Some(i) = s.at(number) else { return [] }
+    if s.all[i].over.is_none() { return [] }
+    [t.number for t in s.all if t.over == s.all[i].over]
+}
+
+/// How long until the next look at them, in milliseconds.
+pub fn Shelf.beat(s: Shelf, now_us: u64) -> i64 {
+    if s.way.is_active((now_us - std.num.min(LATE_US, now_us)) * 1_000) { MOVING_MS } else if !s.shown || s.front >= s.all.len() { HIDDEN_MS } else if now_us < s.all[s.front].stirred_us + BUSY_US { BUSY_MS } else { IDLE_MS }
+}
+
+/// Where the next letter goes, as a part of the pane. The system puts there what is still being composed.
+pub fn Terminal.caret(t: Terminal) -> ui.Rect {
+    let cell = t.pane.metrics
+    let (row, col): (u64, u64) = if t.pane.snap.cursor is .Visible { row, col, .. } { (row, col) } else { (0, 0) }
+    ui.Rect.new(cell.pad_x + col.to_f32() * cell.cell_w, cell.pad_y + row.to_f32() * cell.cell_h, cell.cell_w, cell.cell_h)
+}
+
+/// The person did something in it.
+pub fn Terminal.on(mut t: Terminal, ev: ui.InputEvent, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let out = if ev.kind is .Down { .. } { t.focus(true, now_us) } else { [] }
+    if ev.kind is .Cancel { t.pane.cancel_pointer() }
+    let .Some(input) = t.read(ev) else { return out }
+    if !(input is .PointerMove { .. }) {
+        t.stirred_us = now_us
+        t.note = ""
+    }
+    t.pane.handle_input(input, now_us * 1_000, mut out)
+    out
+}
+
+/// Types what was on the clipboard here. More than one line asks first.
+pub fn Terminal.paste(mut t: Terminal, text: str, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    if text.is_empty() || t.over.is_some() { return [] }
+    // The end of a line that was copied as a whole is no reason to ask.
+    let end = end_of(text)
+    let one = end > 0 && !text[0..end].contains("\n") && !text[0..end].contains("\r")
+    let out = t.give(.Paste(if one { text[0..end].clone() } else { text.clone() }), now_us)
+    // The pane knows when to ask. Its own question needs more height than there often is, so the window has one.
+    let risky = if t.pane.overlay is .SafePaste(p) { p.has_control || p.has_bracket_end } else { return out }
+    t.question = .Some(Question.of(text, risky))
+    for more in t.give(.CloseOverlay, now_us) { out.push(more.clone()) }
+    out
+}
+
+/// It waits for an answer: whether to paste something that is more than one line.
+pub fn Terminal.asks(t: Terminal) -> bool { t.question.is_some() }
+
+pub fn Terminal.answer(mut t: Terminal, yes: bool, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let .Some(q) = std.mem.replace(mut t.question, .None) else { return [] }
+    t.stirred_us = now_us
+    if !yes { return [] }
+    let out = t.give(.Paste(q.text), now_us)
+    // That is what the person just answered.
+    t.pane.confirm_paste(mut out)
+    out
+}
+
+pub fn Question.of(text: str, risky: bool) -> Question {
+    let end = end_of(text)
+    let first: Vec<str> = []
+    let (lines, from, i): (u64, u64, u64) = (0, 0, 0)
+    while i <= end {
+        if i == end || text.byte(i) == '\n' || text.byte(i) == '\r' {
+            lines += 1
+            if first.len() < PEEK { first.push(readable(text[from..i])) }
+            // Windows ends a line with both.
+            if i + 1 < end && text.byte(i) == '\r' && text.byte(i + 1) == '\n' { i += 1 }
+            from = i + 1
+        }
+        i += 1
+    }
+    Question { text: text.clone(), lines, first, risky }
+}
+
+/// Where the last line ends that has something in it.
+priv fn end_of(text: str) -> u64 {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == '\r') { end -= 1 }
+    end
+}
+
+/// A line as it can be shown: with a sign for each character that has none, or that would move the others around.
+priv fn readable(line: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in line.chars() {
+        if n == PEEK_WIDE { break }
+        n += 1
+        if c == '\t' {
+            out.push("    ")
+        } else {
+            std.text.push_scalar(mut out, if c < 0x20 { 0x2400 + c } else if c == 0x7F { 0x2421 } else if bd.wire.is_unseen(c) { 0xFFFD } else { c })
+        }
+    }
+    out
+}
+
+priv fn Terminal.give(mut t: Terminal, input: ui.terminal.PaneInput, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let out: Vec<ui.terminal.PaneAction> = []
+    t.pane.handle_input(input, now_us * 1_000, mut out)
+    out
+}
+
+/// What the toolkit says happened, in the words of the pane.
+priv fn Terminal.read(mut t: Terminal, ev: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
+    let mods = mods_of(ev.mods)
+    let (x_pt, y_pt) = (ev.x, ev.y)
+    let (col, row) = t.pane.metrics.hit_cell(x_pt, y_pt, t.pane.snap.size)
+    match ev.kind {
+        .Down { button, clicks } => .Some(.PointerDown { button: button_of(button), col, row, x_pt, y_pt, clicks: clicks_of(clicks), mods })
+        .Up { button } => .Some(.PointerUp { button: button_of(button), col, row, x_pt, y_pt, mods })
+        .Move => .Some(.PointerMove { col, row, x_pt, y_pt, mods })
+        .Wheel { dy, precise, .. } => {
+            // A step of a wheel is 40 points for the toolkit, and three lines for everyone.
+            t.scrolled -= if precise { dy / t.pane.metrics.cell_h } else { dy * 3.0 / 40.0 }
+            if !std.f32.is_finite(t.scrolled) { t.scrolled = 0.0 }
+            let whole = std.f32.clamp(std.f32.trunc(t.scrolled), -1_000.0, 1_000.0)
+            if whole == 0.0 { return .None }
+            t.scrolled -= whole
+            .Some(.Scroll { delta_lines: whole.to_i64(), mods, col, row, x_pt, y_pt })
+        }
+        .Text { .. } | .Composing { .. } if t.over.is_some() => .None
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: false })
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Key { key, repeat } => {
+            let code = code_of(key)
+            if shortcut(t.pane, code, mods) is .Some(meant) { return .Some(meant) }
+            if t.over.is_some() { return .None }
+            let action: vt.KeyAction = if repeat { .Repeat } else { .Press }
+            let what = ui.terminal.key_from_host(code, mods)?
+            let plain = !mods.ctrl && !mods.alt && !mods.super_key
+            .Some(.Key(vt.KeyEvent { key: what, mods, action, text: if key is .Space && plain { " " } else { "" } }))
+        }
+        // The window as a whole gets the keyboard, or loses it.
+        .Focus => if t.typing && t.over.is_none() { .Some(.Focus(true)) } else { .None }
+        .Blur => if t.typing { .Some(.Focus(false)) } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether a link is one for the browser. What stands in a terminal is up to the other computer.
+pub fn is_web(url: str) -> bool {
+    if !ui.terminal.is_safe_uri_scheme(url) { return false }
+    let end = url.find(":") catch { _ => return false }
+    let kind: view str = url[0..end]
+    std.text.eq_ignore_ascii_case(kind, "http") || std.text.eq_ignore_ascii_case(kind, "https")
+}
+
+/// Whether a key is for the terminal. On a Mac the ones with Command are for the program, but for a few. Without a shell
+/// it takes the same ones: none of them may press a button instead.
+pub fn Terminal.takes(t: Terminal, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if t.asks() { return false }
+    !(ON_MAC && mods.cmd) || shortcut(t.pane, code_of(key), mods_of(mods)).is_some()
+}
+
+/// What goes with the letters among the keys for the shelf. On a Mac they are the ones of Terminal. Elsewhere Control
+/// with a letter is for the shell, and Shift makes the difference, as in other programs there.
+pub fn wish_mods() -> ui.Mods { ui.Mods { cmd: true, shift: !ON_MAC } }
+
+/// The keys for the shelf.
+pub fn wish_of(key: ui.KeyIn, mods: ui.Mods) -> Option<Wish> {
+    let m = mods_of(mods)
+    if m.alt { return .None }
+    match key {
+        .Tab if m.ctrl && !m.super_key => .Some(if m.shift { .Back } else { .Next })
+        .Char { ch } if (if ON_MAC { m.super_key && !m.ctrl && !m.shift } else { m.ctrl && m.shift && !m.super_key }) => {
+            if ch == 't' || ch == 'T' { .Some(.New) } else if ch == 'w' || ch == 'W' { .Some(.Close) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Copy, paste, find, and going from one prompt to the next.
+priv fn shortcut(pane: ui.terminal.PaneState, code: i32, mods: vt.KeyMods) -> Option<ui.terminal.PaneInput> {
+    ui.terminal.shortcut_from_host(code, mods, ui.terminal.InputContext { overlay_open: !(pane.overlay is .None), has_selection: pane.selection.is_some() })
+}
+
+/// The first of the two is Command for the toolkit, and Control everywhere but on a Mac.
+priv fn mods_of(m: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: if ON_MAC { m.ctrl } else { m.cmd }, super_key: if ON_MAC { m.cmd } else { m.ctrl } }
+}
+
+priv fn button_of(b: ui.Button) -> vt.MouseButton {
+    match b {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+priv fn clicks_of(n: u32) -> ui.terminal.ClickKind {
+    match n % 3 {
+        2 => .Double
+        0 => .Triple
+        _ => .Single
+    }
+}
+
+priv fn code_of(key: ui.KeyIn) -> i32 {
+    match key {
+        .Tab => ui.engine.HOST_KEY_TAB
+        .Enter => ui.engine.HOST_KEY_ENTER
+        .Escape => ui.engine.HOST_KEY_ESCAPE
+        .Backspace => ui.engine.HOST_KEY_BACKSPACE
+        .Space => ui.engine.HOST_KEY_SPACE
+        .Insert => ui.engine.HOST_KEY_INSERT
+        .Delete => ui.engine.HOST_KEY_DELETE
+        .Home => ui.engine.HOST_KEY_HOME
+        .End => ui.engine.HOST_KEY_END
+        .PageUp => ui.engine.HOST_KEY_PAGE_UP
+        .PageDown => ui.engine.HOST_KEY_PAGE_DOWN
+        .Left => ui.engine.HOST_KEY_LEFT
+        .Right => ui.engine.HOST_KEY_RIGHT
+        .Up => ui.engine.HOST_KEY_UP
+        .Down => ui.engine.HOST_KEY_DOWN
+        .F { n } => ui.engine.HOST_KEY_F1 + n.to_i32() - 1
+        .Char { ch } => ch.to_i32()
+        .Hotkey { .. } => 0
+    }
+}

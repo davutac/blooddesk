@@ -3,7 +3,7 @@ namespace bd.host
 test "whoever sits at the computer has the mouse first" {
     let held = granted(bd.wire.ALLOW_ALL, 0)
     assert held & bd.wire.ALLOW_MOUSE == 0
-    assert held == bd.wire.ALLOW_KEYBOARD | bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_AUDIO | bd.wire.MOUSE_TAKEN
+    assert held == bd.wire.ALLOW_KEYBOARD | bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_AUDIO | bd.wire.ALLOW_TERMINAL | bd.wire.MOUSE_TAKEN
     assert granted(bd.wire.ALLOW_ALL, HAND_MS - 1) == held
     assert granted(bd.wire.ALLOW_ALL, HAND_MS) == bd.wire.ALLOW_ALL
     assert granted(bd.wire.ALLOW_ALL, std.u32.MAX) == bd.wire.ALLOW_ALL
@@ -147,7 +147,7 @@ const HERE: Options = Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthet
 
 @tag("video")
 test "what one visitor may do is nothing to the others" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let (home, ann) = (bd.crypt.random32()?, bd.crypt.Identity.from_seed(bd.crypt.random32()?))
         let known = std.enc.hex_str(ann.known_to(bd.crypt.Identity.from_seed(home).public))
         let config = bd.config.HostConfig { seed: std.enc.hex_str(home), allow: bd.wire.ALLOW_KEYBOARD }
@@ -203,7 +203,7 @@ test "what one visitor may do is nothing to the others" {
 
 @tag("video")
 test "what a visitor does not want stays off, also the next time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let home = std.test.TempDir.with_prefix("blooddesk")?
         defer home.close_quiet()
         let me = bd.crypt.Identity.from_seed(bd.crypt.random32()?)
@@ -309,7 +309,7 @@ priv fn come_late(desk: Desk, port: u16, password: str, meanwhile: () -> bool) -
 }
 
 test "a password is good for nothing once there is a new one, also for someone who has said hello" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
         defer desk.close()
         scope {
@@ -357,7 +357,7 @@ test "while the computer names no monitor, nobody gets more than they had" {
 
 @tag("video")
 test "nobody is in before it is known who they are, and then they see what the owner last wrote down for them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let dir = std.r#test.TempDir.with_prefix("blooddesk")?
         defer dir.close_quiet()
         let home = dir.path()
@@ -397,5 +397,14 @@ test "nobody is in before it is known who they are, and then they see what the o
             assert desk.links.with({ l => !l[0].screens.sees(101) && !l[0].screens.sees(102) && l[0].screens.sees(103) })
             assert soon() { desk.status.with { st => st.viewers.len() == 1 && st.watched == 103 } }
         }
+    }
+}
+
+/// How many terminals a visitor has, for the tests of a whole visit.
+pub fn shells_of(desk: Desk, visit: u32) -> u64 {
+    desk.shells.with { mut b =>
+        let n: u64 = 0
+        for number in 1..=20u32 { if b.turn(visit, number, false).is_some() { n += 1 } }
+        n
     }
 }

@@ -2,8 +2,8 @@
 /// see the same picture, which is encoded once and is what the slowest connection can carry.
 ///
 /// `serve` receives, decides and keeps time; `pump` waits for the encoder and the other local events and
-/// sends them. `hand_out` waits for the exchange, and `look_up` for the name of a server. They meet in
-/// `Desk`.
+/// sends them. `hand_out` waits for the exchange, and `look_up` for the name of a server. `run_shells` has
+/// a task for each terminal. They meet in `Desk`.
 namespace bd.host
 
 /// A viewer that has not been heard for this long is gone.
@@ -145,6 +145,9 @@ pub struct Desk {
     /// The way to each viewer.
     links: std.sync.Mutex<Vec<bd.link.Link>>
     history: std.sync.Mutex<bd.video.History>
+    /// What a terminal starts here. Without it nobody gets one, whatever they are allowed.
+    program: Option<bd.shell.Program>
+    shells: std.sync.Mutex<bd.shell.Board>
     /// `Msg.Away` as it was last told.
     away: Atomic<u32>
     capture_lost: Atomic<bool>
@@ -153,8 +156,8 @@ pub struct Desk {
     kbps: Atomic<u32>
 }
 
-/// `config` must have its identity.
-pub fn Desk.new(move config: bd.config.HostConfig, name: str) -> Desk {
+/// `config` must have its identity. `program` is what visitors who may have a terminal get, as `bd.shell.Program.here`.
+pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Option<bd.shell.Program> = .None) -> Desk {
     Desk {
         name: name.clone()
         config: std.sync.Mutex.new(move config)
@@ -172,6 +175,8 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str) -> Desk {
         lookup: std.sync.Mutex.new(.Idle)
         links: std.sync.Mutex.new([])
         history: std.sync.Mutex.new(bd.video.History {})
+        program: move program
+        shells: std.sync.Mutex.new(bd.shell.Board {})
         away: Atomic.new(0)
         capture_lost: Atomic.new(false)
         displays_changed: Atomic.new(false)
@@ -182,7 +187,7 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str) -> Desk {
 priv fn Desk.is_over(d: Desk) -> bool { d.stop.load(.Acquire) || d.over.load(.Acquire) }
 
 pub fn Desk.close(move d: Desk) {
-    let Desk { config, status, orders, askers, mail, lookup, links, history, .. } = move d
+    let Desk { config, status, orders, askers, mail, lookup, links, history, shells, .. } = move d
     let _ = std.sync.Mutex.into_inner(move config)
     let _ = std.sync.Mutex.into_inner(move orders)
     let _ = std.sync.Mutex.into_inner(move status)
@@ -191,6 +196,7 @@ pub fn Desk.close(move d: Desk) {
     let _ = std.sync.Mutex.into_inner(move lookup)
     let _ = std.sync.Mutex.into_inner(move links)
     let _ = std.sync.Mutex.into_inner(move history)
+    let _ = std.sync.Mutex.into_inner(move shells)
 }
 
 /// Takes in what the settings in `home` say by now.
@@ -482,6 +488,7 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
     desk.over.store(false, .Release)
     // The frames are counted from the start again.
     desk.history.with { mut h => h = bd.video.History {} }
+    desk.shells.with { mut b => b = bd.shell.Board {} }
     scope {
         let media = fork { pump(desk, sock) }
         defer media.join_ok()
@@ -506,6 +513,8 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
             }
         }
         defer post.join_ok()
+        let shells = fork { run_shells(desk, sock) }
+        defer shells.join_ok()
         serve(desk, sock, me, port, o)?
     }
 }
@@ -1227,8 +1236,9 @@ pub fn granted(allow: u8, idle_ms: u32) -> u8 {
     (allow & ~bd.wire.ALLOW_MOUSE) | bd.wire.MOUSE_TAKEN
 }
 
-/// What the owner lets a viewer do right now. Nobody works on, or listens to, what they may not see.
-priv fn rights(g: Guest) -> u8 { if g.blind { g.allow & bd.wire.ALLOW_CLIPBOARD } else { g.allow } }
+/// What the owner lets a viewer do right now. Nobody works on, or listens to, what they may not see. A terminal is on
+/// no monitor.
+priv fn rights(g: Guest) -> u8 { if g.blind { g.allow & (bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_TERMINAL) } else { g.allow } }
 
 /// What a visitor gets of `acts`, which is what this computer would do. The owner decides about that along with the
 /// mouse and the keyboard, with which most of it could be done by hand. `returns`: what let them in still does later.
@@ -1644,6 +1654,30 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
             s.let_go(i, bd.wire.ALLOW_KEYBOARD)
             s.guests[i].typing = to_type(text)
         }
+        .Terminal { number, cols, rows, opens } => {
+            let visit = s.guests[i].visit
+            if !opens {
+                desk.shells.with { mut b => b.resize(visit, number, cols, rows) }
+            } else if s.guests[i].gets & bd.wire.ALLOW_TERMINAL != 0 {
+                if !desk.shells.with({ mut b => b.open(visit, session, number, cols, rows) }) {
+                    desk.on_link(session) { mut l => l.tell(sock, .TerminalOver { number, why: .Failed }) }
+                }
+            } else {
+                desk.on_link(session) { mut l => l.tell(sock, .TerminalOver { number, why: .Denied }) }
+            }
+        }
+        .TerminalBytes { number, data } => {
+            if s.guests[i].gets & bd.wire.ALLOW_TERMINAL != 0 { desk.shells.with { mut b => b.type(s.guests[i].visit, number, data) } }
+        }
+        .TerminalSeen { number, bytes } => {
+            if !desk.shells.with({ mut b => b.seen(s.guests[i].visit, session, number, bytes) }) {
+                desk.on_link(session) { mut l => l.tell(sock, .TerminalOver { number, why: .Gone }) }
+            }
+        }
+        .TerminalOver { number, .. } => {
+            desk.shells.with { mut b => b.close(s.guests[i].visit, number) }
+            desk.on_link(session) { mut l => l.tell(sock, .TerminalOver { number, why: .Closed }) }
+        }
         _ => {}
     }
 }
@@ -1697,7 +1731,8 @@ priv fn Server.let_go(mut s: Server, i: u64, what: u8) needs { bd.native.Native,
 priv fn Server.review(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64) -> bool needs { bd.native.System } {
     let g: view Guest = s.guests[i]
     let may = granted(rights(g), s.idle())
-    let gets = may & g.uses
+    if desk.program.is_none() { may &= ~bd.wire.ALLOW_TERMINAL }
+    let gets = may & (g.uses | bd.wire.ALLOW_TERMINAL)
     let (session, news, lost) = (g.session, g.may != .Some(may), g.gets & ~gets)
     if !news && gets == g.gets { return false }
     s.guests[i].may = .Some(may)
@@ -1722,6 +1757,19 @@ priv fn Server.settle(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { 
     if !changed { return }
     s.follow_clip()
     let _ = s.apply(desk, sock)
+}
+
+/// Whether a visitor may have terminals now. Whoever only lost the connection finds theirs as they were.
+priv fn Server.has_shells(s: Server, visit: u32) -> bool {
+    let may = bd.wire.ALLOW_TERMINAL
+    s.guests.any({ g => g.visit == visit && g.gets & may != 0 }) || s.absent.any({ a => a.visit == visit && a.allow & may != 0 })
+}
+
+/// Ends the terminals of every visitor that `may` answers no for.
+priv fn end_shells(desk: Desk, sock: bd.link.Sockets, may: |u32| -> bool) needs { bd.native.System } {
+    for (session, number) in desk.shells.with({ mut b => b.keep_only(may) }) {
+        desk.on_link(session) { mut l => l.tell(sock, .TerminalOver { number, why: .Denied }) }
+    }
 }
 
 /// Keeps an eye on what is copied here for as long as someone gets it.
@@ -1750,6 +1798,8 @@ priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: bd.link.Sockets) n
             }
         }
         if m is .Grant { session, allow } {
+            // Also when it is given back a moment later.
+            if allow & bd.wire.ALLOW_TERMINAL == 0 { end_shells(desk, sock) { visit => visit != session } }
             // They may have lost the connection since the owner last looked, or be back already.
             for a in mut s.absent {
                 if a.visit == session { a.allow = allow & bd.wire.ALLOW_ALL }
@@ -1924,8 +1974,9 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
     while s.guests.find_index({ g => g.inbox.broken || now > g.heard_us + SILENCE_US }) is .Some(i) {
         s.end(desk, sock, i, .Some(if s.guests[i].inbox.broken { .HostEnded } else { .Lost }))
     }
-    if s.guests.is_empty() { return }
     s.settle(desk, sock)
+    end_shells(desk, sock) { visit => s.has_shells(visit) }
+    if s.guests.is_empty() { return }
     s.tell_acts(desk, sock, now)
     for i in 0..s.guests.len() { s.type_on(i, now) }
     // The system may only speak up about displays during a capture. Whoever sees nothing should not wait for that.
@@ -2016,6 +2067,61 @@ priv fn Server.end(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, why
         until_us: bd.link.now_us() + FAREWELL_US
         done: true
     })
+}
+
+/// Runs the shells in the terminals of visitors, each in a task of its own.
+priv fn run_shells(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
+    let .Some(program) = desk.program else { return }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !desk.is_over() {
+            for (visit, number) in desk.shells.with({ mut b => b.take_new() }) {
+                tasks.push_linear(fork { run_shell(desk, sock, program, visit, number) })
+            }
+            // This computer may be shared for months.
+            if tasks.view_linear().any({ t => t.is_finished() }) {
+                let going = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _i in 0..tasks.len_linear() {
+                    let t = tasks.pop_linear() catch { _ => break }
+                    if t.is_finished() { t.join_ok() } else { going.push_linear(move t) }
+                }
+                tasks.drain_with { move t => t.join_ok() }
+                tasks = move going
+            }
+            std.tasks.sleep(std.time.millis(20)) catch { _ => break }
+        }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+}
+
+priv fn run_shell(desk: Desk, sock: bd.link.Sockets, program: bd.shell.Program, visit: u32, number: u32) needs { bd.native.System } {
+    let why = bd.shell.run(program, { ready =>
+        // Whoever comes back after a lost connection may be missing something.
+        pass_on(desk, sock, visit, number)
+        if desk.is_over() { return .None }
+        desk.shells.with { mut b => b.turn(visit, number, ready) }
+    }, { data =>
+        desk.shells.with { mut b => b.say(visit, number, data) }
+        pass_on(desk, sock, visit, number)
+    })
+    desk.shells.with { mut b => b.finish(visit, number, why) }
+    // They may only be back in a moment, and want to know then what it said last and how it ended.
+    while !desk.is_over() && desk.shells.with({ mut b => b.turn(visit, number, false).is_some() }) {
+        pass_on(desk, sock, visit, number)
+        std.tasks.sleep(std.time.millis(20)) catch { _ => return }
+    }
+}
+
+/// Sends a visitor what there is to say about one of their terminals. The permission counts here, whatever anyone else thinks.
+priv fn pass_on(desk: Desk, sock: bd.link.Sockets, visit: u32, number: u32) needs { bd.native.System } {
+    // Without a way to them it waits.
+    let .Some(session) = desk.shells.with({ b => b.waits(visit, number) }) else { return }
+    if !desk.links.with({ l => l.any { x => x.session == session && x.gets & bd.wire.ALLOW_TERMINAL != 0 } }) { return }
+    while desk.shells.with({ mut b => b.next(visit, number) }) is .Some(news) {
+        desk.on_link(news.0) { mut l =>
+            if l.gets & bd.wire.ALLOW_TERMINAL != 0 { l.tell(sock, news.1) }
+        }
+    }
 }
 
 /// Sends what this computer plays. A big picture takes a while to go out, and sound does not wait for it.
