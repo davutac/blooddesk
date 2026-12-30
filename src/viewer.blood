@@ -155,6 +155,8 @@ pub struct Seat {
     want: std.sync.Mutex<Wishes>
     /// What the person wants to do there, as `bd.wire.ALLOW_*`. Only they change it.
     uses: Atomic<u32>
+    /// How loud its sound is played here, in percent.
+    volume: Atomic<u32>
     sizes: std.sync.Mutex<Sizes>
     /// Someone is looking at this one.
     front: Atomic<bool>
@@ -196,6 +198,7 @@ pub fn Seat.new(side: u32) -> Seat {
         link: std.sync.Mutex.new([])
         whom: std.sync.Mutex.new("")
         uses: Atomic.new(bd.wire.ALLOW_ALL.to_u32())
+        volume: Atomic.new(80)
         want: std.sync.Mutex.new(Wishes {})
         sizes: std.sync.Mutex.new(Sizes {})
         front: Atomic.new(true)
@@ -288,6 +291,8 @@ pub struct Options {
     /// What the person wants to use there, and what the host lets them, as `bd.wire.ALLOW_*`.
     pub uses: u8 = bd.wire.ALLOW_ALL
     pub may: u8 = bd.wire.ALLOW_ALL
+    /// How loud its sound is played here, in percent.
+    pub volume: u32 = 80
     pub swap: bool = false
     pub stats: bool = false
     /// Nothing when no screen here can show it.
@@ -317,7 +322,7 @@ pub fn Seat.options(seat: Seat) -> Options {
     let rtt = seat.rtt_us.load(.Relaxed)
     Options {
         profile: profile_code(w.profile), scale: seat.scale.load(.Relaxed), uses: f.uses, may
-        swap: seat.swap.load(.Relaxed), stats: seat.stats.load(.Relaxed)
+        volume: seat.volume.load(.Relaxed), swap: seat.swap.load(.Relaxed), stats: seat.stats.load(.Relaxed)
         hdr: if seat.can_hdr.load(.Relaxed) { .Some(seat.hdr.load(.Relaxed)) } else { .None }
         display: w.display.to_u32(), displays: f.displays.to_u32()
         size: if sizes.all.find_index({ z => z == sizes.chosen }) is .Some(i) { i.to_u32() + 1 } else { 0 }
@@ -331,6 +336,7 @@ pub fn Options.pick(mut o: Options, what: u32, value: u32) {
     if what == bd.native.MENU_PROFILE { o.profile = value }
     if what == bd.native.MENU_SCALE { o.scale = value }
     if what == bd.native.MENU_USES { o.uses = value.to_u8() }
+    if what == bd.native.MENU_VOLUME { o.volume = value }
     if what == bd.native.MENU_DISPLAY { o.display = value }
     if what == bd.native.MENU_SIZE { o.size = value }
     if what == bd.native.MENU_SWAP { o.swap = value != 0 }
@@ -884,6 +890,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             let wanted = book.prefs.with { p => p.uses_of(identity) }
             seat.whom.with { mut w => w = identity.clone() }
             seat.uses.store(wanted.to_u32(), .Release)
+            seat.set_volume(last.volume.to_u32())
             seat.want.with { mut w =>
                 w.now.display = last.display
                 w.now.audio = wanted & bd.wire.ALLOW_AUDIO != 0
@@ -1591,11 +1598,18 @@ pub fn Seat.use_only(seat: Seat, book: Book, uses: u8) needs { bd.native.Native,
     bd.native.Native.poke(seat.side)
 }
 
+/// Plays what comes from there that loud, in percent.
+priv fn Seat.set_volume(seat: Seat, percent: u32) needs { bd.native.Native } {
+    seat.volume.store(percent, .Relaxed)
+    bd.native.Native.view_volume(seat.side, percent)
+}
+
 /// A choice from the options: takes effect now and next time.
 priv fn Seat.on_menu(seat: Seat, book: Book, what: u32, value: u32) needs { bd.native.Native, std.sys.Fs } {
     if what == bd.native.MENU_SWAP { seat.swap.store(value != 0, .Release) }
     if what == bd.native.MENU_STATS { seat.stats.store(value != 0, .Release) }
     if what == bd.native.MENU_HDR { seat.hdr.store(value != 0, .Release) }
+    if what == bd.native.MENU_VOLUME { seat.set_volume(value) }
     if what == bd.native.MENU_SCALE {
         seat.scale.store(value, .Relaxed)
         bd.native.Native.view_scale(seat.side, value)
@@ -1612,5 +1626,6 @@ priv fn Seat.on_menu(seat: Seat, book: Book, what: u32, value: u32) needs { bd.n
         if what == bd.native.MENU_STATS { p.stats = value != 0 }
         if what == bd.native.MENU_HDR { p.hdr = value != 0 }
         if what == bd.native.MENU_DISPLAY { p.note(whom) { mut k => k.display = value.to_u8() } }
+        if what == bd.native.MENU_VOLUME { p.note(whom) { mut k => k.volume = value.to_u8() } }
     }
 }

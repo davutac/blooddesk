@@ -315,3 +315,18 @@ test "only the same computer that asks for the same thing gets what was good for
 test "the tries to go on get further apart, but not much" {
     assert [pause_us(n) for n in [0u64, 1, 2, 3, 60]] == [1_000_000, 2_000_000, 4_000_000, 4_000_000, 4_000_000]
 }
+
+@tag("video")
+test "how loud a computer is played stays with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            visiting(settings()?, .None, 0) { _desk, seat =>
+                if seat.options().volume != 80 { return "it starts at ${seat.options().volume}%" }
+                bd.native.Native.view_pick(seat.side, bd.native.MENU_VOLUME, 35)
+                if !(within(3_000) { seat.options().volume == 35 }) { return "it did not change" }
+                let kept = within(3_000) { bd.config.load_viewer("home").known.any({ k => k.volume == 35 }) }
+                if kept { "" } else { "nobody remembers it" }
+            }
+        }
+    }
+}

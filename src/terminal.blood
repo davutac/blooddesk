@@ -109,6 +109,8 @@ pub struct Terminal {
     pub note: str = ""
     /// What waits to be pasted until the person has seen it.
     pub question: Option<Question> = .None
+    /// The one before, without what was to be pasted. It is still to see for a moment while it leaves.
+    pub asked: Option<Question> = .None
     /// How large the pane was at the last look.
     size: ui.Size
     /// Parts of a line that were scrolled.
@@ -365,7 +367,7 @@ pub fn Terminal.focus(mut t: Terminal, on: bool, now_us: u64) -> Vec<ui.terminal
 pub fn Terminal.end(mut t: Terminal, why: bd.wire.TerminalEnd, now_us: u64) {
     if t.over.is_some() { return }
     t.over = .Some(why)
-    t.question = .None
+    let _ = t.settle()
     t.note = ""
     let _ = t.give(.Focus(false), now_us)
 }
@@ -439,11 +441,19 @@ pub fn Terminal.paste(mut t: Terminal, text: str, now_us: u64) -> Vec<ui.termina
 /// It waits for an answer: whether to paste something that is more than one line.
 pub fn Terminal.asks(t: Terminal) -> bool { t.question.is_some() }
 
+/// Takes the question back, and answers what was to be pasted.
+priv fn Terminal.settle(mut t: Terminal) -> Option<str> {
+    let .Some(q) = t.question.take() else { return .None }
+    let text = q.text.clone()
+    t.asked = .Some(Question { text: "", lines: q.lines, first: q.first.clone(), risky: q.risky })
+    .Some(text)
+}
+
 pub fn Terminal.answer(mut t: Terminal, yes: bool, now_us: u64) -> Vec<ui.terminal.PaneAction> {
-    let .Some(q) = std.mem.replace(mut t.question, .None) else { return [] }
+    let .Some(text) = t.settle() else { return [] }
     t.stirred_us = now_us
     if !yes { return [] }
-    let out = t.give(.Paste(q.text), now_us)
+    let out = t.give(.Paste(text), now_us)
     // That is what the person just answered.
     t.pane.confirm_paste(mut out)
     out

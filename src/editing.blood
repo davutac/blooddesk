@@ -41,7 +41,7 @@ priv fn edit_name(what: bd.app.Edit) -> (str, str) {
 
 priv fn edit_id(what: bd.app.Edit) -> ui.Id { ui.key("window").child("editing").child("place").child("panel").child(edit_name(what).0) }
 
-/// A click beside it closes it, with either button.
+/// A click beside it closes it, with either button. It comes and goes at once, as a menu under the mouse does.
 priv fn draw_editing(a: bd.app.App, e: bd.app.Editing, width: f32, height: f32, mut v: ui.View<bd.app.Msg>) {
     let .Some(f) = a.field(e.line) else { return }
     let can = edits(e.line, f)
@@ -56,7 +56,7 @@ priv fn draw_editing(a: bd.app.App, e: bd.app.Editing, width: f32, height: f32, 
         v.on_right_click(.ShutEditMenu)
         v.decorative()
         v.col("place", ui.Box { w: pt(x + EDIT_W), h: pt(y + EDIT_H), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
-            v.col("panel", ui.Box { style: v.style(ui.Style { radius: 10.0, enter_dy: 0.0, ..panel_style() }), w: pt(EDIT_W), h: pt(EDIT_H), pad: ui.Insets.all(EDIT_PAD) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(ui.Style { radius: 10.0, ..panel_style(Way { open: true, at: 1.0 }) }), w: pt(EDIT_W), h: pt(EDIT_H), pad: ui.Insets.all(EDIT_PAD) }) { mut v =>
                 for what in [bd.app.Edit.Cut, .Copy, .Paste, .SelectAll] {
                     if what is .SelectAll {
                         v.spacer("over", pt(1.0), pt(EDIT_PAD))

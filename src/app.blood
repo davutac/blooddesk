@@ -346,6 +346,8 @@ pub struct App {
     pub screens_us: u64 = 0
     pub shared: bd.config.Screens = bd.config.Screens {}
     pub picking: Option<Picking> = .None
+    /// The one that was closed last. It is still to see for a moment while it leaves.
+    pub picked: Option<Picking> = .None
     pub editing: Option<Editing> = .None
     /// How the windows had their fields before what happens now.
     pub marked: Vec<Marked> = []
@@ -365,6 +367,8 @@ pub struct App {
     /// The tab in front, or 0 for the home page.
     pub front: u32 = 0
     pub options: Option<Drawer> = .None
+    /// The one that was closed last, for as long as it takes to leave.
+    pub left: Option<Drawer> = .None
     /// The terminals under the pictures and in windows of their own, by visit, and how large letters are in them once a window could tell.
     pub shelves: Vec<bd.terminal.Shelf> = []
     pub cell: Option<ui.terminal.CellMetrics> = .None
@@ -1006,14 +1010,17 @@ priv fn App.reveal(mut a: App, desk: bd.host.Desk, home: Option<str>, session: u
 /// Opens the menu with the monitors for `who`, or closes it.
 pub fn App.toggle_monitors(mut a: App, who: Option<u32>, at: Option<ui.Rect>, keys: bool) {
     let open = a.picking is .Some(p) && p.who == who
+    a.shut_monitors()
     a.picking = if open { .None } else { .Some(Picking { who, at, keys }) }
 }
+
+priv fn App.shut_monitors(mut a: App) { if a.picking.take() is .Some(p) { a.picked = .Some(p) } }
 
 /// Closes it once its button is gone.
 pub fn App.check_monitors(mut a: App) {
     let .Some(p) = a.picking else { return }
     let there = if p.who is .Some(session) { a.page is .Connect && a.viewers.any({ g => g.session == session }) } else { a.page is .Settings }
-    if a.front != 0 || !there || !bd.face.can_choose(a, p.who) { a.picking = .None }
+    if a.front != 0 || !there || !bd.face.can_choose(a, p.who) { a.shut_monitors() }
 }
 
 /// What is in `line`, as long as that is on show.
@@ -1152,7 +1159,7 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native, std.sy
     if a.drag is .Some(d) && !a.tabs.any({ t => t.id == d.tab && t.own.is_none() }) { a.drag = .None }
     a.carry()
     // They belong to the button in the band, and to one visit.
-    if a.options is .Some(d) && !a.may_choose(d.tab) { a.options = .None }
+    if a.options is .Some(d) && !a.may_choose(d.tab) { a.shut_options() }
     if a.front != 0 { a.offer = false }
     a.check_monitors()
     a.check_editing()
@@ -1285,7 +1292,7 @@ pub fn App.pointer(a: App, win: Win) -> ui.PointerCursor {
 
 /// Opens a terminal in a visit that has none, and hides them or shows them again where there are some.
 priv fn App.toggle_terminal(mut a: App, around: Around, tab: u32) needs { bd.native.Native, std.sys.Clock } {
-    a.options = .None
+    a.shut_options()
     let there = a.shelf_of(tab)
     let .Some(k) = there else {
         a.new_terminal(around, tab)
@@ -1409,7 +1416,7 @@ priv fn App.dock_terminal(mut a: App, around: Around, tab: u32, number: u32, x: 
     a.shelves[k].put(slot, move t)
     a.shelves[k].rise(a.calm, now)
     a.pick_terminal(around, k, slot)
-    if a.options is .Some(d) && d.tab == tab { a.options = .None }
+    if a.options is .Some(d) && d.tab == tab { a.shut_options() }
     a.come_to(tab)
     let _ = bd.native.Native.tab(bd.native.TAB_HOME, a.shell_tab_at(around, i, k, slot), name)
     bd.native.Native.window_fold(window)
@@ -1679,7 +1686,7 @@ priv fn App.detach(mut a: App, around: Around, tab: u32, at_mouse: bool) needs {
     let .Some(i) = a.index_of(tab) else { return }
     if a.tabs[i].own.is_some() || a.opens() { return }
     if a.front == tab { a.leave_band(tab) }
-    if a.options is .Some(d) && d.tab == tab { a.options = .None }
+    if a.options is .Some(d) && d.tab == tab { a.shut_options() }
     let size = if a.full { a.size } else { ui.Size.new(a.width, a.height) }
     let _ = a.float(tab, bd.native.TAB_OPENS)
     a.tabs[i].own = .Some(Own { size, width: size.w, height: size.h })
@@ -1691,7 +1698,7 @@ pub fn App.attach(mut a: App, tab: u32, x: Option<f32>) {
     let .Some(i) = a.index_of(tab) else { return }
     if a.tabs[i].own.is_none() { return }
     a.tabs[i].own = .None
-    if a.options is .Some(d) && d.tab == tab { a.options = .None }
+    if a.options is .Some(d) && d.tab == tab { a.shut_options() }
     a.show_draft = false
     a.front = tab
     a.raise = .Some(0)
@@ -1709,10 +1716,13 @@ pub fn App.leave_band(mut a: App, tab: u32) {
 /// Opens a menu of a visit in place of the other one, or closes it.
 priv fn App.toggle_options(mut a: App, around: Around, tab: u32, menu: Sheet) {
     let open = a.options is .Some(d) && d.tab == tab && d.sheet.menu() == menu
-    a.options = .None
+    a.shut_options()
     if open || !a.may_choose(tab) { return }
     if a.index_of(tab) is .Some(i) { a.options = .Some(Drawer { tab, sheet: menu, now: around.seats[a.tabs[i].seat].options() }) }
 }
+
+/// Closes the menu of a visit, whichever is open.
+priv fn App.shut_options(mut a: App) { if a.options.take() is .Some(d) { a.left = .Some(move d) } }
 
 /// Shows in the open options what has changed since.
 priv fn App.renew_options(mut a: App, around: Around) {
@@ -1738,6 +1748,7 @@ priv fn App.act(mut a: App, around: Around, what: u8) needs { bd.native.Native }
     let .Some(i) = a.index_of(d.tab) else { return }
     let side = around.seats[a.tabs[i].seat].side
     if what == 0 { bd.native.Native.view_pick(side, bd.native.MENU_REFRESH, 1) } else { bd.native.Native.view_pick(side, bd.native.MENU_ACT, what.to_u32()) }
+    a.left = .Some(move d)
 }
 
 /// The same for typing. They stay open if there is nothing to type, and say so.
@@ -1747,6 +1758,7 @@ priv fn App.type_there(mut a: App, around: Around) needs { bd.native.Native } {
     let text = bd.native.clipboard_text(bd.wire.TYPE_MAX)
     if text is .Some(words) && !words.is_empty() {
         around.seats[a.tabs[i].seat].type(words)
+        a.left = .Some(move d)
         return
     }
     a.options = .Some(Drawer { tab: d.tab, sheet: d.sheet, now: d.now.clone(), untyped: .Some(if text.is_none() { .Long } else { .Empty }) })
@@ -1864,7 +1876,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Resized { win, w, h } => match win {
             .Main => {
                 // Its button is somewhere else now.
-                if w != a.width || h != a.height { a.picking = .None; a.editing = .None }
+                if w != a.width || h != a.height { a.picking = .None; a.picked = .None; a.editing = .None }
                 a.width = w
                 a.height = h
             }
@@ -2072,7 +2084,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .CloseFront => { if a.front != 0 { a.close_tab(around, a.front) } }
         .GoOn { tab } => { if !a.is_stray(bd.link.now_us()) && a.index_of(tab) is .Some(i) { around.seats[a.tabs[i].seat].reply("") } }
         .Window { win, what } => {
-            a.options = .None
+            a.shut_options()
             bd.native.Native.window(a.number_of(around, win), what)
         }
         .Quit => cmds.quit()

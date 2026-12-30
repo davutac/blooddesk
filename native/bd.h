@@ -29,7 +29,7 @@ enum {
     BD_POKE = 28        // nothing happened: whoever waits should look around
 };
 enum { BD_TYPED = 29 }; // only for bd_input. a: a character, whatever keys there are for it
-enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8, BD_MENU_ACT = 9, BD_MENU_REFRESH = 10 };
+enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8, BD_MENU_ACT = 9, BD_MENU_REFRESH = 10, BD_MENU_VOLUME = 11 };
 // Events belong to a side: the host, or one of the views, which are 1 to BD_VIEWS. What the host hears has
 // its own, so that it never waits for a picture to go out.
 enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };
@@ -231,6 +231,7 @@ void bd_view_allow(uint32_t view, uint32_t bits);     // 1: the mouse is that of
 void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t codec, uint32_t key, uint32_t ts);
 void bd_view_clear(uint32_t view); // takes the last picture away and shows black until another one comes, which has to be a whole one
 void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *pcm, size_t len); // after `lost` blocks that never came. Nothing: silence follows
+void bd_view_volume(uint32_t view, uint32_t percent); // of what bd_view_audio plays. Silent until this is called
 void bd_sound_told(uint32_t view, BdHeard *out);
 void bd_view_cursor(uint32_t view, uint32_t size, uint32_t hot, uint32_t scale, const uint8_t *rgba, size_t len);
 // Numbers over the picture, in lines of a name, a tab and a value, with an empty line between groups. Where

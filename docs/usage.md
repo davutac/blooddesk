@@ -37,8 +37,8 @@ Point at a tab for the cross that closes it. The plus, or Command-T, goes there 
 Windows both work with Ctrl. Drag a tab along the band to put it somewhere else.
 
 **Windows.** Drag a tab out of the band and it hangs from the mouse, also outside the window. Let go to give
-that visit a window of its own, or go back over the band to keep it there. "Move to its own window" under
-Options does the same. The window has its own options, full screen and statistics. "Attach" puts the
+that visit a window of its own, or go back over the band to keep it there. "Own window" under Options does
+the same. The window has its own options, full screen and statistics. "Attach" puts the
 visit back among the tabs, and so does dragging its window by the band onto the tabs. Closing the window, or
 Command-W in it, ends the visit. Closing the window with the tabs closes the others too.
 
@@ -346,7 +346,8 @@ Tailscale's own servers, with the short name of its region. A visit often starts
 **Sound.** The computer in front of you keeps about 30 ms of it in reserve, and more on a network that
 needs it. If each of two computers visits the other, only one of them can be heard at a time, because
 otherwise both would hear themselves. You hear the tab in front and every visit in a window of its own, all
-at once. Turn off "Sound" under Options for those you do not want to hear.
+at once. Turn off "Sound" under Options for those you do not want to hear. The slider next to it sets how
+loud the others are, 80% to begin with, and BloodDesk remembers both for each computer. It changes nothing over there.
 
 **Full screen** goes on and off with Control-Command-F on macOS and Ctrl+Alt+Enter on Windows, at home as
 well as during a visit. A button near the top right corner leaves it too. Over a remote screen it goes away
