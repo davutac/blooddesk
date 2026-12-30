@@ -5,6 +5,9 @@ namespace bd.native
 /// its own.
 pub const HOST: u32 = 0
 pub const VIEWS: u32 = 8
+/// Window 0 has the tabs. A visit outside of it has the one with the number of its view, and a terminal one of those
+/// after them.
+pub const WINDOWS: u32 = 16
 /// Enable clipboard sharing without offering whatever was there when the visit started.
 pub const CLIP_CHANGES_ONLY: u32 = 2
 pub const SOUND: u32 = 9
@@ -159,6 +162,9 @@ pub struct TabAt {
     pub live: u32 = 0
     /// For how long it has been connected. -1: it is not.
     pub minutes: i32 = -1
+    /// The window with that place, and whether it is a terminal and not a visit.
+    pub window: u32 = 0
+    pub shell: u32 = 0
 }
 
 @repr(C) @derive(Copy, Eq, Show, abi.C)
@@ -208,6 +214,8 @@ pub shareable extern service Native {
     fn decoders() -> u32 = "bd_decoders";
     fn access() -> u32 = "bd_access";
     fn ask_access(what: u32) = "bd_ask_access";
+    /// In the browser. Only for what `bd.terminal.is_web` lets through.
+    fn open_link(url: [u8]) = "bd_open_link";
     /// Lets other computers through the firewall. Like `monitor_setup`.
     fn wall_open() -> u32 = "bd_wall_open";
     /// Starts this program again once it has ended.
@@ -289,6 +297,8 @@ pub shareable extern service Native {
     fn helper_run(whom: u32, number: u32) -> u32 = "bd_helper_run";
     /// Lets only the owner of this computer into the folder.
     fn keep_private(folder: [u8]) = "bd_keep_private";
+    /// This program runs with the rights of a person, not with those of the system. 0 also when that is not certain.
+    fn is_person() -> i32 = "bd_is_person";
     fn service_state() -> u32 = "bd_service_state";
     /// The one in the background is running, or about to.
     fn service_on() -> i32 = "bd_service_on";
@@ -328,6 +338,9 @@ pub shareable extern service Native {
     // These only from the main thread. Window 0 has the tabs, and a visit outside of it has the one with the
     // number of its view.
     fn view_show(window: u32, view: u32, covered: u32) -> i32 = "bd_view_show";
+    /// Leaves so many points under the picture to this program. With `typing` what is there has the keyboard, until a
+    /// click into the picture takes it back. Answers whether it has it now, or -1 while there is no such window.
+    fn view_split(window: u32, below: u32, typing: u32) -> i32 = "bd_view_split";
     fn view_pick(view: u32, what: u32, value: u32) = "bd_view_pick";
     fn band(window: u32, height: u32, from: u32, to: u32) -> i32 = "bd_band";
     fn rooms(mut out: [Place]) -> u32 = "bd_rooms";
@@ -336,7 +349,9 @@ pub shareable extern service Native {
     fn window(window: u32, what: u32) = "bd_window";
     /// The next window to open is this one: under the mouse, or next to the tabs.
     fn window_new(window: u32, at_mouse: u32) = "bd_window_new";
-    /// Where it was let go over the band of tabs, in points from the left, or -1. Says it once.
+    /// Where it may be let go to become a tab again: in window `home`, from `top` on, so many points high. 0: nowhere.
+    fn window_home(window: u32, home: u32, top: u32, high: u32) = "bd_window_home";
+    /// Where it was let go there, in points from the left, or -1. Says it once.
     fn window_dropped(window: u32) -> i32 = "bd_window_dropped";
     /// What becomes of the picture of a tab outside the band: one of `TAB_*`. 0: it hangs from the mouse, but the
     /// button came up long ago.
@@ -376,6 +391,8 @@ pub layer LocalHands: Hands needs { Native } {
 /// Everything a session needs from this computer.
 pub bundle System = {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, Hands, bd.code.Exchange
+    // For the shells of visitors.
+    pty.PtySys, std.os.Libc
 }
 
 /// The payload of the event the last `Native.wait` returned.

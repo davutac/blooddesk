@@ -1,0 +1,381 @@
+namespace bd.shell
+
+priv fn open_one() -> Board {
+    let b = Board {}
+    let _ = b.open(7, 70, 1, 80, 24)
+    b
+}
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+/// What goes out next, if it is something the shell said. The visitor also hears how much of theirs arrived.
+priv fn said(mut b: Board, visit: u32, number: u32) -> Option<(u32, str)> {
+    loop {
+        match b.next(visit, number) {
+            .Some((_, .TerminalSeen { .. })) => {}
+            .Some((session, .TerminalBytes { data, .. })) => return .Some((session, std.text.from_utf8_lossy(data)))
+            _ => return .None
+        }
+    }
+}
+
+/// What the shell of visitor 7 is told to do next: the size, what was typed, and how much it may say.
+priv fn size_of(mut b: Board, number: u32) -> Option<(u16, u16)> { if b.turn(7, number, false) is .Some(t) { .Some((t.cols, t.rows)) } else { .None } }
+priv fn typed_for(mut b: Board, ready: bool) -> str { if b.turn(7, 1, ready) is .Some(t) { std.text.from_utf8_lossy(t.typed) } else { "?" } }
+priv fn room_for(mut b: Board) -> u64 { if b.turn(7, 1, false) is .Some(t) { t.room } else { 0 } }
+
+test "a visitor has several terminals next to each other" {
+    let b = open_one()
+    assert b.take_new() == [(7, 1)] && b.take_new().is_empty()
+    assert b.open(8, 80, 1, 80, 24) && b.open(7, 70, 2, 100, 30)
+    assert b.take_new() == [(8, 1), (7, 2)]
+    assert size_of(mut b, 1) == .Some((80, 24)) && size_of(mut b, 2) == .Some((100, 30))
+    b.type(7, 2, bytes("ls"))
+    assert typed_for(mut b, true) == ""
+    // Whoever asks for the same one again only gets it in another size.
+    b.close(7, 1)
+    assert b.open(7, 70, 2, 90, 30) && b.take_new().is_empty()
+    assert size_of(mut b, 1).is_none() && size_of(mut b, 2) == .Some((90, 30))
+    b.close(7, 2)
+    assert b.turn(7, 2, true).is_none() && b.turn(8, 1, true).is_some()
+}
+
+test "nobody gets more terminals than there is room for, and that is nothing to the others" {
+    let b = open_one()
+    for n in 2..=bd.wire.TERMINALS_MAX { assert b.open(7, 70, n.to_u32(), 80, 24) }
+    assert !b.open(7, 70, 20, 80, 24) && size_of(mut b, 20).is_none()
+    assert b.open(8, 80, 1, 80, 24)
+    b.close(7, 3)
+    assert b.open(7, 70, 21, 80, 24) && size_of(mut b, 21).is_some()
+}
+
+test "no size is too small or too large for a shell" {
+    let b = open_one()
+    for (cols, rows, to) in [(0u16, 0u16, (2u16, 1u16)), (65_535, 65_535, (COLS_MAX, ROWS_MAX)), (132, 43, (132, 43))] {
+        b.resize(7, 1, cols, rows)
+        assert size_of(mut b, 1) == .Some(to)
+    }
+}
+
+test "what is typed waits for the shell, up to a point" {
+    let b = open_one()
+    b.type(7, 1, bytes("ls"))
+    b.type(7, 2, bytes("nobody"))
+    b.type(8, 1, bytes("somebody else"))
+    assert typed_for(mut b, false) == ""
+    b.type(7, 1, bytes("\r"))
+    assert typed_for(mut b, true) == "ls\r"
+    assert typed_for(mut b, true) == ""
+    b.type(7, 1, bytes("a"))
+    b.type(7, 1, Vec.filled<u8>(TYPED_MAX, 'x'))
+    assert typed_for(mut b, true) == "a"
+}
+
+test "a shell only says as much as the visitor takes in" {
+    let b = open_one()
+    let all = bd.wire.TERMINAL_AHEAD
+    assert room_for(mut b) == all
+    b.say(7, 1, Vec.filled<u8>(all + 10, 'x'))
+    assert said(mut b, 7, 1).is_some() && said(mut b, 7, 1).is_none()
+    assert room_for(mut b) == 0
+    assert b.seen(7, 70, 1, 110)
+    assert room_for(mut b) == 100
+    // Nobody takes in what was never said, or gives something back.
+    assert b.seen(7, 70, 1, 50) && room_for(mut b) == 100
+    assert b.seen(7, 70, 1, std.u64.MAX) && room_for(mut b) == all
+    b.say(7, 1, bytes("on"))
+    assert said(mut b, 7, 1) == .Some((70, "on"))
+}
+
+test "after a lost connection the terminal goes on where the visitor left it" {
+    let b = open_one()
+    b.say(7, 1, bytes("one two "))
+    assert said(mut b, 7, 1) == .Some((70, "one two "))
+    // It only got as far as "one ", and more was said in the meantime.
+    b.say(7, 1, bytes("three"))
+    assert said(mut b, 7, 1) == .Some((70, "three"))
+    assert b.seen(7, 71, 1, 4)
+    assert said(mut b, 7, 1) == .Some((71, "two three")) && said(mut b, 7, 1).is_none()
+    assert !b.seen(7, 71, 2, 0) && !b.seen(8, 80, 1, 0)
+}
+
+test "the end of a terminal comes after the last thing that was said" {
+    let b = open_one()
+    b.say(7, 1, bytes("bye"))
+    b.finish(7, 1, .Finished)
+    assert said(mut b, 7, 1) == .Some((70, "bye"))
+    assert b.next(7, 1) == .Some((70, .TerminalOver { number: 1, why: .Finished }))
+    assert b.next(7, 1).is_none() && b.waits(7, 1).is_none()
+    // That may never have arrived.
+    assert b.seen(7, 71, 1, 0) && b.waits(7, 1) == .Some(71)
+    assert said(mut b, 7, 1) == .Some((71, "bye"))
+    assert b.next(7, 1) == .Some((71, .TerminalOver { number: 1, why: .Finished }))
+    b.close(7, 1)
+    assert b.next(7, 1).is_none() && b.turn(7, 1, true).is_none()
+}
+
+test "whoever may not have a terminal any more loses it" {
+    let b = open_one()
+    assert b.open(8, 80, 5, 80, 24) && b.open(8, 80, 6, 80, 24)
+    assert b.keep_only({ _v => true }).is_empty()
+    assert b.keep_only({ v => v != 8 }) == [(80, 5), (80, 6)]
+    assert b.turn(8, 5, true).is_none() && b.turn(8, 6, true).is_none() && b.turn(7, 1, true).is_some()
+}
+
+/// Hands the board what the visitor's end has to say, as `obey` in `bd.host` does.
+priv fn carry(mut p: Pipes, mut b: Board, session: u32, again: bool = false) -> Vec<bd.wire.Msg> {
+    let news = p.news(again)
+    for m in news {
+        match m {
+            .Terminal { number, cols, rows, opens } => if opens { let _ = b.open(7, session, number, cols, rows) } else { b.resize(7, number, cols, rows) }
+            .TerminalBytes { number, data } => b.type(7, number, data)
+            .TerminalSeen { number, bytes } => if !b.seen(7, session, number, bytes) { p.at(number) { mut x => x.end(.Gone) } }
+            .TerminalOver { number, .. } => {
+                b.close(7, number)
+                p.at(number) { mut x => x.end(.Closed) }
+            }
+            _ => {}
+        }
+    }
+    news
+}
+
+/// And the other way, for one of them. Answers how much of it arrived.
+priv fn bring(mut b: Board, mut p: Pipes, number: u32) -> u64 {
+    let n: u64 = 0
+    while b.next(7, number) is .Some((_, m)) {
+        match m {
+            .TerminalBytes { number: at, data } => {
+                p.at(at) { mut x => x.hear(data) }
+                n += data.len()
+            }
+            .TerminalSeen { number: at, bytes } => p.at(at) { mut x => x.reach(bytes) }
+            .TerminalOver { number: at, why } => p.at(at) { mut x => x.end(why) }
+            _ => {}
+        }
+    }
+    n
+}
+
+priv fn type_in(mut p: Pipes, number: u32, text: str) { p.at(number) { mut x => x.type(bytes(text)) } }
+
+test "both ends agree on a terminal, also after a lost connection" {
+    let (p, b) = (Pipes {}, Board {})
+    assert p.news(true).is_empty() && p.start(100, 30) == 1
+    type_in(mut p, 1, "ls\r")
+    assert carry(mut p, mut b, 70).len() == 2 && size_of(mut b, 1) == .Some((100, 30)) && typed_for(mut b, true) == "ls\r"
+    assert carry(mut p, mut b, 70).is_empty()
+    p.at(1) { mut x => x.resize(90, 20) }
+    assert carry(mut p, mut b, 70).len() == 1 && size_of(mut b, 1) == .Some((90, 20))
+    b.say(7, 1, bytes("one "))
+    assert bring(mut b, mut p, 1) == 4
+    // This gets lost, and the window has not even looked at the rest.
+    b.say(7, 1, bytes("two "))
+    assert b.next(7, 1).is_some()
+    p.at(1) { mut x => x.resize(80, 25) }
+    b.say(7, 1, bytes("three"))
+    let _ = carry(mut p, mut b, 71, true)
+    assert size_of(mut b, 1) == .Some((80, 25)) && bring(mut b, mut p, 1) == 9
+    assert p.take(1).0 == bytes("one two three") && p.take(1).0.is_empty()
+    // A restart leaves nothing to go on with.
+    b = Board {}
+    let _ = carry(mut p, mut b, 72, true)
+    assert p.take(1).1 == .Some(.Gone) && carry(mut p, mut b, 72) == [.TerminalOver { number: 1, why: .Closed }]
+    assert p.news(false).is_empty() && p.all.is_empty()
+}
+
+test "a terminal that is closed while the connection gets lost does not go on over there" {
+    let (p, b) = (Pipes {}, Board {})
+    let _ = p.start(80, 24)
+    let _ = carry(mut p, mut b, 70)
+    p.at(1) { mut x => x.stop() }
+    // Nobody hears this one.
+    assert p.news(false) == [.TerminalOver { number: 1, why: .Closed }] && p.news(false).is_empty()
+    assert carry(mut p, mut b, 71, true) == [.TerminalOver { number: 1, why: .Closed }]
+    assert b.turn(7, 1, false).is_none() && p.news(false).is_empty() && p.all.is_empty()
+}
+
+test "what a shell says last and how it ends is still there after a lost connection" {
+    let (p, b) = (Pipes {}, Board {})
+    let _ = p.start(80, 24)
+    let _ = carry(mut p, mut b, 70)
+    b.say(7, 1, bytes("last line"))
+    b.finish(7, 1, .Finished)
+    while b.next(7, 1) is .Some((session, _)) { assert session == 70 }
+    let _ = carry(mut p, mut b, 71, true)
+    assert bring(mut b, mut p, 1) == 9 && p.take(1) == (bytes("last line"), .Some(.Finished))
+    // It goes once they know, and that may get lost, too.
+    assert b.turn(7, 1, false).is_some() && p.news(false).len() == 1
+    let _ = carry(mut p, mut b, 72, true)
+    assert b.turn(7, 1, false).is_none() && p.news(false).is_empty() && p.all.is_empty()
+}
+
+test "what is typed arrives once, whatever gets lost with the connection" {
+    // Either the letters get lost, or only the news that they arrived.
+    for arrives in [false, true] {
+        let (p, b) = (Pipes {}, Board {})
+        let _ = p.start(80, 24)
+        type_in(mut p, 1, "echo ")
+        let _ = carry(mut p, mut b, 70)
+        let _ = bring(mut b, mut p, 1)
+        type_in(mut p, 1, "two")
+        if arrives { let _ = carry(mut p, mut b, 70) } else { assert p.news(false) == [.TerminalBytes { number: 1, data: bytes("two") }] }
+        // It waits until it is known what is missing.
+        type_in(mut p, 1, " parts\r")
+        let _ = carry(mut p, mut b, 71, true)
+        assert carry(mut p, mut b, 71).is_empty()
+        let _ = bring(mut b, mut p, 1)
+        let _ = carry(mut p, mut b, 71)
+        assert typed_for(mut b, true) == "echo two parts\r"
+    }
+}
+
+test "what is typed is only kept until it has arrived" {
+    let (p, b) = (Pipes {}, Board {})
+    let _ = p.start(80, 24)
+    for i in 1..=5u64 {
+        p.at(1) { mut x => x.type(Vec.filled<u8>(TYPED_MAX / 2 + 1, 'x')) }
+        let _ = carry(mut p, mut b, 70)
+        assert typed_for(mut b, true).len() == TYPED_MAX / 2 + 1
+        let _ = bring(mut b, mut p, 1)
+        assert p.all[0].typed.is_empty() && p.all[0].arrived == i * (TYPED_MAX / 2 + 1)
+    }
+    // Nobody over there can make this side forget what it never sent, or trip over it.
+    type_in(mut p, 1, "abc")
+    p.at(1) { mut x => x.reach(0) }
+    assert p.all[0].typed == bytes("abc")
+    p.at(1) { mut x => x.reach(std.u64.MAX) }
+    assert p.news(false).is_empty()
+}
+
+test "a terminal that was asked for right before the connection got lost opens after it" {
+    for arrives in [false, true] {
+        let (p, b) = (Pipes {}, Board {})
+        let _ = p.start(80, 24)
+        type_in(mut p, 1, "ls\r")
+        if arrives { let _ = carry(mut p, mut b, 70) } else { assert p.news(false).len() == 2 }
+        p.at(1) { mut x => x.resize(90, 30) }
+        let _ = carry(mut p, mut b, 71, true)
+        assert p.take(1).1.is_none() && b.take_new() == [(7, 1)] && size_of(mut b, 1) == .Some((90, 30))
+        let _ = bring(mut b, mut p, 1)
+        let _ = carry(mut p, mut b, 71)
+        assert typed_for(mut b, true) == "ls\r"
+        // One that is closed before anybody knows whether it is there goes, too.
+        p.at(1) { mut x => x.stop() }
+        let _ = carry(mut p, mut b, 71)
+        assert b.turn(7, 1, false).is_none()
+    }
+}
+
+test "a terminal that ends on both sides at once leaves nothing behind" {
+    let p = Pipes {}
+    let _ = p.start(80, 24)
+    let _ = p.news(false)
+    p.at(1) { mut x => x.hear(bytes("bye")) }
+    p.at(1) { mut x => x.end(.Finished) }
+    p.at(1) { mut x => x.stop() }
+    assert p.news(false) == [.TerminalOver { number: 1, why: .Closed }]
+    p.at(1) { mut x => x.end(.Closed) }
+    assert p.news(false).is_empty() && p.all.is_empty()
+}
+
+test "what is said in one terminal is nothing to the next, also after a lost connection" {
+    let (p, b) = (Pipes {}, Board {})
+    assert p.start(80, 24) == 1 && p.start(80, 24) == 2
+    type_in(mut p, 1, "a")
+    type_in(mut p, 2, "b")
+    let _ = carry(mut p, mut b, 70)
+    assert typed_for(mut b, true) == "a"
+    b.say(7, 1, bytes("one"))
+    b.say(7, 2, bytes("two"))
+    assert bring(mut b, mut p, 2) == 3 && p.take(1) == ([], .None) && p.take(2) == (bytes("two"), .None)
+    // Only the first one still has something to say on the next connection.
+    let _ = carry(mut p, mut b, 71, true)
+    assert bring(mut b, mut p, 1) == 3 && bring(mut b, mut p, 2) == 0 && p.take(1).0 == bytes("one")
+    p.at(1) { mut x => x.stop() }
+    assert carry(mut p, mut b, 71) == [.TerminalOver { number: 1, why: .Closed }]
+    assert size_of(mut b, 1).is_none() && size_of(mut b, 2).is_some()
+    // A number never comes back, not even in the next visit.
+    p.reset()
+    assert p.news(true).is_empty() && p.start(80, 24) == 3
+}
+
+test "a shell that says a lot waits for the window, not longer" {
+    let (p, b) = (Pipes {}, Board {})
+    let _ = p.start(80, 24)
+    let _ = carry(mut p, mut b, 70)
+    let total: u64 = 0
+    for _i in 0..50u64 {
+        b.say(7, 1, Vec.filled<u8>(room_for(mut b), 'x'))
+        total += bring(mut b, mut p, 1)
+        assert p.all[0].said.len() <= bd.wire.TERMINAL_AHEAD
+        assert p.take(1).0.len() > 0 && p.owe()
+        let _ = carry(mut p, mut b, 70)
+    }
+    assert total == 50 * bd.wire.TERMINAL_AHEAD
+}
+
+test "nobody fills this computer through a terminal, or speaks in one that is closed" {
+    let p = Pipes {}
+    let _ = p.start(80, 24)
+    let _ = p.news(false)
+    p.at(1) { mut x => x.hear(Vec.filled<u8>(SAID_MAX, 'x')) }
+    assert p.take(1).1.is_none()
+    p.at(1) { mut x => x.hear(Vec.filled<u8>(SAID_MAX, 'x')) }
+    p.at(1) { mut x => x.hear(bytes("x")) }
+    assert p.take(1).1 == .Some(.Failed) && p.news(false) == [.TerminalOver { number: 1, why: .Closed }]
+    // Nothing is left of it, and what is still under way for it is lost.
+    p.at(1) { mut x => x.hear(bytes("late")) }
+    p.at(1) { mut x => x.end(.Closed) }
+    assert p.take(1) == ([], .None) && p.all.is_empty()
+    let _ = p.start(80, 24)
+    // The other computer never heard of this one.
+    p.at(2) { mut x => x.stop() }
+    type_in(mut p, 2, "x")
+    assert p.news(false).is_empty() && p.all.is_empty()
+}
+
+/// Has a shell run until it ends or `enough` of what it said so far, and answers how it ended and what it said.
+priv fn talk(p: Program, typed: [str], enough: |str| -> bool) -> (bd.wire.TerminalEnd, str) needs { bd.native.System } {
+    let b = open_one()
+    for t in typed { b.type(7, 1, bytes(t)) }
+    let all = std.sync.Mutex.new(std.bytes.Bytes.new())
+    let late_us = bd.link.now_us() + 20_000_000
+    let why = run(p, { ready =>
+        if bd.link.now_us() > late_us || enough(all.with { x => std.text.from_utf8_lossy(x) }) { return .None }
+        b.turn(7, 1, ready)
+    }, { data => all.with { mut x => x.push_bytes(data) } })
+    let text: std.bytes.Bytes = std.sync.Mutex.into_inner(move all)
+    (why, std.text.from_utf8_lossy(text))
+}
+
+/// A shell that every computer has, and does not read what its owner set up.
+priv fn plain() -> Program {
+    if std.os.target() is .Windows { Program { path: "C:\\Windows\\System32\\cmd.exe", args: ["/d"] } } else { Program { path: "/bin/sh" } }
+}
+
+test "a shell does what is typed, and says how it went" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let sum = if std.os.target() is .Windows { "set /a 40+2\r" } else { "echo $$((40+2))\r" }
+        let (why, text) = talk(plain(), [sum.clone(), "exit\r"], { _t => false })
+        assert why is .Finished && text.contains("42")
+        // One that would go on forever ends when nobody wants it any more.
+        let (cut, more) = talk(plain(), [sum], { t => t.contains("42") })
+        assert cut is .Closed && more.contains("42")
+        let (none, _) = talk(Program { path: if std.os.target() is .Windows { "C:\\nothing\\here.exe" } else { "/nothing/here" } }, [], { _t => false })
+        assert none is .Failed || none is .Finished
+    }
+}
+
+test "a shell starts where its owner is at home, in the size of the pane" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let p = Program { home: "/usr", env: [("BD_SAID", "hello")], ..plain() }
+        let (why, text) = talk(p, ["stty size; pwd; echo \"$$BD_SAID-$$TERM\"\r", "exit\r"], { _t => false })
+        assert why is .Finished
+        for want in ["24 80", "/usr\r", "hello-xterm-256color"] { assert text.contains(want) }
+        // A folder that is gone does not keep it from starting.
+        let (still, _) = talk(Program { home: "/nothing/here", ..plain() }, ["exit\r"], { _t => false })
+        assert still is .Finished
+    }
+}

@@ -4,10 +4,21 @@ Package {
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        // The terminal: the pane, what it shows, and the shell. The pane can also load pictures by their address,
+        // which BloodDesk never has it do. That is what it needs the network for.
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "motion", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "abi", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["ui.terminal", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["ui.terminal", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["bd_*"]

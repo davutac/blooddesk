@@ -534,19 +534,23 @@ typedef struct {
     uint32_t front;           // the view in front, or 0
     BOOL untouched;           // which has not been clicked since it came there
     BOOL covered;             // the toolkit shows something over it, and has the mouse and the keyboard
+    uint32_t below;           // what the picture leaves to the toolkit under it, in points
+    BOOL typing;              // what is there has the keyboard
+    BOOL taken_back;          // a click into the picture took it, and nobody knows yet
     BOOL filled;              // it fills the screen, and is not on its way there or back
     NSPanel *corner;          // a window of its own, or what macOS slides in at the top of the screen would cover it
     NSTimer *corner_timer;    // for as long as that shows
     double corner_until;
     BOOL had_corner;
-    int32_t dropped;          // where it was let go over the tabs, and one more
+    uint32_t home, home_top, home_high; // where it may be let go to become a tab again: in which window, and there
+    int32_t dropped;          // where that was, and one more
 } Win;
 
-static Win wins[BD_VIEWS + 1]; // the first has the tabs
+static Win wins[BD_WINDOWS]; // the first has the tabs
 static uint32_t band = 52;
 
 static Win *win_of(NSWindow *w) {
-    for (uint32_t i = 0; w && i <= BD_VIEWS; i++)
+    for (uint32_t i = 0; w && i < BD_WINDOWS; i++)
         if (wins[i].window == w) return &wins[i];
     return NULL;
 }
@@ -554,6 +558,8 @@ static Win *win_with(const Pane *p) {
     uint32_t at = __atomic_load_n(&p->at, __ATOMIC_ACQUIRE);
     return at ? &wins[at - 1] : NULL;
 }
+
+static BOOL is_toolkits(const Win *w) { return w->covered || w->typing; }
 
 static uint32_t hid_of(unsigned short mac) {
     for (size_t i = 0; i < BD_KEY_COUNT; i++)
@@ -615,7 +621,7 @@ static BOOL is_full_key(NSEvent *e) {
 }
 
 static Win *win_under(NSWindow *corner) {
-    for (uint32_t i = 0; i <= BD_VIEWS; i++)
+    for (uint32_t i = 0; i < BD_WINDOWS; i++)
         if (corner && wins[i].corner == corner) return &wins[i];
     return NULL;
 }
@@ -872,6 +878,10 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
     Win *w = win_with(pane);
     if (down && w && w->untouched && e.clickCount > 1) return;
     if (down && w) w->untouched = NO;
+    if (down && w && w->typing) {
+        w->typing = NO, w->taken_back = YES;
+        if (!w->covered) [w->window makeFirstResponder:self];
+    }
     uint32_t x, y, b = (uint32_t)e.buttonNumber;
     BOOL inside = [self locate:e x:&x y:&y];
     if (b > 4 || !(down ? inside : pane->buttons >> b & 1)) return;
@@ -911,6 +921,8 @@ static void follow(Win *w);
 
 @implementation BdGrip
 - (BOOL)mouseDownCanMoveWindow { return NO; }
+// A window behind another one moves at the first pull, as with a title bar.
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (void)mouseDown:(NSEvent *)e {
     if (e.clickCount != 2) {
         Win *w = win_of(self.window);
@@ -931,7 +943,7 @@ static NSEvent *remote_key(NSEvent *e) {
         if (!e.isARepeat) toggle_full(w);
         return nil;
     }
-    if (!w->front || w->covered) return e;
+    if (!w->front || is_toolkits(w)) return e;
     on_key_event(&panes[w->front], e);
     return nil;
 }
@@ -1035,10 +1047,12 @@ int32_t bd_window_where(BdPlace *out) {
     return last.w > 0;
 }
 
-// Full screen has no band: the picture gets everything.
+// Full screen has no band: the picture gets everything but what is under it.
 static void place(Win *w) {
     NSRect r = w->window.contentView.bounds;
     if (!(w->window.styleMask & NSWindowStyleMaskFullScreen)) r.size.height -= band;
+    double below = fmin(w->below, r.size.height);
+    r.origin.y += below, r.size.height -= below;
     if (w->front) panes[w->front].canvas.frame = r;
 }
 
@@ -1069,8 +1083,8 @@ static void forget(Win *w) {
     }
     drop_corner(w);
     w->news = nil, w->corner = nil, w->grip = nil, w->toolkit = nil, w->window = nil;
-    w->front = 0, w->dropped = 0;
-    w->covered = w->filled = w->had_corner = NO;
+    w->front = 0, w->dropped = 0, w->below = 0, w->home_high = 0;
+    w->covered = w->filled = w->had_corner = w->typing = w->taken_back = NO;
 }
 
 static void attend(Win *w) {
@@ -1113,6 +1127,8 @@ static BOOL settle_in(Win *w) {
     w->toolkit = toolkit;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // A key that is held down in the terminal repeats. macOS would offer accents instead.
+        [NSUserDefaults.standardUserDefaults registerDefaults:@{@"ApplePressAndHoldEnabled" : @NO}];
         class_addMethod(toolkit.class, @selector(mouseDownCanMoveWindow), (IMP)no, "c@:");
         // While a remote screen is in front every key goes to it, including shortcuts a menu would take.
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp handler:^NSEvent *(NSEvent *e) { return remote_key(e); }];
@@ -1135,14 +1151,14 @@ static void bring_forward(Win *w) {
         place(w);
         c.hidden = NO;
     }
-    [w->window makeFirstResponder:w->covered ? w->toolkit : c ?: w->toolkit];
+    [w->window makeFirstResponder:is_toolkits(w) ? w->toolkit : c ?: w->toolkit];
     [c settle];
     settle_corner(w);
 }
 
 // The canvases lie above the toolkit's view, so what it draws never has to make room.
 int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
-    if (window > BD_VIEWS) return 0;
+    if (window >= BD_WINDOWS) return 0;
     if (view > BD_VIEWS) view = 0;
     Win *w = &wins[window];
     if (!settle_in(w)) return 0;
@@ -1152,14 +1168,14 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
         if (before && w->covered) let_go(&panes[before]);
         BdCanvas *c = before ? panes[before].canvas : nil;
         if (c.superview) {
-            [w->window makeFirstResponder:w->covered ? w->toolkit : c];
+            [w->window makeFirstResponder:is_toolkits(w) ? w->toolkit : c];
             [w->window invalidateCursorRectsForView:c];
         }
     }
     if (before == view) {
         // A click in the band leaves the toolkit with the keyboard and the pointer. Take them back.
         BdCanvas *c = view ? panes[view].canvas : nil;
-        if (c.superview && !w->covered && w->window.firstResponder == w->toolkit) [w->window makeFirstResponder:c];
+        if (c.superview && !is_toolkits(w) && w->window.firstResponder == w->toolkit) [w->window makeFirstResponder:c];
         return 0;
     }
     put_away(before);
@@ -1178,6 +1194,24 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
     return 0;
 }
 
+int32_t bd_view_split(uint32_t window, uint32_t below, uint32_t typing) {
+    if (window >= BD_WINDOWS || !settle_in(&wins[window])) return -1;
+    Win *w = &wins[window];
+    if (w->below != below) {
+        w->below = below;
+        place(w);
+    }
+    // The click came first, and the program is only now told of it.
+    BOOL now = typing && !w->taken_back;
+    w->taken_back = NO;
+    if (w->typing == now) return now;
+    w->typing = now;
+    if (w->front && now) let_go(&panes[w->front]);
+    BdCanvas *c = w->front ? panes[w->front].canvas : nil;
+    if (c.superview) [w->window makeFirstResponder:is_toolkits(w) ? w->toolkit : c];
+    return now;
+}
+
 void bd_view_pick(uint32_t view, uint32_t what, uint32_t value) {
     if (view && view <= BD_VIEWS) tell(&panes[view], BD_MENU, what, value, 0, 0);
 }
@@ -1189,7 +1223,7 @@ BOOL bd_view_in_front(uint32_t view) {
 
 int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to) {
     band = height;
-    if (window > BD_VIEWS || !settle_in(&wins[window])) return 0;
+    if (window >= BD_WINDOWS || !settle_in(&wins[window])) return 0;
     Win *w = &wins[window];
     NSRect all = w->window.contentView.bounds;
     w->grip.frame = NSMakeRect(from, all.size.height - height, fmax(0, all.size.width - from - to), height);
@@ -1197,7 +1231,7 @@ int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to) {
 }
 
 void bd_window(uint32_t window, uint32_t what) {
-    if (window > BD_VIEWS) return;
+    if (window >= BD_WINDOWS) return;
     Win *w = &wins[window];
     if (what == BD_MINIMIZE) [w->window performMiniaturize:nil];
     if (what == BD_FILL) toggle_full(w);
@@ -1209,7 +1243,7 @@ void bd_window(uint32_t window, uint32_t what) {
 }
 
 void bd_window_new(uint32_t window, uint32_t at_mouse) {
-    if (!window || window > BD_VIEWS) return;
+    if (!window || window >= BD_WINDOWS) return;
     forget(&wins[window]);
     awaited_by_mouse = at_mouse != 0;
     look();
@@ -1217,20 +1251,25 @@ void bd_window_new(uint32_t window, uint32_t at_mouse) {
     await(&wins[window]);
 }
 
-NSWindow *bd_tabs_window(void) { return wins[0].window; }
+NSWindow *bd_window_at(uint32_t window) { return window < BD_WINDOWS ? wins[window].window : nil; }
 
 void bd_window_fold(uint32_t window) {
-    if (window && window <= BD_VIEWS && wins[window].window) bd_tab_fold(wins[window].window);
+    if (window && window < BD_WINDOWS && wins[window].window) bd_tab_fold(wins[window].window);
 }
 
 // ---------------------------------------------------------------- back to the tabs
 
-// Where the mouse is on the band of tabs, unless another window lies over it there. -1: elsewhere.
-static double over_tabs(NSWindow *moving) {
-    NSWindow *tabs = wins[0].window;
+void bd_window_home(uint32_t window, uint32_t home, uint32_t top, uint32_t high) {
+    if (window < BD_WINDOWS && home < BD_WINDOWS) wins[window].home = home, wins[window].home_top = top, wins[window].home_high = high;
+}
+
+// Where the mouse is among the tabs it belongs to, unless another window lies over them there. -1: elsewhere.
+static double over_tabs(const Win *w) {
+    NSWindow *moving = w->window, *tabs = wins[w->home].window;
     NSPoint at = NSEvent.mouseLocation;
     NSRect all = tabs.frame;
-    if (!tabs.visible || tabs.miniaturized || at.x < NSMinX(all) || at.x > NSMaxX(all) || at.y > NSMaxY(all) || at.y < NSMaxY(all) - band) return -1;
+    double top = NSMaxY(all) - w->home_top;
+    if (!w->home_high || !tabs.visible || tabs.miniaturized || at.x < NSMinX(all) || at.x > NSMaxX(all) || at.y > top || at.y < top - w->home_high) return -1;
     return [NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:moving.windowNumber] == tabs.windowNumber ? at.x - NSMinX(all) : -1;
 }
 
@@ -1241,7 +1280,7 @@ static void follow(Win *w) {
     __block double seen = 1;
     NSTimer *look = [NSTimer timerWithTimeInterval:1 / 60. repeats:YES block:^(NSTimer *t) {
         BOOL there = w->window == moving, held = there && NSEvent.pressedMouseButtons & 1;
-        double x = there && !NSEqualPoints(from, moving.frame.origin) ? over_tabs(moving) : -1;
+        double x = there && !NSEqualPoints(from, moving.frame.origin) ? over_tabs(w) : -1;
         // Let go there, it stays like this until it is a tab.
         double now = x >= 0 ? 0.6 : 1;
         if (there && now != seen) {
@@ -1259,7 +1298,7 @@ static void follow(Win *w) {
 }
 
 int32_t bd_window_dropped(uint32_t window) {
-    if (window > BD_VIEWS) return -1;
+    if (window >= BD_WINDOWS) return -1;
     int32_t at = wins[window].dropped - 1;
     wins[window].dropped = 0;
     return at;

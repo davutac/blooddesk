@@ -12,6 +12,11 @@ pub const MIN_H: f32 = 600.0
 /// The window of a single visit has less in it.
 pub const OWN_MIN_W: f32 = 560.0
 pub const OWN_MIN_H: f32 = 480.0
+/// How large the window of a terminal opens, and how small it can be.
+pub const SHELL_W: f32 = 760.0
+pub const SHELL_H: f32 = 480.0
+pub const SHELL_MIN_W: f32 = 420.0
+pub const SHELL_MIN_H: f32 = 220.0
 
 /// The band of tabs, which is also the title bar. Its last point is the hairline under it.
 pub const BAND: f32 = 52.0
@@ -87,7 +92,7 @@ const TAB_MIN: f32 = 38.0
 const TAB_SNUG: f32 = 96.0
 /// And below this none for how long it has been connected. The same as `BD_TAB_MIN`.
 const TAB_TIMED: f32 = 140.0
-const TAB_H: f32 = 32.0
+pub const TAB_H: f32 = 32.0
 const TIME_SIZE: f32 = 12.0
 /// From the top of the window to the tabs.
 pub const TAB_TOP: f32 = 10.0
@@ -161,12 +166,15 @@ pub fn draw(id: bd.app.Win, a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             // It may just have closed.
             if a.index_of(tab) is .Some(i) && a.tabs[i].own is .Some(own) { draw_own(a, a.tabs[i], own, mut v) }
         }
+        .Shell { tab, number } => {
+            if a.terminal_at(tab, number) is .Some(at) && a.index_of(tab) is .Some(i) && a.shelves[at.0].own is .Some(own) { draw_shell(a, a.tabs[i], at.0, own, mut v) }
+        }
     }
 }
 
 /// The window of a visit that has one to itself.
 priv fn draw_own(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.View<bd.app.Msg>) {
-    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Close { tab: t.id })
+    if !shelf_keys(a, a.shown_shelf(t.id), mut v) { v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Close { tab: t.id }) }
     let shows = t.face.stage.has_picture()
     let open = shows && own.under
     v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -178,17 +186,50 @@ priv fn draw_own(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.View<b
             if open {
                 v.col("open", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 12.0) }) { mut v => draw_stats(t, mut v) }
             } else { draw_tab_page(t, 1.0, a.now_s, mut v) }
+            draw_terminal(a, t.id, mut v)
         }
         if t.face.stage is .Reconnecting { draw_lost(t, own.width, own.height, !own.full, mut v) }
         if a.options is .Some(d) && d.tab == t.id { draw_options(a, d, own.width, own.height, mut v) }
     }
 }
 
+/// The window of a terminal: what it is called and where it runs, and under that what its shell says.
+priv fn draw_shell(a: bd.app.App, visit: bd.app.Tab, k: u64, own: bd.app.Own, mut v: ui.View<bd.app.Msg>) {
+    let t: view bd.terminal.Terminal = a.shelves[k].all[0]
+    let (tab, number) = (visit.id, t.number)
+    if !shelf_keys(a, .Some(k), mut v) { v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .EndTerminal { tab, number }) }
+    let edge: f32 = if a.own_buttons { 0.0 } else { 12.0 }
+    let say = if visit.face.stage is .Reconnecting {
+        if visit.face.restarting { "Waiting for the restart" } else { "Reconnecting" }
+    } else { t.note.clone() }
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)) }), w: .Fill, h: .Fill }) { mut v =>
+            v.row("band", ui.Box { h: pt(BAND - 1.0), align: .Center, gap: TAB_GAP, pad: inset(band_left(a), 1.0, edge, 0.0) }) { mut v =>
+                v.row("name", ui.Box { w: .Fill, h: pt(TAB_H), align: .Center, gap: 7.0 }) { mut v =>
+                    icon("icon", .Prompt, SOFT, mut v)
+                    v.text_box("title", "${t.name()} on ${visit.title()}", .Fill, pt(20.0), label(13.0, TEXT, mut v))
+                    v.describe_heading()
+                }
+                if !say.is_empty() {
+                    v.row("say", ui.Box { w: .Hug, h: pt(TAB_H), align: .Center, pad: ui.Insets.xy(NEAR, 0.0) }) { mut v => v.text_box("text", say, .Hug, .Hug, label(12.0, AMBER, mut v)) }
+                }
+                band_button("Attach", .Dock, false, .DockTerminal { tab, number }, mut v)
+                v.describe(0, "Put back under the picture")
+                draw_edge(a, own.full, .Shell { tab, number }, mut v)
+            }
+            v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(LINE)) }), w: .Fill, h: pt(1.0) })
+            draw_pane(a, k, own.height - BAND, mut v)
+        }
+    }
+}
+
 priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     // Asked for on every page, so that it moves on the way from one to the other.
     let arrive = v.spring("arrive", if a.front == 0 { 0.0 } else { 1.0 }, even(0.28))
-    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseFront)
-    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .NewTab)
+    if !shelf_keys(a, a.shown_shelf(a.front), mut v) {
+        v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseFront)
+        v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .NewTab)
+    }
     let shows = a.has_picture()
     // Where the remote screen lies under this drawing, only what is meant to be over it may cover it.
     let open = shows && a.under
@@ -207,6 +248,7 @@ priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             } else {
                 draw_home(a, mut v)
             }
+            if a.front != 0 { draw_terminal(a, a.front, mut v) }
         }
         if a.front_tab() is .Some(i) && a.tabs[i].face.stage is .Reconnecting { draw_lost(a.tabs[i], a.width, a.height, !a.full, mut v) }
         if a.options is .Some(d) && d.tab == a.front { draw_options(a, d, a.width, a.height, mut v) }
@@ -232,10 +274,18 @@ pub fn address_id() -> ui.Id {
     others_id().child("go").child("to")
 }
 
-/// Where to start typing or retry a connection when a prompt appears.
+/// What the keyboard and the mouse do things in, in the window with that terminal.
+priv fn terminal_id() -> ui.Id { root_id().child("terminal").child("under").child("pane") }
+
+/// The same in a window that is a terminal.
+priv fn shell_id() -> ui.Id { root_id().child("under").child("pane") }
+
+/// Where to start typing or retry a connection when a prompt appears, or in a terminal.
 pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
-    if (match win { .Main => a.front_tab(), .Visit { tab } => a.index_of(tab) }) is .Some(i) {
+    if win is .Shell { .. } { return if a.typing_on(win).is_some() { shell_id() } else { ui.Id.none() } }
+    if (if win is .Visit { tab } { a.index_of(tab) } else { a.front_tab() }) is .Some(i) {
         let t = a.tabs[i]
+        if a.typing_in(i).is_some() { return terminal_id() }
         let page = root_id().child("page${t.id}").child("words")
         if t.face.stage is .Ended { .. } { return page.child("do").child("again") }
         if t.face.stage is .Asking { chosen, .. } {
@@ -254,7 +304,7 @@ pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
 const ICON: f32 = 16.0
 
 @derive(Copy)
-priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person }
+priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person, Prompt }
 
 /// Lines on a grid of 16, all as thin as the type beside them.
 priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
@@ -288,6 +338,11 @@ priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
             .Eye => {
                 path([(1.0, 8.0), (3.0, 5.3), (5.5, 3.8), (8.0, 3.3), (10.5, 3.8), (13.0, 5.3), (15.0, 8.0), (13.0, 10.7), (10.5, 12.2), (8.0, 12.7), (5.5, 12.2), (3.0, 10.7), (1.0, 8.0)], s, mut c)
                 c.arc(ui.canvas.Pt.new(8.0, 8.0), 2.2, 0.0, 6.2832, s)
+            }
+            .Prompt => {
+                frame(1.7, 2.4, 12.6, 11.2, 1.8, s, mut c)
+                path([(4.6, 5.8), (6.9, 8.0), (4.6, 10.2)], s, mut c)
+                path([(8.4, 10.4), (11.4, 10.4)], s, mut c)
             }
             .Person => {
                 c.arc(ui.canvas.Pt.new(8.0, 5.1), 2.9, 0.0, 6.2832, s)
@@ -493,7 +548,7 @@ priv fn right_w(a: bd.app.App) -> f32 {
     // At home the settings are here.
     let .Some(i) = a.front_tab() else { return edge + OPTIONS_W + (if offers(a) is .Button { UPDATE_W } else { 0.0 }) }
     if !(a.tabs[i].face.stage is .Live) { return edge + 12.0 }
-    edge + ACTIONS_W + OPTIONS_W + limits_w(shown_limits(a, i))
+    edge + ACTIONS_W + OPTIONS_W + terminal_w(a, i) + limits_w(shown_limits(a, i))
 }
 
 /// How the band at home says that there is a newer version.
@@ -525,10 +580,19 @@ priv fn draw_offer(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 priv fn shown_limits(a: bd.app.App, i: u64) -> str {
     let text = limits(a.tabs[i])
     if text == VIEW_ONLY { return "" }
-    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - limits_w(text) - buttons_w(a, a.full)
+    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - terminal_w(a, i) - limits_w(text) - buttons_w(a, a.full)
     // The tabs do not shrink for something that is over in a moment.
     let least = if is_taken(a.tabs[i]) { TAB_MAX } else { TAB_SNUG }
     if room < a.docked().len().to_f32() * (least + TAB_GAP) { "" } else { text }
+}
+
+/// The button for the terminal of tab `i`, where there may be one. The options have it too, for where the tabs would
+/// have to make way for this.
+priv fn terminal_w(a: bd.app.App, i: u64) -> f32 {
+    if a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL == 0 && a.shelf_of(a.tabs[i].id).is_none() { return 0.0 }
+    if a.tabs[i].own.is_some() { return ACTIONS_W }
+    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - ACTIONS_W - buttons_w(a, a.full)
+    if room < a.docked().len().to_f32() * (TAB_MIN + TAB_GAP) { 0.0 } else { ACTIONS_W }
 }
 
 priv fn tab_w(a: bd.app.App) -> f32 {
@@ -550,15 +614,18 @@ pub fn tab_steps(a: bd.app.App) -> (f32, f32) { (band_left(a) + HOME_W, tab_w(a)
 /// The same as `free_strip` in the window that tab `i` has to itself. The name in there is no obstacle.
 pub fn own_strip(a: bd.app.App, i: u64, own: bd.app.Own) -> (f32, f32) {
     let edge = buttons_w(a, own.full) + ATTACH_W
-    let right = if a.tabs[i].face.stage is .Live { edge + ACTIONS_W + OPTIONS_W + limits_w(own_limits(a, a.tabs[i], own)) } else { edge + 12.0 }
+    let right = if a.tabs[i].face.stage is .Live { edge + ACTIONS_W + OPTIONS_W + terminal_w(a, i) + limits_w(own_limits(a, i, own)) } else { edge + 12.0 }
     (band_left(a), right)
 }
 
 /// The limits, as long as they leave room for the name.
-priv fn own_limits(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own) -> str {
-    let text = limits(t)
-    if own.width - band_left(a) - buttons_w(a, own.full) - ATTACH_W - ACTIONS_W - OPTIONS_W - limits_w(text) < NAME_W { "" } else { text }
+priv fn own_limits(a: bd.app.App, i: u64, own: bd.app.Own) -> str {
+    let text = limits(a.tabs[i])
+    if own.width - band_left(a) - buttons_w(a, own.full) - ATTACH_W - ACTIONS_W - OPTIONS_W - terminal_w(a, i) - limits_w(text) < NAME_W { "" } else { text }
 }
+
+/// The same in the window of a terminal.
+pub fn shell_strip(a: bd.app.App, own: bd.app.Own) -> (f32, f32) { (band_left(a), buttons_w(a, own.full) + ATTACH_W + 12.0) }
 
 priv fn draw_own_band(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.View<bd.app.Msg>) {
     let edge: f32 = if a.own_buttons { 0.0 } else { 12.0 }
@@ -569,20 +636,20 @@ priv fn draw_own_band(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.V
             v.text_box("title", t.title(), .Fill, pt(20.0), label(13.0, TEXT, mut v))
             v.describe_heading()
         }
-        if live { draw_limits(own_limits(a, t, own), mut v) }
+        if live && a.index_of(t.id) is .Some(i) { draw_limits(own_limits(a, i, own), mut v) }
         band_button("Attach", .Dock, false, .Attach { tab: t.id }, mut v)
         v.describe(0, "Put back among the tabs")
         if live { draw_menus(a, t.id, mut v) }
-        draw_edge(a, own.full, t.id, mut v)
+        draw_edge(a, own.full, .Visit { tab: t.id }, mut v)
     }
 }
 
 /// What the band ends with.
-priv fn draw_edge(a: bd.app.App, full: bool, tab: u32, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_edge(a: bd.app.App, full: bool, win: bd.app.Win, mut v: ui.View<bd.app.Msg>) {
     if a.own_buttons {
-        draw_buttons(tab, mut v)
+        draw_buttons(win, mut v)
     } else if full {
-        icon_button("Exit full screen", .Shrink, TAB_H, SOFT, HOVER, .Window { tab, what: bd.native.ZOOM }, mut v)
+        icon_button("Exit full screen", .Shrink, TAB_H, SOFT, HOVER, .Window { win, what: bd.native.ZOOM }, mut v)
     }
 }
 
@@ -608,7 +675,7 @@ priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             band_button("Settings", .Sliders, open, .Open { page: if open { .Connect } else { .Settings } }, mut v, offer is .Dot)
             if offer is .Dot { v.describe(if open { ui.SELECTED } else { 0 }, "Settings. ${news(a)}") }
         }
-        draw_edge(a, a.full, 0, mut v)
+        draw_edge(a, a.full, .Main, mut v)
     }
 }
 
@@ -664,6 +731,14 @@ priv fn band_button(name: str, which: Icon, on: bool, move msg: bd.app.Msg, mut 
 priv fn draw_menus(a: bd.app.App, tab: u32, mut v: ui.View<bd.app.Msg>) {
     let open: Option<bd.app.Sheet> = if a.options is .Some(d) && d.tab == tab { .Some(d.sheet.menu()) } else { .None }
     let acts = open == .Some(.Actions)
+    if a.index_of(tab) is .Some(i) && terminal_w(a, i) > 0.0 {
+        let on = a.shown_shelf(tab).is_some()
+        v.col("Terminal", ui.Box { style: tab_style(on, v.scope_id().child("Terminal"), mut v), w: pt(TAB_H), h: pt(TAB_H), align: .Center, justify: .Center }) { mut v =>
+            icon("icon", .Prompt, if on { TEXT } else { SOFT }, mut v)
+        }
+        v.on_click(.Terminal { tab })
+        v.describe(if on { ui.SELECTED } else { 0 }, if on { "Hide the terminal" } else { "Terminal" })
+    }
     v.col("Actions", ui.Box { style: tab_style(acts, v.scope_id().child("Actions"), mut v), w: pt(TAB_H), h: pt(TAB_H), align: .Center, justify: .Center }) { mut v =>
         icon("icon", .Bolt, if acts { TEXT } else { SOFT }, mut v)
     }
@@ -673,11 +748,12 @@ priv fn draw_menus(a: bd.app.App, tab: u32, mut v: ui.View<bd.app.Msg>) {
 }
 
 /// Minimise, maximise and close, at the place and in the size Windows has them.
-priv fn draw_buttons(tab: u32, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_buttons(win: bd.app.Win, mut v: ui.View<bd.app.Msg>) {
     v.row("buttons", ui.Box { w: pt(3.0 * BUTTON_W), h: .Fill }) { mut v =>
-        window_button("Minimise", PICKED, .Window { tab, what: bd.native.MINIMIZE }, mut v) { mut c, s => path([(0.0, 5.0), (10.0, 5.0)], s, mut c) }
-        window_button("Maximise", PICKED, .Window { tab, what: bd.native.ZOOM }, mut v) { mut c, s => path([(0.5, 0.5), (9.5, 0.5), (9.5, 9.5), (0.5, 9.5), (0.5, 0.5)], s, mut c) }
-        window_button("Close", 0xC42B1C, if tab == 0 { .Quit } else { .Close { tab } }, mut v) { mut c, s =>
+        window_button("Minimise", PICKED, .Window { win, what: bd.native.MINIMIZE }, mut v) { mut c, s => path([(0.0, 5.0), (10.0, 5.0)], s, mut c) }
+        window_button("Maximise", PICKED, .Window { win, what: bd.native.ZOOM }, mut v) { mut c, s => path([(0.5, 0.5), (9.5, 0.5), (9.5, 9.5), (0.5, 9.5), (0.5, 0.5)], s, mut c) }
+        let close: bd.app.Msg = match win { .Main => .Quit, .Visit { tab } => .Close { tab }, .Shell { tab, number } => .EndTerminal { tab, number } }
+        window_button("Close", 0xC42B1C, move close, mut v) { mut c, s =>
             path([(0.0, 0.0), (10.0, 10.0)], s, mut c)
             path([(10.0, 0.0), (0.0, 10.0)], s, mut c)
         }
@@ -1097,11 +1173,12 @@ priv fn at_or_blank(code: str, i: u64) -> str {
 /// What a visitor can be allowed to use. `bit` may be several, which only go together.
 priv struct Right { name: str = "", about: str = "", icon: Icon, bit: u8 }
 
-/// The first one takes a row of its own, and the other two share one.
-priv fn rights() -> [Right; 3] {
+/// The first and the last one take a row of their own, and the two between them share one.
+priv fn rights() -> [Right; 4] {
     [
         Right { name: "Control", about: "Mouse, keyboard, actions", icon: .Pointer, bit: bd.wire.ALLOW_CONTROL }
         Right { name: "Clipboard", icon: .Clip, bit: bd.wire.ALLOW_CLIPBOARD }, Right { name: "Sound", icon: .Sound, bit: bd.wire.ALLOW_AUDIO }
+        Right { name: "Terminal", about: "Runs commands as you", icon: .Prompt, bit: bd.wire.ALLOW_TERMINAL }
     ]
 }
 
@@ -1122,6 +1199,10 @@ priv fn draw_new(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         v.spacer("air2", pt(1.0), pt(8.0))
         v.row("two", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
             for r in rights()[1..3] { draw_right(r, r.is_in(a.choices.allow), true, .ToggleAllow { bit: r.bit }, mut v) }
+        }
+        v.spacer("air3", pt(1.0), pt(8.0))
+        v.row("three", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
+            for r in rights()[3..4] { draw_right(r, r.is_in(a.choices.allow), true, .ToggleAllow { bit: r.bit }, mut v) }
         }
         draw_new_monitors(a, mut v)
     }
@@ -1187,7 +1268,7 @@ priv fn draw_guest(a: bd.app.App, g: bd.wire.Visitor, mut v: ui.View<bd.app.Msg>
             v.text_box("hint", hint, .Hug, .Hug, label(12.0, QUIET, mut v))
         }
         v.row("do", ui.Box { align: .Center }) { mut v =>
-            v.row("may", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            v.row("may", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
                 for r in rights() { draw_grant(g, r, mut v) }
                 draw_guest_monitors(a, g, mut v)
             }
@@ -1331,7 +1412,8 @@ priv fn stop_button(key: str, text: str, move msg: bd.app.Msg, mut v: ui.View<bd
         bg: .Some(rgb(EDGE)), hover_bg: .Some(rgb(BLOOD)), pressed_bg: .Some(rgb(BLOOD_DEEP))
         focus_for: v.scope_id().child(key)
     })
-    v.button_box(key, text, pt(112.0), pt(32.0), style, move msg)
+    // Five switches of one visitor have to fit beside it.
+    v.button_box(key, text, pt(84.0), pt(32.0), style, move msg)
 }
 
 priv fn draw_connect(a: bd.app.App, shift: f32, mut v: ui.View<bd.app.Msg>) {
@@ -1555,6 +1637,226 @@ priv fn draw_stats(t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
     }
 }
 
+/// The terminals of a visit, if they are there to see: a strip with a tab for each, which the mouse pulls to make them
+/// higher, and under that what the shell in front says. On its way up or down it is as large as ever, and the window cuts
+/// off the rest.
+priv fn draw_terminal(a: bd.app.App, tab: u32, mut v: ui.View<bd.app.Msg>) {
+    let (.Some(k), .Some(i)) = (a.seen_shelf(tab), a.index_of(tab)) else { return }
+    let s: view bd.terminal.Shelf = a.shelves[k]
+    // The last one may just have got a window of its own.
+    let some = s.front < s.all.len()
+    let room = a.inside(i)
+    v.col("terminal", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)) }), w: .Fill, h: pt(s.seen(room.h)) }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(rgb(SIDE)) })
+        v.col("grip", ui.Box { style: bar, w: .Fill, h: pt(bd.terminal.GRIP), align: .Center, gap: 3.0 }) { mut v =>
+            v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(if s.pulls() { QUIET } else { EDGE })) }), w: .Fill, h: pt(1.0) })
+            v.rect("bar", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(if s.pulls() { SOFT } else { DIM })), radius: 1.5 }), w: pt(32.0), h: pt(3.0) })
+        }
+        v.on_drag { ev => .Some(bd.app.Msg.PullTerminal { tab, ev }) }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Move => .Send(bd.app.Msg.OnEdge { tab, on: true })
+                .Leave => .Send(bd.app.Msg.OnEdge { tab, on: false })
+                _ => .Pass
+            }
+        }
+        v.describe(0, "Edge of the terminals, pull to change their height")
+        v.row("head", ui.Box { style: bar, w: .Fill, h: pt(bd.terminal.HEAD - bd.terminal.GRIP), align: .Start, gap: TAB_GAP, pad: ui.Insets.xy(SHELF_PAD, 0.0) }) { mut v =>
+            let say = if some { s.all[s.front].note.clone() } else { "" }
+            let said = if say.is_empty() { 0.0 } else { v.measure_text(say, font(12.0, ui.FACE_REGULAR)) + 2.0 * SHELF_PAD }
+            let w = shelf_tab_w(s.all.len(), room.w - said)
+            draw_shelf_tabs(s, w, mut v)
+            if a.has_room(tab) && a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL != 0 { icon_button("New terminal", .Plus, SHELF_TAB_H, SOFT, HOVER, .NewTerminal { tab }, mut v) }
+            v.spacer("air", .Fill, pt(1.0))
+            if !say.is_empty() {
+                v.row("say", ui.Box { w: .Hug, h: pt(SHELF_TAB_H), align: .Center }) { mut v => v.text_box("text", say, .Hug, .Hug, label(12.0, AMBER, mut v)) }
+            }
+        }
+        // Where there is no tab, too.
+        v.on_drag { ev => .Some(bd.app.Msg.PullTerminal { tab, ev }) }
+        v.describe(0, "Terminals")
+        if some { draw_pane(a, k, s.high(room.h) - bd.terminal.HEAD, mut v) }
+    }
+}
+
+/// What the terminal in front of shelf `k` shows, `h` high, and what it asks or why it ended.
+priv fn draw_pane(a: bd.app.App, k: u64, h: f32, mut v: ui.View<bd.app.Msg>) {
+    let s: view bd.terminal.Shelf = a.shelves[k]
+    let t: view bd.terminal.Terminal = s.all[s.front]
+    let (tab, number) = (s.tab, t.number)
+    let live = a.index_of(tab) is .Some(i) && a.tabs[i].face.stage is .Live
+    v.stack("under", ui.Box { w: .Fill, h: pt(h) }) { mut v =>
+        v.col("pane", ui.Box { w: .Fill, h: .Fill }) { mut v => ui.terminal.view_pane(t.pane, mut v) }
+        v.on_input { move ev =>
+            // While something lies over it, keys are for that.
+            let free = live && (s.own.is_some() || !(a.options is .Some(d) && d.tab == tab))
+            let mine = match ev.kind {
+                .Key { key, .. } => free && (bd.terminal.wish_of(key, ev.mods).is_some() || t.takes(key, ev.mods))
+                .Text { .. } | .Composing { .. } => free && !t.asks()
+                .KeyUp { .. } | .Mods | .Leave => false
+                _ => true
+            }
+            if mine { .Send(bd.app.Msg.InTerminal { tab, number, ev }) } else { .Pass }
+        }
+        if t.question is .Some(q) { draw_question(tab, number, q, h, mut v) }
+        if !t.trouble().is_empty() && a.index_of(tab) is .Some(i) { draw_ended(t, tab, a.tabs[i].title(), s.fellows(number).len() > 1, mut v) }
+    }
+}
+
+const ENDED_W: f32 = 372.0
+
+/// Says why there is nothing to type in any more, over what the shell said last. That can still be read, scrolled and
+/// copied, so all but the button is for the pane. No key presses it: the person may be in the middle of a command.
+/// `more`: others ended with it, and go with it.
+priv fn draw_ended(t: bd.terminal.Terminal, tab: u32, host: str, more: bool, mut v: ui.View<bd.app.Msg>) {
+    v.stack("ended", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Fill, h: .Fill }) { mut v =>
+        v.rect("shade", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.5)), fade_enter: true, transition: quick() }), w: .Fill, h: .Fill })
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.row("panel", ui.Box { style: v.style(panel_style()), w: pt(ENDED_W), h: .Hug, align: .Center, gap: UNDER, pad: inset(BETWEEN, UNDER, UNDER, UNDER) }) { mut v =>
+                icon("icon", .Prompt, AMBER, mut v)
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text_box("title", t.trouble(), .Fill, pt(TITLE_H), v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
+                    v.describe_live_polite()
+                    v.text_box("text", t.reason(host), .Fill, pt(17.0), label(12.0, SOFT, mut v))
+                }
+                soft_button("close", if more { "Close all" } else { "Close" }, .ClearTerminals { tab, number: t.number }, mut v)
+            }
+        }
+    }
+}
+
+const ASK_W: f32 = 400.0
+const ASK_LINE: f32 = 17.0
+
+/// How many lines of `n` are there to see in a pane that is `h` high, and whether there is one more that says how many
+/// are not.
+priv fn peek(n: u64, h: f32, pad: f32) -> (u64, bool) {
+    // Without them there are the title and the buttons, and some air around it all.
+    let left = h - 2.0 * (NEAR + pad) - TITLE_H - UNDER - 32.0 - UNDER - 2.0 * NEAR
+    let room = std.f32.clamp(std.f32.floor(left / ASK_LINE), 0.0, bd.terminal.PEEK.to_f32()).to_u64()
+    if n <= room { (n, false) } else if room > 1 { (room - 1, true) } else { (0, false) }
+}
+
+const TITLE_H: f32 = 18.0
+
+/// Asks before something goes to the shell that is more than one line, in a pane that is `h` high. A click beside it
+/// is a no.
+priv fn draw_question(tab: u32, number: u32, q: bd.terminal.Question, h: f32, mut v: ui.View<bd.app.Msg>) {
+    let pad = if h < 150.0 { UNDER } else { BETWEEN }
+    let (shown, more) = peek(q.lines, h, pad)
+    let what = if q.lines == 1 { "1 line" } else { "${q.lines} lines" }
+    v.stack("ask", ui.Box { style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(GROUND, 0.7)) }), w: .Fill, h: .Fill }) { mut v =>
+        v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(.AnswerPaste { tab, number, yes: false })
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(panel_style()), w: pt(ASK_W), h: .Hug, pad: ui.Insets.all(pad), gap: UNDER }) { mut v =>
+                v.row("head", ui.Box { w: .Fill, h: pt(TITLE_H), align: .Center, gap: NEAR }) { mut v =>
+                    icon("icon", if q.risky { .Warning } else { .Clip }, if q.risky { AMBER } else { SOFT }, mut v)
+                    let title = if q.risky { "Paste $what with control characters?" } else { "Paste $what?" }
+                    v.text_box("title", title, .Fill, .Hug, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)), text_trim: .Cap }))
+                }
+                if shown > 0 {
+                    v.col("lines", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)), radius: 8.0, clip_children: true }), w: .Fill, h: .Hug, pad: ui.Insets.xy(UNDER, NEAR) }) { mut v =>
+                        let mono = v.style(ui.Style { font: font(12.0, ui.FACE_MONO), color: .Some(rgb(SOFT)), text_trim: .Cap })
+                        for i in 0..shown { v.text_box("line$i", q.first[i], .Fill, pt(ASK_LINE), mono) }
+                        if more {
+                            let rest = q.lines - shown
+                            v.text_box("more", if rest == 1 { "and 1 more line" } else { "and $rest more lines" }, .Fill, pt(ASK_LINE), label(12.0, QUIET, mut v))
+                        }
+                    }
+                }
+                v.row("do", ui.Box { w: .Fill, gap: NEAR }) { mut v =>
+                    soft_button("no", "Cancel", .AnswerPaste { tab, number, yes: false }, mut v, true)
+                    main_button("yes", "Paste", 0.0, 32.0, true, .AnswerPaste { tab, number, yes: true }, mut v, true)
+                }
+            }
+            v.describe_dialog()
+        }
+    }
+}
+
+pub const SHELF_PAD: f32 = 6.0
+pub const SHELF_TAB_H: f32 = 25.0
+const SHELF_TAB_MAX: f32 = 168.0
+/// A tab that is less wide than this has no icon, and a cross only in front.
+const SHELF_TAB_SNUG: f32 = 104.0
+
+/// How wide each of `n` tabs is in a strip with so much room for them and the plus.
+pub fn shelf_tab_w(n: u64, room: f32) -> f32 {
+    let each = (room - 2.0 * SHELF_PAD - SHELF_TAB_H) / std.num.max(n, 1).to_f32() - TAB_GAP
+    std.f32.floor(std.f32.clamp(each, SHELF_TAB_H, SHELF_TAB_MAX))
+}
+
+/// Each goes to its place by itself when the order changes, and one that is being pulled follows the mouse, over the
+/// others. Out of the strip the native side shows it, and the others close the gap.
+priv fn draw_shelf_tabs(s: bd.terminal.Shelf, w: f32, mut v: ui.View<bd.app.Msg>) {
+    let (n, step) = (s.all.len(), w + TAB_GAP)
+    let pulled: Option<bd.terminal.Hand> = if s.hand is .Some(h) && h.moved { .Some(h) } else { .None }
+    v.stack("tabs", ui.Box { w: pt(n.to_f32() * step - TAB_GAP), h: pt(SHELF_TAB_H) }) { mut v =>
+        let slot: f32 = 0.0
+        for j in 0..n {
+            let number = s.all[j].number
+            if pulled is .Some(h) && h.number == number {
+                if !h.away { slot += 1.0 }
+                continue
+            }
+            let at = v.spring("shell${s.tab}.$number", slot, even(0.2))
+            place_shelf_tab(s, j, at * step, w, false, mut v)
+            slot += 1.0
+        }
+        if pulled is .Some(h) && s.at(h.number) is .Some(j) {
+            // Almost at once, so that it leaves from there when it is let go.
+            let _ = v.spring("shell${s.tab}.${h.number}", h.left / step, even(0.02))
+            place_shelf_tab(s, j, h.left, w, h.away, mut v)
+        }
+    }
+}
+
+/// `away`: as in `place_tab`.
+priv fn place_shelf_tab(s: bd.terminal.Shelf, j: u64, x: f32, w: f32, away: bool, mut v: ui.View<bd.app.Msg>) {
+    v.row("place${s.all[j].number}", ui.Box { style: v.style(ui.Style { opacity: if away { 0.0 } else { 1.0 } }), w: pt(x + w), h: pt(SHELF_TAB_H), pad: inset(x, 0.0, 0.0, 0.0) }) { mut v => draw_shelf_tab(s.tab, s.all[j], j == s.front, w, mut v) }
+}
+
+/// The keys of the window while a terminal on shelf `k` has the keyboard. They work without the pane too, which loses
+/// it to whatever lies over it, such as the question before a paste or the news that the connection is lost. Answers
+/// whether that is so: then no key is for the visit.
+priv fn shelf_keys(a: bd.app.App, k: Option<u64>, mut v: ui.View<bd.app.Msg>) -> bool {
+    let .Some(at) = k else { return false }
+    let s: view bd.terminal.Shelf = a.shelves[at]
+    if !s.typing() { return false }
+    let t: view bd.terminal.Terminal = s.all[s.front]
+    v.key(.Char { ch: 'w' }, bd.terminal.wish_mods(), .EndTerminal { tab: s.tab, number: t.number })
+    v.key(.Char { ch: 't' }, bd.terminal.wish_mods(), .NewTerminal { tab: s.tab })
+    // Nobody answers what they cannot see.
+    if t.asks() && (if s.win() is .Some(win) { a.typing_on(win).is_some() } else { a.index_of(s.tab) is .Some(i) && a.typing_in(i).is_some() }) {
+        v.key(.Enter, ui.Mods {}, .AnswerPaste { tab: s.tab, number: t.number, yes: true })
+        v.key(.Escape, ui.Mods {}, .AnswerPaste { tab: s.tab, number: t.number, yes: false })
+    }
+    true
+}
+
+/// One of them. The cross is there in front, and on the others while the mouse is on them.
+priv fn draw_shelf_tab(tab: u32, t: bd.terminal.Terminal, on: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
+    let (key, name, close) = ("shell${t.number}", t.name(), 18.0f32)
+    let snug = w < SHELF_TAB_SNUG
+    let ink = if t.over.is_some() { DIM } else if on { TEXT } else { SOFT }
+    let closes = on || !snug && v.hover_within(v.scope_id().child(key))
+    let style = v.style(ui.Style {
+        radius: 7.0, focus_for: v.scope_id().child(key), clip_children: true
+        bg: .Some(if on { rgb(PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(if on { PICKED } else { HOVER })), pressed_bg: .Some(rgb(PICKED))
+    })
+    v.row(key, ui.Box { style, w: pt(w), h: pt(SHELF_TAB_H), align: .Center, gap: 6.0, pad: inset(8.0, 0.0, 4.0, 0.0) }) { mut v =>
+        if !snug { icon("icon", .Prompt, ink, mut v) }
+        v.text_box("title", name, .Fill, .Hug, label(12.0, ink, mut v))
+        if closes { icon_button("End $name", .Cross, close, QUIET, EDGE, .EndTerminal { tab, number: t.number }, mut v) }
+    }
+    v.on_click(.PickTerminal { tab, number: t.number })
+    v.on_drag { ev => .Some(bd.app.Msg.MoveTerminal { tab, number: t.number, ev }) }
+    v.describe(if on { ui.SELECTED } else { 0 }, name)
+}
+
 const ZOOMS: [u32; 6] = [50, 75, 100, 125, 150, 200]
 
 /// How high the panel would like to be. It scrolls where the window is lower.
@@ -1568,7 +1870,7 @@ priv fn panel_h(d: bd.app.Drawer) -> f32 {
             if o.displays > 1 { n += 1 }
             if !o.sizes.is_empty() { n += 1 }
             if o.hdr.is_some() { n += 1 }
-            let uses = 2.0 * 40.0 + 3.0 * PANEL_PAD
+            let uses = 3.0 * 40.0 + 4.0 * PANEL_PAD
             let about: f32 = if o.about.is_empty() { 0.0 } else { PANEL_PAD + 1.0 + 32.0 }
             return 2.0 * PANEL_PAD + n.to_f32() * PANEL_ROW + uses + 1.0 + PANEL_PAD + about
         }
@@ -1661,6 +1963,12 @@ priv fn draw_choices(a: bd.app.App, tab: u32, o: bd.viewer.Options, mut v: ui.Vi
         }
         v.spacer("air$key", pt(1.0), pt(PANEL_PAD))
     }
+    // This one is not a wish for later: it opens the terminal, and hides it again.
+    v.row("three", ui.Box { h: pt(40.0), gap: PANEL_PAD }) { mut v =>
+        all[3].about = ""
+        draw_right(all[3], a.shown_shelf(tab).is_some(), o.may & bd.wire.ALLOW_TERMINAL != 0, .Terminal { tab }, mut v)
+    }
+    v.spacer("airthree", pt(1.0), pt(PANEL_PAD))
     rule("rule", mut v)
     v.spacer("air2", pt(1.0), pt(PANEL_PAD))
     if o.displays > 1 { option_more("displays", "Display", "${o.display + 1} of ${o.displays}", .Displays, mut v) }
@@ -1673,7 +1981,7 @@ priv fn draw_choices(a: bd.app.App, tab: u32, o: bd.viewer.Options, mut v: ui.Vi
     } else {
         option_button("attach", "Put back among the tabs", .Attach { tab }, mut v) { mut _v => {} }
     }
-    option_button("full", "Full screen", .Window { tab: if tab == a.front { 0 } else { tab }, what: bd.native.FILL }, mut v) { mut v =>
+    option_button("full", "Full screen", .Window { win: if tab == a.front { .Main } else { .Visit { tab } }, what: bd.native.FILL }, mut v) { mut v =>
         v.text_box("keys", if a.own_buttons { "Ctrl+Alt+Enter" } else { "⌃⌘F" }, .Hug, .Hug, label(12.0, DIM, mut v))
     }
     if !o.about.is_empty() {

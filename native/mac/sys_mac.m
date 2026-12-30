@@ -37,6 +37,12 @@ void bd_ask_access(uint32_t what) {
     });
 }
 
+void bd_open_link(const uint8_t *url, size_t len) {
+    NSString *text = [[NSString alloc] initWithBytes:url length:len encoding:NSUTF8StringEncoding];
+    NSURL *to = text ? [NSURL URLWithString:text] : nil;
+    if (to) [NSWorkspace.sharedWorkspace openURL:to];
+}
+
 int32_t bd_reopen(void) {
     NSBundle *b = NSBundle.mainBundle;
     NSString *path = [b.bundlePath hasSuffix:@".app"] ? b.bundlePath : b.executablePath;
@@ -248,6 +254,8 @@ void bd_stay_hidden(uint32_t ms) {
         for (NSEvent *e; (e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:end inMode:NSDefaultRunLoopMode dequeue:YES]);) [NSApp sendEvent:e];
     }
 }
+
+int32_t bd_is_person(void) { return geteuid() != 0; }
 
 void bd_keep_private(const uint8_t *folder, size_t len) {
     @autoreleasepool {

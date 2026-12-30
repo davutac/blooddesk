@@ -85,7 +85,7 @@ pub struct HostConfig {
     /// Lets computers on this network in without a password.
     pub open_lan: bool = false
     /// What someone new may do, as `bd.wire.ALLOW_*`.
-    pub allow: u8 = 15
+    pub allow: u8 = bd.wire.ALLOW_USUAL
     /// Which monitors someone new may see.
     pub screens: Screens = Screens {}
     /// Those for whom something else goes.

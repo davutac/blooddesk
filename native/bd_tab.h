@@ -38,6 +38,7 @@ typedef struct {
     double wide;
     double lift; // 0: flat, 1: above everything
     int live;
+    int shell;   // it is a terminal, and not a visit
     int minutes; // -1: it is not connected
     const uint32_t *name;
     int name_w, name_h;
@@ -53,6 +54,14 @@ static inline double bd_tab_screen(double x, double y) {
     return fmin(frame, fmin(from_drop(x, y, 8, 11.4, half, 8, 13.7, half), from_drop(x, y, 5.4, 13.7, half, 10.6, 13.7, half)));
 }
 
+// The same for a terminal: a sign to type at, in a frame. `Prompt` in src/face.blood is the same one.
+static inline double bd_tab_prompt(double x, double y) {
+    const double half = BD_TAB_LINE / 2;
+    double frame = fabs(from_box(x - 8, y - 8, 12.6, 11.2, 1.8)) - half;
+    double sign = fmin(from_drop(x, y, 4.6, 5.8, half, 6.9, 8, half), from_drop(x, y, 6.9, 8, half, 4.6, 10.2, half));
+    return fmin(frame, fmin(sign, from_drop(x, y, 8.4, 10.4, half, 11.4, 10.4, half)));
+}
+
 // `k`: pixels in a point. The picture has the air around the tab in it.
 static inline void bd_tab_paint(uint32_t *bits, int w, int h, double k, const BdTab *t) {
     const double middle = BD_TAB_H / 2, half = BD_TAB_LINE / 2;
@@ -66,7 +75,7 @@ static inline void bd_tab_paint(uint32_t *bits, int w, int h, double k, const Bd
             lay(rgba, mix(BD_TAB_EDGE, BD_TAB_BACK, fmax(1 - t->lift, clamp(0.5 - (edge + 1) * k))), on);
             double ix = x - BD_TAB_ICON_X, iy = y - (BD_TAB_H - BD_TAB_ICON) / 2;
             if (ix > -1 && ix < BD_TAB_ICON + 1) {
-                lay(rgba, BD_TAB_INK, clamp(0.5 - bd_tab_screen(ix, iy) * k));
+                lay(rgba, BD_TAB_INK, clamp(0.5 - (t->shell ? bd_tab_prompt(ix, iy) : bd_tab_screen(ix, iy)) * k));
                 if (t->live) {
                     lay(rgba, BD_TAB_BACK, clamp(0.5 - (hypot(ix - 11.75, iy - 4.25) - 4.25) * k));
                     lay(rgba, BD_TAB_LIVE, clamp(0.5 - (hypot(ix - 12, iy - 4) - 3) * k));

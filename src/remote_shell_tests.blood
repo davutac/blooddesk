@@ -1,0 +1,138 @@
+/// The terminal of a visit, from what is typed here to the shell over there and back.
+namespace bd.viewer
+
+/// A shell that every computer has, and does not read what its owner set up.
+priv fn plain_shell() -> bd.shell.Program {
+    if std.os.target() is .Windows { bd.shell.Program { path: "C:\\Windows\\System32\\cmd.exe", args: ["/d"] } } else { bd.shell.Program { path: "/bin/sh" } }
+}
+
+/// What the shell in a terminal said so far.
+priv struct Heard {
+    number: u32
+    text: str = ""
+    over: Option<bd.wire.TerminalEnd> = .None
+}
+
+/// Whether the shell says `wanted` within eight seconds, after what it said before.
+priv fn says(mut h: Heard, seat: Seat, wanted: str) -> bool needs { std.tasks.Tasks, bd.native.Native } {
+    for _i in 0..400u64 {
+        let (said, over) = seat.hear_terminal(h.number)
+        h.text.push(std.text.from_utf8_lossy(said))
+        h.over = over
+        if h.text.contains(wanted) {
+            h.text = ""
+            return true
+        }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => return false }
+    }
+    false
+}
+
+priv fn ends(mut h: Heard, seat: Seat) -> Option<bd.wire.TerminalEnd> needs { std.tasks.Tasks, bd.native.Native } {
+    for _i in 0..400u64 {
+        if h.over.is_some() { break }
+        h.over = seat.hear_terminal(h.number).1
+        std.tasks.sleep(std.time.millis(20)) catch { _ => break }
+    }
+    h.over
+}
+
+priv fn open_there(seat: Seat) -> Heard needs { bd.native.Native } { Heard { number: seat.open_terminal(100, 30) } }
+
+priv fn type_there(seat: Seat, h: Heard, text: str) needs { bd.native.Native } { seat.terminal(h.number) { mut p => p.type(std.bytes.of_str(text)) } }
+
+@tag("video")
+test "a visitor works in terminals for as long as the owner allows it, also across a lost connection" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            // It keeps something in mind, so that the same one is known by it.
+            let windows = std.os.target() is .Windows
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_TERMINAL, ..settings()? }, .None, 0, { desk, seat =>
+                // What is typed comes back as well, so no answer may be part of a question.
+                let (learn, tell, again) = if windows {
+                    ("set /a X=40+2\r", "if defined X (echo n%X%n) else (echo n^n)\r", "if defined X (echo x%X%y) else (echo x^y)\r")
+                } else { ("X=$$((40+2)); echo $$X\r", "echo n$${X}n\r", "echo x$${X}y\r") }
+                if !(within(2_000) { seat.look().allow & bd.wire.ALLOW_TERMINAL != 0 }) { return "she may not" }
+                let h = open_there(seat)
+                type_there(seat, h, learn)
+                if !says(mut h, seat, "42") { return "nobody answers" }
+                // Another one next to it knows nothing of that, and goes on along with it.
+                let other = open_there(seat)
+                type_there(seat, other, tell)
+                if !says(mut other, seat, "nn") { return "the second one does not answer by itself" }
+                if !lose(cut, desk, seat) { return "nobody noticed" }
+                pull(cut, .No)
+                if !(within(10_000) { seat.look().stage is .Live && names(desk) == ["Ann"] }) { return "she did not come back" }
+                type_there(seat, h, tell)
+                if !says(mut h, seat, "n42n") { return "it is another shell, or none" }
+                type_there(seat, other, again)
+                if !says(mut other, seat, "xy") { return "the second one is gone" }
+                // What the owner takes back is gone at once, and not to be had again.
+                desk.grant(first(desk), 0)
+                if ends(mut h, seat) != .Some(.Denied) || ends(mut other, seat) != .Some(.Denied) { return "it goes on without permission" }
+                h = open_there(seat)
+                if ends(mut h, seat) != .Some(.Denied) { return "there is another one" }
+                desk.grant(first(desk), bd.wire.ALLOW_TERMINAL)
+                if !(within(2_000) { seat.look().allow & bd.wire.ALLOW_TERMINAL != 0 }) { return "she may not again" }
+                h = open_there(seat)
+                type_there(seat, h, "exit\r")
+                if ends(mut h, seat) == .Some(.Finished) { "" } else { "it does not end" }
+            }, .Some(plain_shell()))
+        }
+    }
+}
+
+@tag("video")
+test "what happens to a terminal while the connection is lost is known on both sides after it" {
+    if std.os.target() is .Windows { return }
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let handle = cut.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_TERMINAL, ..settings()? }, .None, 0, { desk, seat =>
+                let visit = first(desk)
+                if !(within(2_000) { seat.look().allow & bd.wire.ALLOW_TERMINAL != 0 }) { return "she may not" }
+                let (ends_there, ends_here, types) = (open_there(seat), open_there(seat), open_there(seat))
+                type_there(seat, ends_there, "echo $$((20+3)); sleep 1; echo $$((23+33)); exit\r")
+                type_there(seat, ends_here, "echo $$((40+2))\r")
+                type_there(seat, types, "echo $$((40+3))\r")
+                if !says(mut ends_there, seat, "23\r\n") || !says(mut ends_here, seat, "42\r\n") || !says(mut types, seat, "43\r\n") { return "nobody answers" }
+                if bd.host.shells_of(desk, visit) != 3 { return "there are not three" }
+                pull(cut, .All)
+                seat.terminal(ends_here.number) { mut x => x.stop() }
+                type_there(seat, types, "echo $$((50+5))\r")
+                let late = open_there(seat)
+                type_there(seat, late, "echo $$((60+6))\r")
+                if !both_lost(desk, seat) { return "nobody noticed" }
+                pull(cut, .No)
+                if !(within(10_000) { seat.look().stage is .Live && first(desk) == visit }) { return "she did not come back" }
+                if !says(mut ends_there, seat, "56") { return "what it said last is gone" }
+                if ends(mut ends_there, seat) != .Some(.Finished) { return "nobody knows how it ended" }
+                if !says(mut types, seat, "55") { return "what was typed is gone" }
+                if !says(mut late, seat, "66") { return "the new one is not there" }
+                if !(within(2_000) { bd.host.shells_of(desk, visit) == 2 }) { return "the closed one goes on" }
+                // Taken away and given back in one go still ends them.
+                desk.grant(visit, 0)
+                desk.grant(visit, bd.wire.ALLOW_TERMINAL)
+                if ends(mut types, seat) == .Some(.Denied) && ends(mut late, seat) == .Some(.Denied) { "" } else { "they go on without permission" }
+            }, .Some(plain_shell()))
+        }
+    }
+}
+
+@tag("video")
+test "a computer that has no shell for visitors offers none, whatever its owner allows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_TERMINAL, ..settings()? }, .None, 0) { _desk, seat =>
+                if (within(300) { seat.look().allow != 0 }) { return "it offers one" }
+                let h = open_there(seat)
+                if ends(mut h, seat) == .Some(.Denied) { "" } else { "it does not say so" }
+            }
+        }
+    }
+}

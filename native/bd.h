@@ -32,6 +32,9 @@ enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY
 // Events belong to a side: the host, or one of the views, which are 1 to BD_VIEWS. What the host hears has
 // its own, so that it never waits for a picture to go out.
 enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };
+// Window 0 has the tabs. A visit outside of it has the one with the number of its view, and a terminal one of those
+// after them. The toolkit has no more than these.
+enum { BD_WINDOWS = 16 };
 // The HDR ones: 10 bits, BT.2020 colours, the PQ curve, limited range. The white of ordinary windows is
 // always BD_WHITE nits, whatever it is on the screen that is shared, and is put at one's own white again.
 enum { BD_HEVC = 1, BD_HEVC_422 = 2, BD_AV1 = 4, BD_HEVC_HDR = 8, BD_AV1_HDR = 16, BD_HDR = BD_HEVC_HDR | BD_AV1_HDR };
@@ -79,10 +82,12 @@ static inline uint32_t bd_display_key(const uint8_t *id, size_t len) {
 
 // A tab, in points.
 typedef struct {
-    int32_t x, y, w;        // its place in the band, from the top left corner of the window with the tabs. No width: it has none
+    int32_t x, y, w;        // its place in the band, from the top left corner of its window. No width: it has none
     int32_t hold_x, hold_y; // where the mouse has it, from its own top left corner
     uint32_t live;          // its visit is connected
     int32_t minutes;        // and for how long. -1: it is not
+    uint32_t window;        // whose place that is
+    uint32_t shell;         // it is a terminal, and not a visit
 } BdTabAt;
 
 // How much sound from the other side waits to be played, and how often it has run out so far.
@@ -116,6 +121,7 @@ uint32_t bd_encoders(void);
 uint32_t bd_decoders(void);
 uint32_t bd_access(void);
 void bd_ask_access(uint32_t what);
+void bd_open_link(const uint8_t *url, size_t len);    // in the browser. Whoever asks has seen to it that it is one for that
 uint32_t bd_wall_open(void);                          // lets others through the firewall. Like bd_monitor_setup
 int32_t bd_reopen(void);                              // starts this program again once it has ended
 // Newer versions. src/update.blood decides what is one, these do what only the system can.
@@ -187,6 +193,7 @@ uint32_t bd_helper_run(uint32_t whom, uint32_t number); // in the helper itself,
 // macOS when the owner signs in. Texts are UTF-8. `owner` is a SID, or empty for whoever asks; macOS has no
 // use for it. `home` is the folder with the settings.
 void bd_keep_private(const uint8_t *folder, size_t len); // lets only the owner in
+int32_t bd_is_person(void); // this program runs with the rights of a person, not with those of the system. 0 also when that is not certain
 uint32_t bd_service_state(void);
 int32_t bd_service_on(void);                          // it runs, or is about to
 uint32_t bd_service_setup(uint32_t on, const uint8_t *owner, size_t owner_len, const uint8_t *home, size_t home_len); // like bd_monitor_setup
@@ -224,13 +231,19 @@ void bd_view_stats(uint32_t view, const uint8_t *text, size_t len);
 // has to stay clear there. `covered`: the program shows something over the picture, and has the mouse and the
 // keyboard until that is gone. A view is in one window at a time, and leaves the other by itself.
 int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t covered);
+// Leaves so many points under the picture to this program, for something that is there next to it. With `typing`
+// that has the keyboard, until a click into the picture takes it back. Answers whether it has it now, or -1 while
+// there is no such window.
+int32_t bd_view_split(uint32_t window, uint32_t below, uint32_t typing);
 void bd_view_pick(uint32_t view, uint32_t what, uint32_t value); // a choice from the options. The view's session hears it as BD_MENU
 // The band at the top, and the part of it that moves the window. 1: the window fills the screen.
 int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to);
 uint32_t bd_rooms(BdPlace *out, size_t max);          // what each screen leaves for windows, the main one first
 void bd_window_put(const BdPlace *at, uint32_t zoomed); // where the window with the tabs goes when it opens. No width: anywhere
 void bd_window_new(uint32_t window, uint32_t at_mouse); // the next window to open is this one. It goes under the mouse, or next to the tabs
-// Where its owner let go of a window over the band of tabs, in points from the left. -1: nowhere there. Says it once.
+// Where a window may be let go to become a tab again: in window `home`, from `top` on, so many points high. 0: nowhere.
+void bd_window_home(uint32_t window, uint32_t home, uint32_t top, uint32_t high);
+// Where its owner let go of a window there, in points from the left. -1: elsewhere. Says it once.
 int32_t bd_window_dropped(uint32_t window);
 // The picture of a tab outside the band, over everything: what becomes of it, one of BD_TAB_*. Again and again while
 // it is pulled, also inside the band, so that it is known where it leaves from. 0: it hangs from the mouse, but the

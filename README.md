@@ -12,6 +12,7 @@ and click Allow. There’s no account and no manual port forwarding.
 
 - Hardware-encoded video in AV1 or HEVC, up to 120 pictures a second, with HDR
 - Sound, a shared clipboard for text and pictures, and up to eight visitors at once
+- [Terminals](docs/usage.md#terminal) of the other computer in tabs below its picture, for visitors you allow that
 - [Actions](docs/usage.md#actions) such as Ctrl+Alt+Del, locking the screen or a restart
 - Encrypted, with a password that is new after every visit unless you set your own
 - Visits without an open window, and without a monitor on Windows

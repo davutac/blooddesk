@@ -13,8 +13,8 @@ static inline CGContextRef open_picture(double w, double h, double k) {
 
 @class NSWindow;
 
-// In view_mac.m: the one with the tabs, if there is one.
-NSWindow *bd_tabs_window(void);
+// In view_mac.m: one of BD_WINDOWS, if it is there.
+NSWindow *bd_window_at(uint32_t window);
 
 // In tab_mac.m: what bd_tab was last told about becomes this window, which is about to appear, or this window
 // becomes that.

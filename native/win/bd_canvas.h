@@ -3,8 +3,8 @@
 #include "../bd_ink.h"
 #include <windows.h>
 
-// In view_win.c: the window with the tabs, if there is one.
-HWND bd_tabs_window(void);
+// In view_win.c: one of BD_WINDOWS, if it is there.
+HWND bd_window_at(uint32_t window);
 
 typedef struct {
     HDC dc;

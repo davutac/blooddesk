@@ -56,6 +56,16 @@ int bd_is_system(void) {
     return known == 2;
 }
 
+int32_t bd_is_person(void) {
+    // Windows itself, and the two that it gives fewer rights.
+    static const WCHAR *const others[] = {L"S-1-5-18", L"S-1-5-19", L"S-1-5-20"};
+    WCHAR me[SID_MAX];
+    if (!sid_of(NULL, me)) return 0;
+    for (int i = 0; i < 3; i++)
+        if (!wcscmp(me, others[i])) return 0;
+    return 1;
+}
+
 int bd_has_system(HANDLE process) {
     WCHAR who[SID_MAX];
     HANDLE token = NULL;

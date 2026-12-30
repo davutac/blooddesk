@@ -55,6 +55,19 @@ test "only the choice about sound is one for new computers too" {
     assert c.sound
 }
 
+test "nobody has a terminal before the owner allows it, also when an older version kept the settings" {
+    assert HostConfig {}.allow & bd.wire.ALLOW_TERMINAL == 0
+    let c = HostConfig { allow: 15 }
+    c.decide("aa", "Ann", 7)
+    assert (c.allow_for("aa") | c.allow_for("bb")) & bd.wire.ALLOW_TERMINAL == 0
+    // It may be for one of them only, or for everyone but one.
+    c.decide("aa", "Ann", 7 | bd.wire.ALLOW_TERMINAL)
+    assert c.allow_for("aa") == 7 | bd.wire.ALLOW_TERMINAL && c.allow_for("bb") == 15
+    c.allow_new(bd.wire.ALLOW_ALL)
+    c.decide("aa", "Ann", 7)
+    assert c.allow_for("aa") == 7 && c.allow_for("bb") == bd.wire.ALLOW_ALL
+}
+
 test "what the owner decided for one visitor stays theirs" {
     let c = HostConfig { allow: 15 }
     c.decide("aa", "Ann", 3)

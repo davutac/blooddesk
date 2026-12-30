@@ -1,0 +1,428 @@
+namespace bd.terminal
+
+const NOW: u64 = 5_000_000
+
+/// One that has the keyboard.
+priv fn some(number: u32 = 1) -> Terminal {
+    let t = Terminal.new(number, ui.Size.new(700.0, 216.0), ui.terminal.CellMetrics.default_mono())
+    t.typing = true
+    t
+}
+
+priv fn shelf(n: u32) -> Shelf {
+    let s = Shelf { tab: 1, height: 250.0 }
+    for i in 1..=n {
+        s.add(some(i))
+        s.all[(i - 1).to_u64()].typing = i == 1
+    }
+    s
+}
+
+priv fn numbers(s: Shelf) -> Vec<u32> { [t.number for t in s.all] }
+
+priv fn did(move kind: ui.InputKind, mods: ui.Mods = ui.Mods {}, x: f32 = 50.0, y: f32 = 50.0) -> ui.InputEvent {
+    ui.InputEvent { kind, x, y, rect: ui.Rect.new(0.0, 0.0, 700.0, 216.0), mods, time_ns: NOW * 1_000 }
+}
+
+/// What the shell gets to read.
+priv fn typed(all: Vec<ui.terminal.PaneAction>) -> str {
+    let out = std.bytes.Bytes.new()
+    for one in all { if one is .SendBytes(data) { out.push_bytes(data) } }
+    out.to_str() catch { _ => "?" }
+}
+
+priv fn row(t: Terminal, n: u64) -> str {
+    let text = ""
+    let at: Vec<u64> = []
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    ui.terminal.snap_row_text_and_cols(t.pane.snap.rows[n], n, t.pane.snap.size.cols, .Unicode, [], [], mut text, mut at, mut from, mut to)
+    text.trim().clone()
+}
+
+priv fn turn(mut t: Terminal, dy: f32, precise: bool) { let _ = t.on(did(.Wheel { dx: 0.0, dy, precise }), NOW) }
+
+priv fn pull(mut t: Shelf, kind: ui.DragKind, dy: f32) {
+    t.pull(ui.DragEvent { kind, x: 9.0, y: 400.0 + dy, start_x: 9.0, start_y: 400.0, dx: 0.0, dy, rect: ui.Rect.new(0.0, 390.0, 700.0, 33.0) }, 700.0)
+}
+
+/// Control as the toolkit has it here.
+priv fn control() -> ui.Mods { if ON_MAC { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } } }
+
+test "letters, keys and Control reach the shell as a terminal sends them" {
+    let t = some()
+    assert typed(t.on(did(.Text { text: "l" }), NOW)) == "l"
+    // As they come from keys with Option or AltGr, and from what the system composes.
+    assert typed(t.on(did(.Text { text: "@" }), NOW)) == "@" && typed(t.on(did(.Text { text: "日本" }), NOW)) == "日本"
+    assert typed(t.on(did(.Key { key: .Space, repeat: false }), NOW)) == " "
+    assert typed(t.on(did(.Key { key: .Enter, repeat: false }), NOW)) == "\r"
+    assert typed(t.on(did(.Key { key: .Up, repeat: true }), NOW)) == "\u{1b}[A"
+    assert typed(t.on(did(.Key { key: .Char { ch: 'c' }, repeat: false }, control()), NOW)) == "\u{3}"
+}
+
+test "what is being composed stays here until it is done" {
+    let t = some()
+    assert typed(t.on(did(.Composing { text: "に", caret: 3 }), NOW)) == "" && t.pane.ime is .Preedit { .. }
+    assert typed(t.on(did(.Composing { text: "", caret: 0 }), NOW)) == "" && t.pane.ime is .Inactive
+}
+
+test "keys with Command are for the program on a Mac, but for those that the terminal knows" {
+    let t = some()
+    let cmd = ui.Mods { cmd: true }
+    let keys: Vec<(u32, bool)> = [('w', false), ('t', false), ('q', false), ('c', true), ('v', true), ('f', true)]
+    for (ch, mine) in keys { assert t.takes(.Char { ch }, cmd) == (mine || !ON_MAC) }
+    assert t.takes(.Enter, ui.Mods {}) && t.takes(.Char { ch: 'w' }, control())
+    // They are for nobody else without a shell, either.
+    t.end(.Denied, NOW)
+    assert t.takes(.Enter, ui.Mods {}) && t.takes(.Char { ch: 'c' }, cmd) && t.takes(.Char { ch: 'w' }, cmd) == !ON_MAC
+}
+
+test "what the shell says is there to read, and its questions are answered" {
+    let t = some()
+    assert typed(t.show(std.bytes.of_str("hello\r\n\u{1b}[31mred\u{1b}[0m"), NOW)) == ""
+    assert row(t, 0) == "hello" && row(t, 1) == "red"
+    let before = t.caret()
+    // Where the cursor is.
+    assert typed(t.show(std.bytes.of_str("\u{1b}[6n"), NOW)) == "\u{1b}[2;4R"
+    let _ = t.show(std.bytes.of_str("x"), NOW)
+    assert t.caret().x > before.x && t.caret().y == before.y
+}
+
+test "a click takes the keyboard, and it stays there once the shell is gone" {
+    let t = some()
+    let _ = t.focus(false, NOW)
+    assert !t.typing && !t.pane.focused
+    let _ = t.on(did(.Down { button: .Left, clicks: 1 }), NOW)
+    assert t.typing && t.pane.focused
+    t.end(.Gone, NOW)
+    assert t.typing && !t.pane.focused && t.trouble() == "Terminal ended"
+    // Whoever is in the middle of a command goes on typing, and none of it gets anywhere.
+    for key in [ui.KeyIn.Enter, .Tab, .Space, .Escape, .Up, .Char { ch: 'c' }] {
+        assert t.takes(key, ui.Mods {}) && t.on(did(.Key { key, repeat: false }), NOW).is_empty()
+    }
+    assert t.on(did(.Text { text: "rm" }), NOW).is_empty() && t.on(did(.Composing { text: "r", caret: 1 }), NOW).is_empty()
+    assert t.paste("one\ntwo\n", NOW).is_empty() && !t.asks()
+    // It has them only until something else gets them, and a click brings them back. It never looks alive again.
+    let _ = t.focus(false, NOW)
+    assert !t.typing
+    let _ = t.on(did(.Down { button: .Left, clicks: 1 }), NOW)
+    let _ = t.on(did(.Focus), NOW)
+    assert t.typing && !t.pane.focused
+    // The first reason is the one that counts.
+    t.end(.Finished, NOW)
+    assert t.trouble() == "Terminal ended"
+}
+
+test "terminals that ended together go together" {
+    let s = shelf(5)
+    for (i, why) in [(0u64, bd.wire.TerminalEnd.Denied), (2, .Failed), (3, .Denied)] { s.all[i].end(why, NOW) }
+    assert s.fellows(1) == [1, 4] && s.fellows(4) == [1, 4] && s.fellows(3) == [3]
+    assert s.fellows(2).is_empty() && s.fellows(9).is_empty()
+}
+
+test "one line is pasted at once, and more only after a question" {
+    let t = some()
+    assert typed(t.paste("ls -l\n", NOW)) == "ls -l"
+    assert typed(t.paste("", NOW)) == ""
+    assert typed(t.paste("one\ntwo\n", NOW)) == "" && t.asks()
+    let sent = typed(t.answer(true, NOW))
+    assert sent.contains("one") && sent.contains("two")
+    // Also in a program that can tell what was pasted, as a shell can: there the end of a line is no reason to ask.
+    let _ = t.show(std.bytes.of_str("\x1b[?2004h"), NOW)
+    assert typed(t.paste("ls -l\r\n", NOW)) == "\x1b[200~ls -l\x1b[201~" && !t.asks()
+    assert typed(t.paste("one\ntwo", NOW)) == "" && t.asks()
+    // There is nothing to answer any more once the shell is gone.
+    t.end(.Gone, NOW)
+    assert !t.asks()
+}
+
+test "the question before a paste shows what it is about" {
+    let q = Question.of("one\r\n\ttwo\n\nfour\n\n", false)
+    assert q.lines == 4 && q.first == ["one", "    two", "", "four"]
+    let long = Question.of(std.text.repeat("x\n", 5_000), false)
+    assert long.lines == 5_000 && long.first.len() == PEEK
+    assert Question.of(std.text.repeat("ü", 9_000), false).first[0].len() == 2 * PEEK_WIDE
+    // Nothing in there can hide.
+    assert Question.of("a\x1b[0m\u{202E}b\x7F", true).first[0] == "a␛[0m\u{FFFD}b␡"
+    assert Question.of("\n\n", false).lines == 1
+    let t = some()
+    let _ = t.paste("rm x\x1b[201~", NOW)
+    assert t.question is .Some(q) && q.risky && q.lines == 1
+}
+
+test "the wheel goes back through what was said, a line at a time however it comes" {
+    let t = some()
+    for i in 0..60u64 { let _ = t.show(std.bytes.of_str("line $i\r\n"), NOW) }
+    let cell = t.pane.metrics.cell_h
+    for _i in 0..3u64 { turn(mut t, -cell / 4.0, true) }
+    assert t.pane.term.viewport_offset() == 0
+    turn(mut t, -cell / 4.0, true)
+    assert t.pane.term.viewport_offset() == 1
+    turn(mut t, -40.0, false)
+    assert t.pane.term.viewport_offset() == 4
+    turn(mut t, 400.0, false)
+    assert t.pane.term.viewport_offset() == 0
+}
+
+test "the strip is pulled within what the window has, and goes back when that is called off" {
+    let t = shelf(1)
+    pull(mut t, .Start, 0.0)
+    pull(mut t, .Move, -100.0)
+    assert t.high(700.0) == 350.0
+    pull(mut t, .Move, -900.0)
+    assert t.high(700.0) == 700.0 - PICTURE
+    pull(mut t, .Move, 900.0)
+    assert t.high(700.0) == LOW
+    pull(mut t, .Cancel, 900.0)
+    assert t.high(700.0) == 250.0
+    // A window that got smaller does not change what the person wanted.
+    assert t.high(350.0) == 350.0 - PICTURE && t.high(700.0) == 250.0 && t.high(0.0) == LOW
+}
+
+test "another size reaches the shell once it has come to rest" {
+    let t = some()
+    let before = t.grid()
+    let _ = t.resize(ui.Size.new(350.0, 216.0), NOW)
+    let told: Option<(u16, u16)> = .None
+    for i in 1..=20u64 {
+        for one in t.tick(NOW + i * 50_000) { if one is .ResizePty { size, .. } { told = .Some(grid_of(size)) } }
+    }
+    assert told is .Some(now) && now.0 < before.0 && now.1 == before.1 && t.grid() == now
+    assert t.resize(ui.Size.new(350.0, 216.0), NOW).is_empty()
+}
+
+test "letters are as wide as the font has them, or nobody knows" {
+    assert cell_of(7.8, 12.0, 3.0) is .Some(c) && c.cell_w == 7.8 && c.cell_h == 17.0 && c.ascent + c.descent == c.cell_h
+    for (wide, above, below) in [(0.0f32, 12.0f32, 3.0f32), (7.8, 0.0, 0.0), (std.f32.NAN, 12.0, 3.0), (7.8, 900.0, 3.0)] { assert cell_of(wide, above, below).is_none() }
+}
+
+test "only links for the browser open, whatever the other computer writes" {
+    assert is_web("https://example.com/a?b=c") && is_web("HTTP://example.com")
+    for url in ["", "file:///etc/passwd", "mailto:a@example.com", "javascript:alert(1)", "ms-settings:", "example.com", "https://a\nb"] { assert !is_web(url) }
+}
+
+test "they are looked after more often while something happens" {
+    let s = shelf(2)
+    let _ = s.all[0].show(std.bytes.of_str("x"), NOW)
+    assert s.beat(NOW) < s.beat(NOW + 2_000_000)
+    s.shown = false
+    assert s.beat(NOW) > 100
+}
+
+/// How much of it is there at each hundredth of a second after `from`, for a second.
+priv fn way(s: Shelf, from: u64) -> Vec<f32> {
+    let at = Shelf { way: s.way, ..Shelf.below(1, 250.0) }
+    let out: Vec<f32> = []
+    for i in 0..100 {
+        at.go_on(from + i * 10_000)
+        out.push(at.up)
+    }
+    out
+}
+
+test "it comes up from below the window and leaves the same way, without going too far" {
+    let s = Shelf.below(1, 250.0)
+    assert !s.is_there() && s.seen(700.0) == 0.0
+    s.rise(false, NOW)
+    // It has the keyboard before the first of it is there to see.
+    assert s.shown && s.is_there() && s.seen(700.0) == 0.0 && s.beat(NOW) < BUSY_MS
+    let up = way(s, NOW)
+    for i in 1..up.len() { assert up[i] >= up[i - 1] && up[i] <= 1.0 }
+    assert up[10] > 0.5 && up[10] < 1.0 && up[60] == 1.0
+    s.go_on(NOW + 1_000_000)
+    assert s.seen(700.0) == s.high(700.0) && s.beat(NOW + 1_000_000) >= BUSY_MS
+
+    s.sink(false, NOW + 1_000_000)
+    assert !s.shown && s.is_there() && s.seen(700.0) == s.high(700.0)
+    let down = way(s, NOW + 1_000_000)
+    for i in 1..down.len() { assert down[i] <= down[i - 1] && down[i] >= 0.0 }
+    assert down[10] < 1.0 - up[10] && down[60] == 0.0
+    s.go_on(NOW + 2_000_000)
+    assert !s.is_there() && s.seen(700.0) == 0.0 && s.beat(NOW + 2_000_000) == HIDDEN_MS
+}
+
+test "the picture does not make way before the screen shows the drawing that takes its place" {
+    for on in [true, false] {
+        let s = if on { Shelf.below(1, 250.0) } else { Shelf { tab: 1, height: 250.0 } }
+        if on { s.rise(false, NOW) } else { s.sink(false, NOW) }
+        let shown: Vec<f32> = []
+        for i in 0..100 {
+            s.go_on(NOW + i * 8_000)
+            shown.push(s.seen(700.0))
+            let late = if i < 3 { shown[0] } else { shown[i - 3] }
+            assert s.free(700.0) <= late && s.free(700.0) <= shown[i]
+            // It still looks after it as long as the two are apart.
+            assert s.free(700.0) == shown[i] || s.beat(NOW + i * 8_000) < BUSY_MS
+        }
+        assert s.free(700.0) == if on { s.high(700.0) } else { 0.0 }
+    }
+}
+
+test "whoever changes their mind halfway sees it turn around where it is" {
+    let s = Shelf.below(1, 250.0)
+    s.rise(false, NOW)
+    s.go_on(NOW + 80_000)
+    let there = s.up
+    assert there > 0.2 && there < 0.9
+    s.sink(false, NOW + 80_000)
+    assert s.up == there
+    s.go_on(NOW + 90_000)
+    assert std.f32.abs(s.up - there) < 0.15 && s.is_there()
+    s.rise(false, NOW + 90_000)
+    s.go_on(NOW + 1_000_000)
+    assert s.up == 1.0
+    // Another one in an open pane does not move it.
+    s.rise(false, NOW + 1_000_000)
+    assert s.up == 1.0 && s.beat(NOW + 1_000_000) >= BUSY_MS
+}
+
+test "it is there and gone at once for whoever wants little motion" {
+    let s = Shelf.below(1, 250.0)
+    s.rise(true, NOW)
+    assert s.up == 1.0 && s.beat(NOW) >= BUSY_MS
+    s.sink(true, NOW)
+    assert !s.is_there()
+}
+
+test "what the mouse was doing there is over when it leaves" {
+    let s = shelf(2)
+    s.edge = true
+    pull(mut s, .Start, 0.0)
+    assert s.pulls()
+    s.sink(false, NOW)
+    let height = s.height
+    pull(mut s, .Move, -40.0)
+    s.rise(false, NOW + 10_000)
+    assert !s.pulls() && s.height == height
+}
+
+test "the first name that is free goes to a new one, unless a program has a better one" {
+    let s = shelf(3)
+    assert [t.name() for t in s.all] == ["Terminal", "Terminal 2", "Terminal 3"]
+    let _ = s.drop(1)
+    s.add(some(4))
+    assert [t.name() for t in s.all] == ["Terminal", "Terminal 3", "Terminal 2"]
+    for (title, name) in [("vim notes.txt", "vim notes.txt"), ("  ", "Terminal"), ("C:\\Windows\\System32\\cmd.exe", "cmd"), ("powershell.EXE", "powershell"), (".exe", ".exe"), ("日本", "日本")] {
+        s.all[0].title = title.clone()
+        assert s.all[0].name() == name
+    }
+}
+
+test "the neighbour comes to the front when one goes, with the keyboard if that one had it" {
+    let s = shelf(4)
+    s.front = 1
+    // One in the back changes nothing in front.
+    assert !s.drop(0) && numbers(s) == [2, 3, 4] && s.front == 0
+    assert !s.drop(2) && numbers(s) == [2, 3] && s.front == 0
+    s.all[0].typing = true
+    assert s.drop(0) && s.front == 0 && s.all[s.front].number == 3
+    // One whose shell ended still has it.
+    s.add(some(5))
+    s.front = 1
+    s.all[1].typing = true
+    s.all[1].end(.Finished, NOW)
+    assert s.typing() && s.drop(1) && s.front == 0
+    s.all[0].typing = true
+    assert !s.drop(0) && s.all.is_empty() && !s.typing() && !s.drop(0)
+}
+
+test "from the last one it goes on to the first, and back" {
+    let s = shelf(3)
+    assert s.next(false) == 1 && s.next(true) == 2
+    s.front = 2
+    assert s.next(false) == 0 && s.next(true) == 1
+    assert shelf(1).next(false) == 0 && shelf(1).next(true) == 0
+}
+
+test "a new one is not called like one in a window of its own" {
+    let s = shelf(1)
+    s.add(some(2), [2, 3])
+    s.add(some(3), [2, 3])
+    assert [t.name() for t in s.all] == ["Terminal", "Terminal 4", "Terminal 5"]
+}
+
+test "one can be taken out and put back anywhere, and the same one stays in front" {
+    let s = shelf(3)
+    s.front = 1
+    let .Some(t) = s.take(0) else { assert false; return }
+    assert t.number == 1 && numbers(s) == [2, 3] && s.front == 0
+    s.put(9, move t)
+    assert numbers(s) == [2, 3, 1] && s.front == 0
+    let .Some(t) = s.take(2) else { assert false; return }
+    s.put(0, move t)
+    assert numbers(s) == [1, 2, 3] && s.front == 1 && s.all[0].name() == "Terminal"
+    s.front = 2
+    let .Some(t) = s.take(2) else { assert false; return }
+    assert s.front == 1 && s.take(5).is_none()
+    let _ = s.take(0)
+    let _ = s.take(0)
+    assert s.all.is_empty() && s.front == 0
+    s.put(0, move t)
+    assert numbers(s) == [3] && s.front == 0
+}
+
+/// Moves the mouse so far while it has tab `number`, which is 100 wide, from the middle of it.
+priv fn haul(mut s: Shelf, number: u32, kind: ui.DragKind, dx: f32, dy: f32, wide: Option<f32>) -> bool {
+    let x = 6.0 + (number - 1).to_f32() * 102.0
+    s.carry(number, ui.DragEvent { kind, x: x + 50.0 + dx, y: 412.0 + dy, start_x: x + 50.0, start_y: 412.0, dx, dy, rect: ui.Rect.new(x, 400.0, 100.0, 25.0) }, 6.0, 102.0, wide)
+}
+
+test "a tab leaves the strip with the mouse, and not by a hand that shakes" {
+    let wide: Option<f32> = .Some(700.0)
+    for (dx, dy, away) in [(0.0f32, 3.0f32, false), (0.0, 20.0, false), (0.0, 60.0, true), (0.0, -20.0, false), (0.0, -60.0, true), (-80.0, 0.0, true), (-60.0, 0.0, false), (680.0, 0.0, true), (640.0, 0.0, false)] {
+        let s = shelf(3)
+        assert !haul(mut s, 1, .Start, 0.0, 0.0, wide) && !haul(mut s, 1, .Move, dx, dy, wide)
+        assert s.hand is .Some(h) && h.away == away && h.hold == 50.0 && h.hold_y == 12.0
+        assert !away || numbers(s) == [1, 2, 3]
+        assert haul(mut s, 1, .End, dx, dy, wide) == away && s.hand.is_none()
+    }
+    let s = shelf(3)
+    let _ = haul(mut s, 1, .Start, 0.0, 0.0, wide)
+    let _ = haul(mut s, 1, .Move, 0.0, 60.0, wide)
+    // Escape, or something else that takes the mouse, is no wish for a window.
+    assert !haul(mut s, 1, .Cancel, 0.0, 60.0, wide) && s.hand.is_none()
+    let _ = haul(mut s, 1, .Start, 0.0, 0.0, wide)
+    let _ = haul(mut s, 1, .Move, 0.0, 60.0, wide)
+    // Back in the strip it goes on as before.
+    let _ = haul(mut s, 1, .Move, 110.0, 4.0, wide)
+    assert s.hand is .Some(h) && !h.away && numbers(s) == [2, 1, 3]
+    assert !haul(mut s, 1, .End, 110.0, 4.0, wide)
+    // Where there is no room for a window it stays.
+    let _ = haul(mut s, 1, .Start, 0.0, 0.0, .None)
+    let _ = haul(mut s, 1, .Move, 0.0, -300.0, .None)
+    assert !haul(mut s, 1, .End, 0.0, -300.0, .None)
+}
+
+test "the question before a paste is answered with yes or no" {
+    for yes in [true, false] {
+        let t = some()
+        assert !t.asks() && t.answer(true, NOW).is_empty()
+        let _ = t.paste("one\ntwo\n", NOW)
+        let _ = t.tick(NOW)
+        assert t.asks()
+        let sent = typed(t.answer(yes, NOW))
+        assert !t.asks() && sent.contains("two") == yes
+    }
+}
+
+test "the same one stays in front wherever they go" {
+    let s = shelf(4)
+    s.front = 1
+    s.move_to(1, 3)
+    assert numbers(s) == [2, 3, 4, 1] && s.front == 0
+    s.move_to(2, 2)
+    assert numbers(s) == [3, 4, 2, 1] && s.front == 2
+    for (number, place) in [(2u32, 2u64), (9, 0), (3, 4)] { s.move_to(number, place) }
+    assert numbers(s) == [3, 4, 2, 1] && s.front == 2
+}
+
+test "the keys for the shelf are none that a shell knows" {
+    let (ctrl, back) = if ON_MAC { (ui.Mods { ctrl: true }, ui.Mods { ctrl: true, shift: true }) } else { (ui.Mods { cmd: true }, ui.Mods { cmd: true, shift: true }) }
+    assert wish_of(.Tab, ctrl) == .Some(.Next) && wish_of(.Tab, back) == .Some(.Back)
+    assert wish_of(.Tab, ui.Mods {}).is_none() && wish_of(.Tab, ui.Mods { shift: true }).is_none()
+    let mine = if ON_MAC { ui.Mods { cmd: true } } else { back }
+    assert wish_of(.Char { ch: 't' }, mine) == .Some(.New) && wish_of(.Char { ch: 'W' }, mine) == .Some(.Close) && wish_of(.Char { ch: 'c' }, mine).is_none()
+    // Control-W deletes a word, and Control-T swaps two letters.
+    let letters: Vec<u32> = ['w', 't']
+    for ch in letters { assert wish_of(.Char { ch }, control()).is_none() && some().takes(.Char { ch }, control()) }
+}

@@ -35,6 +35,8 @@ test "messages survive a round trip" {
         .Can(ACT_LOCK | ACT_RETURNS), .Act { what: ACT_BLOCK, on: true }, .Type("pässword\n"),
         .Sights { at: 5, all: [Sight { session: 7, screens: bd.config.Screens { hidden: [5], shown: [6, 0xFFFF_FFFF] } }, Sight { session: 8, screens: bd.config.Screens {} }] },
         .Reveal { session: 7, screens: bd.config.Screens { hidden: [5] } }, .Away(AWAY_PRIVATE),
+        .Terminal { number: 3, cols: 120, rows: 30, opens: true }, .TerminalBytes { number: 3, data: [27, 91, 65] }, .TerminalSeen { number: 3, bytes: 5_000_000_000 },
+        .TerminalOver { number: 3, why: .Gone },
     ]
     for m in all {
         assert decode(encode(m))? == m
@@ -42,7 +44,7 @@ test "messages survive a round trip" {
 }
 
 test "a switch for several things is on only with all of them" {
-    assert flip(ALLOW_ALL, ALLOW_CONTROL) == ALLOW_CLIPBOARD | ALLOW_AUDIO
+    assert flip(ALLOW_ALL, ALLOW_CONTROL) == ALLOW_CLIPBOARD | ALLOW_AUDIO | ALLOW_TERMINAL
     assert flip(ALLOW_AUDIO, ALLOW_CONTROL) == ALLOW_CONTROL | ALLOW_AUDIO
     assert flip(ALLOW_KEYBOARD, ALLOW_CONTROL) == ALLOW_CONTROL
     assert flip(ALLOW_CONTROL, ALLOW_CLIPBOARD) == ALLOW_CONTROL | ALLOW_CLIPBOARD
