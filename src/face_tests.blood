@@ -464,9 +464,12 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
     said
 }
 
-priv fn options_id() -> ui.Id { ui.key("window").child("options") }
+/// The menu that `sheet` is a part of, and what is in it.
+priv fn options_id(sheet: bd.app.Sheet = .All) -> ui.Id { ui.key("window").child(if sheet.menu() is .All { "options" } else { "actions" }) }
 
-priv fn list_id() -> ui.Id { options_id().child("place").child("panel").child("all").child("list") }
+priv fn list_id(sheet: bd.app.Sheet = .All) -> ui.Id {
+    options_id(sheet).child("place").child("panel").child("all").child(match sheet { .All | .Actions => "list", .Displays => "displays", .Sizes => "sizes", .Restart => "restart" })
+}
 
 test "the options close with a click beside them, wherever that is, and with Escape" {
     let a = with_options(bd.viewer.Options {}, MIN_H)
@@ -476,39 +479,93 @@ test "the options close with a click beside them, wherever that is, and with Esc
     }
     assert press(a, none, .None, .Some(.Escape)) == "menu ${bd.app.Sheet.All}"
     // The panel itself is not beside it.
-    assert press(a, list_id().child("rule"), .None, .None) == ""
+    assert press(a, list_id().child("picture").child("line"), .None, .None) == ""
 }
 
 test "each option says what it changes to" {
     let list = list_id()
+    let (picture, control) = (list.child("picture"), list.child("control"))
     let o = bd.viewer.Options { hdr: .Some(true), displays: 2, sizes: [bd.wire.Size { w: 1_920, h: 1_080 }] }
     let a = with_options(o.clone(), HEIGHT)
-    assert press(a, list.child("quality").child("is").child("over").child("Best"), .None, .None) == "${bd.native.MENU_PROFILE}=2"
-    assert press(a, list.child("size").child("is").child("over").child("Zoom"), .None, .None) == "${bd.native.MENU_SCALE}=100"
-    assert press(a, list.child("one").child("Control"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL}"
-    assert press(a, list.child("two").child("Sound"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO}"
-    assert press(a, list.child("hdr"), .None, .None) == "${bd.native.MENU_HDR}=0"
-    assert press(a, list.child("swap"), .None, .None) == "${bd.native.MENU_SWAP}=1"
-    assert press(a, list.child("sizes"), .None, .None) == "${bd.app.Sheet.Sizes}"
-    assert press(a, list.child("full"), .None, .None) == "window ${bd.native.FILL}"
+    assert press(a, picture.child("quality").child("is").child("over").child("Best"), .None, .None) == "${bd.native.MENU_PROFILE}=2"
+    assert press(a, picture.child("size").child("is").child("over").child("Zoom"), .None, .None) == "${bd.native.MENU_SCALE}=100"
+    assert press(a, control.child("Control"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL}"
+    assert press(a, sound_id().child("switch"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO}"
+    // The middle of it, wherever it is now.
+    assert press(a, volume_id(), .None, .None) == "${bd.native.MENU_VOLUME}=50"
+    assert press(a, picture.child("hdr"), .None, .None) == "${bd.native.MENU_HDR}=0"
+    assert press(a, control.child("swap"), .None, .None) == "${bd.native.MENU_SWAP}=1"
+    assert press(a, picture.child("sizes"), .None, .None) == "${bd.app.Sheet.Sizes}"
+    assert press(a, control.child("Clipboard"), .None, .None) == "${bd.native.MENU_USES}=${bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CLIPBOARD}"
+    assert press(a, picture.child("stats"), .None, .None) == "${bd.native.MENU_STATS}=1"
+    assert press(a, picture.child("displays"), .None, .None) == "${bd.app.Sheet.Displays}"
+    assert press(a, list.child("do").child("full"), .None, .None) == "window ${bd.native.FILL}"
     a.options = .Some(bd.app.Drawer { tab: 1, sheet: .Sizes, now: o.clone() })
-    assert press(a, list.child("one1"), .None, .None) == "${bd.native.MENU_SIZE}=1"
-    assert press(a, list.child("back"), .None, .None) == "${bd.app.Sheet.All}"
+    assert press(a, list_id(.Sizes).child("one1"), .None, .None) == "${bd.native.MENU_SIZE}=1"
+    assert press(a, list_id(.Sizes).child("back"), .None, .None) == "${bd.app.Sheet.All}"
     a.options = .Some(bd.app.Drawer { tab: 1, sheet: .Displays, now: o.clone() })
-    assert press(a, list.child("one1"), .None, .None) == "${bd.native.MENU_DISPLAY}=1"
+    assert press(a, list_id(.Displays).child("one1"), .None, .None) == "${bd.native.MENU_DISPLAY}=1"
+}
+
+priv fn sound_id() -> ui.Id { list_id().child("hearing").child("sound") }
+
+priv fn volume_id() -> ui.Id { sound_id().child("volume").child("slider").child("grip") }
+
+test "the volume goes from silent to full, in steps, and says how loud it is" {
+    let a = with_options(bd.viewer.Options {}, HEIGHT)
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let .Some(r) = w.rect_of(volume_id()) else { assert false; return }
+    let y = r.y + r.h * 0.5
+    for (x, percent) in [(r.x + 1.0, 0u32), (r.x + r.w - 1.0, 100), (r.x + 8.0 + 0.31 * (r.w - 16.0), 30)] {
+        assert press(a, volume_id(), .Some((x, y)), .None) == "${bd.native.MENU_VOLUME}=$percent"
+    }
+    // It is there already.
+    assert press(a, volume_id(), .Some((r.x + 8.0 + 0.8 * (r.w - 16.0), y)), .None) == ""
+    let words = said(a, volume_id())
+    assert words.contains("Volume") && words.contains("80")
+}
+
+test "there is no volume to choose while there is no sound" {
+    for o in [bd.viewer.Options { uses: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO }, bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO }] {
+        assert press(with_options(o.clone(), HEIGHT), sound_id().child("volume").child("slider"), .None, .None) == ""
+    }
 }
 
 test "what the other computer does not allow cannot be switched on" {
     let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL }, HEIGHT)
-    assert press(a, list_id().child("one").child("Control"), .None, .None) == ""
-    assert press(a, list_id().child("two").child("Sound"), .None, .None) != ""
+    let control = list_id().child("control")
+    assert press(a, control.child("Control"), .None, .None) == "" && said(a, control.child("Control")).contains("not allowed there")
+    assert press(a, sound_id().child("switch"), .None, .None) != "" && press(a, control.child("Clipboard"), .None, .None) != ""
+    let quiet = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO }, HEIGHT)
+    assert press(quiet, sound_id().child("switch"), .None, .None) == "" && said(quiet, sound_id().child("switch")).contains("not allowed there")
+}
+
+test "the keys can only be swapped where the keyboard is used" {
+    let swap = list_id().child("control").child("swap")
+    for (o, there) in [
+        (bd.viewer.Options {}, true), (bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_MOUSE }, true)
+        (bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_KEYBOARD }, false), (bd.viewer.Options { uses: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL }, false)
+    ] {
+        assert (press(with_options(o.clone(), HEIGHT), swap, .None, .None) == "${bd.native.MENU_SWAP}=1") == there
+    }
+}
+
+test "the button for full screen says which keys do the same" {
+    let a = with_options(bd.viewer.Options {}, HEIGHT)
+    let full = list_id().child("do").child("full")
+    assert said(a, full).contains("Full screen")
+    a.own_buttons = true
+    assert said(a, full).contains("Full screen") && said(a, full).contains("Ctrl+Alt+Enter")
 }
 
 test "an older computer that allows only the mouse or only the keyboard does not promise more" {
     for (lacks, text) in [(0u8, "Mouse, keyboard, actions"), (bd.wire.ALLOW_KEYBOARD, "Mouse only"), (bd.wire.ALLOW_MOUSE, "Keyboard only")] {
         let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~lacks }, HEIGHT)
-        assert said(a, list_id().child("one").child("Control")).contains(text)
-        assert press(a, list_id().child("one").child("Control"), .None, .None) != ""
+        assert said(a, list_id().child("control").child("Control")).contains(text)
+        assert press(a, list_id().child("control").child("Control"), .None, .None) != ""
     }
 }
 
@@ -524,7 +581,7 @@ priv fn on_sheet(o: bd.viewer.Options, sheet: bd.app.Sheet) -> bd.app.App {
 /// Where the menu of actions has the one called `name`.
 priv fn action_id(a: bd.app.App, name: str) -> Option<ui.Id> {
     for r in 0..3u64 {
-        let id = list_id().child("grid").child("row$r").child(name)
+        let id = list_id(.Actions).child("grid").child("row$r").child(name)
         if w_has(a, id) { return .Some(id) }
     }
     .None
@@ -537,7 +594,7 @@ test "the actions fill their grid, whatever the other computer offers" {
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-        let grid = list_id().child("grid")
+        let grid = list_id(.Actions).child("grid")
         let .Some(all) = w.rect_of(grid) else { assert false; return }
         for r in 0..3u64 {
             let covered: f32 = 0.0
@@ -615,7 +672,7 @@ test "an eye says that one can only watch, in the tab or else in the window of t
 }
 
 test "each action asks for what it says, and a restart only after a second look" {
-    let list = list_id()
+    let list = list_id(.Restart)
     let a = on_sheet(bd.viewer.Options { can: WINDOWS_ACTS }, .Actions)
     assert press(a, action_id(a, "secure") ?? ui.Id.none(), .None, .None) == "act ${bd.wire.ACT_SECURE}"
     assert press(a, action_id(a, "lock") ?? ui.Id.none(), .None, .None) == "act ${bd.wire.ACT_LOCK}"
@@ -636,7 +693,7 @@ test "each action asks for what it says, and a restart only after a second look"
 }
 
 test "whoever restarts a computer hears what that costs, and it fits" {
-    let list = list_id()
+    let list = list_id(.Restart)
     let seen: Vec<str> = []
     for os in [bd.wire.OS_MAC, bd.wire.OS_WINDOWS] {
         for (returns, invited) in [(0u8, false), (bd.wire.ACT_RETURNS, false), (0u8, true)] {
@@ -695,7 +752,7 @@ test "the button for the terminal is there for whoever may have one, and as long
 }
 
 test "the options open the terminal, where the other computer allows it" {
-    let row = list_id().child("three").child("Terminal")
+    let row = list_id().child("do").child("terminal")
     assert press(with_options(bd.viewer.Options {}, HEIGHT), row, .None, .None) == "terminal 1"
     let a = with_options(bd.viewer.Options { may: bd.wire.ALLOW_USUAL }, HEIGHT)
     assert press(a, row, .None, .None) == "" && said(a, row).contains("not allowed there")
@@ -1092,7 +1149,7 @@ test "the options are as high as what is in them, and never higher than the wind
                 w.prefer(.Instant)
                 let sh = ui.FakeShell {}
                 let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-                let (.Some(panel), .Some(list)) = (w.rect_of(options_id().child("place").child("panel")), w.rect_of(list_id())) else { assert false; return }
+                let (.Some(panel), .Some(list)) = (w.rect_of(options_id(sheet).child("place").child("panel")), w.rect_of(list_id(sheet))) else { assert false; return }
                 assert panel.y + panel.h <= height - PANEL_AIR && panel.x >= 0.0 && panel.x + panel.w <= MIN_W
                 if height > MIN_H { assert std.f32.abs(panel.h - list.h) < 0.5 }
             }
@@ -1568,13 +1625,13 @@ test "a visit in its own window has its name, the way back and its options in th
             let .Some(back) = w.rect_of(band.child("Attach")) else { assert false; return }
             // What the system moves the window by must not cover a button.
             assert w.rect_of(band.child("name").child("title")).is_some() && name.x == from && back.x >= width - to && name.w >= NAME_W
-            let .Some(panel) = w.rect_of(options_id().child("place").child("panel")) else { assert false; return }
+            let .Some(panel) = w.rect_of(options_id(if width == WIDTH { .All } else { .Actions }).child("place").child("panel")) else { assert false; return }
             assert panel.x >= 0.0 && panel.x + panel.w <= width && panel.y + panel.h <= OWN_MIN_H
             // The other window shows neither the tab nor its options.
             let m = ui.Scene.open<bd.app.Msg>(2_048, WIDTH, HEIGHT)
             m.prefer(.Instant)
             let _ = m.step_with(a, mut sh, ui.OutlineText {}, paint)
-            assert m.rect_of(tab_id(1)).is_some() && m.rect_of(tab_id(2)).is_none() && m.rect_of(options_id()).is_none()
+            assert m.rect_of(tab_id(1)).is_some() && m.rect_of(tab_id(2)).is_none() && m.rect_of(options_id()).is_none() && m.rect_of(options_id(.Actions)).is_none()
         }
     }
 }
@@ -1614,8 +1671,8 @@ test "a password can be asked for in either window" {
 
 test "the options lead out of the tabs and back" {
     let a = with_options(bd.viewer.Options {}, HEIGHT)
-    assert press(a, list_id().child("detach"), .None, .None) == "detach 1"
-    assert w_has(a, list_id().child("attach")) == false
+    assert press(a, list_id().child("do").child("detach"), .None, .None) == "detach 1"
+    assert w_has(a, list_id().child("do").child("attach")) == false
 }
 
 priv fn w_has(a: bd.app.App, id: ui.Id) -> bool {
@@ -1919,4 +1976,172 @@ test "the plan shows monitors as they stand on the desk, and none too small to h
         if i > 0 { assert row[i].x >= row[i - 1].x + row[i - 1].w }
     }
     assert plots([], 300.0, 100.0, 6.0).is_empty()
+}
+
+/// The window as time passes, 60 frames a second.
+priv struct Film { w: ui.Scene<bd.app.Msg>, sh: ui.FakeShell = ui.FakeShell {}, now_ns: u64 = 1_000_000_000, said: Vec<str> = [] }
+
+priv fn film(a: bd.app.App, calm: bool = false) -> Film {
+    let f = Film { w: ui.Scene.open<bd.app.Msg>(4_096, a.width, a.height) }
+    f.w.prefer(if calm { .Reduced } else { .Full })
+    let _ = f.w.step_with(a, mut f.sh, ui.OutlineText {}, paint)
+    f
+}
+
+priv fn Film.send(mut f: Film, a: bd.app.App, ev: ui.Input) {
+    f.w.input_with(mut f.said, ev, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
+        match m {
+            .Options { sheet, .. } => s.push("menu $sheet")
+            .Window { what, .. } => s.push("window $what")
+            .Offer => s.push("offer")
+            _ => s.push("else")
+        }
+        c
+    })
+    // Something may have changed without a message.
+    f.w.invalidate()
+    let _ = f.w.step_with(a, mut f.sh, ui.OutlineText {}, paint)
+}
+
+/// How opaque `id` is in each of the next `n` frames, and 0 where it is not there.
+priv fn Film.roll(mut f: Film, a: bd.app.App, id: ui.Id, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _i in 0..n {
+        f.now_ns += 16_666_667
+        f.send(a, .Tick { now_ns: f.now_ns })
+        out.push(if f.w.slab.shown.find(id) is .Some(i) { f.w.slab.shown.alpha[i] } else { 0.0 })
+    }
+    out
+}
+
+priv fn rises(all: [f32]) -> bool { for i in 1..all.len() { if all[i] < all[i - 1] { return false } } else { true } }
+priv fn falls(all: [f32]) -> bool { for i in 1..all.len() { if all[i] > all[i - 1] { return false } } else { true } }
+
+priv fn panel_of(id: ui.Id) -> ui.Id { id.child("place").child("panel") }
+
+/// Closes what is open the way the program does.
+priv fn leave_options(mut a: bd.app.App) { a.left = a.options.take() }
+
+test "a menu of a visit comes in and leaves again, and is there at once for whoever wants less motion" {
+    for sheet in [bd.app.Sheet.All, .Actions] {
+        let id = panel_of(options_id(sheet))
+        for calm in [false, true] {
+            let a = with_options(bd.viewer.Options {}, HEIGHT)
+            let all = bd.app.Drawer { tab: 1, sheet, now: bd.viewer.Options {} }
+            a.options = .None
+            let f = film(a, calm)
+            assert f.roll(a, id, 2) == [0.0, 0.0]
+            a.options = .Some(move all)
+            let come = f.roll(a, id, 30)
+            let .Some(there) = f.w.rect_of(id) else { assert false; return }
+            leave_options(mut a)
+            let go = f.roll(a, id, 30)
+            assert come[29] == 1.0 && go[29] == 0.0 && rises(come) && falls(go)
+            if calm { assert come[0] == 1.0 && go[0] == 0.0; continue }
+            // It is on the way for a while, but not for long. It can be used after 200 ms, and leaves faster.
+            assert come[2] > 0.05 && come[2] < 0.95 && come[12] > 0.9 && go[2] > 0.05 && go[2] < 0.95 && go[10] < 0.1
+            a.options = a.left.take()
+            let _ = f.roll(a, id, 2)
+            assert f.w.rect_of(id) is .Some(r) && r.y < there.y && r.y > there.y - 6.0 && r.h == there.h
+        }
+    }
+}
+
+test "a menu that is opened again while it leaves turns around where it is" {
+    let id = panel_of(options_id())
+    let a = with_options(bd.viewer.Options {}, HEIGHT)
+    let f = film(a)
+    leave_options(mut a)
+    let go = f.roll(a, id, 4)
+    a.options = a.left.take()
+    let come = f.roll(a, id, 30)
+    assert go[3] < 0.9 && go[3] > 0.1 && std.f32.abs(come[0] - go[3]) < 0.3 && come[29] == 1.0
+}
+
+test "a menu that leaves is only to look at, and what lies under it answers" {
+    let full = list_id().child("do").child("full")
+    let a = with_options(bd.viewer.Options {}, HEIGHT)
+    let f = film(a)
+    let .Some(r) = f.w.rect_of(full) else { assert false; return }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    let .Some(b) = f.w.rect_of(root_id().child("band").child("Options")) else { assert false; return }
+    leave_options(mut a)
+    assert f.roll(a, full, 2)[1] > 0.1
+    f.send(a, .Move { x, y })
+    f.send(a, .Down { x, y })
+    f.send(a, .Up { x, y })
+    f.send(a, .Key { key: .Escape })
+    assert f.said.is_empty()
+    // The button in the band is free at once.
+    let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    f.send(a, .Move { x, y })
+    f.send(a, .Down { x, y })
+    f.send(a, .Up { x, y })
+    assert f.said == ["menu ${bd.app.Sheet.All}"] && f.w.slab.shown.find(full).is_some()
+}
+
+test "one menu leaves under the other, and a list grows or shrinks to its height" {
+    let a = with_options(bd.viewer.Options { can: WINDOWS_ACTS, displays: 3 }, HEIGHT)
+    let now = bd.viewer.Options { can: WINDOWS_ACTS, displays: 3 }
+    let f = film(a)
+    let (all, acts) = (panel_of(options_id()), panel_of(options_id(.Actions)))
+    leave_options(mut a)
+    a.options = .Some(bd.app.Drawer { tab: 1, sheet: .Actions, now: now.clone() })
+    // Nobody could read one through the other, so the new one covers it.
+    let come = f.roll(a, acts, 4)
+    assert come[3] > 0.99 && f.w.slab.shown.find(all) is .Some(i) && f.w.slab.shown.alpha[i] > 0.0
+    let _ = f.roll(a, acts, 30)
+    assert f.w.rect_of(all).is_none()
+    a.options = .Some(bd.app.Drawer { tab: 1, now: now.clone() })
+    let _ = f.roll(a, all, 40)
+    let .Some(high) = f.w.rect_of(all) else { assert false; return }
+    a.options = .Some(bd.app.Drawer { tab: 1, sheet: .Displays, now: now.clone() })
+    let words = f.roll(a, list_id(.Displays), 4)
+    let .Some(mid) = f.w.rect_of(all) else { assert false; return }
+    let _ = f.roll(a, all, 40)
+    let .Some(low) = f.w.rect_of(all) else { assert false; return }
+    assert words[1] < 1.0 && rises(words) && low.h < mid.h && mid.h < high.h && low.y == high.y
+}
+
+test "what lies over a picture, a terminal or Home comes in too, and leaves" {
+    // The menu with the monitors, for the keyboard as well.
+    let a = with_monitors(.Settings)
+    let f = film(a)
+    a.toggle_monitors(.None, .None, true)
+    let come = f.roll(a, menu_id(), 30)
+    a.toggle_monitors(.None, .None, true)
+    assert a.picking.is_none() && a.picked.is_some()
+    let go = f.roll(a, menu_id(), 30)
+    assert come[2] < 0.95 && come[29] == 1.0 && go[2] > 0.05 && go[29] == 0.0
+
+    // The news that the connection is lost.
+    let a = with_tabs(1, WIDTH)
+    a.front = 1
+    a.tabs[0].face.stage = .Live
+    let lost = panel_of(ui.key("window").child("lost"))
+    let f = film(a)
+    a.tabs[0].face.stage = .Reconnecting
+    let come = f.roll(a, lost, 30)
+    a.tabs[0].face.stage = .Live
+    let go = f.roll(a, lost, 30)
+    assert come[2] < 0.95 && come[29] == 1.0 && go[2] > 0.05 && go[29] == 0.0
+    // A tab that has it already is not news.
+    a.tabs[0].face.stage = .Reconnecting
+    a.front = 0
+    let _ = f.roll(a, lost, 2)
+    a.front = 1
+    assert f.roll(a, lost, 1)[0] == 1.0
+
+    // The question before a paste, and the end of a terminal.
+    let a = with_terminal(WIDTH, HEIGHT)
+    let ask = panel_of(root_id().child("terminal").child("under").child("ask"))
+    let f = film(a)
+    let _ = a.shelves[0].all[0].paste("one\ntwo\n", 1)
+    let come = f.roll(a, ask, 30)
+    let _ = a.shelves[0].all[0].answer(false, 2)
+    let go = f.roll(a, ask, 30)
+    assert come[2] < 0.95 && come[29] == 1.0 && go[2] > 0.05 && go[29] == 0.0
+    a.shelves[0].all[0].end(.Gone, 3)
+    let come = f.roll(a, panel_of(root_id().child("terminal").child("under").child("ended")), 30)
+    assert come[2] < 0.95 && come[29] == 1.0
 }

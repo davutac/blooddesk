@@ -46,10 +46,10 @@ test "round trips in words" {
 
 test "a choice shows at once, without waiting for the visit" {
     let o = Options {}
-    for (what, value) in [(bd.native.MENU_PROFILE, 2u32), (bd.native.MENU_SCALE, 150), (bd.native.MENU_USES, 5), (bd.native.MENU_DISPLAY, 1), (bd.native.MENU_SIZE, 3), (bd.native.MENU_SWAP, 1), (bd.native.MENU_STATS, 1), (bd.native.MENU_HDR, 0)] {
+    for (what, value) in [(bd.native.MENU_PROFILE, 2u32), (bd.native.MENU_SCALE, 150), (bd.native.MENU_USES, 5), (bd.native.MENU_DISPLAY, 1), (bd.native.MENU_SIZE, 3), (bd.native.MENU_SWAP, 1), (bd.native.MENU_STATS, 1), (bd.native.MENU_HDR, 0), (bd.native.MENU_VOLUME, 35)] {
         o.pick(what, value)
     }
-    assert o == Options { profile: 2, scale: 150, uses: 5, display: 1, size: 3, swap: true, stats: true, hdr: .Some(false) }
+    assert o == Options { profile: 2, scale: 150, uses: 5, volume: 35, display: 1, size: 3, swap: true, stats: true, hdr: .Some(false) }
 }
 
 test "why nothing happens over there" {

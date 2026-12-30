@@ -166,28 +166,31 @@ pub fn monitors_focus(a: bd.app.App, who: Option<u32>) -> ui.Id {
 }
 
 /// The menu itself: a plan of the monitors, and a switch for each. A click beside it closes it.
-priv fn draw_monitors(a: bd.app.App, p: bd.app.Picking, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_monitors(a: bd.app.App, p: bd.app.Picking, way: Way, mut v: ui.View<bd.app.Msg>) {
     let .Some(screens) = screens_of(a, p.who) else { return }
     let name: str = if p.who is .Some(session) && a.viewers.find_index({ g => g.session == session }) is .Some(i) { a.viewers[i].name.clone() } else { "new visitors" }
     let most = a.height - BAND - PANEL_AIR - MARGIN
     let (line_h, plan) = monitors_fit(a.screens.len(), most)
     let h = std.num.min(monitors_h(a.screens.len(), line_h, plan), most)
     let stops = monitor_stops(a, screens)
-    let (x, y, enter_dy) = monitors_at(p.at, p.who.is_some(), a.width, a.height, h)
+    let (x, y, from) = monitors_at(p.at, p.who.is_some(), a.width, a.height, h)
     // Closed the way it was opened, so that the keyboard goes back to the button and the mouse leaves nothing behind.
     let close = bd.app.Msg.Monitors { who: p.who, at: p.at, keys: p.keys }
-    v.stack("monitors", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fill, h: .Fill }) { mut v =>
-        v.key(.Escape, ui.Mods {}, close.clone())
-        // From anywhere else.
-        if !stops.is_empty() {
-            v.key(.Tab, ui.Mods {}, .Focus(stops[0]))
-            v.key(.Tab, ui.Mods { shift: true }, .Focus(stops[stops.len() - 1]))
-        }
-        v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
-        v.on_click(close.clone())
-        v.decorative()
+    let y = y + from * (1.0 - way.at)
+    v.stack("monitors", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
+        if way.open {
+            v.key(.Escape, ui.Mods {}, close.clone())
+            // From anywhere else.
+            if !stops.is_empty() {
+                v.key(.Tab, ui.Mods {}, .Focus(stops[0]))
+                v.key(.Tab, ui.Mods { shift: true }, .Focus(stops[stops.len() - 1]))
+            }
+            v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+            v.on_click(close.clone())
+            v.decorative()
+        } else { let_go(mut v) }
         v.col("place", ui.Box { w: pt(x + PANEL_W), h: pt(y + h), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
-            v.col("panel", ui.Box { style: v.style(ui.Style { enter_dy, ..panel_style() }), w: pt(PANEL_W), h: pt(h) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(PANEL_W), h: pt(h) }) { mut v =>
                 v.scroll("all", ui.Box { h: .Fill }) { mut v =>
                     v.col("list", ui.Box { pad: ui.Insets.all(PANEL_PAD) }) { mut v => draw_monitor_list(a, p.who, name, screens, stops, line_h, plan, mut v) }
                 }

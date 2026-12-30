@@ -117,6 +117,8 @@ pub struct Known {
     pub display: u8 = 0
     /// What the person here wants to use there, as `bd.wire.ALLOW_*`, once they have decided.
     pub uses: Option<u8> = .None
+    /// How loud its sound is played here, in percent.
+    pub volume: u8 = 80
     /// What wakes it, as `bd.wake.read` takes it. Empty while it has not said.
     pub cards: str = ""
 }
@@ -182,7 +184,10 @@ pub fn load_host(home: str) -> HostConfig needs { std.sys.Fs } {
 
 pub fn load_viewer(home: str) -> ViewerConfig needs { std.sys.Fs } {
     let c = load(home, "viewer.json", ViewerConfig {})
-    for k in mut c.known { k.uses = k.uses.map { move u => joined(u) } }
+    for k in mut c.known {
+        k.uses = k.uses.map { move u => joined(u) }
+        k.volume = std.num.min(k.volume, 100)
+    }
     c
 }
 

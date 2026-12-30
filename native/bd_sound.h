@@ -75,13 +75,15 @@ typedef struct {
     uint32_t bridging;
     int jumped;
     uint32_t gaps, held;  // for the statistics
+    uint32_t volume;      // in percent, from whoever chooses it
+    float level;          // how much of it is played by now
 } BdSound;
 
 #define bd_sound_get(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
 #define bd_sound_set(p, v) __atomic_store_n(p, v, __ATOMIC_RELEASE)
 
 // Adds what came, after `lost` blocks that did not. Nothing at all means that silence follows. Answers
-// whether there is anything to hear in it. One thread at a time.
+// whether anyone will hear something of it. One thread at a time.
 static inline int bd_sound_put(BdSound *s, const uint8_t *data, uint32_t frames, uint32_t lost) {
     uint32_t in = s->in, room = BD_RING - 8 - (in - bd_sound_get(&s->out));
     if (lost > BD_LOST_MAX) lost = BD_LOST_MAX;
@@ -104,7 +106,7 @@ static inline int bd_sound_put(BdSound *s, const uint8_t *data, uint32_t frames,
         }
     if (!frames) bd_sound_set(&s->end, in);
     bd_sound_set(&s->in, in);
-    return heard != 0;
+    return heard && bd_sound_get(&s->volume);
 }
 
 // Forgets what has not been played. Same thread as `bd_sound_put`.
@@ -200,6 +202,18 @@ static inline void bd_sound_play(BdSound *s, int16_t *to, uint32_t n) {
     bd_sound_set(&s->out, out);
 }
 
+// Makes `n` frames as loud as they should be. The way to another volume is a slope: a step would crackle. Squared,
+// because half of the amplitude does not sound like half.
+static inline void bd_sound_level(BdSound *s, int16_t *to, uint32_t n) {
+    float v = (float)bd_sound_get(&s->volume) / 100.f, from = s->level, by = (v * v - from) / (float)n;
+    for (uint32_t i = 0; i < n; i++)
+        for (int c = 0; c < 2; c++) {
+            float x = (float)to[i * 2 + c] * (from + by * (float)(i + 1));
+            to[i * 2 + c] = (int16_t)(x < 0 ? x - .5f : x + .5f);
+        }
+    s->level = v * v;
+}
+
 // The next `n` frames of several at once. Together they may be too loud, and are cut off there.
 static inline void bd_sound_mix(BdSound *all, uint32_t count, int16_t *to, uint32_t n) {
     int16_t one[BD_BLOCK * 2];
@@ -210,6 +224,7 @@ static inline void bd_sound_mix(BdSound *all, uint32_t count, int16_t *to, uint3
             // Nothing ever came for this one.
             if (!bd_sound_get(&all[i].in)) continue;
             bd_sound_play(&all[i], any ? one : to, k);
+            bd_sound_level(&all[i], any ? one : to, k);
             for (uint32_t j = 0; any && j < k * 2; j++) {
                 int32_t x = to[j] + one[j];
                 to[j] = (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);

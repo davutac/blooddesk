@@ -188,8 +188,8 @@ priv fn draw_own(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.View<b
             } else { draw_tab_page(t, 1.0, a.now_s, mut v) }
             draw_terminal(a, t.id, mut v)
         }
-        if t.face.stage is .Reconnecting { draw_lost(t, own.width, own.height, !own.full, mut v) }
-        if a.options is .Some(d) && d.tab == t.id { draw_options(a, d, own.width, own.height, mut v) }
+        draw_loss(t, own.width, own.height, !own.full, mut v)
+        draw_drawers(a, t.id, own.width, own.height, mut v)
         if a.editing is .Some(e) && e.line.tab() == t.id { draw_editing(a, e, own.width, own.height, mut v) }
     }
 }
@@ -251,10 +251,14 @@ priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             }
             if a.front != 0 { draw_terminal(a, a.front, mut v) }
         }
-        if a.front_tab() is .Some(i) && a.tabs[i].face.stage is .Reconnecting { draw_lost(a.tabs[i], a.width, a.height, !a.full, mut v) }
-        if a.options is .Some(d) && d.tab == a.front { draw_options(a, d, a.width, a.height, mut v) }
-        if a.offer && offers(a) is .Button && a.update.doing is .Nothing { draw_price(a, mut v) }
-        if a.picking is .Some(p) && a.front == 0 { draw_monitors(a, p, mut v) }
+        if a.front_tab() is .Some(i) {
+            draw_loss(a.tabs[i], a.width, a.height, !a.full, mut v)
+            draw_drawers(a, a.front, a.width, a.height, mut v)
+        }
+        let offer = way("offer", a.offer && offers(a) is .Button && a.update.doing is .Nothing, mut v)
+        if offer.shows() && a.update.news is .Newer { release } { draw_price(a, release.version, offer, mut v) }
+        let monitors = way("monitors", a.picking.is_some() && a.front == 0, mut v)
+        if monitors.shows() && a.front == 0 && (if a.picking.is_some() { a.picking } else { a.picked }) is .Some(p) { draw_monitors(a, p, monitors, mut v) }
         if a.editing is .Some(e) && e.line.tab() == a.front { draw_editing(a, e, a.width, a.height, mut v) }
     }
 }
@@ -306,7 +310,7 @@ pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
 const ICON: f32 = 16.0
 
 @derive(Copy)
-priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person, Prompt }
+priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person, Prompt, Apart, Fill }
 
 /// Lines on a grid of 16, all as thin as the type beside them.
 priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
@@ -453,6 +457,24 @@ priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
                 path([(10.5, 2.0), (10.5, 5.5), (14.0, 5.5)], s, mut c)
                 path([(5.5, 14.0), (5.5, 10.5), (2.0, 10.5)], s, mut c)
                 path([(10.5, 14.0), (10.5, 10.5), (14.0, 10.5)], s, mut c)
+            }
+            // One window in front of another.
+            .Apart => {
+                frame(1.7, 5.2, 9.2, 8.4, 1.8, s, mut c)
+                path([(5.2, 5.2), (5.2, 4.2)], s, mut c)
+                corner(7.0, 4.2, 1.8, 2, s, mut c)
+                path([(7.0, 2.4), (12.5, 2.4)], s, mut c)
+                corner(12.5, 4.2, 1.8, 3, s, mut c)
+                path([(14.3, 4.2), (14.3, 8.8)], s, mut c)
+                corner(12.5, 8.8, 1.8, 0, s, mut c)
+                path([(12.5, 10.6), (10.9, 10.6)], s, mut c)
+            }
+            // The corners of a screen.
+            .Fill => {
+                path([(2.0, 5.5), (2.0, 2.0), (5.5, 2.0)], s, mut c)
+                path([(10.5, 2.0), (14.0, 2.0), (14.0, 5.5)], s, mut c)
+                path([(14.0, 10.5), (14.0, 14.0), (10.5, 14.0)], s, mut c)
+                path([(5.5, 14.0), (2.0, 14.0), (2.0, 10.5)], s, mut c)
             }
             // Up into the band of a window.
             .Dock => {
@@ -1075,7 +1097,7 @@ priv fn row_style(id: ui.Id, mut v: ui.View<bd.app.Msg>) -> ui.StyleId { row_sty
 
 /// `lit` is what it looks like under the mouse.
 priv fn row_style_on(lit: u32, id: ui.Id, mut v: ui.View<bd.app.Msg>) -> ui.StyleId {
-    v.style(ui.Style { radius: 9.0, focus_for: id, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(lit)), pressed_bg: .Some(rgb(LIT)) })
+    v.style(ui.Style { radius: 9.0, focus_for: id, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(lit)), pressed_bg: .Some(rgb(if lit == LIT { EDGE } else { LIT })) })
 }
 
 /// Each state fades in where the last one was.
@@ -1196,40 +1218,32 @@ priv fn draw_new(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         }
         v.spacer("air", pt(1.0), pt(12.0))
         v.row("one", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
-            for r in rights()[0..1] { draw_right(r, r.is_in(a.choices.allow), true, .ToggleAllow { bit: r.bit }, mut v) }
+            for r in rights()[0..1] { draw_right(r, r.is_in(a.choices.allow), .ToggleAllow { bit: r.bit }, mut v) }
         }
         v.spacer("air2", pt(1.0), pt(8.0))
         v.row("two", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
-            for r in rights()[1..3] { draw_right(r, r.is_in(a.choices.allow), true, .ToggleAllow { bit: r.bit }, mut v) }
+            for r in rights()[1..3] { draw_right(r, r.is_in(a.choices.allow), .ToggleAllow { bit: r.bit }, mut v) }
         }
         v.spacer("air3", pt(1.0), pt(8.0))
         v.row("three", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
-            for r in rights()[3..4] { draw_right(r, r.is_in(a.choices.allow), true, .ToggleAllow { bit: r.bit }, mut v) }
+            for r in rights()[3..4] { draw_right(r, r.is_in(a.choices.allow), .ToggleAllow { bit: r.bit }, mut v) }
         }
         draw_new_monitors(a, mut v)
     }
 }
 
-/// Those in a row are the same size, whatever they are called. One that `can` not be changed only says so.
-priv fn draw_right(r: Right, on: bool, can: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+/// Those in a row are the same size, whatever they are called.
+priv fn draw_right(r: Right, on: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
     let ink = if on { TEXT } else { DIM }
-    let lit = if can { LIT } else { PICKED }
-    let style = v.style(ui.Style {
-        radius: 10.0, focus_for: v.scope_id().child(r.name), bg: .Some(rgb(PICKED)), hover_bg: .Some(rgb(lit)), pressed_bg: .Some(rgb(if can { EDGE } else { PICKED }))
-        opacity: if can { 1.0 } else { 0.45 }
-    })
+    let style = v.style(ui.Style { radius: 10.0, focus_for: v.scope_id().child(r.name), bg: .Some(rgb(PICKED)), hover_bg: .Some(rgb(LIT)), pressed_bg: .Some(rgb(EDGE)) })
     v.row(r.name, ui.Box { style, w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         icon("icon", r.icon, ink, mut v)
         v.text_box("label", r.name, .Fill, .Hug, label(13.0, ink, mut v))
         if !r.about.is_empty() { v.text_box("about", r.about, .Hug, .Hug, label(12.0, QUIET, mut v)) }
         toggle(on, mut v)
     }
-    if can {
-        v.on_click(move msg)
-        v.describe_switch(on)
-    } else {
-        v.describe(ui.DISABLED, "${r.name}, not allowed there")
-    }
+    v.on_click(move msg)
+    v.describe_switch(on)
 }
 
 /// The switch at the end of a row. The row is what one clicks.
@@ -1347,18 +1361,18 @@ pub fn price(a: bd.app.App) -> str {
 
 /// Asks once more when an update would end something, under the button that gets it. A click beside it
 /// closes it.
-priv fn draw_price(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_price(a: bd.app.App, version: str, way: Way, mut v: ui.View<bd.app.Msg>) {
     // Its right edge is the one of the button.
     let edge = if a.own_buttons { buttons_w(a, a.full) + TAB_GAP } else { buttons_w(a, a.full) + 12.0 }
     let right = a.width - edge - BAND_BUTTON_W - NEAR
-    v.stack("offer", ui.Box { style: v.style(ui.Style { overlay: true }), w: .Fill, h: .Fill }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .Offer)
-        v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
-        v.on_click(.Offer)
-        v.decorative()
-        v.col("place", ui.Box { w: pt(right), h: .Hug, pad: inset(right - SIDE_W, BAND + PANEL_AIR, 0.0, 0.0) }) { mut v =>
-            v.col("panel", ui.Box { style: v.style(panel_style()), w: pt(SIDE_W), pad: ui.Insets.all(INSIDE) }) { mut v =>
-                v.text_box("title", news(a), .Fill, .Hug, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
+    v.stack("offer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
+        if way.open {
+            v.key(.Escape, ui.Mods {}, .Offer)
+            beside(.Offer, mut v)
+        } else { let_go(mut v) }
+        v.col("place", ui.Box { w: pt(right), h: .Hug, pad: inset(right - SIDE_W, BAND + PANEL_AIR - way.above(), 0.0, 0.0) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(SIDE_W), pad: ui.Insets.all(INSIDE) }) { mut v =>
+                v.text_box("title", "BloodDesk $version is available.", .Fill, .Hug, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
                 v.spacer("air", pt(1.0), pt(4.0))
                 v.text_box("text", price(a), .Fill, .Hug, words(13.0, QUIET, mut v))
                 v.spacer("air2", pt(1.0), pt(BETWEEN))
@@ -1729,8 +1743,13 @@ priv fn draw_pane(a: bd.app.App, k: u64, h: f32, mut v: ui.View<bd.app.Msg>) {
             }
             if mine { .Send(bd.app.Msg.InTerminal { tab, number, ev }) } else { .Pass }
         }
-        if t.question is .Some(q) { draw_question(tab, number, q, h, mut v) }
-        if !t.trouble().is_empty() && a.index_of(tab) is .Some(i) { draw_ended(t, tab, a.tabs[i].title(), s.fellows(number).len() > 1, mut v) }
+        let ask = way("ask$number", t.asks(), mut v)
+        if ask.shows() {
+            if t.question is .Some(q) { draw_question(tab, number, q, h, ask, mut v) } else if t.asked is .Some(q) { draw_question(tab, number, q, h, ask, mut v) }
+        }
+        // It never leaves by itself: the pane goes with it.
+        let ended = way("ended$number", !t.trouble().is_empty(), mut v)
+        if ended.open && a.index_of(tab) is .Some(i) { draw_ended(t, tab, a.tabs[i].title(), s.fellows(number).len() > 1, ended, mut v) }
     }
 }
 
@@ -1739,12 +1758,12 @@ const ENDED_W: f32 = 372.0
 /// Says why there is nothing to type in any more, over what the shell said last. That can still be read, scrolled and
 /// copied, so all but the button is for the pane. No key presses it: the person may be in the middle of a command.
 /// `more`: others ended with it, and go with it.
-priv fn draw_ended(t: bd.terminal.Terminal, tab: u32, host: str, more: bool, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_ended(t: bd.terminal.Terminal, tab: u32, host: str, more: bool, way: Way, mut v: ui.View<bd.app.Msg>) {
     v.stack("ended", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Fill, h: .Fill }) { mut v =>
-        v.rect("shade", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.5)), fade_enter: true, transition: quick() }), w: .Fill, h: .Fill })
+        v.rect("shade", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.5 * way.at)) }), w: .Fill, h: .Fill })
         v.decorative()
-        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.row("panel", ui.Box { style: v.style(panel_style()), w: pt(ENDED_W), h: .Hug, align: .Center, gap: UNDER, pad: inset(BETWEEN, UNDER, UNDER, UNDER) }) { mut v =>
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: inset(0.0, 0.0, 0.0, 2.0 * way.above()) }) { mut v =>
+            v.row("panel", ui.Box { style: v.style(panel_style(way)), w: pt(ENDED_W), h: .Hug, align: .Center, gap: UNDER, pad: inset(BETWEEN, UNDER, UNDER, UNDER) }) { mut v =>
                 icon("icon", .Prompt, AMBER, mut v)
                 v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                     v.text_box("title", t.trouble(), .Fill, pt(TITLE_H), v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
@@ -1773,16 +1792,14 @@ const TITLE_H: f32 = 18.0
 
 /// Asks before something goes to the shell that is more than one line, in a pane that is `h` high. A click beside it
 /// is a no.
-priv fn draw_question(tab: u32, number: u32, q: bd.terminal.Question, h: f32, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_question(tab: u32, number: u32, q: bd.terminal.Question, h: f32, way: Way, mut v: ui.View<bd.app.Msg>) {
     let pad = if h < 150.0 { UNDER } else { BETWEEN }
     let (shown, more) = peek(q.lines, h, pad)
     let what = if q.lines == 1 { "1 line" } else { "${q.lines} lines" }
-    v.stack("ask", ui.Box { style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(GROUND, 0.7)) }), w: .Fill, h: .Fill }) { mut v =>
-        v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
-        v.on_click(.AnswerPaste { tab, number, yes: false })
-        v.decorative()
-        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("panel", ui.Box { style: v.style(panel_style()), w: pt(ASK_W), h: .Hug, pad: ui.Insets.all(pad), gap: UNDER }) { mut v =>
+    v.stack("ask", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open, bg: .Some(ui.Color.from_rgb(GROUND, 0.7 * way.at)) }), w: .Fill, h: .Fill }) { mut v =>
+        if way.open { beside(.AnswerPaste { tab, number, yes: false }, mut v) } else { let_go(mut v) }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: inset(0.0, 0.0, 0.0, 2.0 * way.above()) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(ASK_W), h: .Hug, pad: ui.Insets.all(pad), gap: UNDER }) { mut v =>
                 v.row("head", ui.Box { w: .Fill, h: pt(TITLE_H), align: .Center, gap: NEAR }) { mut v =>
                     icon("icon", if q.risky { .Warning } else { .Clip }, if q.risky { AMBER } else { SOFT }, mut v)
                     let title = if q.risky { "Paste $what with control characters?" } else { "Paste $what?" }
@@ -1888,6 +1905,12 @@ priv fn draw_shelf_tab(tab: u32, t: bd.terminal.Terminal, on: bool, w: f32, mut 
     v.describe(if on { ui.SELECTED } else { 0 }, name)
 }
 
+/// The buttons at the end of the options, and what is said about the connection under them.
+const WINDOW_H: f32 = 62.0
+const ABOUT_H: f32 = 30.0
+/// Where the name after an icon starts.
+const AFTER_ICON: f32 = 24.0
+
 const ZOOMS: [u32; 6] = [50, 75, 100, 125, 150, 200]
 
 /// How high the panel would like to be. It scrolls where the window is lower.
@@ -1895,15 +1918,15 @@ priv fn panel_h(d: bd.app.Drawer) -> f32 {
     let o = d.now
     let lines = match d.sheet {
         .All => {
-            // Quality, size, the swapped keys, the statistics, the window and full screen are always there.
-            let n: u64 = 6
-            if o.scale >= 10 { n += 1 }
+            // Quality, size and the statistics are always there, and have lines between them.
+            let n: u64 = 3
             if o.displays > 1 { n += 1 }
             if !o.sizes.is_empty() { n += 1 }
             if o.hdr.is_some() { n += 1 }
-            let uses = 3.0 * 40.0 + 4.0 * PANEL_PAD
-            let about: f32 = if o.about.is_empty() { 0.0 } else { PANEL_PAD + 1.0 + 32.0 }
-            return 2.0 * PANEL_PAD + n.to_f32() * PANEL_ROW + uses + 1.0 + PANEL_PAD + about
+            let picture = n.to_f32() * (PANEL_ROW + 1.0) - 1.0 + if o.scale >= 10 { PANEL_ROW } else { 0.0 }
+            let control = 3.0 * PANEL_ROW + 2.0
+            let about: f32 = if o.about.is_empty() { 0.0 } else { ABOUT_H }
+            return 5.0 * PANEL_PAD + PANEL_ROW + picture + control + WINDOW_H + about
         }
         .Displays => o.displays.to_u64()
         .Sizes => o.sizes.len() + 1
@@ -1915,18 +1938,65 @@ priv fn panel_h(d: bd.app.Drawer) -> f32 {
     2.0 * PANEL_PAD + PANEL_ROW + PANEL_PAD + 1.0 + PANEL_PAD + lines.to_f32() * PANEL_ROW
 }
 
-/// Something that hangs under the band, over the page.
-priv fn panel_style() -> ui.Style {
+/// How far a panel is on its way in or out, 0 to 1. `open`: it is meant to be there. While it leaves it can only be
+/// looked at.
+@derive(Copy)
+priv struct Way { open: bool, at: f32 }
+
+/// Asked for on every frame, also while the panel is closed: what is asked for the first time is there at once. So a
+/// panel that was open already does not come in again when its tab is brought up. It leaves faster than it comes. `soon`:
+/// it takes the place of another one, and comes almost at once.
+priv fn way(name: str, open: bool, mut v: ui.View<bd.app.Msg>, soon: bool = false) -> Way {
+    let token = motion.Token { enter: motion.Spring { duration: if soon { 0.02 } else { 0.2 }, bounce: 0.0 }, exit: motion.Spring { duration: 0.15, bounce: 0.0 } }
+    Way { open, at: std.f32.clamp(v.spring("way.$name", if open { 1.0 } else { 0.0 }, token), 0.0, 1.0) }
+}
+
+priv fn Way.shows(w: Way) -> bool { w.open || w.at > 0.0 }
+
+/// How far above its place it still is, or is again.
+priv fn Way.above(w: Way) -> f32 { 6.0 * (1.0 - w.at) }
+
+/// What catches a click beside a panel.
+priv fn beside(move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+    v.on_click(move msg)
+    v.decorative()
+}
+
+/// Has all that a leaving panel is made of let the mouse, the keyboard and a screen reader through.
+priv fn let_go(mut v: ui.View<bd.app.Msg>) {
+    v.decorative()
+    v.describe(ui.DISABLED, "")
+}
+
+/// Something that lies over the page. It fades as a whole, and never quite from nothing: the keyboard cannot go to
+/// what is not there.
+priv fn panel_style(way: Way) -> ui.Style {
     ui.Style {
-        overlay: true, bg: .Some(rgb(RAISED)), radius: 14.0, border_w: 1.0, border: .Some(rgb(EDGE)), clip_children: true
+        overlay: true, blocks_input: way.open, bg: .Some(rgb(RAISED)), radius: 14.0, border_w: 1.0, border: .Some(rgb(EDGE)), clip_children: true
         shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4
-        fade_enter: true, enter_dy: -6.0, transition: quick()
+        opacity: if way.open { std.num.max(way.at, 0.01) } else { way.at }, group_opacity: true
+    }
+}
+
+/// The two menus of a visit in a window of that size, of which one is open at most. The other may still be leaving. It
+/// does so under the open one, which covers it: through each other nobody could read them.
+priv fn draw_drawers(a: bd.app.App, tab: u32, width: f32, height: f32, mut v: ui.View<bd.app.Msg>) {
+    let now: Option<bd.app.Sheet> = if a.options is .Some(d) && d.tab == tab { .Some(d.sheet.menu()) } else { .None }
+    let left: f32 = 0.0
+    for menu in if now == .Some(.All) { [bd.app.Sheet.Actions, .All] } else { [bd.app.Sheet.All, .Actions] } {
+        let way = way("${if menu is .All { "options" } else { "actions" }}$tab", now == .Some(menu), mut v, left > 0.0)
+        left = way.at
+        if !way.shows() { continue }
+        if way.open {
+            if a.options is .Some(d) { draw_options(a, d, width, height, way, mut v) }
+        } else if a.left is .Some(d) && d.tab == tab && d.sheet.menu() == menu { draw_options(a, d, width, height, way, mut v) }
     }
 }
 
 /// One of the menus of a visit, under the button that opened it, in a window of that size. A click beside it closes
 /// it, and one on the button of the other menu opens that instead.
-priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, way: Way, mut v: ui.View<bd.app.Msg>) {
     let edge: f32 = if a.own_buttons { 3.0 * BUTTON_W + TAB_GAP } else { 12.0 }
     let h = std.num.min(panel_h(d), height - BAND - 2.0 * PANEL_AIR)
     let menu = d.sheet.menu()
@@ -1935,20 +2005,21 @@ priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, m
     let acts = options - TAB_GAP - TAB_H
     let (other, from, to) = if menu is .All { (bd.app.Sheet.Actions, acts, acts + TAB_H) } else { (bd.app.Sheet.All, options, options + BAND_BUTTON_W) }
     let right = if menu is .All { width - edge } else { std.num.max(acts + TAB_H, PANEL_W + PANEL_AIR) }
-    v.stack("options", ui.Box { style: v.style(ui.Style { overlay: true }), w: .Fill, h: .Fill }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .Options { tab: d.tab, sheet: menu })
-        v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
-        v.on_click(.Options { tab: d.tab, sheet: menu })
-        v.decorative()
-        v.row("other", ui.Box { w: pt(to), h: pt(BAND - 1.0), pad: inset(from, 0.0, 0.0, 0.0) }) { mut v =>
-            v.rect("button", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
-            v.on_click(.Options { tab: d.tab, sheet: other })
-            v.decorative()
-        }
-        v.col("place", ui.Box { w: pt(right), h: pt(BAND + PANEL_AIR + h), pad: inset(right - PANEL_W, BAND + PANEL_AIR, 0.0, 0.0) }) { mut v =>
-            v.col("panel", ui.Box { style: v.style(panel_style()), w: pt(PANEL_W), h: pt(h) }) { mut v =>
-                v.scroll("all", ui.Box { h: .Fill }) { mut v =>
-                    v.col("list", ui.Box { pad: ui.Insets.all(PANEL_PAD) }) { mut v =>
+    v.stack(if menu is .All { "options" } else { "actions" }, ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
+        if way.open {
+            v.key(.Escape, ui.Mods {}, .Options { tab: d.tab, sheet: menu })
+            beside(.Options { tab: d.tab, sheet: menu }, mut v)
+            v.row("other", ui.Box { w: pt(to), h: pt(BAND - 1.0), pad: inset(from, 0.0, 0.0, 0.0) }) { mut v => beside(.Options { tab: d.tab, sheet: other }, mut v) }
+        } else { let_go(mut v) }
+        // It grows and shrinks to what it shows. That has its own height from the start, so there is nothing to scroll.
+        let now = v.spring("high", h, even(0.2))
+        let top = BAND + PANEL_AIR - way.above()
+        v.col("place", ui.Box { w: pt(right), h: pt(top + now), pad: inset(right - PANEL_W, top, 0.0, 0.0) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(PANEL_W), h: pt(now) }) { mut v =>
+                v.scroll("all", ui.Box { h: pt(h) }) { mut v =>
+                    // Each of them fades in where another one was.
+                    let list: str = match d.sheet { .All | .Actions => "list", .Displays => "displays", .Sizes => "sizes", .Restart => "restart" }
+                    v.col(list, ui.Box { style: v.style(ui.Style { fade_enter: true, transition: quick() }), pad: ui.Insets.all(PANEL_PAD) }) { mut v =>
                         match d.sheet {
                             .All => draw_choices(a, d.tab, d.now, mut v)
                             .Displays => draw_displays(d.now, mut v)
@@ -1965,60 +2036,152 @@ priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, m
 }
 
 priv fn draw_choices(a: bd.app.App, tab: u32, o: bd.viewer.Options, mut v: ui.View<bd.app.Msg>) {
-    let third: f32 = 74.0
-    option_row("quality", "Quality", mut v) { mut v =>
-        choice("is", ["Auto", "Fast", "Best"], .Some(o.profile.to_u64()), third, mut v) { i => pick(bd.native.MENU_PROFILE, i.to_u32()) }
+    let all = rights()
+    let (control, clipboard, sound, terminal) = (all[0].clone(), all[1].clone(), all[2].clone(), all[3].clone())
+    group("hearing", mut v) { mut v => draw_sound(sound, o, mut v) }
+    v.spacer("air", pt(1.0), pt(PANEL_PAD))
+    group("picture", mut v) { mut v => draw_picture(o, mut v) }
+    v.spacer("air2", pt(1.0), pt(PANEL_PAD))
+    group("control", mut v) { mut v =>
+        // Versions up to 0.6.2 can allow only one of the two, and know no actions.
+        let some = o.may & bd.wire.ALLOW_CONTROL
+        let about = if some == bd.wire.ALLOW_MOUSE { "Mouse only" } else if some == bd.wire.ALLOW_KEYBOARD { "Keyboard only" } else { control.about.clone() }
+        option_right(control, about, o, mut v)
+        line("line", mut v)
+        // It says nothing about a keyboard that is not used there.
+        let typing = o.may & o.uses & bd.wire.ALLOW_KEYBOARD != 0
+        option_switch("swap", if a.own_buttons { "Swap Control and Windows key" } else { "Swap ⌘ and Control" }, o.swap, bd.native.MENU_SWAP, mut v, typing, AFTER_ICON)
+        line("line2", mut v)
+        option_right(clipboard, "", o, mut v)
     }
+    v.spacer("air3", pt(1.0), pt(PANEL_PAD))
+    v.row("do", ui.Box { h: pt(WINDOW_H), gap: PANEL_PAD }) { mut v =>
+        let open = a.shown_shelf(tab).is_some()
+        let can = o.may & terminal.bit != 0
+        tile("terminal", terminal.icon, terminal.name, open && can, .Terminal { tab }, mut v, can)
+        if can { v.describe_switch(open) }
+        if tab == a.front {
+            tile("detach", .Apart, "Own window", false, .Detach { tab }, mut v)
+        } else {
+            tile("attach", .Dock, "Back to tabs", false, .Attach { tab }, mut v)
+        }
+        // There is no room for both. Whoever points at it gets the keys here.
+        let keys = if a.own_buttons { "Ctrl+Alt+Enter" } else { "⌃⌘F" }
+        let near = v.hover_within(v.scope_id().child("full"))
+        tile("full", .Fill, if near { keys } else { "Full screen" }, false, .Window { win: if tab == a.front { .Main } else { .Visit { tab } }, what: bd.native.FILL }, mut v)
+        v.describe_label("Full screen")
+        v.describe(0, keys)
+    }
+    if !o.about.is_empty() {
+        v.row("about", ui.Box { h: pt(ABOUT_H), align: .End, pad: inset(12.0, 0.0, 12.0, 6.0) }) { mut v => v.text_box("text", o.about, .Fill, .Hug, words(12.0, QUIET, mut v)) }
+    }
+}
+
+/// Options that belong together.
+priv fn group(key: str, mut v: ui.View<bd.app.Msg>, all: |mut ui.View<bd.app.Msg>| -> ()) {
+    v.col(key, ui.Box { style: v.style(ui.Style { bg: .Some(rgb(PICKED)), radius: 10.0 }), pad: ui.Insets.xy(PANEL_PAD * 0.5, 0.0) }) { mut v => all(mut v) }
+}
+
+/// Between two of them.
+priv fn line(key: str, mut v: ui.View<bd.app.Msg>) {
+    v.row(key, ui.Box { h: pt(1.0), pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v => rule("rule", mut v) }
+}
+
+priv fn draw_picture(o: bd.viewer.Options, mut v: ui.View<bd.app.Msg>) {
+    let third: f32 = 68.0
+    option_row("quality", "Quality", mut v) { mut v =>
+        choice("is", ["Auto", "Fast", "Best"], .Some(o.profile.to_u64()), third, 28.0, mut v) { i => pick(bd.native.MENU_PROFILE, i.to_u32()) }
+    }
+    line("line", mut v)
     option_row("size", "Size", mut v) { mut v =>
         // Zooming starts with a pixel here for each one there.
-        choice("is", ["Fit", "Stretch", "Zoom"], .Some(std.num.min(o.scale, 2).to_u64()), third, mut v) { i => pick(bd.native.MENU_SCALE, if i < 2 { i.to_u32() } else if o.scale >= 10 { o.scale } else { 100 }) }
+        choice("is", ["Fit", "Stretch", "Zoom"], .Some(std.num.min(o.scale, 2).to_u64()), third, 28.0, mut v) { i => pick(bd.native.MENU_SCALE, if i < 2 { i.to_u32() } else if o.scale >= 10 { o.scale } else { 100 }) }
     }
     if o.scale >= 10 {
         v.row("zoom", ui.Box { h: pt(PANEL_ROW), align: .Center, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
             let names = ["$z%" for z in ZOOMS]
-            choice("is", names, ZOOMS.find_index({ z => z == o.scale }), (PANEL_W - 4.0 * PANEL_PAD - 6.0) / 6.0, mut v) { i => pick(bd.native.MENU_SCALE, ZOOMS[i]) }
+            choice("is", names, ZOOMS.find_index({ z => z == o.scale }), (PANEL_W - 5.0 * PANEL_PAD - 4.0) / 6.0, 28.0, mut v) { i => pick(bd.native.MENU_SCALE, ZOOMS[i]) }
         }
     }
-    v.spacer("air", pt(1.0), pt(PANEL_PAD))
-    let all = rights()
-    // Versions up to 0.6.2 can allow only one of the two, and know no actions.
-    let control = o.may & bd.wire.ALLOW_CONTROL
-    if control == bd.wire.ALLOW_MOUSE { all[0].about = "Mouse only" }
-    if control == bd.wire.ALLOW_KEYBOARD { all[0].about = "Keyboard only" }
-    for (key, some) in [("one", all[0..1]), ("two", all[1..3])] {
-        v.row(key, ui.Box { h: pt(40.0), gap: PANEL_PAD }) { mut v =>
-            for r in some {
-                let can = o.may & r.bit != 0
-                draw_right(r, can && r.is_in(o.uses), can, pick(bd.native.MENU_USES, bd.wire.flip(o.uses, r.bit).to_u32()), mut v)
-            }
-        }
-        v.spacer("air$key", pt(1.0), pt(PANEL_PAD))
+    line("line2", mut v)
+    if o.displays > 1 {
+        option_more("displays", "Display", "${o.display + 1} of ${o.displays}", .Displays, mut v)
+        line("line3", mut v)
     }
-    // This one is not a wish for later: it opens the terminal, and hides it again.
-    v.row("three", ui.Box { h: pt(40.0), gap: PANEL_PAD }) { mut v =>
-        all[3].about = ""
-        draw_right(all[3], a.shown_shelf(tab).is_some(), o.may & bd.wire.ALLOW_TERMINAL != 0, .Terminal { tab }, mut v)
+    if !o.sizes.is_empty() {
+        option_more("sizes", "Resolution", size_name(o, o.size), .Sizes, mut v)
+        line("line4", mut v)
     }
-    v.spacer("airthree", pt(1.0), pt(PANEL_PAD))
-    rule("rule", mut v)
-    v.spacer("air2", pt(1.0), pt(PANEL_PAD))
-    if o.displays > 1 { option_more("displays", "Display", "${o.display + 1} of ${o.displays}", .Displays, mut v) }
-    if !o.sizes.is_empty() { option_more("sizes", "Resolution", size_name(o, o.size), .Sizes, mut v) }
-    option_switch("swap", if a.own_buttons { "Swap Control and Windows key" } else { "Swap ⌘ and Control" }, o.swap, bd.native.MENU_SWAP, mut v)
-    if o.hdr is .Some(on) { option_switch("hdr", "HDR", on, bd.native.MENU_HDR, mut v) }
+    if o.hdr is .Some(on) {
+        option_switch("hdr", "HDR", on, bd.native.MENU_HDR, mut v)
+        line("line5", mut v)
+    }
     option_switch("stats", "Statistics", o.stats, bd.native.MENU_STATS, mut v)
-    if tab == a.front {
-        option_button("detach", "Move to its own window", .Detach { tab }, mut v) { mut _v => {} }
-    } else {
-        option_button("attach", "Put back among the tabs", .Attach { tab }, mut v) { mut _v => {} }
+}
+
+const VOLUME_W: f32 = 140.0
+const VOLUME_THUMB: f32 = 16.0
+
+/// Whether the sound from there is played, and how loud. The volume only says so while there is none.
+priv fn draw_sound(r: Right, o: bd.viewer.Options, mut v: ui.View<bd.app.Msg>) {
+    let can = o.may & r.bit != 0
+    let on = can && r.is_in(o.uses)
+    v.row("sound", ui.Box { style: v.style(ui.Style { opacity: if can { 1.0 } else { 0.45 } }), h: pt(PANEL_ROW), align: .Center, gap: 8.0, pad: inset(PANEL_PAD, 0.0, 0.0, 0.0) }) { mut v =>
+        icon("icon", r.icon, TEXT, mut v)
+        v.text_box("label", r.name, .Fill, .Hug, label(13.0, TEXT, mut v))
+        v.row("volume", ui.Box { style: v.style(ui.Style { opacity: if on || !can { 1.0 } else { 0.45 } }), w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.stack("slider", ui.Box { w: pt(VOLUME_W), h: .Fill }) { mut v =>
+                if on { volume_grip(o.volume, mut v) }
+                volume_track(o.volume, on, v.scope_id().child("grip"), mut v)
+            }
+            v.row("value", ui.Box { w: pt(34.0), justify: .End }) { mut v => v.text_box("text", "${o.volume}%", .Hug, .Hug, label(12.0, QUIET, mut v)) }
+        }
+        if !on { v.describe(ui.DISABLED, "Volume, ${o.volume}%") }
+        // More than what one sees of it, because the rest of the row is not part of it.
+        let style = v.style(ui.Style { radius: 9.0, focus_for: v.scope_id().child("switch") })
+        v.row("switch", ui.Box { style, w: pt(34.0 + 2.0 * PANEL_PAD), h: .Fill, align: .Center, justify: .Center }) { mut v => toggle(on, mut v) }
+        if can {
+            v.on_click(pick(bd.native.MENU_USES, bd.wire.flip(o.uses, r.bit).to_u32()))
+            v.describe_label(r.name)
+            v.describe_switch(on)
+        } else {
+            v.describe(ui.DISABLED, "${r.name}, not allowed there")
+        }
     }
-    option_button("full", "Full screen", .Window { win: if tab == a.front { .Main } else { .Visit { tab } }, what: bd.native.FILL }, mut v) { mut v =>
-        v.text_box("keys", if a.own_buttons { "Ctrl+Alt+Enter" } else { "⌃⌘F" }, .Hug, .Hug, label(12.0, DIM, mut v))
+}
+
+/// What the mouse and the keyboard get hold of. In steps, because each one is also remembered.
+priv fn volume_grip(volume: u32, mut v: ui.View<bd.app.Msg>) {
+    let spec = ui.kit.SliderSpec { max: 100.0, step: 5.0 }
+    let now = volume.to_f32()
+    v.button_box("grip", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }), louder(ui.kit.slider_step_by(now, 1, spec)))
+    v.describe(0, "$volume%")
+    v.describe_label("Volume")
+    v.describe_range(now, 0.0, 100.0, true, true)
+    v.on_drag { ev =>
+        let x = ui.kit.slider_from_ratio((ev.x - ev.rect.x - VOLUME_THUMB * 0.5) / (ev.rect.w - VOLUME_THUMB), spec)
+        // Letting go changes nothing any more.
+        if x == now || !(ev.kind is .Start) && !(ev.kind is .Move) { .None } else { .Some(louder(x)) }
     }
-    if !o.about.is_empty() {
-        v.spacer("air3", pt(1.0), pt(PANEL_PAD))
-        rule("rule2", mut v)
-        v.row("about", ui.Box { h: pt(32.0), align: .End, pad: inset(PANEL_PAD, 0.0, PANEL_PAD, 6.0) }) { mut v => v.text_box("text", o.about, .Fill, .Hug, words(12.0, QUIET, mut v)) }
+    for (key, steps) in [(ui.KeyIn.Left, -1i64), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -4), (.PageUp, 4), (.Home, -20), (.End, 20)] {
+        v.on_key(key, ui.Mods {}, louder(ui.kit.slider_step_by(now, steps, spec)))
+    }
+}
+
+priv fn louder(percent: f32) -> bd.app.Msg { pick(bd.native.MENU_VOLUME, percent.to_u32()) }
+
+priv fn volume_track(volume: u32, can: bool, grip: ui.Id, mut v: ui.View<bd.app.Msg>) {
+    let at = (VOLUME_W - VOLUME_THUMB) * volume.to_f32() / 100.0
+    v.stack("look", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            // The thumb hides where the two meet.
+            v.rect("full", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(if can { BLOOD } else { DIM })), radius: 2.0 }), w: pt(at + VOLUME_THUMB * 0.5), h: pt(4.0) })
+            v.rect("rest", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(FRAME)), radius: 2.0 }), w: .Fill, h: pt(4.0) })
+        }
+        v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: inset(at, 0.0, 0.0, 0.0) }) { mut v =>
+            v.rect("thumb", ui.Box { style: v.style(ui.Style { bg: .Some(white(1.0)), radius: VOLUME_THUMB * 0.5, focus_for: grip }), w: pt(VOLUME_THUMB), h: pt(VOLUME_THUMB) })
+        }
     }
 }
 
@@ -2055,7 +2218,7 @@ priv fn draw_actions(d: bd.app.Drawer, mut v: ui.View<bd.app.Msg>) {
     let across = columns(all.len())
     v.col("grid", ui.Box { gap: PANEL_PAD }) { mut v =>
         for r in 0..rows(all.len()) {
-            v.row("row$r", ui.Box { gap: PANEL_PAD }) { mut v =>
+            v.row("row$r", ui.Box { h: pt(ACTION_H), gap: PANEL_PAD }) { mut v =>
                 for one in all[r * across..std.num.min((r + 1) * across, all.len())] { draw_action(one, d, mut v) }
             }
         }
@@ -2088,19 +2251,25 @@ priv fn draw_action(one: Action, d: bd.app.Drawer, mut v: ui.View<bd.app.Msg>) {
 
 const ACTION_H: f32 = 76.0
 
-/// One of several in a grid: an icon over its name. `on`: it goes on until it is pressed again.
-priv fn tile(key: str, which: Icon, name: str, on: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+/// One of several side by side, as high as their row: an icon over its name. `on`: it goes on until it is pressed again.
+/// One that `can` not be pressed only says so.
+priv fn tile(key: str, which: Icon, name: str, on: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>, can: bool = true) {
     let ink = if on { 0xFFFFFF } else { TEXT }
+    let (over, down) = if !can { (PICKED, PICKED) } else if on { (BLOOD_LIT, BLOOD_DEEP) } else { (LIT, EDGE) }
     let style = v.style(ui.Style {
-        radius: 10.0, focus_for: v.scope_id().child(key), bg: .Some(rgb(if on { BLOOD } else { PICKED }))
-        hover_bg: .Some(rgb(if on { BLOOD_LIT } else { LIT })), pressed_bg: .Some(rgb(if on { BLOOD_DEEP } else { EDGE }))
+        radius: 10.0, focus_for: v.scope_id().child(key), bg: .Some(rgb(if on { BLOOD } else { PICKED })), hover_bg: .Some(rgb(over)), pressed_bg: .Some(rgb(down))
+        opacity: if can { 1.0 } else { 0.45 }
     })
-    v.col(key, ui.Box { style, w: .Fill, h: pt(ACTION_H), align: .Center, justify: .Center, gap: 11.0 }) { mut v =>
+    v.col(key, ui.Box { style, w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 11.0 }) { mut v =>
         icon("icon", which, ink, mut v)
         v.text_box("label", name, .Fill, .Hug, v.style(ui.Style { font: centred(12.0, ui.FACE_REGULAR), color: .Some(rgb(ink)), text_trim: .Cap }))
     }
-    v.on_click(move msg)
-    v.describe(0, name)
+    if can {
+        v.on_click(move msg)
+        v.describe(0, name)
+    } else {
+        v.describe(ui.DISABLED, "$name, not allowed there")
+    }
 }
 
 const RESTART_H: f32 = 212.0
@@ -2170,9 +2339,9 @@ priv fn option_row(key: str, name: str, mut v: ui.View<bd.app.Msg>, end: |mut ui
     }
 }
 
-/// The same, where all of the row is one button.
-priv fn option_button(key: str, name: str, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>, end: |mut ui.View<bd.app.Msg>| -> ()) {
-    v.row(key, ui.Box { style: row_style_on(PICKED, v.scope_id().child(key), mut v), h: pt(PANEL_ROW), align: .Center, gap: 8.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+/// The same, where all of the row is one button. `lit` is what it looks like under the mouse.
+priv fn option_button(key: str, name: str, lit: u32, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>, end: |mut ui.View<bd.app.Msg>| -> ()) {
+    v.row(key, ui.Box { style: row_style_on(lit, v.scope_id().child(key), mut v), h: pt(PANEL_ROW), align: .Center, gap: 8.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
         v.text_box("label", name, .Fill, .Hug, label(13.0, TEXT, mut v))
         end(mut v)
     }
@@ -2180,14 +2349,42 @@ priv fn option_button(key: str, name: str, move msg: bd.app.Msg, mut v: ui.View<
     v.describe(0, name)
 }
 
-priv fn option_switch(key: str, name: str, on: bool, what: u32, mut v: ui.View<bd.app.Msg>) {
-    option_button(key, name, pick(what, if on { 0 } else { 1 }), mut v) { mut v => toggle(on, mut v) }
-    v.describe_switch(on)
+/// One that `can` not be changed only says so. Its name starts `from` further in.
+priv fn option_switch(key: str, name: str, on: bool, what: u32, mut v: ui.View<bd.app.Msg>, can: bool = true, from: f32 = 0.0) {
+    switch_row(key, on, can, pick(what, if on { 0 } else { 1 }), mut v) { mut v =>
+        if from > 0.0 { v.spacer("from", pt(from - 8.0), pt(1.0)) }
+        v.text_box("label", name, .Fill, .Hug, label(13.0, TEXT, mut v))
+    }
+    if !can { v.describe(ui.DISABLED, name) }
+}
+
+/// What a visitor uses over there, if they may.
+priv fn option_right(r: Right, about: str, o: bd.viewer.Options, mut v: ui.View<bd.app.Msg>) {
+    let can = o.may & r.bit != 0
+    switch_row(r.name, can && r.is_in(o.uses), can, pick(bd.native.MENU_USES, bd.wire.flip(o.uses, r.bit).to_u32()), mut v) { mut v =>
+        icon("icon", r.icon, TEXT, mut v)
+        v.text_box("label", r.name, .Fill, .Hug, label(13.0, TEXT, mut v))
+        if !about.is_empty() { v.text_box("about", about, .Hug, .Hug, label(12.0, QUIET, mut v)) }
+    }
+    if !can { v.describe(ui.DISABLED, "${r.name}, not allowed there") }
+}
+
+/// A row with a switch at its end, which is all one button.
+priv fn switch_row(key: str, on: bool, can: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>, start: |mut ui.View<bd.app.Msg>| -> ()) {
+    let style = if can { row_style_on(LIT, v.scope_id().child(key), mut v) } else { v.style(ui.Style { opacity: 0.45 }) }
+    v.row(key, ui.Box { style, h: pt(PANEL_ROW), align: .Center, gap: 8.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+        start(mut v)
+        toggle(on, mut v)
+    }
+    if can {
+        v.on_click(move msg)
+        v.describe_switch(on)
+    }
 }
 
 /// Leads to a list, and says what is chosen in it.
 priv fn option_more(key: str, name: str, now: str, sheet: bd.app.Sheet, mut v: ui.View<bd.app.Msg>) {
-    option_button(key, name, .Unfold { sheet }, mut v) { mut v =>
+    option_button(key, name, LIT, .Unfold { sheet }, mut v) { mut v =>
         v.text_box("now", now, .Hug, .Hug, label(13.0, QUIET, mut v))
         icon("icon", .On, DIM, mut v)
     }
@@ -2196,7 +2393,7 @@ priv fn option_more(key: str, name: str, now: str, sheet: bd.app.Sheet, mut v: u
 
 /// One line of such a list.
 priv fn option_one(i: u32, name: str, on: bool, what: u32, mut v: ui.View<bd.app.Msg>) {
-    option_button("one$i", name, pick(what, i), mut v) { mut v => if on { icon("icon", .Check, TEXT, mut v) } }
+    option_button("one$i", name, PICKED, pick(what, i), mut v) { mut v => if on { icon("icon", .Check, TEXT, mut v) } }
     v.describe(if on { ui.SELECTED } else { 0 }, name)
 }
 
@@ -2290,18 +2487,25 @@ priv fn draw_tab_page(t: bd.app.Tab, arrive: f32, now: u64, mut v: ui.View<bd.ap
 const LOST_W: f32 = 320.0
 const LOST_H: f32 = 184.0
 
+/// While the connection to a visit is lost, and for a moment after it is back.
+priv fn draw_loss(t: bd.app.Tab, width: f32, height: f32, band: bool, mut v: ui.View<bd.app.Msg>) {
+    let way = way("lost${t.id}", t.face.stage is .Reconnecting, mut v)
+    if way.open || way.shows() && t.face.stage is .Live { draw_lost(t, width, height, band, way, mut v) }
+}
+
 /// Says over the last picture that the connection was lost. The tabs above it can still be used. No button
 /// has the keyboard: whoever is typing at that moment should not end the visit with it.
-priv fn draw_lost(t: bd.app.Tab, width: f32, height: f32, band: bool, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_lost(t: bd.app.Tab, width: f32, height: f32, band: bool, way: Way, mut v: ui.View<bd.app.Msg>) {
     let top = if band { BAND } else { 0.0 }
     let (x, y) = (std.f32.floor((width - LOST_W) / 2.0), top + std.f32.floor((height - top - LOST_H) / 2.0))
     v.stack("lost", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Fill, h: .Fill }) { mut v =>
+        if !way.open { let_go(mut v) }
         v.col("dim", ui.Box { w: .Fill, h: .Fill, pad: inset(0.0, top, 0.0, 0.0) }) { mut v =>
-            v.rect("shade", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.5)) }), w: .Fill, h: .Fill })
+            v.rect("shade", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.5 * way.at)) }), w: .Fill, h: .Fill })
             v.decorative()
         }
-        v.col("place", ui.Box { w: pt(x + LOST_W), h: pt(y + LOST_H), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
-            v.col("panel", ui.Box { style: v.style(panel_style()), w: pt(LOST_W), h: pt(LOST_H), align: .Center, justify: .Center, pad: ui.Insets.all(INSIDE), gap: 8.0 }) { mut v =>
+        v.col("place", ui.Box { w: pt(x + LOST_W), h: pt(y + LOST_H), pad: inset(x, y - way.above(), 0.0, 0.0) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(LOST_W), h: pt(LOST_H), align: .Center, justify: .Center, pad: ui.Insets.all(INSIDE), gap: 8.0 }) { mut v =>
                 draw_ring(mut v)
                 v.spacer("air", pt(1.0), pt(2.0))
                 v.text_box("title", if t.face.restarting { "Waiting for ${t.title()} to restart" } else { "Reconnecting to ${t.title()}" }, .Fill, .Hug, v.style(ui.Style { font: centred(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
@@ -2558,7 +2762,7 @@ priv fn draw_tailnet(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         icon("icon", .Person, QUIET, mut v)
         let note = match chosen { 0 => "Everyone there needs it.", 1 => "Your own devices connect without it.", _ => "Anyone there can connect without it." }
         draw_words("No password on Tailscale", note, mut v)
-        choice("whom", ["Off", "My devices", "Everyone"], .Some(chosen), 84.0, mut v) { i => bd.app.Msg.OpenTailnet { account: if i == 0 { 0 } else { account }, whole: i == 2 } }
+        choice("whom", ["Off", "My devices", "Everyone"], .Some(chosen), 84.0, 32.0, mut v) { i => bd.app.Msg.OpenTailnet { account: if i == 0 { 0 } else { account }, whole: i == 2 } }
     }
 }
 
@@ -2569,7 +2773,7 @@ priv fn draw_kind(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         icon("icon", .Lock, QUIET, mut v)
         let note = if a.choosing { "Use at least ${bd.password.MIN_LEN} characters." } else if own { "The same for every visit." } else { "Changes after each visit." }
         draw_words("Password", note, mut v)
-        choice("kind", ["Rotating", "My own"], .Some(if own { 1 } else { 0 }), 84.0, mut v) { i => if i == 0 { bd.app.Msg.UseRotating } else { bd.app.Msg.UseOwn } }
+        choice("kind", ["Rotating", "My own"], .Some(if own { 1 } else { 0 }), 84.0, 32.0, mut v) { i => if i == 0 { bd.app.Msg.UseRotating } else { bd.app.Msg.UseOwn } }
     }
     if a.choosing {
         let ready = a.draft.text.len() >= bd.password.MIN_LEN
@@ -2645,8 +2849,8 @@ priv fn soft_style(id: ui.Id) -> ui.Style {
 }
 
 /// One of a few, side by side, each `w` wide. The mark under the chosen one slides from one to the other.
-priv fn choice(key: str, names: [str], chosen: Option<u64>, w: f32, mut v: ui.View<bd.app.Msg>, pick: |u64| -> bd.app.Msg) {
-    v.stack(key, ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)), radius: 9.0 }), w: pt(names.len().to_f32() * w + 4.0), h: pt(32.0), pad: ui.Insets.all(2.0) }) { mut v =>
+priv fn choice(key: str, names: [str], chosen: Option<u64>, w: f32, h: f32, mut v: ui.View<bd.app.Msg>, pick: |u64| -> bd.app.Msg) {
+    v.stack(key, ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)), radius: 9.0 }), w: pt(names.len().to_f32() * w + 4.0), h: pt(h), pad: ui.Insets.all(2.0) }) { mut v =>
         let at = if chosen is .Some(i) { v.spring("at", i.to_f32(), even(0.2)) } else { -1.0 }
         if chosen.is_some() {
             v.row("under", ui.Box { h: .Fill, pad: inset(w * at, 0.0, 0.0, 0.0) }) { mut v =>
