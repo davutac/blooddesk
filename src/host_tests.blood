@@ -372,9 +372,10 @@ priv fn gets_in(desk: Desk, port: u16, meanwhile: () -> bool) -> Option<bool> ne
     }
 }
 
-test "the owner's own computers get in over the tailnet without a password, and nobody else does" {
+test "only those on the tailnet whom the owner means get in without a password" {
     let there = bd.tailnet.others([
-        bd.tailnet.theirs("100.64.0.2", 7), bd.tailnet.theirs("100.64.0.6", 7), bd.tailnet.theirs("100.64.0.3", 8), bd.tailnet.theirs("100.64.0.4", 7, bd.tailnet.json(",'Tags':['tag:server']"))
+        bd.tailnet.theirs("100.64.0.2", 7), bd.tailnet.theirs("100.64.0.6", 7), bd.tailnet.theirs("100.64.0.3", 8, bd.tailnet.named("pc.a.ts.net."))
+        bd.tailnet.theirs("100.64.0.4", 7, bd.tailnet.json(",'Tags':['tag:server']")), bd.tailnet.theirs("100.64.0.7", 8, bd.tailnet.named("pc.b.ts.net."))
     ])
     let state = std.sync.Shared.new_mutex<bd.tailnet.Pretense>(bd.tailnet.Pretense { said: bd.tailnet.status("Running", there) })
     defer std.sync.Shared.release_mutex<bd.tailnet.Pretense>(move state)
@@ -426,7 +427,20 @@ test "the owner's own computers get in over the tailnet without a password, and 
                 assert gets_in(desk, port) { true }? == .Some(false)
                 desk.config.with { mut c => c.own_account = bd.tailnet.account() }
                 assert gets_in(desk, port) { true }? == .Some(true)
+                // Everyone in the tailnet, but nobody whose computer was only shared with it.
+                desk.config.with { mut c => c.whole_tailnet = true }
+                for (who, welcome) in [(own, true), (foreign, true), (std.sys.Ipv4Addr.parse("100.64.0.7")?, false)] {
+                    come_from(state, port, who)
+                    assert gets_in(desk, port) { true }? == .Some(welcome)
+                }
+                // Back to the owner's own, also for someone who has said hello.
+                come_from(state, port, foreign)
+                assert gets_in(desk, port) {
+                    desk.config.with { mut c => c.whole_tailnet = false }
+                    true
+                }? == .Some(false)
                 come_from(state, port, own)
+                assert gets_in(desk, port) { true }? == .Some(true)
                 // It ends at once, also for someone who has said hello.
                 assert gets_in(desk, port) {
                     desk.config.with { mut c => c.own_account = 0 }

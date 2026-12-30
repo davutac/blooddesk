@@ -64,6 +64,7 @@ pub struct Choices {
     pub sharing: bool = true
     pub open_lan: bool = false
     pub own_account: i64 = 0
+    pub whole_tailnet: bool = false
     pub allow: u8 = bd.wire.ALLOW_USUAL
     pub own: bool = false
     /// The owner chose a password at some point.
@@ -72,7 +73,7 @@ pub struct Choices {
 
 pub fn Choices.of(c: bd.config.HostConfig) -> Choices {
     Choices {
-        sharing: c.sharing, open_lan: c.open_lan, own_account: c.own_account, allow: c.allow
+        sharing: c.sharing, open_lan: c.open_lan, own_account: c.own_account, whole_tailnet: c.whole_tailnet, allow: c.allow
         own: c.use_chosen && c.chosen.is_some(), has_own: c.chosen.is_some()
     }
 }
@@ -375,8 +376,8 @@ pub enum Msg {
     Dismiss { session: u32 }
     ToggleSharing
     ToggleOpenLan
-    /// Lets the devices of this account in without a password, or of none.
-    OpenTailnet { account: i64 }
+    /// Lets the devices of this account in without a password, or of none. With `whole`, everyone in its tailnet.
+    OpenTailnet { account: i64, whole: bool }
     ToggleExtra { which: Extra }
     ToggleLooks
     Look
@@ -1777,7 +1778,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.change(desk, home) { mut c => c.sharing = !c.sharing }
         }
         .ToggleOpenLan => a.change(desk, home) { mut c => c.open_lan = !c.open_lan }
-        .OpenTailnet { account } => a.change(desk, home) { mut c => c.own_account = account }
+        .OpenTailnet { account, whole } => a.open_tailnet(desk, home, account, whole)
         .ToggleExtra { which } => {
             let on = match which {
                 .Monitor => a.monitor == bd.native.MONITOR_READY
@@ -2173,6 +2174,13 @@ priv fn App.change(mut a: App, desk: bd.host.Desk, home: Option<str>, edit: |mut
     let saved = try bd.config.save_host(dir, c)
     desk.saved.store(true, .Release)
     a.trouble = if saved.is_ok() { "" } else { LOST }
+}
+
+pub fn App.open_tailnet(mut a: App, desk: bd.host.Desk, home: Option<str>, account: i64, whole: bool) needs { std.sys.Fs } {
+    a.change(desk, home) { mut c =>
+        c.own_account = account
+        c.whole_tailnet = whole
+    }
 }
 
 /// Whether the devices of whoever is signed in to Tailscale here need no password. While nobody is, it is about whoever was.

@@ -2399,7 +2399,7 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         // Whoever turned it on must be able to turn it off, also while Tailscale is not there.
         if a.account != 0 || c.own_account != 0 {
             rule("rule10", mut v)
-            draw_switch("own", .Person, "No password for your Tailscale devices", "Devices signed in to your Tailscale account can connect without it.", a.opens_tailnet(), .OpenTailnet { account: if a.opens_tailnet() { 0 } else { a.account } }, mut v)
+            draw_tailnet(a, mut v)
         }
         rule("rule2", mut v)
         draw_kind(a, mut v)
@@ -2526,6 +2526,20 @@ priv fn draw_switch(key: str, symbol: Icon, title: str, note: str, on: bool, mov
     }
     v.on_click(move msg)
     v.describe_switch(on)
+}
+
+/// Who on the tailnet gets in without a password. Every button says all of what it means, so a click cannot mean another
+/// account that has just signed in, or more people than it showed.
+priv fn draw_tailnet(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let on = a.opens_tailnet()
+    let account = if on { a.choices.own_account } else { a.account }
+    let chosen: u64 = if !on { 0 } else if a.choices.whole_tailnet { 2 } else { 1 }
+    v.row("tailnet", setting_row()) { mut v =>
+        icon("icon", .Person, QUIET, mut v)
+        let note = match chosen { 0 => "Everyone there needs it.", 1 => "Your own devices connect without it.", _ => "Anyone there can connect without it." }
+        draw_words("No password on Tailscale", note, mut v)
+        choice("whom", ["Off", "My devices", "Everyone"], .Some(chosen), 84.0, mut v) { i => bd.app.Msg.OpenTailnet { account: if i == 0 { 0 } else { account }, whole: i == 2 } }
+    }
 }
 
 /// Which password lets people in.

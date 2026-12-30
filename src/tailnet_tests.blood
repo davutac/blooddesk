@@ -160,6 +160,38 @@ priv fn as_me(more: str, there: str) -> Option<Vec<str>> {
     own(json("{'BackendState':'Running','Self':{'Online':true,'TailscaleIPs':['100.64.0.1']$more},'Peer':$there}"))
 }
 
+priv fn rest(text: str) -> Option<Vec<str>> {
+    let o = read_own(text)?
+    .Some(texts(o.rest))
+}
+
+/// What Tailscale says of a computer by this name, and `more`.
+pub fn named(name: str, more: str = "") -> str { json(",'DNSName':'$name'$more") }
+
+test "everyone else in the tailnet is known by the name that computers have there" {
+    let there = others([
+        theirs("100.64.0.2", 7, named("own.a.ts.net."))
+        // Also one with a tag, whoever added it.
+        theirs("100.64.0.3", 8, named("pc.a.ts.net.")), theirs("100.64.0.4", 9, named("server.a.ts.net.", ",'Tags':['tag:server']"))
+        theirs("100.64.0.5", 7, named("mine.a.ts.net.", ",'Tags':['tag:server']"))
+        // Shared from another tailnet. When its owner did that, only the name tells.
+        theirs("100.64.0.6", 8, named("pc.b.ts.net.")), theirs("100.64.0.7", 8, named("pc.a.ts.net.", ",'AltSharerUserID':9"))
+        // It is only there because something was shared with its owner.
+        theirs("100.64.0.8", 8, named("pc.a.ts.net.", ",'ShareeNode':true"))
+        // What only looks like it.
+        theirs("100.64.0.9", 8, named("pc.xa.ts.net.")), theirs("100.64.0.10", 8, named("a.ts.net.")), theirs("100.64.0.11", 8, named("pc.a.ts.net.b.ts.net."))
+        theirs("100.64.0.12", 8, named("pc.a.ts.net")), theirs("100.64.0.13", 8), theirs("fd7a:115c:a1e0::2", 8, named("pc.a.ts.net."))
+    ])
+    assert own(status("Running", there)) == .Some(["100.64.0.2"])
+    assert rest(status("Running", there)) == .Some(["100.64.0.3", "100.64.0.4", "100.64.0.5"])
+    // Without a name for the tailnet, nobody is known to be in it.
+    let odd = others([theirs("100.64.0.3", 8, named("pc.")), theirs("100.64.0.4", 8, named("pc..")), theirs("100.64.0.5", 8, named(""))])
+    assert rest(status("Running", odd, "")) == .Some([])
+    // This computer belongs to nobody, or Tailscale does not hear any more who was removed.
+    assert rest(status("Running", there).replace("\"UserID\":7,\"TailscaleIPs\":[\"fd7a:115c:a1e0::1\",\"100.64.0.1\"]", "\"UserID\":0,\"TailscaleIPs\":[\"100.64.0.1\"]")) == .Some([])
+    assert rest(status("Running", there).replace("\"Online\":true", "\"Online\":false")).is_none()
+}
+
 test "when it is not certain who is signed in here, nothing is theirs" {
     let there = others([theirs("100.64.0.2", 7), theirs("100.64.0.3", 0)])
     assert as_me(",'UserID':7", there) == .Some(["100.64.0.2"])
@@ -187,23 +219,30 @@ test "only what came out of Tailscale's tunnel was sent by whoever has that addr
     let state = std.sync.Shared.new_mutex<Pretense>(Pretense {})
     defer std.sync.Shared.release_mutex<Pretense>(move state)
     let handle = state.share()
-    let o = read_own(status("Running", others([theirs("100.64.0.2", 7)]))) ?? Own {}
+    let o = read_own(status("Running", others([theirs("100.64.0.2", 7), theirs("100.64.0.3", 8, named("pc.a.ts.net."))]))) ?? Own {}
     let (them, ours) = (std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE + 1), 47_800), account())
+    let (other, nobody) = (std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE + 2), 47_800), std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE + 3), 47_800))
     provide { bd.native.Native } {
         provide { Joined(move handle) } {
-            assert o.has(them, TUNNEL, ours)
-            // From the network this computer is on, or the system did not say.
-            assert !o.has(them, WIFI, ours) && !o.has(them, 0, ours)
-            // Only the account that is meant.
-            assert !o.has(them, TUNNEL, ours + 1) && !o.has(them, TUNNEL, 0) && !(Own { account: 0, ..o.clone() }).has(them, TUNNEL, 0)
-            // Somebody else's, and what cannot be from there, whatever Tailscale says.
-            assert !o.has(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(HERE + 2), 47_800), TUNNEL, ours)
+            // Somebody else's in the same tailnet only counts if everyone there does.
+            assert o.has(them, TUNNEL, ours, false) && !o.has(other, TUNNEL, ours, false) && o.has(other, TUNNEL, ours, true)
             let odd = std.sys.Ipv4Addr.parse("198.51.100.7")?
-            assert !(Own { ips: [odd], ..o.clone() }).has(std.sys.SocketAddr.v4(odd, 47_800), TUNNEL, ours)
+            for whole in [false, true] {
+                assert o.has(them, TUNNEL, ours, whole)
+                for who in [them, other] {
+                    // From the network this computer is on, or the system did not say.
+                    assert !o.has(who, WIFI, ours, whole) && !o.has(who, 0, ours, whole)
+                    // Only the account that is meant.
+                    assert !o.has(who, TUNNEL, ours + 1, whole) && !o.has(who, TUNNEL, 0, whole) && !(Own { account: 0, ..o.clone() }).has(who, TUNNEL, 0, whole)
+                }
+                // Someone Tailscale does not know, and what cannot be from there, whatever it says.
+                assert !o.has(nobody, TUNNEL, ours, whole)
+                assert !(Own { ips: [odd], rest: [odd], ..o.clone() }).has(std.sys.SocketAddr.v4(odd, 47_800), TUNNEL, ours, whole)
+            }
             // This computer has another address there by now, or it is not certain which tunnel is Tailscale's.
             for mine in [HERE + 9, 0] {
                 std.sync.Shared.with_mutex<Pretense, ()>(state, |mut p: Pretense| { p.mine = mine })
-                assert !o.has(them, TUNNEL, ours) && !o.has(them, 0, ours)
+                for who in [them, other] { assert !o.has(who, TUNNEL, ours, true) && !o.has(who, 0, ours, true) }
             }
         }
     }
