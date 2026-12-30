@@ -181,8 +181,9 @@ pub fn has(a: std.sys.SocketAddr) -> bool needs { bd.native.Native, bd.native.Ro
 /// Whether a packet from there, which came in on the interface `through`, was sent by one of them, and they are of
 /// `account`.
 ///
-/// Anyone can write any address on a packet, and a network can lead the answer astray. But Tailscale lets nothing out of
-/// its tunnel that was not encrypted by the computer with that address.
+/// Anyone can write any address on a packet, and a network can lead the answer astray. But only someone in the tailnet
+/// gets a packet out of Tailscale's tunnel, and nearly always only with an address of their own. The exit node that this
+/// computer uses may send from any address, and a device with routes from all of those, so whoever runs one is trusted.
 pub fn Own.has(o: Own, a: std.sys.SocketAddr, through: u32, account: i64) -> bool needs { bd.native.Routes } {
     let .V4 { ip, .. } = a else { return false }
     if account == 0 || o.account != account || !is_one(ip) || !o.ips.contains(ip) { return false }

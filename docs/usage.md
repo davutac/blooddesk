@@ -63,10 +63,12 @@ type a computer's Tailscale name or address.
   - Whoever uses one of those devices gets in, also with another user account on it. So does everyone whose traffic it
     passes on under its own address, which a router can be set up to do. Turn it on only if that is fine for every device
     in your account.
+  - It also takes the people in your tailnet for people you trust. Whoever runs the
+    [exit node](https://tailscale.com/docs/features/exit-nodes) that this computer uses could pass for one of your devices.
   - Devices of other people, also those shared with you, still need the password. So do devices with a
     [tag](https://tailscale.com/docs/features/tags), because they belong to nobody, and all of them if this computer has one.
-  - A device you have just added or removed is usually known within half a minute. Turning the setting off does not end a
-    visit that is already running.
+  - A device you have just added or removed is usually known within half a minute, or three minutes if the connection to
+    Tailscale's servers has just been lost. Turning the setting off does not end a visit that is already running.
   - Everyone needs the password when it is not certain whose device it is: while Tailscale does not answer, while it
     cannot reach its own servers, and while another VPN on this computer uses addresses that start with 100.64 to 100.127 too.
 - **Subnet routers.** If one on your own network lets the tailnet into it, whoever comes that way has the

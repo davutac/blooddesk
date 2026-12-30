@@ -275,7 +275,7 @@ priv struct Caller {
     again: [u8; 32]
     lock: bd.password.Lock
     secret: Secret
-    /// The number of the interface their hello came in on. What only they can read now, they sent there.
+    /// The number of the interface their hello came in on.
     through: u32 = 0
     reply: std.bytes.Bytes
     until_us: u64
