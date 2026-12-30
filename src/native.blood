@@ -308,6 +308,9 @@ pub shareable extern service Native {
     /// Sets the virtual monitor up or removes it. Waits for an administrator to allow it, and answers 0
     /// or the system's error.
     fn monitor_setup(on: u32) -> u32 = "bd_monitor_setup";
+    /// Asks for the virtual monitor without waiting for it. 0: there is none now, 1: not yet, 2: the desktop is on it.
+    fn monitor_ask(w: u32, h: u32, hz: u32) -> i32 = "bd_monitor_ask";
+    /// Asks for it and waits, for up to four seconds. 1: the desktop is on it.
     fn monitor_show(w: u32, h: u32, hz: u32) -> i32 = "bd_monitor_show";
     /// Switches the virtual monitor to HDR or back. Real ones are the owner's business.
     fn monitor_hdr(on: u32) = "bd_monitor_hdr";

@@ -681,6 +681,10 @@ uint32_t bd_monitor_setup(uint32_t on) {
     (void)on;
     return 1;
 }
+int32_t bd_monitor_ask(uint32_t w, uint32_t h, uint32_t hz) {
+    (void)w, (void)h, (void)hz;
+    return 0;
+}
 int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz) {
     (void)w, (void)h, (void)hz;
     return 0;

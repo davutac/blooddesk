@@ -68,13 +68,18 @@ test "why nothing happens over there" {
     }
 }
 
+/// A visit that has just begun.
+priv fn fresh() -> Session needs { bd.native.Native, std.sys.Random } fails { bd.crypt.HandshakeError, std.os.Errno } {
+    let me = bd.crypt.Identity.from_seed([7; 32])
+    let a = bd.crypt.Answer { session: 1, identity: me.public, salt: [0; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Open, name: "Attic" }
+    let (_reply, keys) = bd.crypt.accept(bd.crypt.offer()?.packet, me, a)?
+    let bd.crypt.Keys { opener, .. } = move keys
+    Session { session: 1, opener: move opener, host: "Attic", heard_us: 1, fps: 60 }
+}
+
 test "news about the host neither cuts the counting short nor hides the numbers" {
     provide { std.sys.Host, bd.native.Native } {
-        let me = bd.crypt.Identity.from_seed([7; 32])
-        let a = bd.crypt.Answer { session: 1, identity: me.public, salt: [0; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Open, name: "Attic" }
-        let (_reply, keys) = bd.crypt.accept(bd.crypt.offer()?.packet, me, a)?
-        let bd.crypt.Keys { opener, .. } = move keys
-        let s = Session { session: 1, opener: move opener, host: "Attic", heard_us: 1, fps: 60 }
+        let s = fresh()?
         let seat = Seat.new(1)
         defer seat.close()
         seat.stats.store(true, .Release)
@@ -143,6 +148,81 @@ test "a visitor remembers how to wake the computer, also after the first visit" 
             // Nothing at all where this computer is on no network.
             let cards = std.enc.hex_str(bd.wake.mine())
             assert within(8_000) { bd.config.load_viewer(home).known.map({ k => k.cards.clone() }) == [cards.clone()] }
+        }
+    }
+}
+
+test "only a computer that was visited by name says how to wake it, and only once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let book = Book.new("Ann", .None, bd.config.ViewerConfig {}, .None)
+        defer book.close()
+        let seat = Seat.new(1)
+        defer seat.close()
+        let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?
+        defer sock.close()
+        let (one, two): (Vec<u8>, Vec<u8>) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2])
+        let s = fresh()?
+        Session.on_message(mut s, seat, book, sock, .Cards(one.clone()))
+        // It has not let anyone in yet.
+        assert s.cards.is_empty()
+        s.phase = .In
+        Session.on_message(mut s, seat, book, sock, .Cards(Vec.filled(bd.wake.SAID_MAX + 6, 2)))
+        assert s.cards.is_empty()
+        Session.on_message(mut s, seat, book, sock, .Cards(one.clone()))
+        Session.on_message(mut s, seat, book, sock, .Cards(two))
+        assert s.cards == "020000000001"
+        let coded = fresh()?
+        coded.phase = .In
+        coded.invited_from = .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 9))
+        Session.on_message(mut coded, seat, book, sock, .Cards(one))
+        assert coded.cards.is_empty()
+    }
+}
+
+@tag("video")
+test "whoever waits for a display holds up nobody, and gets in once it is there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
+        let desk = bd.host.Desk.new(move config, "Attic")
+        defer desk.close()
+        let (ann, bob) = (Book.new("Ann", .None, bd.config.ViewerConfig {}, .None), Book.new("Bob", .None, bd.config.ViewerConfig {}, .None))
+        defer ann.close()
+        defer bob.close()
+        let (one, two) = (Seat.new(1), Seat.new(2))
+        defer one.close()
+        defer two.close()
+        scope {
+            // Longer than a viewer waits for a host that says nothing.
+            let served = fork {
+                let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true, dawn_us: SILENCE_US + 1_500_000 })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert within(8_000) { desk.status.with { st => st.port != 0 } }
+            let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+            let order = Order { to: "127.0.0.1:$port", password: .Some(password), hidden: true, measure: true }
+            one.begin(order)
+            let first = fork { one.serve(ann) }
+            defer first.join_ok()
+            defer one.leave()
+            two.begin(order)
+            let second = fork { two.serve(bob) }
+            defer second.join_ok()
+            assert !within(1_500) { !names(desk).is_empty() }
+            // Somebody else gets an answer at once.
+            let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?
+            defer sock.close()
+            let ears = bd.link.Ears.open(sock.main)?
+            defer ears.close()
+            let (stop, asked_us) = (Atomic.new(false), bd.link.now_us())
+            assert greet(stop, sock, mut ears, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)).is_some()
+            assert bd.link.now_us() < asked_us + 1_000_000
+            // One of the two has had enough, and does not come in later.
+            two.leave()
+            assert within(12_000) { frames(one) > 5 }
+            assert names(desk) == ["Ann"]
+            assert !within(600) { names(desk) != ["Ann"] }
         }
     }
 }

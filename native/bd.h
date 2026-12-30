@@ -188,7 +188,8 @@ int32_t bd_is_bare(void);                             // 1: no monitor is attach
 // A virtual monitor for computers without one, which then draw at the full rate and in any size.
 uint32_t bd_monitor_state(void);
 uint32_t bd_monitor_setup(uint32_t on);               // asks for an administrator, and waits. 0, or the system's error
-int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz); // 1: the desktop is on it now
+int32_t bd_monitor_ask(uint32_t w, uint32_t h, uint32_t hz); // does not wait. 0: there is none now, 1: not yet, 2: the desktop is on it. Until bd_monitor_hide
+int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz); // asks and waits. 1: the desktop is on it now
 void bd_monitor_hdr(uint32_t on);                     // switches that one to HDR or back, never a real one
 void bd_monitor_hide(void);                           // soon after. Showing it again before that keeps it
 // Windows hides administrator prompts and the lock screen from ordinary programs. A helper with the

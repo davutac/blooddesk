@@ -63,11 +63,26 @@ test "a virtual monitor makes room for a real one" {
 }
 
 test "the virtual monitor comes up for a visitor only where there is no other one" {
-    assert is_unlit(1, 1) && is_unlit(1, 0)
-    // Right after a start there can be no display at all, and then Windows does not say.
-    assert is_unlit(-1, 0)
-    // Someone's monitor, or a moment in which the system cannot tell.
-    assert !is_unlit(0, 1) && !is_unlit(0, 0) && !is_unlit(-1, 1)
+    // Without a monitor, whatever Windows makes of that.
+    for (displays, encodes) in [(0u64, false), (1, false), (0, true), (1, true)] { assert Sight.is_dim(Sight { bare: 1, displays, encodes }) }
+    // It does not say so without a display, even if the chip has an encoder, nor at the sign-in screen.
+    assert Sight.is_dim(Sight { bare: -1, displays: 0, encodes: true }) && Sight.is_dim(Sight { bare: -1, displays: 1, encodes: false })
+    // Someone's monitor, or a moment in which the system cannot tell and all is well.
+    assert !Sight.is_dim(Sight { bare: 0, displays: 1, encodes: false }) && !Sight.is_dim(Sight { bare: 0, displays: 0, encodes: false })
+    assert !Sight.is_dim(Sight { bare: -1, displays: 1, encodes: true })
+}
+
+test "a visitor waits until there is a display with an encoder" {
+    for bare in [1i32, -1] {
+        // The monitor is there, but the driver is not, or the other way round.
+        assert !Sight.is_ready(Sight { bare, displays: 1, encodes: false }, true)
+        assert !Sight.is_ready(Sight { bare, displays: 0, encodes: true }, false)
+        assert Sight.is_ready(Sight { bare, displays: 1, encodes: true }, true)
+    }
+    // This is still the display that Windows makes up.
+    assert !Sight.is_ready(Sight { bare: 1, displays: 1, encodes: true }, false)
+    // At the sign-in screen nobody says which one it is.
+    assert Sight.is_ready(Sight { bare: -1, displays: 1, encodes: true }, false)
 }
 
 test "a moment without any picture changes nothing" {
@@ -221,8 +236,9 @@ test "what a visitor does not want stays off, also the next time" {
         defer desk.close()
         let attic = std.enc.hex_str(bd.crypt.Identity.from_seed(seed).public)
         scope {
+            // They say so while they still wait for a display.
             let served = fork {
-                let r: Option<()> = try run(desk, HERE)
+                let r: Option<()> = try run(desk, Options { dawn_us: 400_000, ..HERE })
                 r.is_some()
             }
             defer { let _ = served.join_ok() }

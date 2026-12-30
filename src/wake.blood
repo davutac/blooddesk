@@ -6,6 +6,8 @@ namespace bd.wake
 const CARD: u64 = 6
 /// More cards than that say nothing about where to find a computer.
 const CARDS_MAX: u64 = 4
+/// The most that a host says about its cards.
+pub const SAID_MAX: u64 = CARD * CARDS_MAX
 /// Nobody listens there, which is what everyone uses for this.
 const PORT: u32 = 9
 

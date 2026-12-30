@@ -1202,7 +1202,7 @@ pub fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
     }
 }
 
-priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, m: bd.wire.Msg) needs { bd.native.System } {
+pub fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, m: bd.wire.Msg) needs { bd.native.System } {
     match m {
         .Refused { why, tries_left } => s.phase = .Refused { why, left: tries_left }
         .Welcome { os, displays, .. } => {
@@ -1278,8 +1278,10 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
         .TerminalSeen { number, bytes } => seat.terminal(number) { mut p => p.reach(bytes) }
         .TerminalOver { number, why } => seat.terminal(number) { mut p => p.end(why) }
         .Cards(raw) => {
+            // Said once, to someone who is in and did not come with a code. Each new one would be written down.
+            if !(s.phase is .In) || s.invited_from.is_some() || !s.cards.is_empty() || raw.len() > bd.wake.SAID_MAX { return }
             let cards = std.enc.hex_str(bd.wake.clean(raw))
-            if cards.is_empty() || cards == s.cards { return }
+            if cards.is_empty() { return }
             s.cards = cards.clone()
             let whom = seat.whom.with { w => w.clone() }
             if book.prefs.with({ p => p.about(whom).cards }) != cards { book.change { mut p => p.note(whom) { mut k => k.cards = cards.clone() } } }

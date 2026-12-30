@@ -47,10 +47,10 @@ with Tab and press Enter. You can also type a computer name or IP address and pr
 address under your own computer's name to copy it. If several are shown, each copies separately.
 
 **Waking.** A computer under "Recent connections" that sleeps can be woken from here (Wake-on-LAN). Hover over it and
-click Wake. BloodDesk calls it every 5 seconds until it is back under "On this network", for up to 90 seconds.
+click Wake. BloodDesk calls it every 5 seconds until it finds it again or a visit to it begins, for up to 90 seconds.
 
 - The button is there once you have visited that computer by name or address, with a version on both sides that knows
-  about waking. During the visit it says which hardware addresses its network cards have, and your computer remembers them.
+  about waking, and while your computer remembers an address of it. During the visit it says which hardware addresses its network cards have, and your computer remembers them.
   Visitors with a code never get them.
 - Both have to be on the same network. Tailscale and the internet do not carry the call.
 - The computer has to allow it. On a Mac that is "Wake for network access" in System Settings, under Energy or in the
@@ -272,9 +272,9 @@ a monitor takes the size that suits your screen by itself. Changing it needs the
 
 **Virtual monitor.** Windows draws only 12 to 28 pictures a second for a computer without a monitor.
 Settings there offers a virtual one: it appears when someone visits, in the size of their screen, and
-goes away seconds after they leave, or once a real monitor is connected. A computer that was started without a
-monitor may need it to be visited at all, because Windows may not use the graphics chip until then. Until a visit
-needs it, Windows does not see a second graphics adapter. Turning it on installs BloodDesk's own display driver, so Windows
+goes away seconds after they leave, or once Windows reports that a real monitor is connected. A computer that was
+started without a monitor may need it to be visited at all, because Windows may not use the graphics chip until then.
+The first visitor waits for it for up to 12 seconds. Until a visit needs it, Windows does not see a second graphics adapter. Turning it on installs BloodDesk's own display driver, so Windows
 asks for an administrator. The driver is not signed by a company. BloodDesk makes a certificate for it
 on that computer, has Windows trust it, and throws the key away, so nothing else can be signed with it.
 Turning it off removes the driver and the certificate. `blooddesk monitor on` and `off` do the same.
