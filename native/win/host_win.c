@@ -1148,7 +1148,8 @@ static BOOL duplicate(Source *s) {
         s->copy = NULL;
         return FALSE;
     }
-    s->seen = FALSE, s->since = bd_clock_us();
+    // It may well have pictures now, even if the last one had none.
+    s->seen = s->by_hand = FALSE, s->since = bd_clock_us();
     DXGI_OUTDUPL_DESC d;
     IDXGIOutputDuplication_GetDesc(s->copy, &d);
     s->turn = d.Rotation, s->mode_w = d.ModeDesc.Width, s->mode_h = d.ModeDesc.Height, s->deep = d.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
