@@ -87,6 +87,8 @@ pub struct HostConfig {
     /// Lets the computers that are signed in to this Tailscale account in without a password, over the tailnet, as
     /// `bd.tailnet.There.account`. 0: none. Someone else may sign in to Tailscale here, and theirs are not meant.
     pub own_account: i64 = 0
+    /// Lets everyone else in the tailnet of that account in as well.
+    pub whole_tailnet: bool = false
     /// What someone new may do, as `bd.wire.ALLOW_*`.
     pub allow: u8 = bd.wire.ALLOW_USUAL
     /// Which monitors someone new may see.

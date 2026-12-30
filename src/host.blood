@@ -141,7 +141,7 @@ pub struct Desk {
     pub kept: Atomic<bool>
     /// Other computers here that look for company.
     pub askers: std.sync.Mutex<bd.discover.Askers>
-    /// Which computers on the tailnet are the owner's, while those need no password.
+    /// Which computers on the tailnet are the owner's and which are not, while some of them need no password.
     own: std.sync.Mutex<bd.tailnet.Own>
     mail: std.sync.Mutex<Mail>
     lookup: std.sync.Mutex<Lookup>
@@ -533,7 +533,7 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
 /// Without an answer nobody is known to be theirs, whoever was before.
 fn Desk.learn(desk: Desk, own: Option<bd.tailnet.Own>) { desk.own.with { mut o => o = own.clone() ?? bd.tailnet.Own {} } }
 
-/// Keeps asking Tailscale which computers are the owner's, as long as those need no password. Tailscale may take a
+/// Keeps asking Tailscale whose the computers there are, as long as some of them need no password. Tailscale may take a
 /// moment to answer, so `serve` must not ask it.
 priv fn know_own(desk: Desk) needs { bd.native.System } {
     let next_us: u64 = 0
@@ -812,11 +812,11 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
 
 /// What someone from there has to show right now, and what that is checked against. Their hello came in on `through`.
 priv fn Server.door(s: Server, desk: Desk, from: std.sys.SocketAddr, invited: bool, through: u32) -> (bd.password.Lock, Secret) needs { bd.native.Native, bd.native.Routes } {
-    let (open_lan, account, chosen) = desk.config.with { c =>
-        (c.open_lan, c.own_account, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
+    let (open_lan, account, whole, chosen) = desk.config.with { c =>
+        (c.open_lan, c.own_account, c.whole_tailnet, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
     }
     // The owner has let an invited visitor in already.
-    let open = invited || open_lan && is_local(from) || desk.own.with({ o => o.has(from, through, account) })
+    let open = invited || open_lan && is_local(from) || desk.own.with({ o => o.has(from, through, account, whole) })
     let lock: bd.password.Lock = if open { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
     (lock, chosen ?? s.rotating)
 }

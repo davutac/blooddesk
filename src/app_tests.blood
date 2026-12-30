@@ -260,6 +260,24 @@ test "a server of one's own is kept with its key, and codes typed here lead ther
     }
 }
 
+test "who needs no password on the tailnet is kept, and holds for visitors at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
+            defer desk.close()
+            let a = App { name: "One", page: .Settings, account: 7 }
+            for (account, whole) in [(7i64, false), (7, true), (7, false), (7, true), (0, false)] {
+                a.open_tailnet(desk, .Some("/home"), account, whole)
+                let saved = bd.config.load_host("/home")
+                assert saved.own_account == account && saved.whole_tailnet == whole
+                assert desk.config.with { c => c.own_account == account && c.whole_tailnet == whole }
+                a.choices = Choices.of(saved)
+                assert a.opens_tailnet() == (account != 0) && a.choices.whole_tailnet == whole
+            }
+        }
+    }
+}
+
 test "Windows gets no title bar from the toolkit, because ours is there" {
     for own_buttons in [false, true] {
         let a = App { name: "x", own_buttons }

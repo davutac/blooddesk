@@ -37,13 +37,16 @@ struct Tailnet {
 
 @derive(std.Json)
 struct Node {
+    /// Its name with that of its tailnet, and a dot at the end.
+    @std.Json(rename: "DNSName")
+    name: str = ""
     @std.Json(rename: "OS")
     os: str = ""
     @std.Json(rename: "Online")
     online: bool = false
     @std.Json(rename: "UserID")
     owner: i64 = 0
-    /// Whoever shared it with this tailnet, if that is somebody else.
+    /// Whoever shared it with this tailnet, if that is not its owner.
     @std.Json(rename: "AltSharerUserID")
     sharer: i64 = 0
     /// It is only here because something was shared with its owner.
@@ -94,6 +97,8 @@ pub struct Own {
     /// The address of this one, by the same answer.
     at: u32 = 0
     ips: Vec<std.sys.Ipv4Addr> = []
+    /// All others in the same tailnet.
+    rest: Vec<std.sys.Ipv4Addr> = []
 }
 
 /// Whether a BloodDesk may be running there now.
@@ -105,6 +110,12 @@ priv fn Node.may_share(n: Node) -> bool {
 /// Whether it belongs to a person. One with a tag does not, although Tailscale still says who added it.
 priv fn Node.is_personal(n: Node) -> bool {
     n.owner != 0 && n.sharer == 0 && !n.guest && (if n.tags is .Some(all) { all.is_empty() } else { true })
+}
+
+/// Whether it belongs to the tailnet whose names end with `suffix`. One that was shared with it from another keeps the
+/// name it has there, and Tailscale only says who shared it if that was not its owner.
+priv fn Node.is_in(n: Node, suffix: str) -> bool {
+    !suffix.is_empty() && n.name.ends_with(".$suffix.") && n.sharer == 0 && !n.guest
 }
 
 priv fn Node.ipv4(n: Node) -> Option<std.sys.Ipv4Addr> {
@@ -120,9 +131,10 @@ priv fn Node.ipv4(n: Node) -> Option<std.sys.Ipv4Addr> {
 priv fn Said.account(s: Said) -> i64 {
     let me: view Node = s.me ?? return 0
     if !me.is_personal() { return 0 }
-    let suffix = if s.tailnet is .Some(t) { t.suffix.clone() } else { "" }
-    (std.bytes.load_u64_le(std.crypto.sha256(std.bytes.of_str("${me.owner} $suffix")), 0) >> 1).to_i64()
+    (std.bytes.load_u64_le(std.crypto.sha256(std.bytes.of_str("${me.owner} ${s.suffix()}")), 0) >> 1).to_i64()
 }
+
+priv fn Said.suffix(s: Said) -> str { if s.tailnet is .Some(t) { t.suffix.clone() } else { "" } }
 
 /// What Tailscale said, if it is running.
 priv fn said_of(text: str) -> Option<Said> {
@@ -144,17 +156,20 @@ pub fn read(text: str) -> Option<There> {
     .Some(out)
 }
 
-/// The computers that belong to whoever is signed in here, by what Tailscale said. These get in without a password, so
-/// in any doubt there are none. Nothing if Tailscale cannot say, also while it does not hear which ones were removed.
+/// The computers that belong to whoever is signed in here, and the others in the tailnet, by what Tailscale said. These
+/// may get in without a password, so in any doubt there are none. Nothing if Tailscale cannot say, also while it does not
+/// hear which ones were removed.
 pub fn read_own(text: str) -> Option<Own> {
     let said = said_of(text)?
     let me: view Node = said.me?
     if !me.online { return .None }
     let out = Own { at: me.ipv4()?.bits(), account: said.account() }
     if out.account == 0 { return .Some(out) }
+    let suffix = said.suffix()
     let .Some(others) = said.others else { return .Some(out) }
     others.for_each { _key, n =>
-        if n.owner == me.owner && n.is_personal() && n.ipv4() is .Some(ip) { out.ips.push(ip) }
+        let .Some(ip) = n.ipv4() else { return }
+        if n.owner == me.owner && n.is_personal() { out.ips.push(ip) } else if n.is_in(suffix) { out.rest.push(ip) }
     }
     .Some(out)
 }
@@ -179,14 +194,15 @@ pub fn has(a: std.sys.SocketAddr) -> bool needs { bd.native.Native, bd.native.Ro
 }
 
 /// Whether a packet from there, which came in on the interface `through`, was sent by one of them, and they are of
-/// `account`.
+/// `account`. With `whole`, anyone else in the same tailnet will do.
 ///
 /// Anyone can write any address on a packet, and a network can lead the answer astray. But only someone in the tailnet
 /// gets a packet out of Tailscale's tunnel, and nearly always only with an address of their own. The exit node that this
 /// computer uses may send from any address, and a device with routes from all of those, so whoever runs one is trusted.
-pub fn Own.has(o: Own, a: std.sys.SocketAddr, through: u32, account: i64) -> bool needs { bd.native.Routes } {
+pub fn Own.has(o: Own, a: std.sys.SocketAddr, through: u32, account: i64, whole: bool) -> bool needs { bd.native.Routes } {
     let .V4 { ip, .. } = a else { return false }
-    if account == 0 || o.account != account || !is_one(ip) || !o.ips.contains(ip) { return false }
+    if account == 0 || o.account != account || !is_one(ip) { return false }
+    if !o.ips.contains(ip) && !(whole && o.rest.contains(ip)) { return false }
     through != 0 && through == bd.native.Routes.tunnel(o.at)
 }
 
@@ -198,7 +214,7 @@ pub fn look() -> Option<There> needs { bd.native.Native, bd.native.Routes, std.s
     if bd.native.Routes.tailnet() == 0 { .None } else { read(ask(ANSWER_US)) }
 }
 
-/// Asks Tailscale which computers belong to whoever is signed in here.
+/// Asks Tailscale which computers belong to whoever is signed in here, and who else is in the tailnet.
 pub fn look_own() -> Option<Own> needs { bd.native.Native, bd.native.Routes, std.sys.Clock, std.sys.Process } {
     if bd.native.Routes.tailnet() == 0 { .None } else { read_own(ask(ANSWER_US)) }
 }

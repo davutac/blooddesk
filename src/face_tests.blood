@@ -419,7 +419,7 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .Go { .. } => s.push("go")
                 .ChangeOwn => s.push("change")
                 .RevealDraft => s.push("reveal")
-                .OpenTailnet { account } => s.push("open tailnet to $account")
+                .OpenTailnet { account, whole } => s.push("open tailnet to $account${if whole { " and everyone" } else { "" }}")
                 .ChangeServer => s.push("change server")
                 .SaveServer => s.push("save server")
                 .GoOn { .. } => s.push("confirm")
@@ -1202,8 +1202,9 @@ test "the settings are one column in the middle, however wide the window is" {
     }
 }
 
-test "the owner's Tailscale devices are only spoken of where there is a tailnet, or to turn that off again" {
+test "Tailscale is only spoken of where there is a tailnet, or to turn that off again" {
     let row = cards_id().child("sharing").child("own")
+    let whom = cards_id().child("sharing").child("whom").child("whom").child("over")
     // The last one is on, but for somebody else's.
     for (account, own_account, on) in [(0i64, 0i64, false), (7, 0, false), (0, 7, true), (7, 7, true), (8, 7, false)] {
         let a = bd.app.App { name: "Study", page: .Settings, sharing: .On, width: MIN_W, height: HEIGHT, account }
@@ -1216,8 +1217,24 @@ test "the owner's Tailscale devices are only spoken of where there is a tailnet,
         assert w.rect_of(row).is_some() == shown
         if shown {
             let said = w.a11y.speak(row)
-            assert said.starts_with("No password for your Tailscale devices") && said.ends_with(", checked") == on
+            assert said.starts_with("No password on Tailscale") && said.ends_with(", checked") == on
             assert press(a, row, .None, .None) == "open tailnet to ${if on { 0 } else { account }}"
+        }
+        // Whom that means can only be chosen while it is on, and stays with the account it is on for.
+        assert w.rect_of(whom).is_some() == on
+        for whole in [false, true] {
+            a.choices.whole_tailnet = whole
+            let w = ui.Scene.open<bd.app.Msg>(2_048, MIN_W, HEIGHT)
+            w.prefer(.Instant)
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+            assert !shown || w.a11y.speak(row).contains("Anyone on your Tailscale network") == (on && whole)
+            // Turning it on again never means more than one's own.
+            assert !shown || press(a, row, .None, .None) == "open tailnet to ${if on { 0 } else { account }}"
+            if on {
+                assert press(a, whom.child("Only my devices"), .None, .None) == "open tailnet to $own_account"
+                assert press(a, whom.child("Everyone"), .None, .None) == "open tailnet to $own_account and everyone"
+                assert w.a11y.speak(whom.child(if whole { "Everyone" } else { "Only my devices" })).contains("selected")
+            }
         }
     }
 }
