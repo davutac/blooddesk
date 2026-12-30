@@ -214,7 +214,7 @@ pub fn bytes16(hex: str) -> Option<[u8; 16]> {
 }
 
 /// Who this computer is. A configuration that does not say yet gets a new identity, and has to be saved.
-pub fn HostConfig.identity(mut c: HostConfig) -> bd.crypt.Identity needs { std.sys.Random } fails { std.os.Errno } {
+pub fn HostConfig.identity(mut c: HostConfig) -> bd.crypt.Identity needs { bd.native.Native, std.sys.Random } fails { std.os.Errno } {
     let seed = bytes32(c.seed) ?? bd.crypt.random32()?
     c.seed = std.enc.hex_str(seed)
     bd.crypt.Identity.from_seed(seed)

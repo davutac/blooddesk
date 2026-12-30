@@ -73,7 +73,7 @@ priv fn settings() -> bd.config.HostConfig needs { std.sys.Random } fails { std.
     bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
 }
 
-priv fn choosing() -> bd.config.HostConfig needs { std.sys.Random } fails { std.os.Errno } {
+priv fn choosing() -> bd.config.HostConfig needs { bd.native.Native, std.sys.Random } fails { std.os.Errno } {
     let config = settings()?
     config.chosen = .Some(bd.host.choose("correct horse")?)
     config.use_chosen = true

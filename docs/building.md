@@ -8,7 +8,8 @@
 | Windows 10 or 11, x64 | `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` | `dist\BloodDesk.exe` |
 
 Both need Blood 0.0.28 and Clang 16 or newer. Windows also needs `lld-link`, the MSVC C++ Build Tools
-and a Windows SDK. Run `blood pkg fetch` once before the first build. The Windows version has been tried
+and a Windows SDK. Run `blood pkg fetch` once before the first build. It also gets AWS-LC and Argon2, already built,
+and checks them against the SHA-256 in `package.blood`. The Windows version has been tried
 on Windows 11 with an NVIDIA card, in both directions with a Mac.
 
 With `--release` on macOS and `-Release` on Windows, the scripts also make the files of a release. On
@@ -32,7 +33,7 @@ router pair, use two computers on different networks and follow
 [Over the internet](usage.md#over-the-internet). Confirm that Decline keeps the visitor out, then
 start over with a new code and verify video and disconnect.
 
-After changing `LICENSE` or moving to another version of Blood, run `scripts/notices.sh`. It renews the
+After changing `LICENSE` or moving to another version of Blood or AWS-LC, run `scripts/notices.sh` on a Mac. It renews the
 license notices that every download comes with.
 
 ## The exchange

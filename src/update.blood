@@ -87,12 +87,12 @@ pub fn file_name() -> str { if std.os.target() is .Windows { "BloodDesk-windows-
 ///     blooddesk 1.20.3
 ///     <SHA-256> <size> <file>
 ///     seal <signature of all the lines above>
-pub fn read_list(list: [u8], key: [u8; 32], file: str) -> Option<Release> {
+pub fn read_list(list: [u8], key: [u8; 32], file: str) -> Option<Release> needs { bd.native.Native } {
     let text = std.text.from_utf8_slice(list) catch { _ => return .None }
     let at = text.find(SEAL) catch { _ => return .None }
     let signed = text[0..at + 1].clone()
     let seal = std.enc.hex_decode_vec(text[at + SEAL.len()..].trim()) catch { _ => return .None }
-    if seal.len() != 64 || std.crypto.ed25519_verify_bytes(key, std.bytes.of_str(signed), seal) != .Valid { return .None }
+    if seal.len() != 64 || !bd.awslc.ed25519_verify(key, std.bytes.of_str(signed), seal) { return .None }
     let lines = signed.lines()
     let head = lines[0].split(" ")
     if head.len() != 2 || head[0] != "blooddesk" || numbers(head[1]).is_none() { return .None }
@@ -120,7 +120,7 @@ pub fn look() -> News needs { bd.native.Native } {
 }
 
 /// Whether `data` is the file that was released.
-pub fn Release.is_it(r: Release, data: [u8]) -> bool { data.len() == r.size && std.enc.hex_str(std.crypto.sha256(data)) == r.sum }
+pub fn Release.is_it(r: Release, data: [u8]) -> bool needs { bd.native.Native } { data.len() == r.size && std.enc.hex_str(bd.awslc.sha256(data)) == r.sum }
 
 /// Puts a release where this program is, which goes on as it was until it ends. Answers what went wrong, if
 /// anything did, and then nothing has changed.

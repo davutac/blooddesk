@@ -584,7 +584,7 @@ priv fn no_room(why: bd.code.Trouble, server: str) -> Parting {
 }
 
 /// Check the complete invite before consulting a router or sending any traffic.
-priv fn verify(book: Book, raw: [u8]) -> std.Result<bd.p2p.Invite, Parting> needs { std.sys.Clock } {
+priv fn verify(book: Book, raw: [u8]) -> std.Result<bd.p2p.Invite, Parting> needs { bd.native.Native, std.sys.Clock } {
     let .Some(invite) = bd.p2p.read_invite(raw) else {
         return .Err(Parting { title: "These versions don’t match", text: "Update BloodDesk on both computers." })
     }

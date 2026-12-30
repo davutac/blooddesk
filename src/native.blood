@@ -376,6 +376,19 @@ pub shareable extern service Native {
     fn tab(what: u32, at: TabAt, name: [u8]) -> u32 = "bd_tab";
     /// This one closes now, and becomes the tab that `tab` was last told about.
     fn window_fold(window: u32) = "bd_window_fold";
+    // The cryptography, for `bd.awslc`, which has the lengths right.
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "bd_sha256";
+    fn hmac(key: [u8], data: [u8], mut out: [u8]) -> i32 = "bd_hmac";
+    fn hkdf(key: [u8], info: [u8], mut out: [u8]) -> i32 = "bd_hkdf";
+    fn x25519_public(secret: [u8], mut out: [u8]) -> i32 = "bd_x25519_public";
+    fn x25519(secret: [u8], peer: [u8], mut out: [u8]) -> i32 = "bd_x25519";
+    fn ed25519_public(seed: [u8], mut out: [u8]) -> i32 = "bd_ed25519_public";
+    fn ed25519_sign(seed: [u8], data: [u8], mut out: [u8]) -> i32 = "bd_ed25519_sign";
+    fn ed25519_verify(key: [u8], data: [u8], signature: [u8]) -> i32 = "bd_ed25519_verify";
+    fn argon2id(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, mut out: [u8]) -> i32 = "bd_argon2id";
+    fn seal(key: [u8], nonce: [u8], open: [u8], data: [u8], mut out: [u8]) -> i32 = "bd_seal";
+    fn open(key: [u8], nonce: [u8], open: [u8], sealed: [u8], mut out: [u8]) -> i32 = "bd_open";
+    fn same(a: [u8], b: [u8]) -> i32 = "bd_same";
 }
 
 /// Tests can substitute the two endpoints' own routes without consulting the test machine.

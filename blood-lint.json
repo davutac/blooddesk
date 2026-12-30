@@ -1,1 +1,1 @@
-{"allow": ["silent_catch", "silent_try_discard", "empty_catch_swallow"]}
+{"allow": ["silent_catch", "silent_try_discard", "empty_catch_swallow"], "affine": ["bd.crypt.Sealer"]}

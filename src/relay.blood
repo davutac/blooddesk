@@ -31,7 +31,7 @@ pub fn Client.start(mut c: Client, server: std.sys.SocketAddr, key: str, secret:
 
 pub fn Client.stop(mut c: Client) { c = Client {} }
 
-pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> ()) {
+pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> ()) needs { bd.native.Native } {
     let .Some(server) = c.server else { return }
     if now < c.due_us { return }
     c.due_us = now + RETRY_US
@@ -39,7 +39,7 @@ pub fn Client.tick(mut c: Client, now: u64, send: |std.sys.SocketAddr, [u8]| -> 
     b.push_str(JOIN)
     b.push_bytes(c.secret)
     b.push_bytes(c.cookie)
-    b.push_bytes(std.crypto.hmac_sha256(std.bytes.of_str(c.key), b.view_range(0, b.len()).to_vec()))
+    b.push_bytes(bd.awslc.hmac(std.bytes.of_str(c.key), b.view_range(0, b.len()).to_vec()))
     send(server, b)
 }
 

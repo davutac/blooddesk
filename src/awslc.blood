@@ -1,0 +1,84 @@
+/// The cryptography of `native/crypt.c`: AWS-LC, and the Argon2 of its authors. BloodDesk uses
+/// this instead of `std.crypto`, which nobody has audited. Only the tests use that one, to compare the two.
+namespace bd.awslc
+
+const TAG: u64 = 16
+
+pub fn sha256(data: [u8]) -> [u8; 32] needs { bd.native.Native } {
+    let out: [u8; 32] = [0; 32]
+    assert bd.native.Native.sha256(data, mut out) == 1
+    out
+}
+
+/// HMAC-SHA256, which is also how HKDF extracts: with the salt as the key.
+pub fn hmac(key: [u8], data: [u8]) -> [u8; 32] needs { bd.native.Native } {
+    let out: [u8; 32] = [0; 32]
+    assert bd.native.Native.hmac(key, data, mut out) == 1
+    out
+}
+
+/// How HKDF-SHA256 expands.
+pub fn expand(key: [u8; 32], info: str) -> [u8; 32] needs { bd.native.Native } {
+    let out: [u8; 32] = [0; 32]
+    assert bd.native.Native.hkdf(key, info, mut out) == 1
+    out
+}
+
+pub fn x25519_public(secret: [u8; 32]) -> [u8; 32] needs { bd.native.Native } {
+    let out: [u8; 32] = [0; 32]
+    assert bd.native.Native.x25519_public(secret, mut out) == 1
+    out
+}
+
+/// Nothing when `peer` is one of the points that give everybody the same.
+pub fn x25519(secret: [u8; 32], peer: [u8; 32]) -> Option<[u8; 32]> needs { bd.native.Native } {
+    let out: [u8; 32] = [0; 32]
+    if bd.native.Native.x25519(secret, peer, mut out) == 1 { .Some(out) } else { .None }
+}
+
+pub fn ed25519_public(seed: [u8; 32]) -> [u8; 32] needs { bd.native.Native } {
+    let out: [u8; 32] = [0; 32]
+    assert bd.native.Native.ed25519_public(seed, mut out) == 1
+    out
+}
+
+pub fn ed25519_sign(seed: [u8; 32], data: [u8]) -> [u8; 64] needs { bd.native.Native } {
+    let out: [u8; 64] = [0; 64]
+    assert bd.native.Native.ed25519_sign(seed, data, mut out) == 1
+    out
+}
+
+/// Never for a `key` that anyone can sign for.
+pub fn ed25519_verify(key: [u8; 32], data: [u8], signature: [u8]) -> bool needs { bd.native.Native } {
+    bd.native.Native.ed25519_verify(key, data, signature) == 1
+}
+
+/// Whoever calls this has seen to it that the cost is one that Argon2 knows and this computer can bear.
+pub fn argon2id(password: [u8], salt: [u8; 16], mem_kib: u32, iterations: u32) -> [u8; 32] needs { bd.native.Native } {
+    let out: [u8; 32] = [0; 32]
+    assert bd.native.Native.argon2id(password, salt, mem_kib, iterations, mut out) == 1
+    out
+}
+
+/// Whether they are the same, without telling by the time it takes where they differ.
+pub fn same(a: [u8], b: [u8]) -> bool needs { bd.native.Native } { bd.native.Native.same(a, b) == 1 }
+
+/// Adds `data` to `out`, encrypted with AES-256-GCM. `open` is protected with it, but not hidden. No two messages
+/// may have the same nonce and key.
+pub fn seal(key: [u8; 32], nonce: [u8; 12], open: [u8], data: [u8], mut out: std.bytes.Bytes) needs { bd.native.Native } {
+    let at = out.len()
+    out.resize(at + data.len() + TAG, 0)
+    let into = out.slice_mut(at, out.len())
+    assert bd.native.Native.seal(key, nonce, open, data, mut into) == 1
+}
+
+/// Adds what `seal` was given to `out`, or answers that this is not genuine and adds nothing.
+pub fn open(key: [u8; 32], nonce: [u8; 12], open: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> bool needs { bd.native.Native } {
+    if sealed.len() < TAG { return false }
+    let at = out.len()
+    out.resize(at + sealed.len() - TAG, 0)
+    let into = out.slice_mut(at, out.len())
+    let genuine = bd.native.Native.open(key, nonce, open, sealed, mut into) == 1
+    if !genuine { out.resize(at, 0) }
+    genuine
+}

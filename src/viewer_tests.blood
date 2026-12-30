@@ -277,16 +277,18 @@ test "a monitor that is kept from a visitor never reaches them" {
 }
 
 test "a code leads only to the computer that made it, and never to a question for a password" {
-    let me = bd.crypt.Identity.from_seed([4; 32])
-    let a = bd.crypt.Answer { session: 1, identity: me.public, salt: [0; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Open, name: "Attic" }
-    assert matches_invite(me.public, a)
-    for lock in [bd.password.Lock.Chosen, .Rotating] {
-        a.lock = lock
+    provide { bd.native.Native } {
+        let me = bd.crypt.Identity.from_seed([4; 32])
+        let a = bd.crypt.Answer { session: 1, identity: me.public, salt: [0; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Open, name: "Attic" }
+        assert matches_invite(me.public, a)
+        for lock in [bd.password.Lock.Chosen, .Rotating] {
+            a.lock = lock
+            assert !matches_invite(me.public, a)
+        }
+        a.lock = .Open
+        a.identity = [1; 32]
         assert !matches_invite(me.public, a)
     }
-    a.lock = .Open
-    a.identity = [1; 32]
-    assert !matches_invite(me.public, a)
 }
 
 test "a computer that is not known gets nothing that was copied before the visit" {

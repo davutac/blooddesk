@@ -363,8 +363,8 @@ priv struct Absent {
 
 /// Whether this one is good for `c`, who has to show nothing else then. A password that the owner chose must
 /// still be the same one.
-priv fn Absent.fits(a: Absent, c: Caller, proof: [u8]) -> bool {
-    a.lock == c.lock && (!(a.lock is .Chosen) || a.key == c.secret.key) && std.crypto.ct_eq(proof, bd.crypt.prove(a.again, c.binding))
+priv fn Absent.fits(a: Absent, c: Caller, proof: [u8]) -> bool needs { bd.native.Native } {
+    a.lock == c.lock && (!(a.lock is .Chosen) || a.key == c.secret.key) && bd.awslc.same(proof, bd.crypt.prove(a.again, c.binding))
 }
 
 priv fn Guest.absent(g: Guest) -> Absent {
@@ -477,12 +477,12 @@ pub fn short_name(full: str) -> str {
 }
 
 /// Turns a password the owner chose into what is kept of it.
-pub fn choose(password: str) -> bd.config.Chosen needs { std.sys.Random } fails { std.os.Errno } {
+pub fn choose(password: str) -> bd.config.Chosen needs { bd.native.Native, std.sys.Random } fails { std.os.Errno } {
     let s = make_secret(password)?
     bd.config.Chosen { salt: std.enc.hex_str(s.salt), key: std.enc.hex_str(s.key) }
 }
 
-priv fn make_secret(text: str) -> Secret needs { std.sys.Random } fails { std.os.Errno } {
+priv fn make_secret(text: str) -> Secret needs { bd.native.Native, std.sys.Random } fails { std.os.Errno } {
     let salt: [u8; 16] = [0; 16]
     let _ = std.slice.copy_bytes(mut salt, std.sys.Random.bytes(16)?)
     Secret { salt, key: bd.crypt.stretch(text, salt, bd.crypt.KDF_MEM_KIB, bd.crypt.KDF_ITERATIONS) }
@@ -723,7 +723,7 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
     for k in mut s.keepers { k.link.tell(sock, .Bye(.HostEnded)) }
 }
 
-priv fn new_password(desk: Desk) -> Secret needs { std.sys.Random } fails { std.os.Errno } {
+priv fn new_password(desk: Desk) -> Secret needs { bd.native.Native, std.sys.Random } fails { std.os.Errno } {
     let text = bd.password.generate()?
     let secret = make_secret(bd.password.canonical(text, .Rotating))?
     desk.status.with { mut st => st.password = text.clone() }
@@ -896,7 +896,7 @@ priv fn Server.opens(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, p
 
 /// Lets the owner's window look, if it is one.
 priv fn Server.keep(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, proof: [u8]) needs { bd.native.System } {
-    let real = !s.callers[i].link.invited && is_ours(s.callers[i].link.peer) && std.crypto.ct_eq(proof, s.me.vouch(s.callers[i].binding))
+    let real = !s.callers[i].link.invited && is_ours(s.callers[i].link.peer) && bd.awslc.same(proof, s.me.vouch(s.callers[i].binding))
     let .Some(c) = s.callers.try_remove(i) else { return }
     if !real { return }
     if s.keepers.len() >= KEEPERS_MAX { let _ = s.keepers.try_remove(0) }
@@ -982,7 +982,7 @@ priv fn Server.tell_keepers(mut s: Server, desk: Desk, sock: bd.link.Sockets) ne
 
 /// Whose visit this caller goes on with after the connection was lost, if they prove that it was theirs. That
 /// may be before anyone here has noticed.
-priv fn Server.returns(s: Server, i: u64, proof: [u8]) -> Option<Absent> needs { std.sys.Clock } {
+priv fn Server.returns(s: Server, i: u64, proof: [u8]) -> Option<Absent> needs { bd.native.Native, std.sys.Clock } {
     let c: view Caller = s.callers[i]
     if c.link.invited || proof.is_empty() { return .None }
     for g in s.guests {
@@ -1002,7 +1002,7 @@ priv fn Server.judge(s: Server, desk: Desk, i: u64, proof: [u8], decodes: u32, b
     if c.lock is .Open && back.is_none() && !proof.is_empty() { return .Some(.WrongPassword) }
     if !(c.lock is .Open) && back.is_none() {
         if s.guard.is_locked(c.link.peer.ip().text(), bd.link.now_us()) { return .Some(.LockedOut) }
-        if !std.crypto.ct_eq(proof, bd.crypt.prove(c.secret.key, c.binding)) { return .Some(.WrongPassword) }
+        if !bd.awslc.same(proof, bd.crypt.prove(c.secret.key, c.binding)) { return .Some(.WrongPassword) }
     }
     // The password may have changed since they said hello, or now they need one. They start over and see.
     let (lock, secret) = s.door(desk, c.link.peer, c.link.invited, c.through)
@@ -1981,7 +1981,7 @@ priv fn Server.sort_mail(mut s: Server, desk: Desk, now: u64) needs { bd.native.
 }
 
 /// Makes a new rotating password if it is time for one.
-priv fn Server.renew(mut s: Server, desk: Desk) needs { std.sys.Random } fails { std.os.Errno } {
+priv fn Server.renew(mut s: Server, desk: Desk) needs { bd.native.Native, std.sys.Random } fails { std.os.Errno } {
     if desk.rotate.swap(false, .AcqRel) {
         // The owner wants everyone to need the new one, also who lost the connection without anyone knowing yet.
         s.absent.retain { a => !(a.lock is .Rotating) }

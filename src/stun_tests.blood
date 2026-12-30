@@ -33,14 +33,14 @@ pub fn answer(request: [u8], addr: std.sys.SocketAddr, relays: bool = false, key
 }
 
 /// The request that is due, if any.
-priv fn sent(mut c: Client, now: u64) -> Vec<u8> needs { std.sys.Random } {
+priv fn sent(mut c: Client, now: u64) -> Vec<u8> needs { bd.native.Native, std.sys.Random } {
     let out: Vec<u8> = []
     c.tick(now) { to, b => assert to == CLOUD && out.is_empty(); out = b.to_vec() }
     out
 }
 
 test "the answer of the server is read, and a forged or broken one is not" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let c = Client {}
         assert c.is_idle() && !c.pending() && sent(mut c, 0).is_empty()
         c.start(0)
@@ -77,7 +77,7 @@ test "the answer of the server is read, and a forged or broken one is not" {
 }
 
 test "a server of one's own only hears questions with a proof of its key" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let c = Client {}
         c.start(0, "0123456789abcdef")
         c.found(.Some(CLOUD), 0)
@@ -96,7 +96,7 @@ test "a server of one's own only hears questions with a proof of its key" {
 }
 
 test "a server that nobody finds or that never answers does not hold up a visit for long" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let c = Client {}
         c.start(0)
         c.found(.None, 10)
@@ -118,7 +118,7 @@ test "a server that nobody finds or that never answers does not hold up a visit 
 }
 
 test "the port stays open for as long as a code lasts, even if some answers get lost" {
-    provide { std.sys.Random.Live } {
+    provide { bd.native.Native, std.sys.Random.Live } {
         let c = Client {}
         c.start(0)
         c.found(.Some(CLOUD), 0)

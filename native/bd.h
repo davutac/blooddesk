@@ -1,5 +1,6 @@
-// The whole surface between BloodDesk and an operating system. mac/*.m and win/*.c each implement it;
-// everything else, including all handling of untrusted network data, is Blood.
+// The whole surface between BloodDesk and an operating system. mac/*.m and win/*.c each implement it, except for the
+// cryptography at the end, which is crypt.c on both. Everything else, including all handling of untrusted network
+// data, is Blood.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -257,3 +258,19 @@ uint32_t bd_tab(uint32_t what, const BdTabAt *at, const uint8_t *name, size_t le
 void bd_window_fold(uint32_t window);                 // this one closes now, and becomes the tab that bd_tab was last told about
 int32_t bd_window_where(BdPlace *out);                // where the one with the tabs is, or was before it filled the screen. 2: it is maximised
 void bd_window(uint32_t window, uint32_t what);       // BD_MINIMIZE, BD_ZOOM, which also leaves full screen, BD_FILL, which goes there, or BD_RAISE
+
+// The cryptography. Any thread may use it. 1: done, or right. 0: the lengths are wrong or it is not genuine, and `out`
+// is all zeros. HMAC, HKDF and Ed25519 are the ones with SHA-256, SHA-256 and SHA-512.
+int32_t bd_sha256(const uint8_t *data, size_t len, uint8_t *out, size_t out_len);
+int32_t bd_hmac(const uint8_t *key, size_t key_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len);
+int32_t bd_hkdf(const uint8_t *key, size_t key_len, const uint8_t *info, size_t info_len, uint8_t *out, size_t out_len); // only the second half: expand
+int32_t bd_x25519_public(const uint8_t *secret, size_t len, uint8_t *out, size_t out_len);
+int32_t bd_x25519(const uint8_t *secret, size_t len, const uint8_t *peer, size_t peer_len, uint8_t *out, size_t out_len); // 0 also when the peer left us no secret
+int32_t bd_ed25519_public(const uint8_t *seed, size_t len, uint8_t *out, size_t out_len);
+int32_t bd_ed25519_sign(const uint8_t *seed, size_t seed_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len);
+int32_t bd_ed25519_verify(const uint8_t *key, size_t key_len, const uint8_t *data, size_t len, const uint8_t *signature, size_t signature_len);
+int32_t bd_argon2id(const uint8_t *password, size_t len, const uint8_t *salt, size_t salt_len, uint32_t mem_kib, uint32_t iterations, uint8_t *out, size_t out_len);
+// AES-256-GCM. `open` is what is protected but not hidden, and the tag of 16 bytes is at the end of what is sealed.
+int32_t bd_seal(const uint8_t *key, size_t key_len, const uint8_t *nonce, size_t nonce_len, const uint8_t *open, size_t open_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len);
+int32_t bd_open(const uint8_t *key, size_t key_len, const uint8_t *nonce, size_t nonce_len, const uint8_t *open, size_t open_len, const uint8_t *sealed, size_t len, uint8_t *out, size_t out_len);
+int32_t bd_same(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len); // takes as long whether they are or not

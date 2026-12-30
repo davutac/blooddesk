@@ -2155,7 +2155,7 @@ pub fn App.save_server(mut a: App, desk: bd.host.Desk, home: Option<str>) needs 
     }
 }
 
-priv fn App.save_own(mut a: App, desk: bd.host.Desk, home: Option<str>) needs { std.sys.Fs, std.sys.Random } {
+priv fn App.save_own(mut a: App, desk: bd.host.Desk, home: Option<str>) needs { bd.native.Native, std.sys.Fs, std.sys.Random } {
     if !a.choosing || a.draft.text.len() < bd.password.MIN_LEN { return }
     let chosen = bd.host.choose(a.draft.text) catch { _ => { a.trouble = "The password was not saved."; return } }
     a.cancel_draft()
