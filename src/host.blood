@@ -562,6 +562,34 @@ pub fn computer_name() -> str needs { bd.native.Native, std.sys.Env } {
     short_name(std.sys.Env.hostname() ?? "")
 }
 
+/// The name that whoever uses this computer signs in with, or nothing if the system does not say.
+pub fn user_name() -> str needs { std.sys.Env } { std.sys.Env.var(if std.os.target() is .Windows { "USERNAME" } else { "USER" }) ?? "" }
+
+/// What a computer that is being visited gets to know: who is there, and from which computer. Anyone on the network
+/// can ask for `computer`, so the person is not in that. All of it fits into what `bd.wire.printable` leaves.
+pub fn visitor_name(person: str, computer: str) -> str {
+    let who = bd.wire.printable(person).trim().clone()
+    if who.is_empty() || who == computer { return computer.clone() }
+    // Neither gets shorter unless both together are too long, and then the person keeps at least this much.
+    let first: view str = bd.crypt.clip_text(who, 61 - std.num.min(computer.len(), 37))
+    let from: view str = bd.crypt.clip_text(computer, 61 - first.len())
+    "$first ($from)"
+}
+
+/// Only the person in what `visitor_name` made: all but the last parentheses, which may have others in them. An older
+/// version sends its computer's name alone. That stays, except for the end of one like `Study (2)`.
+pub fn person_of(name: str) -> str {
+    if !name.ends_with(")") { return name.clone() }
+    let open: u64 = 0
+    let at = name.len()
+    while at > 0 {
+        at -= 1
+        if name.byte(at) == ')' { open += 1 } else if name.byte(at) == '(' { open -= 1 }
+        if open == 0 { break }
+    }
+    if open == 0 && at > 1 && name.byte(at - 1) == ' ' { name[0..at - 1].clone() } else { name.clone() }
+}
+
 /// The first part of a name on the network. The rest is the network's own.
 pub fn short_name(full: str) -> str {
     let end = full.find(".") ?? full.len()
@@ -2005,7 +2033,7 @@ priv fn Server.point(s: Server, i: u64, what: u32) needs { bd.native.Native } {
     // A test picture is nowhere on this screen.
     if s.synthetic { return }
     let g: view Guest = s.guests[i]
-    bd.native.Native.point(g.session, what, g.x.to_u32(), g.y.to_u32(), g.color, name_of(g.name))
+    bd.native.Native.point(g.session, what, g.x.to_u32(), g.y.to_u32(), g.color, name_of(person_of(g.name)))
 }
 
 /// Lets go of the keys and mouse buttons that viewer `i` holds down, as far as `what`, a set of

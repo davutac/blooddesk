@@ -147,12 +147,14 @@ priv fn newer() -> bd.update.State {
 
 test "the band offers a newer version, and says first what that ends" {
     let button = root_id().child("band").child("update")
-    for doing in [bd.update.Doing.Nothing, .Loading, .Placed] {
+    for doing in [bd.update.Doing.Nothing, .Looking, .Loading, .Placed] {
+        // It looks every few minutes, and the button stays through that.
+        let free = doing is .Nothing || doing is .Looking
         let a = bd.app.App { name: "x", width: MIN_W, height: MIN_H, sharing: .On, update: newer() }
         a.update.doing = doing
-        assert press(a, button, .None, .None) == (if doing is .Nothing { "update" } else { "" })
+        assert press(a, button, .None, .None) == (if free { "update" } else { "" })
         a.viewers = guests(1)
-        assert press(a, button, .None, .None) == (if doing is .Nothing { "offer" } else { "" })
+        assert press(a, button, .None, .None) == (if free { "offer" } else { "" })
     }
     let a = bd.app.App { name: "x", width: MIN_W, height: MIN_H, sharing: .Busy, viewers: guests(1), update: newer(), offer: true }
     let panel = ui.key("window").child("offer").child("place").child("panel")
@@ -197,6 +199,8 @@ test "a newer version never takes room from the tabs" {
 test "an update says how far it is, and what it ends" {
     let a = bd.app.App { name: "x", update: newer() }
     assert news(a) == "BloodDesk 9.1.0 is available." && price(a) == ""
+    a.update.doing = .Looking
+    assert version_note(a) == "BloodDesk 9.1.0 is available."
     a.update.doing = .Loading
     a.loaded = 50
     assert news(a) == "Getting BloodDesk 9.1.0: 25 %"

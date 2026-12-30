@@ -43,6 +43,15 @@ pub enum Doing {
     Placed
 }
 
+@derive(Copy, Eq, Show)
+pub enum Chore {
+    /// Look for a newer version.
+    Look
+    /// Get the latest one, whatever it is by then.
+    Update
+    Rest
+}
+
 /// What the window knows about newer versions.
 @derive(Eq, Show)
 pub struct State {
@@ -50,6 +59,49 @@ pub struct State {
     pub doing: Doing = .Nothing
     /// Why the last attempt to install one failed, until the window has seen it.
     pub trouble: str = ""
+}
+
+/// Whether a newer version is on its way. A look for one is not: it happens all the time, and nobody should have to
+/// wait for it.
+pub fn State.is_busy(s: State) -> bool { s.doing is .Loading || s.doing is .Placed }
+
+/// Notes that someone pressed "Update". That is not up to a queue, where a look could be in the way.
+pub fn State.ask(mut s: State) { if !s.is_busy() { s.doing = .Loading } }
+
+/// What to do now that something was asked for: the update if anyone wants it, else a look.
+pub fn State.next(mut s: State) -> Chore {
+    match s.doing {
+        .Loading => .Update
+        .Placed => .Rest
+        .Nothing | .Looking => {
+            s.doing = .Looking
+            .Look
+        }
+    }
+}
+
+/// Takes in what a look found. One that failed does not make a newer version go away.
+pub fn State.end_look(mut s: State, news: News) {
+    // Someone pressed "Update" in the meantime, which looks again.
+    if !(s.doing is .Looking) { return }
+    if !(news is .Failed { .. } && s.news is .Newer { .. }) { s.news = news.clone() }
+    s.doing = .Nothing
+}
+
+/// What to install for someone who pressed "Update", now that another look found `news`. It is always the latest
+/// version: the one that the window knows may be from a while ago, and would need another update right after. So
+/// without an answer nothing is installed, and the button stays for another try.
+pub fn State.pick(mut s: State, news: News) -> Option<Release> {
+    match news {
+        .Newer { release } => {
+            s.news = news.clone()
+            return .Some(release.clone())
+        }
+        .Failed { why } => s.trouble = why.clone()
+        .Latest | .Unknown => s.news = news.clone()
+    }
+    s.doing = .Nothing
+    .None
 }
 
 /// The three numbers of a version like `1.20.3`.

@@ -98,6 +98,7 @@ priv fn window(move start: bd.app.Start) -> u8 needs { bd.native.System, std.sys
     let desk = bd.host.Desk.new(move config, bd.host.computer_name(), bd.shell.Program.here())
     defer desk.close()
     start.home = .Some(home)
+    start.person = bd.host.user_name()
     start.host.gives_way = true
     if bd.app.run(desk, start).opened { 0 } else { say("cannot open a window here") }
 }
