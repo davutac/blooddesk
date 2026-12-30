@@ -118,6 +118,7 @@ void bd_poke(uint32_t side);
 
 // System.
 uint32_t bd_clock_us(void);
+void bd_encoders_forget(void); // the next bd_encoders tries them all again
 uint32_t bd_encoders(void);
 uint32_t bd_decoders(void);
 uint32_t bd_access(void);
@@ -152,6 +153,8 @@ void bd_network(BdNetwork *out);
 void bd_tune_socket(uint64_t socket);
 void bd_multicast_from(uint64_t socket, uint32_t ipv4); // send multicast through this interface
 void bd_aim(uint64_t socket, uint32_t ipv4);         // what follows goes there. 0: nowhere yet, for a new socket
+uint32_t bd_cards(uint8_t *out, size_t room);         // the hardware addresses of the network cards in use, six bytes each. How many bytes that are
+uint32_t bd_broadcast(uint64_t socket, uint32_t port, const uint8_t *data, size_t len); // to everyone on each of our networks. On how many it went out
 #define BD_CLIP_CHANGES_ONLY 2u
 void bd_clipboard_watch(uint32_t side, uint32_t on);  // a view hears of changes only while it is in front
 void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len);
@@ -182,11 +185,13 @@ uint32_t bd_sizes(uint32_t display, BdDisplay *out, size_t max);
 // before. 0: it stays as it is.
 int32_t bd_resize(uint32_t display, uint32_t w, uint32_t h);
 void bd_resize_undo(void);                            // every display as it was before
+void bd_screen_on(void);                              // for a moment, where the system turned it off to save power
 int32_t bd_is_bare(void);                             // 1: no monitor is attached, so nobody minds what size it is. -1: cannot tell now
 // A virtual monitor for computers without one, which then draw at the full rate and in any size.
 uint32_t bd_monitor_state(void);
 uint32_t bd_monitor_setup(uint32_t on);               // asks for an administrator, and waits. 0, or the system's error
-int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz); // 1: the desktop is on it now
+int32_t bd_monitor_ask(uint32_t w, uint32_t h, uint32_t hz); // does not wait. 0: there is none now, 1: not yet, 2: the desktop is on it. Until bd_monitor_hide
+int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz); // asks and waits. 1: the desktop is on it now
 void bd_monitor_hdr(uint32_t on);                     // switches that one to HDR or back, never a real one
 void bd_monitor_hide(void);                           // soon after. Showing it again before that keeps it
 // Windows hides administrator prompts and the lock screen from ordinary programs. A helper with the

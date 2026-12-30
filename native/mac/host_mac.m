@@ -595,6 +595,7 @@ void bd_key_frame(void) {
     });
 }
 
+void bd_encoders_forget(void) {}
 uint32_t bd_encoders(void) {
     static uint32_t found;
     static dispatch_once_t once;
@@ -675,11 +676,16 @@ int32_t bd_resize(uint32_t display, uint32_t w, uint32_t h) {
 }
 
 void bd_resize_undo(void) {}
+void bd_screen_on(void) {}
 int32_t bd_is_bare(void) { return 0; }
 uint32_t bd_monitor_state(void) { return BD_MONITOR_NONE; }
 uint32_t bd_monitor_setup(uint32_t on) {
     (void)on;
     return 1;
+}
+int32_t bd_monitor_ask(uint32_t w, uint32_t h, uint32_t hz) {
+    (void)w, (void)h, (void)hz;
+    return 0;
 }
 int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz) {
     (void)w, (void)h, (void)hz;

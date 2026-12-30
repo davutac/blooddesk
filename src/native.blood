@@ -220,6 +220,8 @@ pub shareable extern service Native {
     fn poke(side: u32) = "bd_poke";
     fn clock_us() -> u32 = "bd_clock_us";
     fn encoders() -> u32 = "bd_encoders";
+    /// Has the next `encoders` try them all again, which takes a moment. Some come later than others after a start.
+    fn encoders_forget() = "bd_encoders_forget";
     fn decoders() -> u32 = "bd_decoders";
     fn access() -> u32 = "bd_access";
     fn ask_access(what: u32) = "bd_ask_access";
@@ -267,6 +269,10 @@ pub shareable extern service Native {
     fn tune_socket(socket: u64) = "bd_tune_socket";
     fn multicast_from(socket: u64, ipv4: u32) = "bd_multicast_from";
     fn aim(socket: u64, ipv4: u32) = "bd_aim";
+    /// The hardware addresses of the network cards that this computer uses now, six bytes each. Answers how many bytes.
+    fn cards(mut out: [u8]) -> u32 = "bd_cards";
+    /// Sends `data` to everyone on each network this computer is part of. Answers on how many it went out.
+    fn broadcast(socket: u64, port: u32, data: [u8]) -> u32 = "bd_broadcast";
     fn clipboard_watch(side: u32, on: u32) = "bd_clipboard_watch";
     fn clipboard_set(side: u32, text: [u8]) = "bd_clipboard_set";
     /// `png` as it is, and for Windows its pixels too.
@@ -298,12 +304,17 @@ pub shareable extern service Native {
     fn sizes(display: u32, mut out: [Display]) -> u32 = "bd_sizes";
     fn resize(display: u32, w: u32, h: u32) -> i32 = "bd_resize";
     fn resize_undo() = "bd_resize_undo";
+    /// Turns the screen on for a moment, where the system turned it off to save power.
+    fn screen_on() = "bd_screen_on";
     /// 1: no monitor is attached. -1: the system cannot tell right now.
     fn is_bare() -> i32 = "bd_is_bare";
     fn monitor_state() -> u32 = "bd_monitor_state";
     /// Sets the virtual monitor up or removes it. Waits for an administrator to allow it, and answers 0
     /// or the system's error.
     fn monitor_setup(on: u32) -> u32 = "bd_monitor_setup";
+    /// Asks for the virtual monitor without waiting for it. 0: there is none now, 1: not yet, 2: the desktop is on it.
+    fn monitor_ask(w: u32, h: u32, hz: u32) -> i32 = "bd_monitor_ask";
+    /// Asks for it and waits, for up to four seconds. 1: the desktop is on it.
     fn monitor_show(w: u32, h: u32, hz: u32) -> i32 = "bd_monitor_show";
     /// Switches the virtual monitor to HDR or back. Real ones are the owner's business.
     fn monitor_hdr(on: u32) = "bd_monitor_hdr";

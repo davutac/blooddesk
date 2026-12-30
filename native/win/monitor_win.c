@@ -95,9 +95,16 @@ static HANDLE wisher, enough;
 static BdWish wished;
 
 // The driver forgets a wish that is not repeated.
-static DWORD WINAPI keep_wishing(void *door) {
-    while (WaitForSingleObject(enough, BD_MONITOR_HOLD / 4) == WAIT_TIMEOUT) wish(door, wished);
-    CloseHandle(door);
+static DWORD WINAPI keep_wishing(void *first) {
+    HANDLE door = first;
+    while (WaitForSingleObject(enough, BD_MONITOR_HOLD / 4) == WAIT_TIMEOUT) {
+        if (door != INVALID_HANDLE_VALUE && wish(door, wished)) continue;
+        // The driver may have started anew.
+        if (door != INVALID_HANDLE_VALUE) CloseHandle(door);
+        door = open_door();
+        if (door != INVALID_HANDLE_VALUE) wish(door, wished);
+    }
+    if (door != INVALID_HANDLE_VALUE) CloseHandle(door);
     return 0;
 }
 
@@ -110,8 +117,8 @@ void bd_monitor_hide(void) {
     wisher = NULL;
 }
 
-int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz) {
-    if (wisher && wished.w == w && wished.h == h && wished.hz == hz && is_lit()) return 1;
+int32_t bd_monitor_ask(uint32_t w, uint32_t h, uint32_t hz) {
+    if (wisher && wished.w == w && wished.h == h && wished.hz == hz) return is_lit() ? 2 : 1;
     bd_monitor_hide();
     wished = (BdWish){w, h, hz};
     HANDLE door = open_door();
@@ -123,11 +130,17 @@ int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz) {
         CloseHandle(door);
         return 0;
     }
+    return is_lit() ? 2 : 1;
+}
+
+int32_t bd_monitor_show(uint32_t w, uint32_t h, uint32_t hz) {
+    int32_t now = bd_monitor_ask(w, h, hz);
     // Windows takes a moment to move the desktop there.
-    for (int i = 0; i < 80; i++) {
-        if (is_lit()) return 1;
+    for (int i = 0; now == 1 && i < 80; i++) {
         Sleep(50);
+        if (is_lit()) now = 2;
     }
+    if (now == 2) return 1;
     bd_monitor_hide();
     return 0;
 }

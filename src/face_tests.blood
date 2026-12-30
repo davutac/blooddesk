@@ -262,6 +262,29 @@ test "a computer with an open tab says so, and its button leads there" {
     }
 }
 
+test "a computer that can be woken has a button for that, until someone presses it or goes there" {
+    let row = others_id().child("list").child("aa")
+    for (wakes, waking, open) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+        let a = with_tabs(if open { 1 } else { 0 }, MIN_W)
+        if open { a.tabs[0].face = bd.viewer.Face { stage: .Reaching, whom: "aa" } }
+        a.recent = [bd.app.Spot { key: "aa", name: "Attic", os: bd.wire.OS_WINDOWS, addr: "10.0.0.2", wakes }]
+        if waking { a.waking = [bd.app.Waking { key: "aa", name: "Attic", cards: [], since_us: 0 }] }
+        let w = ui.Scene.open<bd.app.Msg>(1_024, MIN_W, HEIGHT)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        let button = w.rect_of(row.child("wake"))
+        assert button.is_some() == (wakes && !waking)
+        let more = if open { ", Connecting" } else if waking { ", Waking up" } else { "" }
+        assert w.a11y.speak(row) == "button, Attic, Windows$more"
+        if button is .Some(b) {
+            let .Some(words) = w.rect_of(row.child("words")) else { assert false; return }
+            let .Some(way) = w.rect_of(row.child("way")) else { assert false; return }
+            assert words.x + words.w <= b.x && b.x + b.w <= way.x
+        }
+    }
+}
+
 test "the tab of a connected computer carries a dot, however narrow it is" {
     for n in [2u32, 8] {
         let a = with_tabs(n, MIN_W)

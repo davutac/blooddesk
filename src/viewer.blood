@@ -501,6 +501,8 @@ priv struct Session {
     numbers: str = ""
     /// The size this computer was given last time, until it can be given again.
     recall: bd.wire.Size = bd.wire.Size {}
+    /// What wakes that computer, once it has said so.
+    cards: str = ""
     packet: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
     plain: std.bytes.Bytes = std.bytes.Bytes.new()
 }
@@ -945,6 +947,8 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         if book.home is .Some(home) {
             book.prefs.with { mut p =>
                 p.pin(address, identity, host, s.os)
+                // On the first visit there was nowhere to write that down until now.
+                if !s.cards.is_empty() { p.note(identity) { mut k => k.cards = s.cards.clone() } }
                 // Only a convenience: without it the next visit asks to compare fingerprints again.
                 let _ = try bd.config.save_viewer(home, p)
             }
@@ -1106,7 +1110,7 @@ priv fn refusal(why: bd.wire.Refusal, host: str) -> Parting {
     match why {
         .WrongPassword => Parting { title: "Wrong password" }
         .LockedOut => Parting { title: "Too many wrong passwords", text: "$host is not taking more guesses from here for a while." }
-        .NoCodec => Parting { title: "No common video codec", text: "BloodDesk needs HEVC or AV1 in hardware on both computers." }
+        .NoCodec => Parting { title: "No common video codec", text: "BloodDesk needs HEVC or AV1 in hardware on both computers. If $host runs Windows without a monitor, it may also need the virtual one from Settings there." }
         .Full => Parting { title: "$host is full", text: "As many people are connected as BloodDesk lets in at once." }
         .NoCapture => Parting { title: "$host may not record its screen", text: "Its owner has to allow BloodDesk under Screen Recording in System Settings." }
     }
@@ -1198,7 +1202,7 @@ pub fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
     }
 }
 
-priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, m: bd.wire.Msg) needs { bd.native.System } {
+pub fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, m: bd.wire.Msg) needs { bd.native.System } {
     match m {
         .Refused { why, tries_left } => s.phase = .Refused { why, left: tries_left }
         .Welcome { os, displays, .. } => {
@@ -1273,6 +1277,15 @@ priv fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link
         .TerminalBytes { number, data } => seat.pipes.with { mut p => p.at(number) { mut x => x.hear(data) } }
         .TerminalSeen { number, bytes } => seat.terminal(number) { mut p => p.reach(bytes) }
         .TerminalOver { number, why } => seat.terminal(number) { mut p => p.end(why) }
+        .Cards(raw) => {
+            // Said once, to someone who is in and did not come with a code. Each new one would be written down.
+            if !(s.phase is .In) || s.invited_from.is_some() || !s.cards.is_empty() || raw.len() > bd.wake.SAID_MAX { return }
+            let cards = std.enc.hex_str(bd.wake.clean(raw))
+            if cards.is_empty() { return }
+            s.cards = cards.clone()
+            let whom = seat.whom.with { w => w.clone() }
+            if book.prefs.with({ p => p.about(whom).cards }) != cards { book.change { mut p => p.note(whom) { mut k => k.cards = cards.clone() } } }
+        }
         .Bye(why) => s.phase = .Over(why)
         // The rest only goes the other way.
         _ => {}

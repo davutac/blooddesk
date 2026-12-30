@@ -36,7 +36,7 @@ test "messages survive a round trip" {
         .Sights { at: 5, all: [Sight { session: 7, screens: bd.config.Screens { hidden: [5], shown: [6, 0xFFFF_FFFF] } }, Sight { session: 8, screens: bd.config.Screens {} }] },
         .Reveal { session: 7, screens: bd.config.Screens { hidden: [5] } }, .Away(AWAY_PRIVATE),
         .Terminal { number: 3, cols: 120, rows: 30, opens: true }, .TerminalBytes { number: 3, data: [27, 91, 65] }, .TerminalSeen { number: 3, bytes: 5_000_000_000 },
-        .TerminalOver { number: 3, why: .Gone },
+        .TerminalOver { number: 3, why: .Gone }, .Cards([2, 0, 0, 0, 0, 1]),
     ]
     for m in all {
         assert decode(encode(m))? == m

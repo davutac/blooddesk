@@ -1,0 +1,30 @@
+namespace bd.wake
+
+test "the packet is what every network card waits for" {
+    let p = packet([1, 2, 3, 4, 5, 6])
+    assert p.len() == 102 && p[0..6] == [255, 255, 255, 255, 255, 255]
+    for i in 0..16u64 { assert p[6 + i * 6..12 + i * 6] == [1, 2, 3, 4, 5, 6] }
+}
+
+test "only what can be the address of a card is kept" {
+    let one: Vec<u8> = [0xD0, 0x11, 0xE5, 1, 2, 3]
+    let two: Vec<u8> = [0xDE, 0xF0, 0x01, 1, 2, 3]
+    let raw = one.clone()
+    // Nobody, everybody, a group, one that was there already, and half of one.
+    for more in [[0u8, 0, 0, 0, 0, 0], [255, 255, 255, 255, 255, 255], [1, 0, 0x5E, 0, 0, 1]] {
+        for b in more { raw.push(b) }
+    }
+    for b in one { raw.push(b) }
+    for b in two { raw.push(b) }
+    raw.push(2)
+    let both = one.clone()
+    for b in two { both.push(b) }
+    assert clean(raw) == both && read(std.enc.hex_str(raw)) == both
+    assert clean([]).is_empty() && read("").is_empty() && read("no address").is_empty()
+
+    let many: Vec<u8> = []
+    for i in 0..40u8 {
+        for b in [2u8, 0, 0, 0, 0, i] { many.push(b) }
+    }
+    assert clean(many).len() == CARDS_MAX * CARD
+}

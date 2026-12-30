@@ -62,6 +62,35 @@ test "a virtual monitor makes room for a real one" {
     assert bared(false, 0).is_none()
 }
 
+test "the virtual monitor comes up for a visitor only where there is no other one" {
+    // Without a monitor, whatever Windows makes of that.
+    for (displays, encodes) in [(0u64, false), (1, false), (0, true), (1, true)] { assert Sight.is_dim(Sight { bare: 1, displays, encodes }) }
+    // It does not say so without a display, even if the chip has an encoder, nor at the sign-in screen.
+    assert Sight.is_dim(Sight { bare: -1, displays: 0, encodes: true }) && Sight.is_dim(Sight { bare: -1, displays: 1, encodes: false })
+    // Someone's monitor, or a moment in which the system cannot tell and all is well.
+    assert !Sight.is_dim(Sight { bare: 0, displays: 1, encodes: false }) && !Sight.is_dim(Sight { bare: 0, displays: 0, encodes: false })
+    assert !Sight.is_dim(Sight { bare: -1, displays: 1, encodes: true })
+}
+
+test "a visitor waits until there is a display with an encoder" {
+    for bare in [1i32, -1] {
+        // The monitor is there but the driver is not, or the other way round.
+        assert advise(Sight { bare, displays: 1, encodes: false }, true, false) == .Wait
+        assert advise(Sight { bare, displays: 0, encodes: true }, false, false) == .Wait
+        assert advise(Sight { bare, displays: 1, encodes: true }, true, false) == .Go
+        // An encoder alone shows nothing.
+        assert advise(Sight { bare, displays: 0, encodes: true }, false, true) == .GiveUp
+        // A visitor with other codecs says nothing against the monitor.
+        assert advise(Sight { bare, displays: 1, encodes: false }, true, true) == .Go
+    }
+    // This is still the display that Windows makes up.
+    assert advise(Sight { bare: 1, displays: 1, encodes: true }, false, false) == .Wait
+    // At the sign-in screen nobody says which one it is.
+    assert advise(Sight { bare: -1, displays: 1, encodes: true }, false, false) == .Go
+    // Someone has connected a monitor.
+    assert advise(Sight { bare: 0, displays: 1, encodes: false }, false, false) == .Go
+}
+
 test "a moment without any picture changes nothing" {
     assert bared(true, -1).is_none()
     assert bared(false, -1).is_none()
@@ -213,8 +242,9 @@ test "what a visitor does not want stays off, also the next time" {
         defer desk.close()
         let attic = std.enc.hex_str(bd.crypt.Identity.from_seed(seed).public)
         scope {
+            // They say so while they still wait for a display.
             let served = fork {
-                let r: Option<()> = try run(desk, HERE)
+                let r: Option<()> = try run(desk, Options { dawn_us: 400_000, ..HERE })
                 r.is_some()
             }
             defer { let _ = served.join_ok() }

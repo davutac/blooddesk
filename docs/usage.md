@@ -46,6 +46,21 @@ Command-W in it, ends the visit. Closing the window with the tabs closes the oth
 with Tab and press Enter. You can also type a computer name or IP address and press Enter. Click an
 address under your own computer's name to copy it. If several are shown, each copies separately.
 
+**Waking.** A computer under "Recent connections" that sleeps can be woken from here (Wake-on-LAN). Hover over it and
+click Wake. BloodDesk calls it every 5 seconds until it finds it again or a visit to it begins, for up to 90 seconds.
+
+- The button is there once you have visited that computer by name or address, with a version on both sides that knows
+  about waking, and while your computer remembers an address of it. During the visit it says which hardware addresses its network cards have, and your computer remembers them.
+  Visitors with a code never get them.
+- Both have to be on the same network. Tailscale and the internet do not carry the call.
+- The computer has to allow it. On a Mac that is "Wake for network access" in System Settings, under Energy or in the
+  options of Battery. On Windows, allow the network card to wake the computer in Device Manager, under Power Management,
+  and turn on Wake-on-LAN in the BIOS if it has a setting for that. A cable works best: over Wi-Fi many computers do not wake.
+- Some computers can also be turned on that way, but BloodDesk only shows up again once it runs there. On Windows
+  "Share in the background" sees to that before anyone signs in. One without a monitor may need the
+  virtual one from Settings too.
+- A Mac that uses another private Wi-Fi address than during your last visit does not hear the call until you visit it again.
+
 ### Tailscale
 
 If both computers are in the same [tailnet](https://tailscale.com/docs/concepts/tailnet), they find each other
@@ -257,8 +272,9 @@ a monitor takes the size that suits your screen by itself. Changing it needs the
 
 **Virtual monitor.** Windows draws only 12 to 28 pictures a second for a computer without a monitor.
 Settings there offers a virtual one: it appears when someone visits, in the size of their screen, and
-goes away seconds after they leave, or once a real monitor is connected. Until a visit needs it, Windows
-does not see a second graphics adapter. Turning it on installs BloodDesk's own display driver, so Windows
+goes away seconds after they leave, or once Windows reports that a real monitor is connected. A computer that was
+started without a monitor may need it to be visited at all, because Windows may not use the graphics chip until then.
+The first visitor waits for it for up to 12 seconds, and is turned away if there is no display at all by then. Until a visit needs it, Windows does not see a second graphics adapter. Turning it on installs BloodDesk's own display driver, so Windows
 asks for an administrator. The driver is not signed by a company. BloodDesk makes a certificate for it
 on that computer, has Windows trust it, and throws the key away, so nothing else can be signed with it.
 Turning it off removes the driver and the certificate. `blooddesk monitor on` and `off` do the same.
@@ -293,7 +309,8 @@ puts new icons under the small arrow there; drag it out to always see it. It sho
 signed in, and if someone was visiting at that moment, once they have left.
 
 Set your own password for this: nobody can read a new one off a screen they are not at. A computer that
-sleeps cannot be reached. `blooddesk service on` and `off` do the same.
+sleeps cannot be reached until something wakes it, such as "Wake" on another computer on its network.
+`blooddesk service on` and `off` do the same.
 
 **Statistics.** "Statistics" under Options puts numbers over the picture, new ones every second. Where there
 are two, as in "18.0 ms, up to 31.2 ms", the first is the usual one and the second the worst of that second. A dash

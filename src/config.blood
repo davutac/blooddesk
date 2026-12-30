@@ -117,6 +117,8 @@ pub struct Known {
     pub display: u8 = 0
     /// What the person here wants to use there, as `bd.wire.ALLOW_*`, once they have decided.
     pub uses: Option<u8> = .None
+    /// What wakes it, as `bd.wake.read` takes it. Empty while it has not said.
+    pub cards: str = ""
 }
 
 @derive(std.Json, Eq, Show)
