@@ -1401,10 +1401,9 @@ priv fn Server.restage(mut s: Server, desk: Desk, sock: bd.link.Sockets, all: [b
         // What they hold down belongs to what they saw.
         if blind { s.let_go(i, bd.wire.ALLOW_ALL) }
         s.guests[i].blind = blind
-        let away = if blind { bd.wire.AWAY_PRIVATE } else { (desk.away.load(.Acquire) & 0xFF).to_u8() }
         desk.on_link(session) { mut l =>
             l.blind = blind
-            l.tell(sock, .Away(away))
+            l.tell(sock, .Away(desk.away_for(blind)))
         }
         if !blind { woken.push(session) }
     }
@@ -1469,6 +1468,9 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
     let session = link.session
     link.sound = want.audio
     link.screens = was.screens.clone()
+    // From the first moment on, because `pump` tells everyone in `desk.links` what it hears.
+    let closed = is_closed(s.stage, was.screens)
+    link.blind = closed
     let count = std.num.clamp(visible([x.key for x in all], was.screens).len(), 1, 255).to_u8()
     link.tell(sock, .Welcome { name: s.name.clone(), os: os_code(), displays: count })
     // Nobody can wake this computer over the internet, so whoever came with a code does not hear how.
@@ -1476,11 +1478,13 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
         let cards = bd.wake.mine()
         if !cards.is_empty() { link.tell(sock, .Cards(cards)) }
     }
-    let away = desk.away.load(.Acquire)
-    if !first && away != 0 { link.tell(sock, .Away((away & 0xFF).to_u8())) }
-    desk.links.with { mut l => l.push(move link) }
+    desk.links.with { mut l =>
+        let away = desk.away_for(closed)
+        if away != bd.wire.AWAY_NOT { link.tell(sock, .Away(away)) }
+        l.push(move link)
+    }
     s.guests.push(Guest {
-        session, visit, name: bd.wire.printable(knock.name), home: home.clone(), lock, invited_from
+        session, visit, name: bd.wire.printable(knock.name), home: home.clone(), lock, invited_from, blind: closed
         again: was.again, key: was.key, id: was.id.clone(), allow: was.allow
         screens: was.screens.clone(), count, at: want.display
         opener: move opener
@@ -1501,8 +1505,9 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
     // Also for the others, if they look at something that is not for this one.
     let _ = s.restage(desk, sock, all, .None)
     if !first {
-        // The others have the picture already. This one has to hear what it is, and see all of it.
-        if s.stage.capture is .Some(p) {
+        // The others have the picture already. This one has to hear what it is, and see all of it. Someone who can see it
+        // only now has just heard that.
+        if !closed && s.stage.capture is .Some(p) {
             desk.on_link(session) { mut l =>
                 if !l.blind { l.tell(sock, .Stream { codec: p.codec, w: p.w, h: p.h, fps: p.fps }) }
             }
@@ -1621,6 +1626,12 @@ priv fn Server.suit(mut s: Server, want: bd.wire.Want, display: u8, hdr: bool) -
         return bd.native.Native.resize(i, best.w, best.h) != 0
     }
     bd.native.Native.resize(i, 0, 0) != 0
+}
+
+/// Why nothing happens here, as someone hears it who is `blind` or not: one of `bd.wire.AWAY_*`. Only for whoever holds
+/// `links`. `pump` writes down what is new before it tells everyone there, so that nobody is left with what was before.
+priv fn Desk.away_for(desk: Desk, blind: bool) -> u8 {
+    if blind { bd.wire.AWAY_PRIVATE } else { (desk.away.load(.Acquire) & 0xFF).to_u8() }
 }
 
 /// Runs `f` with the way to one viewer, if that one is in.
@@ -2126,6 +2137,7 @@ priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: bd.link.Sockets) n
                 .Start(version) => {
                     if version == bd.p2p.VERSION && !s.invitation.active() && desk.config.with({ c => c.sharing }) {
                         s.invitation.start(bd.link.now_us())
+                        if s.internet is .Some(i) { s.internet = .Some(Internet { left: true, ..i }) }
                         let (server, key) = desk.config.with { c => (c.server.clone(), c.server_key.clone()) }
                         s.server_key = if server.is_empty() { "" } else { key }
                         s.exchange = server
@@ -2165,28 +2177,52 @@ priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: bd.link.Sockets) n
 @derive(Copy)
 priv struct Internet {
     network: bd.native.Network
+    /// The ports of its sockets. 0: there is none, or not at the address in `network`.
     four: u16 = 0
     six: u16 = 0
     check_us: u64 = 0
+    /// It was opened for an earlier invitation, and is only still there for whoever came with that.
+    left: bool = false
 }
 
-priv fn open_internet(sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys.Ipv4Addr, mut gateway: bd.gateway.Client)
+/// Opens what others can reach this computer through, for as far as it is not open yet. `moved`: the socket for IPv4, or
+/// the one for IPv6, is at an address that this computer had before, and stays there.
+priv fn open_internet(sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys.Ipv4Addr, mut gateway: bd.gateway.Client, n: bd.native.Network, moved: (bool, bool))
     -> Option<Internet> needs { bd.native.System } {
-    let n = bd.native.Routes.primary()
     if ip != std.sys.Ipv4Addr.UNSPECIFIED && ip.bits() != n.ipv4 { return .None }
     let internet = Internet { network: n }
-    if n.ipv4 != 0 {
+    if n.ipv4 != 0 && !moved.0 {
         let local = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.ipv4), 0)
         internet.four = sock.listen(mut ears, local) ?? 0
         if internet.four >= 1024 && bd.gateway.direct4(n, internet.four).is_none() {
             gateway.start(n, internet.four)
         }
     }
-    if ip == std.sys.Ipv4Addr.UNSPECIFIED && bd.gateway.direct6(n, 1024) is .Some(addr) {
+    if ip == std.sys.Ipv4Addr.UNSPECIFIED && !moved.1 && bd.gateway.direct6(n, 1024) is .Some(addr) {
         internet.six = sock.listen(mut ears, addr) ?? 0
     }
     if internet.four == 0 && internet.six == 0 { return .None }
     .Some(move internet)
+}
+
+/// Whether somebody who came with a code is on the socket for IPv6, or on the one for IPv4.
+priv fn Server.is_reached(s: Server, v6: bool) -> bool {
+    s.guests.any({ g => g.invited_from is .Some(at) && (at is .V6 { .. }) == v6 }) || s.callers.any({ c => c.link.invited && (c.link.peer is .V6 { .. }) == v6 })
+}
+
+/// Makes what is left of an earlier invitation good for the next one. A socket that nobody is on starts over, with the
+/// address that this computer has now. Whoever is on one keeps it.
+priv fn Server.reopen_internet(s: Server, sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys.Ipv4Addr, mut gateway: bd.gateway.Client, old: Internet)
+    -> Option<Internet> needs { bd.native.System } {
+    let n = bd.native.Routes.primary()
+    let (four, six) = (s.is_reached(false), s.is_reached(true))
+    // The router opens a port for one socket at one address, and never again once that has failed.
+    if !four || gateway.lost() || (n.ipv4, n.gateway) != (old.network.ipv4, old.network.gateway) { gateway.stop() }
+    if !four { sock.stop_extra(mut ears, false) }
+    if !six { sock.stop_extra(mut ears, true) }
+    // One that was left out the last time is still where it was.
+    let moved = (four && (old.four == 0 || n.ipv4 != old.network.ipv4), six && (old.six == 0 || n.ipv6 != old.network.ipv6))
+    open_internet(sock, mut ears, ip, mut gateway, n, moved)
 }
 
 priv fn Internet.offer(i: Internet, gateway: bd.gateway.Client, stun: bd.stun.Client) -> bd.p2p.Routes {
@@ -2212,11 +2248,18 @@ priv fn Server.tick_stun(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: In
 /// listener never participates, even when both kinds of visit are in progress.
 priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys.Ipv4Addr, mut gateway: bd.gateway.Client) needs { bd.native.System } {
     if s.invitation.active() && !desk.config.with({ c => c.sharing }) { s.cancel_invite() }
-    if s.invitation.active() && s.internet.is_none() {
+    let before = s.internet
+    if s.invitation.active() && (if before is .Some(i) { i.left } else { true }) {
         // What the NAT showed for the last socket says nothing about a new one.
         s.stun.stop()
-        s.internet = open_internet(sock, mut ears, ip, mut gateway)
-        if s.internet.is_none() { s.invitation.stop("No internet route. Check your network and try again.") }
+        if before is .Some(i) {
+            // Without a way in for others, it is still there for whoever has one.
+            s.internet = .Some(s.reopen_internet(sock, mut ears, ip, mut gateway, i) ?? i)
+            if s.internet is .Some(now) && now.left { s.invitation.stop(bd.p2p.OCCUPIED) }
+        } else {
+            s.internet = open_internet(sock, mut ears, ip, mut gateway, bd.native.Routes.primary(), (false, false))
+            if s.internet.is_none() { s.invitation.stop("No internet route. Check your network and try again.") }
+        }
     }
     let now = bd.link.now_us()
     if s.internet is .Some(route) {

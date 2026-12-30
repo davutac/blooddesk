@@ -573,3 +573,86 @@ test "nobody hears of a frame from a monitor they may not see, also after everyo
     desk.made.with { mut m => m = .Some((102, made)) }
     assert latest(desk, one) == .Some(made)
 }
+
+/// What the host says to a visitor within `ms`.
+priv fn hears(mut link: bd.link.Link, mut opener: bd.crypt.Opener, mut inbox: bd.channel.Inbox, sock: bd.link.Sockets, mut ears: bd.link.Ears, ms: u64) -> Vec<bd.wire.Msg> needs { bd.native.System } {
+    let (packet, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let said: Vec<bd.wire.Msg> = []
+    let end_us = bd.link.now_us() + ms * 1_000
+    while bd.link.now_us() < end_us {
+        ears.wait(20)
+        while bd.link.receive(sock.main, mut packet).is_some() {
+            if opener.open(packet, mut plain).is_none() || plain.is_empty() { continue }
+            let kind = plain.view_of()[0]
+            if kind == bd.wire.F_ACK { link.on_ack(sock, plain.view_of()[1..]) }
+            if kind != bd.wire.F_SEGMENT { continue }
+            let ready: Vec<Vec<u8>> = []
+            inbox.on_segment(plain.view_of()[1..], mut ready)
+            inbox.write_ack(mut plain)
+            link.send(sock, plain)
+            for raw in ready { said.push(bd.wire.decode(raw) catch { _ => continue }) }
+        }
+        link.flush(sock)
+    }
+    said
+}
+
+@tag("video")
+test "whoever comes to a monitor that is not for them hears nothing of how things are there" {
+    let private = bd.wire.AWAY_PRIVATE
+    // What Ann may see, what Bob may, and what he hears of it while a program in front keeps input out.
+    let cases: [([u32], [u32], [u8]); 3] = [([101], [102], [private]), ([101], [101], [2]), ([101, 102], [102], [private, 2])]
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        for (hers, his, reasons) in cases {
+            let seed = bd.crypt.random32()?
+            let me = bd.crypt.Identity.from_seed(seed)
+            let config = bd.config.HostConfig { seed: std.enc.hex_str(seed), allow: 0, open_lan: true }
+            let ids = [bd.crypt.Identity.from_seed([n; 32]).known_to(me.public) for n in [5u8, 6u8]]
+            let every: [u32; 3] = [101, 102, 103]
+            for (k, shown) in [(0u64, hers), (1u64, his)] {
+                config.reveal(std.enc.hex_str(ids[k]), "x", bd.config.Screens { hidden: [d for d in every if !shown.any({ x => x == d })], shown: shown.to_vec() })
+            }
+            let desk = Desk.new(move config, "Attic")
+            defer desk.close()
+            scope {
+                let served = fork {
+                    let r: Option<()> = try run(desk, HERE)
+                    r.is_some()
+                }
+                defer { let _ = served.join_ok() }
+                defer desk.stop.store(true, .Release)
+                assert soon() { desk.status.with { st => st.port != 0 } }
+                let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, desk.status.with { st => st.port })
+                for (k, name) in [(0u64, "Ann"), (1u64, "Bob")] {
+                    let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?
+                    defer sock.close()
+                    let ears = bd.link.Ears.open(sock.main)?
+                    defer ears.close()
+                    let stop = Atomic.new(false)
+                    let .Some((answer, keys)) = bd.viewer.greet(stop, sock, mut ears, to) else { assert false; return }
+                    let bd.crypt.Keys { sealer, opener, .. } = move keys
+                    let link = bd.link.Link { session: answer.session, peer: to, sealer: move sealer }
+                    let inbox = bd.channel.Inbox { limit: bd.wire.MSG_MAX }
+                    link.tell(sock, .Auth { proof: [], name: name.clone(), decodes: bd.wire.CODEC_HEVC, want: bd.wire.Want {} })
+                    link.tell(sock, .Me(ids[k].to_vec()))
+                    let said = hears(mut link, mut opener, mut inbox, sock, mut ears, 700)
+                    assert desk.links.with { l => l.len() == k + 1 }
+                    if k == 0 {
+                        assert desk.status.with { st => st.watched == 101 }
+                        desk.away.store(2, .Release)
+                        continue
+                    }
+                    let away: Vec<u8> = []
+                    let streams: u64 = 0
+                    for m in said {
+                        if m is .Away(why) { away.push(why) }
+                        if m is .Stream { .. } { streams += 1 }
+                    }
+                    assert away == reasons
+                    let closed = reasons[reasons.len() - 1] == private
+                    assert desk.links.with({ l => l[1].blind == closed }) && (streams == 0) == closed
+                }
+            }
+        }
+    }
+}

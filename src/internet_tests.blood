@@ -20,6 +20,8 @@ priv const KEY: str = "the-key-of-the-owner"
 priv struct Routers {
     pmp: bool = false
     excessive: bool = false
+    /// The address of the computer that asks for a mapping.
+    home: u32 = 0xC0A8_0123
     /// Nothing gets through over this one.
     broken: Option<Family> = .None
     mapped: Vec<u16> = []
@@ -98,7 +100,7 @@ priv fn Routers.mapping(mut st: Routers, b: [u8]) -> std.bytes.Bytes {
     let reply = std.bytes.Bytes.new()
     if b.len() == 60 {
         assert std.bytes.load_u32_be(b, 0) == 0x0201_0000 && b[36] == 17
-        assert std.bytes.load_u32_be(b, 20) == WIFI.ipv4
+        assert std.bytes.load_u32_be(b, 20) == st.home
         if st.pmp {
             reply.push_u32_be(0x0081_0001)
             reply.push_u32_be(3)
@@ -232,6 +234,97 @@ priv fn code_of(desk: bd.host.Desk) -> str needs { std.tasks.Tasks } {
     let .Ready { code, .. } = desk.status.with({ st => st.invitation.clone() }) else { assert false }
     assert bd.code.read(code) == .Some(code.clone())
     code
+}
+
+/// A computer that goes to another network.
+priv layer Moving(move at: std.sync.Shared<std.sync.Mutex<bd.native.Network>>): bd.native.Routes needs { bd.native.Native } {
+    fn primary() -> bd.native.Network { std.sync.Shared.with_mutex<bd.native.Network, bd.native.Network>(at, |mut n: bd.native.Network| -> bd.native.Network { n }) }
+    fn tailnet() -> u32 { 0 }
+    fn tunnel(at: u32) -> u32 { 0 }
+    fn receive(socket: u64, mut buf: [u8], mut out: bd.native.Sender) -> i32 { bd.native.Native.receive(socket, mut buf, mut out) }
+}
+
+@tag("video")
+test "another code works while someone is here, also after this computer got another address" {
+    let (six, theirs) = (std.sys.Ipv6Addr.parse("2601:123::99")?.octets(), std.sys.Ipv6Addr.parse("2a01:321::87")?.octets())
+    // What the visitor is on, and whether there is IPv6 at all. A visit over IPv6 outlives another IPv4 address. One over
+    // IPv4 keeps the socket at the old address, so that there is only IPv6 to offer until it is over, or nothing.
+    for (on, v6) in [(Family.Six, true), (Family.Four, true), (Family.Four, false)] {
+        let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
+        defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
+        let door = rooms.share()
+        let here = std.sync.Shared.new_mutex<bd.native.Network>(if v6 { bd.native.Network { ipv6: six, ..WIFI } } else { WIFI })
+        defer std.sync.Shared.release_mutex<bd.native.Network>(move here)
+        let (moving, far) = (here.share(), if v6 { bd.native.Network { ipv6: theirs } } else { bd.native.Network { ipv4: 0x0A00_0002 } })
+        let routers = std.sync.Shared.new_mutex<Routers>(Routers { broken: if on == .Six { .Some(.Four) } else { .None } })
+        defer std.sync.Shared.release_mutex<Routers>(move routers)
+        let handle = routers.share()
+        provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, Moving(move moving), bd.code.Memory(move door) } {
+            provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com") } {
+                let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }, "Attic")
+                defer desk.close()
+                let book = Book.new("Ann", .None, bd.config.ViewerConfig {}, .None)
+                defer book.close()
+                let seat = Seat.new(5)
+                defer seat.close()
+                scope {
+                    let served = fork {
+                        let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, synthetic: true, quiet: true })
+                        r.is_some()
+                    }
+                    defer { let _ = served.join_ok() }
+                    defer desk.stop.store(true, .Release)
+                    assert within(5_000) { desk.status.with { st => st.port != 0 } }
+                    seat.begin(Order { code: code_of(desk), hidden: true, measure: true })
+                    let visited = fork {
+                        provide { bd.gateway.Route(far) } { seat.serve(book) }
+                    }
+                    defer visited.join_ok()
+                    defer seat.leave()
+                    assert soon(desk, { st => st is .Asking { .. } })
+                    desk.invite(.Allow)
+                    assert within(8_000) { frames(seat) > 5 }
+                    assert soon(desk, { st => st is .Idle })
+                    std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| {
+                        st.home = WIFI.ipv4 + 1
+                        st.asked.clear()
+                    })
+                    std.sync.Shared.with_mutex<bd.native.Network, ()>(here, |mut n: bd.native.Network| { n.ipv4 = WIFI.ipv4 + 1 })
+                    if v6 {
+                        // Longer than it takes the host to look at its network again.
+                        for ms in [5_500u64, 100u64] {
+                            let _ = code_of(desk)
+                            assert !within(ms) { !desk.status.with { st => st.invitation is .Ready { .. } } }
+                            desk.invite(.Cancel)
+                            assert soon(desk, { st => st is .Idle })
+                        }
+                        let ports = std.sync.Shared.with_mutex<Routers, Vec<u16>>(routers, |mut st: Routers| -> Vec<u16> { st.asked.clone() })
+                        if on == .Six {
+                            // Each time through a new socket for IPv4, because nobody is on that.
+                            let first = ports[0]
+                            ports.retain { p => p != first }
+                            assert !ports.is_empty() && !ports.any({ p => p != ports[0] })
+                        } else {
+                            // Never through the one that the visitor is on.
+                            assert ports.is_empty()
+                        }
+                    } else {
+                        desk.invite(.Start(bd.p2p.VERSION))
+                        assert soon(desk, { st => st == .Failed(bd.p2p.OCCUPIED) })
+                    }
+                    // Nobody here noticed anything of that.
+                    let before = frames(seat)
+                    assert within(3_000) { frames(seat) > before + 5 }
+                    assert seat.look().stage is .Live && names(desk) == ["Ann"]
+                    seat.leave()
+                    assert within(3_000) { !seat.taken() && names(desk).is_empty() }
+                    let _ = code_of(desk)
+                    desk.invite(.Cancel)
+                    assert soon(desk, { st => st is .Idle })
+                }
+            }
+        }
+    }
 }
 
 @tag("video")

@@ -137,12 +137,15 @@ pub fn Sockets.listen(s: Sockets, mut e: Ears, at: std.sys.SocketAddr) -> u16 ne
 }
 
 pub fn Sockets.stop_listening(s: Sockets, mut e: Ears) needs { std.sys.Net, std.sys.Poll } {
-    for v6 in [false, true] {
-        s.extra(v6).with { mut slot =>
-            if slot.take() is .Some(fd) {
-                let _ = try std.sys.Poll.deregister_fd(mut e.poller, fd.borrow())
-                std.sys.Net.close_quiet(move fd)
-            }
+    for v6 in [false, true] { s.stop_extra(mut e, v6) }
+}
+
+/// The same for only one of the two.
+pub fn Sockets.stop_extra(s: Sockets, mut e: Ears, v6: bool) needs { std.sys.Net, std.sys.Poll } {
+    s.extra(v6).with { mut slot =>
+        if slot.take() is .Some(fd) {
+            let _ = try std.sys.Poll.deregister_fd(mut e.poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
         }
     }
 }

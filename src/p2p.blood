@@ -10,6 +10,7 @@ pub const UNREACHABLE: str = "These networks may block direct UDP. Try another n
 pub const WRONG_KEY: str = "These networks block a direct connection, and your server did not accept the key in Settings."
 pub const NO_ADDRESS: str = "Neither side has a direct route. Try another network or a VPN."
 pub const MOVED: str = "The network changed. Start again with a new code."
+pub const OCCUPIED: str = "The network changed, and a visit over the internet still uses the old one. Try again once that is over."
 const DETAILS: u64 = 72
 const RETURN_DETAILS: u64 = 32
 /// How long it may take to find a route and leave the invite at the exchange.

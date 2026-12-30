@@ -375,20 +375,36 @@ test "a code opens a visit over the internet unless a computer here has that nam
 
 test "a click on Get a code shows at once, and a host that says nothing is reported" {
     let a = App { name: "One", invitation: .Failed("before") }
-    a.code_until_us = .Some(100)
-    a.take_invitation(.Failed("before"), 10)
-    assert a.invitation is .Finding && a.code_until_us.is_some()
-    a.take_invitation(.Failed("now"), 20)
-    assert a.invitation == .Failed("now") && a.code_until_us.is_none()
-    a.code_until_us = .Some(100)
+    a.wants_code(100)
+    // The window may look more than once before the host has heard of the click.
+    for now in [110u64, 200_000u64, 300_000u64] {
+        a.take_invitation(.Failed("before"), now)
+        assert a.invitation is .Finding
+    }
+    a.take_invitation(.Failed("now"), 400_000)
+    assert a.invitation == .Failed("now")
+    a.take_invitation(.Failed("now"), 500_000)
+    assert a.invitation == .Failed("now")
+    // It fails again right away, in the same way.
+    a.wants_code(600_000)
+    a.take_invitation(.Failed("now"), 700_000)
+    assert a.invitation is .Finding
+    a.take_invitation(.Failed("now"), 600_000 + STALE_US)
+    assert a.invitation == .Failed("now") && a.trouble.is_empty()
+    // What happens after that is news, whatever it is.
+    a.wants_code(0)
     a.take_invitation(.Idle, 30)
     a.take_invitation(.Finding, 40)
-    a.take_invitation(.Ready { code: "K7QF-2MPA", server: "", expires: 400 }, 120)
+    a.take_invitation(.Failed("now"), 50)
+    assert a.invitation == .Failed("now")
+    a.wants_code(0)
+    a.take_invitation(.Ready { code: "K7QF-2MPA", server: "", expires: 400 }, CODE_US + 20)
     assert a.invitation is .Ready { .. } && a.trouble.is_empty()
-    a.code_until_us = .Some(200)
-    a.take_invitation(.Idle, 150)
-    assert a.invitation is .Finding
-    a.take_invitation(.Idle, 200)
+    a.invitation = .Idle
+    a.wants_code(0)
+    a.take_invitation(.Idle, CODE_US - 1)
+    assert a.invitation is .Finding && a.trouble.is_empty()
+    a.take_invitation(.Idle, CODE_US)
     assert a.invitation is .Idle && !a.trouble.is_empty()
 }
 
@@ -486,4 +502,25 @@ test "a password typed in the open is the one that is saved, and hiding it keeps
     assert a.draft.text == "sword"
     let _ = a.go_home()
     assert a.open_draft.value.is_empty()
+}
+
+test "a password in the open is covered up whenever something else comes to the front, and what was typed stays" {
+    let start = ui.DragEvent { kind: .Start, x: 0.0, y: 0.0, start_x: 0.0, start_y: 0.0, dx: 0.0, dy: 0.0, rect: ui.Rect.new(0.0, 0.0, 100.0, 30.0) }
+    for way in ["bring", "pull", "attach"] {
+        let a = App { name: "Study", page: .Settings, choosing: true, show_draft: true, tabs: [visit(1, "a", "", .Live)] }
+        a.edit(.Draft, change(a.open_draft, .Type, "sword fish"))
+        if way == "attach" { a.tabs[0].own = .Some(own()) }
+        match way {
+            "bring" => a.bring(1)
+            "pull" => { let _ = a.pull(1, start) }
+            _ => a.attach(1, .None)
+        }
+        // Closing that tab leads back to the settings.
+        a.leave_band(1)
+        assert a.front == 0 && a.choosing && !a.show_draft
+        assert a.open_draft.value.is_empty() && a.draft.text == "sword fish"
+        // Something that was still on its way to the field changes nothing.
+        a.edit(.Draft, change(a.open_draft, .Type, "x"))
+        assert a.draft.text == "sword fish"
+    }
 }
