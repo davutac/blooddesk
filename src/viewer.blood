@@ -12,6 +12,8 @@ const STALE_US: u64 = 100_000_000
 const AWAY_HZ: u32 = 1
 /// Between looks whether the host still waits for this visitor.
 const LOOK_EVERY_US: u64 = 3_000_000
+/// Between questions to Tailscale how it gets there, while someone looks at the numbers.
+const WAY_EVERY_US: u64 = 5_000_000
 /// How long to try to reach a host again after the connection to it was lost.
 const RETURN_US: u64 = 60_000_000
 /// The same after the person here had it restart. For so long after that, a lost connection counts as the restart.
@@ -166,6 +168,8 @@ pub struct Seat {
     /// Show numbers over the picture, and the frames since they were last told.
     stats: Atomic<bool>
     fresh: std.sync.Mutex<Vec<bd.stats.Shown>>
+    /// How Tailscale gets there, for the numbers.
+    way: std.sync.Mutex<Option<bd.tailnet.Way>>
     /// The decoder lost its place and needs a key frame.
     bad_picture: Atomic<bool>
     /// When the person last had that computer restart. 0: not since it was last there.
@@ -200,6 +204,7 @@ pub fn Seat.new(side: u32) -> Seat {
         rtt_us: Atomic.new(0)
         stats: Atomic.new(false)
         fresh: std.sync.Mutex.new([])
+        way: std.sync.Mutex.new(.None)
         bad_picture: Atomic.new(false)
         restart_us: Atomic.new(0)
         typing: std.sync.Mutex.new([])
@@ -208,13 +213,14 @@ pub fn Seat.new(side: u32) -> Seat {
 }
 
 pub fn Seat.close(move s: Seat) {
-    let Seat { shown, fresh, order, face, answer, link, whom, want, sizes, typing, pipes, .. } = move s
+    let Seat { shown, fresh, way, order, face, answer, link, whom, want, sizes, typing, pipes, .. } = move s
     let _ = std.sync.Mutex.into_inner(move pipes)
     let _ = std.sync.Mutex.into_inner(move typing)
     let _ = std.sync.Mutex.into_inner(move whom)
     let _ = std.sync.Mutex.into_inner(move sizes)
     let _ = std.sync.Mutex.into_inner(move shown)
     let _ = std.sync.Mutex.into_inner(move fresh)
+    let _ = std.sync.Mutex.into_inner(move way)
     let _ = std.sync.Mutex.into_inner(move order)
     let _ = std.sync.Mutex.into_inner(move face)
     let _ = std.sync.Mutex.into_inner(move answer)
@@ -454,6 +460,8 @@ priv struct Session {
     session: u32
     invited_from: Option<std.sys.SocketAddr> = .None
     relayed: bool = false
+    /// The way there is over a tailnet.
+    tailnet: bool = false
     opener: bd.crypt.Opener
     inbox: bd.channel.Inbox = bd.channel.Inbox {}
     frames: bd.video.Assembler = bd.video.Assembler {}
@@ -887,11 +895,12 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             l[0].tell(sock, .Uses(uses))
         }
         seat.sizes.with { mut z => z = Sizes {} }
+        seat.way.with { mut w => w = .None }
         // That size was chosen for the first display.
         let recall = if asked.display == 0 { last.size } else { bd.wire.Size {} }
         let invited_from: Option<std.sys.SocketAddr> = if meeting.is_some() { .Some(to) } else { .None }
         let relayed = if meeting is .Some(m) { m.path.routes.relay == .Some(m.peer) } else { false }
-        let s = Session { session: answer.session, relayed, invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall, takes_back: kept }
+        let s = Session { session: answer.session, relayed, tailnet: bd.tailnet.has(to), invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall, takes_back: kept }
         let end_us = until ?? std.u64.MAX
         while s.phase is .Waiting && !seat.stop.load(.Acquire) && bd.link.now_us() < end_us && s.step(seat, book, sock, mut ears) {}
         match s.phase {
@@ -954,6 +963,11 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         scope {
             let hands = fork { control(seat, book, sock, uses.to_u32(), decodes, o.measure) }
             defer hands.join_ok()
+            let tailnet = s.tailnet
+            let guide = fork {
+                if tailnet { watch_way(seat, to) }
+            }
+            defer guide.join_ok()
             while s.phase is .In && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {
                 gateway.tick(bd.link.now_us())
             }
@@ -1313,7 +1327,7 @@ priv fn Session.tell_stats(mut s: Session, seat: Seat, now: u64) needs { bd.nati
     let text = if on {
         let k = bd.stats.Known {
             picture: s.picture.clone(), fps: s.fps, rtt_us: s.pulse.rtt_us, queue_us: s.pulse.queue_us()
-            relayed: s.relayed, received: s.frames.received, repaired: s.frames.repaired, sound: s.heard(seat)
+            relayed: s.relayed, tailnet: s.tailnet, way: seat.way.with { w => w.clone() }, received: s.frames.received, repaired: s.frames.repaired, sound: s.heard(seat)
         }
         s.meter.tell(now, k, fresh)
     } else { "" }
@@ -1321,6 +1335,25 @@ priv fn Session.tell_stats(mut s: Session, seat: Seat, now: u64) needs { bd.nati
     if words != "" { text = if on { "$words\n$text" } else { words } }
     bd.native.Native.view_stats(seat.side, text)
     seat.face.with { mut f => f.stats = text.clone() }
+}
+
+/// Keeps asking Tailscale how it gets to `to`, as long as someone wants the numbers. It often starts with a relay and
+/// finds a direct way later.
+priv fn watch_way(seat: Seat, to: std.sys.SocketAddr) needs { bd.native.System } {
+    let next_us: u64 = 0
+    while !seat.over.load(.Acquire) {
+        let now = bd.link.now_us()
+        if !seat.stats.load(.Acquire) {
+            // Whoever wants them again should not read how it was back then.
+            if next_us != 0 { seat.way.with { mut w => w = .None } }
+            next_us = 0
+        } else if now >= next_us {
+            next_us = now + WAY_EVERY_US
+            let way = bd.tailnet.way(to)
+            seat.way.with { mut w => w = way.clone() }
+        }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => return }
+    }
 }
 
 /// How the sound is doing, for the numbers.

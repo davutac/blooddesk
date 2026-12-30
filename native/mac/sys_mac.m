@@ -292,6 +292,63 @@ int32_t bd_is_on_link(uint32_t ip) {
     return found;
 }
 
+// Tailscale's addresses are all in 100.64.0.0/10. Some providers give those out too, but not to a tunnel.
+uint32_t bd_tailnet(void) {
+    struct ifaddrs *all = NULL;
+    uint32_t found = 0;
+    if (getifaddrs(&all)) return 0;
+    for (struct ifaddrs *i = all; i && !found; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_POINTOPOINT)) continue;
+        uint32_t mine = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        if (mine >> 22 == 0x191) found = mine;
+    }
+    freeifaddrs(all);
+    return found;
+}
+
+// Another VPN may use the same addresses, and a network can hand out one that is already ours.
+uint32_t bd_tunnel(uint32_t at) {
+    struct ifaddrs *all = NULL;
+    uint32_t found = 0, same = 0, others = 0;
+    if (getifaddrs(&all)) return 0;
+    for (struct ifaddrs *i = all; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP)) continue;
+        uint32_t mine = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        BOOL tunnel = (i->ifa_flags & IFF_POINTOPOINT) != 0;
+        if (mine == at) {
+            same++;
+            if (tunnel) found = if_nametoindex(i->ifa_name);
+        } else if (tunnel && mine >> 22 == 0x191) others++;
+    }
+    freeifaddrs(all);
+    return same == 1 && !others ? found : 0;
+}
+
+uint32_t bd_programs(uint8_t *buf, size_t len) {
+    (void)buf, (void)len;
+    return 0;
+}
+
+int32_t bd_receive(uint64_t s, uint8_t *buf, size_t len, BdSender *out) {
+    struct sockaddr_in from = {0};
+    _Alignas(struct cmsghdr) uint8_t more[256];
+    struct iovec to = {.iov_base = buf, .iov_len = len};
+    struct msghdr m = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &to, .msg_iovlen = 1, .msg_control = more, .msg_controllen = sizeof more};
+    *out = (BdSender){0};
+    ssize_t n = recvmsg((int)s, &m, 0);
+    if (n < 0) return -1;
+    // Nothing of ours is that long.
+    if (m.msg_flags & MSG_TRUNC) return 0;
+    out->ipv4 = ntohl(from.sin_addr.s_addr), out->port = ntohs(from.sin_port);
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+        struct in_pktinfo info;
+        if (c->cmsg_level != IPPROTO_IP || c->cmsg_type != IP_PKTINFO || c->cmsg_len < CMSG_LEN(sizeof info)) continue;
+        memcpy(&info, CMSG_DATA(c), sizeof info);
+        out->through = info.ipi_ifindex;
+    }
+    return (int32_t)n;
+}
+
 void bd_network(BdNetwork *out) {
     *out = (BdNetwork){0};
     @autoreleasepool {
@@ -342,6 +399,9 @@ void bd_tune_socket(uint64_t s) {
         if (!setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size)) break;
     for (int size = 4 << 20; size >= 1 << 18; size /= 2)
         if (!setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size)) break;
+    // For `bd_receive`.
+    int on = 1;
+    setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &on, sizeof on);
     int service = NET_SERVICE_TYPE_RV;
     setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service, sizeof service);
     // Visitors come while our window is hidden, which is when macOS slows a program down.

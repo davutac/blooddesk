@@ -1,0 +1,237 @@
+/// A tailnet: the network that Tailscale makes out of computers wherever they are. It carries no multicast, so nobody
+/// there hears `bd.discover` ask everyone at once. But Tailscale knows who is there, and they can be asked one by one.
+/// Nothing here changes anything about Tailscale.
+namespace bd.tailnet
+
+/// How long Tailscale may take to answer.
+const ANSWER_US: u64 = 3_000_000
+/// The same when a visit would have to wait for that before it can end.
+const ANSWER_SOON_US: u64 = 1_000_000
+/// Computers that are asked. The list on Home has no room for more.
+const MOST: u64 = 64
+
+/// Its program for the terminal: that of the app, and what comes without one.
+const ON_MAC: [str; 3] = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"]
+
+/// The parts of `tailscale status --json` that matter here. It says of itself that it may change, so everything can be
+/// missing.
+@derive(std.Json)
+struct Said {
+    @std.Json(rename: "BackendState")
+    state: str = ""
+    @std.Json(rename: "Self")
+    me: Option<Node> = .None
+    /// By their keys.
+    @std.Json(rename: "Peer")
+    others: Option<Map<str, Node>> = .None
+    @std.Json(rename: "CurrentTailnet")
+    tailnet: Option<Tailnet> = .None
+}
+
+@derive(std.Json)
+struct Tailnet {
+    /// What all names in it end with.
+    @std.Json(rename: "MagicDNSSuffix")
+    suffix: str = ""
+}
+
+@derive(std.Json)
+struct Node {
+    @std.Json(rename: "OS")
+    os: str = ""
+    @std.Json(rename: "Online")
+    online: bool = false
+    @std.Json(rename: "UserID")
+    owner: i64 = 0
+    /// Whoever shared it with this tailnet, if that is somebody else.
+    @std.Json(rename: "AltSharerUserID")
+    sharer: i64 = 0
+    /// It is only here because something was shared with its owner.
+    @std.Json(rename: "ShareeNode")
+    guest: bool = false
+    @std.Json(rename: "Tags")
+    tags: Option<Vec<str>> = .None
+    @std.Json(rename: "TailscaleIPs")
+    addrs: Option<Vec<str>> = .None
+    /// Packets went there lately. Only then the rest is about now.
+    @std.Json(rename: "Active")
+    active: bool = false
+    /// Where packets go directly, if they do.
+    @std.Json(rename: "CurAddr")
+    direct: str = ""
+    /// The relay of Tailscale it can be reached through, by its region. Also there when none is needed.
+    @std.Json(rename: "Relay")
+    relay: str = ""
+    /// Another computer in the tailnet that passes packets on, if one does.
+    @std.Json(rename: "PeerRelay")
+    helper: str = ""
+}
+
+/// How packets get to a computer on the tailnet.
+@derive(Eq, Show)
+pub enum Way {
+    Direct
+    /// Through another computer in the tailnet.
+    Peer
+    /// Through a relay of Tailscale in this region.
+    Relay(str)
+}
+
+/// Who is there, by what Tailscale said.
+@derive(Eq, Show)
+pub struct There {
+    /// The account that is signed in to Tailscale here. 0: this computer belongs to nobody.
+    pub account: i64 = 0
+    /// The Macs and Windows computers, those of the same account first.
+    pub ips: Vec<std.sys.Ipv4Addr> = []
+}
+
+/// The computers of whoever is signed in to Tailscale on this one, without this one.
+@derive(Eq, Show)
+pub struct Own {
+    /// The account they are signed in to.
+    account: i64 = 0
+    /// The address of this one, by the same answer.
+    at: u32 = 0
+    ips: Vec<std.sys.Ipv4Addr> = []
+}
+
+/// Whether a BloodDesk may be running there now.
+priv fn Node.may_share(n: Node) -> bool {
+    // It does not say of every computer what it runs.
+    n.online && (n.os.is_empty() || std.text.eq_ignore_ascii_case(n.os, "macos") || std.text.eq_ignore_ascii_case(n.os, "windows"))
+}
+
+/// Whether it belongs to a person. One with a tag does not, although Tailscale still says who added it.
+priv fn Node.is_personal(n: Node) -> bool {
+    n.owner != 0 && n.sharer == 0 && !n.guest && (if n.tags is .Some(all) { all.is_empty() } else { true })
+}
+
+priv fn Node.ipv4(n: Node) -> Option<std.sys.Ipv4Addr> {
+    let all: view Vec<str> = n.addrs?
+    for text in all {
+        if (try std.sys.Ipv4Addr.parse(text)).ok() is .Some(ip) { return .Some(ip) }
+    }
+    .None
+}
+
+/// Whose account it is, and where. Those who run a server like Tailscale's themselves count their accounts from 1, so
+/// the number alone could be somebody else's.
+priv fn Said.account(s: Said) -> i64 {
+    let me: view Node = s.me ?? return 0
+    if !me.is_personal() { return 0 }
+    let suffix = if s.tailnet is .Some(t) { t.suffix.clone() } else { "" }
+    (std.bytes.load_u64_le(std.crypto.sha256(std.bytes.of_str("${me.owner} $suffix")), 0) >> 1).to_i64()
+}
+
+/// What Tailscale said, if it is running.
+priv fn said_of(text: str) -> Option<Said> {
+    let said: Said = std.json.decode(text) catch { _ => return .None }
+    if said.state == "Running" { .Some(move said) } else { .None }
+}
+
+/// Who is there. Nothing if Tailscale is not running.
+pub fn read(text: str) -> Option<There> {
+    let said = said_of(text)?
+    let out = There { account: said.account() }
+    let me: i64 = if said.me is .Some(n) { n.owner } else { 0 }
+    let .Some(others) = said.others else { return .Some(out) }
+    for own in [true, false] {
+        others.for_each { _key, n =>
+            if (n.owner == me) == own && n.may_share() && out.ips.len() < MOST && n.ipv4() is .Some(ip) { out.ips.push(ip) }
+        }
+    }
+    .Some(out)
+}
+
+/// The computers that belong to whoever is signed in here, by what Tailscale said. These get in without a password, so
+/// in any doubt there are none. Nothing if Tailscale cannot say, also while it does not hear which ones were removed.
+pub fn read_own(text: str) -> Option<Own> {
+    let said = said_of(text)?
+    let me: view Node = said.me?
+    if !me.online { return .None }
+    let out = Own { at: me.ipv4()?.bits(), account: said.account() }
+    if out.account == 0 { return .Some(out) }
+    let .Some(others) = said.others else { return .Some(out) }
+    others.for_each { _key, n =>
+        if n.owner == me.owner && n.is_personal() && n.ipv4() is .Some(ip) { out.ips.push(ip) }
+    }
+    .Some(out)
+}
+
+/// How Tailscale gets to `ip`, by what it said. The same as `tailscale status` makes of it.
+pub fn read_way(text: str, ip: std.sys.Ipv4Addr) -> Option<Way> {
+    let said = said_of(text)?
+    let out: Option<Way> = .None
+    let .Some(others) = said.others else { return out }
+    others.for_each { _key, n =>
+        if n.ipv4() != .Some(ip) || !n.active { return }
+        out = if !n.direct.is_empty() { .Some(.Direct) } else if !n.helper.is_empty() { .Some(.Peer) } else if !n.relay.is_empty() { .Some(.Relay(n.relay.clone())) } else { .None }
+    }
+    out
+}
+
+/// Whether `a` is in the tailnet that this computer is in. Some providers give out the same addresses, but not through
+/// a tunnel.
+pub fn has(a: std.sys.SocketAddr) -> bool needs { bd.native.Native, bd.native.Routes } {
+    let .V4 { ip, .. } = a else { return false }
+    is_one(ip) && bd.native.Routes.tailnet() != 0 && bd.native.Native.is_on_link(ip.bits()) == 0
+}
+
+/// Whether a packet from there, which came in on the interface `through`, was sent by one of them, and they are of
+/// `account`.
+///
+/// Anyone can write any address on a packet, and a network can lead the answer astray. But only someone in the tailnet
+/// gets a packet out of Tailscale's tunnel, and nearly always only with an address of their own. The exit node that this
+/// computer uses may send from any address, and a device with routes from all of those, so whoever runs one is trusted.
+pub fn Own.has(o: Own, a: std.sys.SocketAddr, through: u32, account: i64) -> bool needs { bd.native.Routes } {
+    let .V4 { ip, .. } = a else { return false }
+    if account == 0 || o.account != account || !is_one(ip) || !o.ips.contains(ip) { return false }
+    through != 0 && through == bd.native.Routes.tunnel(o.at)
+}
+
+/// Tailscale's addresses are all in 100.64.0.0/10.
+pub fn is_one(ip: std.sys.Ipv4Addr) -> bool { ip.bits() >> 22 == 0x191 }
+
+/// Asks Tailscale who is there. Nothing while this computer is in no tailnet.
+pub fn look() -> Option<There> needs { bd.native.Native, bd.native.Routes, std.sys.Clock, std.sys.Process } {
+    if bd.native.Routes.tailnet() == 0 { .None } else { read(ask(ANSWER_US)) }
+}
+
+/// Asks Tailscale which computers belong to whoever is signed in here.
+pub fn look_own() -> Option<Own> needs { bd.native.Native, bd.native.Routes, std.sys.Clock, std.sys.Process } {
+    if bd.native.Routes.tailnet() == 0 { .None } else { read_own(ask(ANSWER_US)) }
+}
+
+/// Asks Tailscale how it gets to `a`.
+pub fn way(a: std.sys.SocketAddr) -> Option<Way> needs { bd.native.Native, std.sys.Clock, std.sys.Process } {
+    let .V4 { ip, .. } = a else { return .None }
+    read_way(ask(ANSWER_SOON_US), ip)
+}
+
+/// Only where nobody but an administrator puts a program: this may be running as one.
+priv fn on_windows() -> Vec<str> needs { bd.native.Native } {
+    let buf: [u8; 1024] = [0; 1024]
+    let n = bd.native.Native.programs(mut buf).to_u64()
+    let folder = std.text.from_utf8_slice(buf[0..n]) catch { _ => return [] }
+    if folder.is_empty() { [] } else { ["$folder\\Tailscale\\tailscale.exe"] }
+}
+
+/// What Tailscale says about its state, or nothing. All its programs together have `limit_us` for that.
+priv fn ask(limit_us: u64) -> str needs { bd.native.Native, std.sys.Clock, std.sys.Process } {
+    let windows = std.os.target() is .Windows
+    let programs = if windows { on_windows() } else { ON_MAC[0..].to_vec() }
+    let until_us = bd.link.now_us() + limit_us
+    for program in programs {
+        let now = bd.link.now_us()
+        if now >= until_us { break }
+        let ask = std.sys.command(program)
+        ask.args = ["status", "--json"]
+        // Without this the app on a Mac takes itself for the one with the window.
+        if !windows { ask.env = .Some(["TAILSCALE_BE_CLI=1"]) }
+        ask.timeout_ns = (until_us - now) * 1_000
+        let said = std.sys.Process.run(ask) catch { _ => continue }
+        return said.stdout
+    }
+    ""
+}

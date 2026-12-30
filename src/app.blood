@@ -21,6 +21,9 @@ const CODE_US: u64 = 10_000_000
 const EXTRAS_EVERY_US: u64 = 1_000_000
 /// Between looks for monitors that came or went, while the window shows them.
 const SCREENS_EVERY_US: u64 = 1_000_000
+/// Between questions to Tailscale who is there, and whether this computer is in a tailnet by now.
+const TAILNET_EVERY_US: u64 = 30_000_000
+const JOINED_EVERY_US: u64 = 3_000_000
 /// Between looks for a newer version.
 const NEWS_EVERY_US: u64 = 21_600_000_000
 /// How long the window is open before an older version in the background is brought up to date.
@@ -60,6 +63,7 @@ pub enum CopyItem { Password, Code, Address { index: u64 }, Fingerprint }
 pub struct Choices {
     pub sharing: bool = true
     pub open_lan: bool = false
+    pub own_account: i64 = 0
     pub allow: u8 = bd.wire.ALLOW_USUAL
     pub own: bool = false
     /// The owner chose a password at some point.
@@ -68,7 +72,7 @@ pub struct Choices {
 
 pub fn Choices.of(c: bd.config.HostConfig) -> Choices {
     Choices {
-        sharing: c.sharing, open_lan: c.open_lan, allow: c.allow
+        sharing: c.sharing, open_lan: c.open_lan, own_account: c.own_account, allow: c.allow
         own: c.use_chosen && c.chosen.is_some(), has_own: c.chosen.is_some()
     }
 }
@@ -95,6 +99,8 @@ pub struct Spot {
     /// `bd.wire.OS_*`, or 0.
     pub os: u8
     pub addr: str
+    /// It is here over the tailnet only.
+    pub tailnet: bool = false
 }
 
 /// The one with the tabs, that of a visit that was taken out of them, or that of one of its terminals.
@@ -275,6 +281,8 @@ pub struct App {
     /// Here now, and visited before but not here now.
     pub spots: Vec<Spot> = []
     pub recent: Vec<Spot> = []
+    /// Who is signed in to Tailscale here, as `bd.tailnet.There.account`.
+    pub account: i64 = 0
     pub page: Page = .Connect
     pub to: str = ""
     pub tabs: Vec<Tab> = []
@@ -367,6 +375,8 @@ pub enum Msg {
     Dismiss { session: u32 }
     ToggleSharing
     ToggleOpenLan
+    /// Lets the devices of this account in without a password, or of none.
+    OpenTailnet { account: i64 }
     ToggleExtra { which: Extra }
     ToggleLooks
     Look
@@ -468,6 +478,10 @@ pub struct Outcome {
 /// Where the window meets the tasks that look for other computers and visit them.
 pub struct Around {
     peers: std.sync.Mutex<bd.discover.Peers>
+    /// Whom to ask on the tailnet.
+    tailnet: std.sync.Mutex<Vec<std.sys.Ipv4Addr>>
+    /// Who is signed in there.
+    account: Atomic<i64>
     addrs: std.sync.Mutex<Vec<str>>
     failed: Atomic<bool>
     book: bd.viewer.Book
@@ -501,6 +515,8 @@ pub fn Around.new(name: str, me: Option<bd.crypt.Identity>, start: Start) -> Aro
     for i in 0..bd.native.VIEWS { seats.push_linear(bd.viewer.Seat.new(i + 1)) }
     Around {
         peers: std.sync.Mutex.new(bd.discover.Peers {})
+        tailnet: std.sync.Mutex.new([])
+        account: Atomic.new(0)
         addrs: std.sync.Mutex.new([])
         failed: Atomic.new(false)
         book: bd.viewer.Book.new(name, me, move prefs, start.home)
@@ -514,8 +530,9 @@ pub fn Around.new(name: str, me: Option<bd.crypt.Identity>, start: Start) -> Aro
 }
 
 pub fn Around.close(move a: Around) {
-    let Around { peers, addrs, book, seats, jobs, fits, fitted, chores, update, .. } = move a
+    let Around { peers, tailnet, addrs, book, seats, jobs, fits, fitted, chores, update, .. } = move a
     let _ = std.sync.Mutex.into_inner(move peers)
+    let _ = std.sync.Mutex.into_inner(move tailnet)
     let _ = std.sync.Mutex.into_inner(move addrs)
     book.close()
     seats.drain_with { move s => s.close() }
@@ -527,7 +544,7 @@ pub fn Around.close(move a: Around) {
 }
 
 /// Opens the window and shares this computer until it closes.
-pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System, std.sys.Dns, std.sys.Process, ui.WindowHost } {
+pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System, std.sys.Dns, ui.WindowHost } {
     let me = desk.config.with { mut c => (try c.identity()).ok() }
     let around = Around.new(desk.name, me, start)
     defer around.close()
@@ -541,6 +558,11 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
             if !start.host.quiet { look_around(desk, around, if me is .Some(i) { i.public } else { [0; 32] }) }
         }
         defer finder.join_ok()
+        // Tailscale may take a moment to answer, and this network should not wait for that.
+        let namer = fork {
+            if !start.host.quiet { watch_tailnet(desk, around) }
+        }
+        defer namer.join_ok()
         let visits = fork {
             let n = around.seats.len()
             let _ = std.tasks.for_n_bounded(n, n) { _i => work(around) }
@@ -845,8 +867,9 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.addrs = move addrs
     a.spots = around.peers.with { mut p =>
         p.forget(now)
-        p.list.map { q => Spot { key: std.enc.hex_str(q.identity), name: q.name.clone(), os: q.os, addr: short(q.addr) } }
+        p.shown().map { q => Spot { key: std.enc.hex_str(q.identity), name: q.name.clone(), os: q.os, addr: short(q.addr), tailnet: q.tailnet } }
     }
+    a.account = around.account.load(.Acquire)
     let known = around.book.prefs.with { p => p.known.clone() }
     a.recent = recent(known, a.spots)
     for t in mut a.tabs {
@@ -1754,6 +1777,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.change(desk, home) { mut c => c.sharing = !c.sharing }
         }
         .ToggleOpenLan => a.change(desk, home) { mut c => c.open_lan = !c.open_lan }
+        .OpenTailnet { account } => a.change(desk, home) { mut c => c.own_account = account }
         .ToggleExtra { which } => {
             let on = match which {
                 .Monitor => a.monitor == bd.native.MONITOR_READY
@@ -2151,7 +2175,26 @@ priv fn App.change(mut a: App, desk: bd.host.Desk, home: Option<str>, edit: |mut
     a.trouble = if saved.is_ok() { "" } else { LOST }
 }
 
-/// Keeps asking this network who else is here.
+/// Whether the devices of whoever is signed in to Tailscale here need no password. While nobody is, it is about whoever was.
+pub fn App.opens_tailnet(a: App) -> bool { a.choices.own_account != 0 && (a.account == 0 || a.account == a.choices.own_account) }
+
+/// Keeps asking Tailscale who is on the tailnet, if this computer is in one.
+priv fn watch_tailnet(desk: bd.host.Desk, around: Around) needs { bd.native.System } {
+    let next_us: u64 = 0
+    while !desk.stop.load(.Acquire) {
+        let now = bd.link.now_us()
+        if now >= next_us {
+            let there = bd.tailnet.look()
+            next_us = now + if there.is_some() { TAILNET_EVERY_US } else { JOINED_EVERY_US }
+            let now = move there ?? bd.tailnet.There {}
+            around.account.store(now.account, .Release)
+            around.tailnet.with { mut t => t = now.ips.clone() }
+        }
+        std.tasks.sleep(std.time.millis(200)) catch { _ => return }
+    }
+}
+
+/// Keeps asking this network and the tailnet who else is here.
 priv fn look_around(desk: bd.host.Desk, around: Around, me: [u8; 32]) needs { bd.native.System } {
     let sock = bd.link.open_socket(std.sys.SocketAddr.unspecified(0)) catch { _ => return }
     defer std.sys.Net.close_quiet(move sock)
@@ -2160,18 +2203,30 @@ priv fn look_around(desk: bd.host.Desk, around: Around, me: [u8; 32]) needs { bd
     let packet = std.bytes.Bytes.with_capacity(256)
     let nonce: u32 = 0
     let asked_us: u64 = 0
+    let far_us: u64 = 0
+    let named: Vec<std.sys.Ipv4Addr> = []
     while !desk.stop.load(.Acquire) {
         let now = bd.link.now_us()
-        if asked_us == 0 || now >= asked_us + ASK_EVERY_US {
+        let names = around.tailnet.with { t => t.clone() }
+        // Whoever is new there should not wait for their turn.
+        let news = names != named
+        if asked_us == 0 || news || now >= asked_us + ASK_EVERY_US {
             asked_us = now
+            let far = news || now >= far_us + bd.discover.ASK_FAR_EVERY_US
             nonce = new_nonce() ?? nonce.wrapping_add(1)
-            let known = desk.askers.with { mut a => a.recent(now) }
+            let known = desk.askers.with { mut a => a.recent(now, far) }
+            if far {
+                far_us = now
+                for ip in names { if !known.contains(ip) { known.push(ip) } }
+                named = names
+            }
             bd.discover.ask(sock, nonce, known)
             around.addrs.with { mut x => x = own_addrs() }
         }
         ears.wait(200)
         while bd.link.receive(sock, mut packet) is .Some(from) {
             let .Some(peer) = bd.discover.read_answer(packet, nonce, from, bd.link.now_us()) else { continue }
+            peer.tailnet = bd.tailnet.has(from)
             if peer.identity != me { around.peers.with { mut p => p.heard(peer) } }
         }
     }
@@ -2192,7 +2247,7 @@ priv fn own_addrs() -> Vec<str> needs { std.sys.Net } {
     out
 }
 
-/// Asks this network for `ms` milliseconds and answers who is there.
+/// Asks this network and the tailnet for `ms` milliseconds and answers who is there.
 pub fn find(ms: u64) -> Vec<bd.discover.Peer> needs { bd.native.System } fails { std.sys.IoError, std.os.Errno } {
     let sock = bd.link.open_socket(std.sys.SocketAddr.unspecified(0))?
     defer std.sys.Net.close_quiet(move sock)
@@ -2201,6 +2256,7 @@ pub fn find(ms: u64) -> Vec<bd.discover.Peer> needs { bd.native.System } fails {
     let nonce = new_nonce()?
     let found = bd.discover.Peers {}
     let packet = std.bytes.Bytes.with_capacity(256)
+    let names = (bd.tailnet.look() ?? bd.tailnet.There {}).ips
     let start = bd.link.now_us()
     let asked: u64 = 0
     loop {
@@ -2208,13 +2264,15 @@ pub fn find(ms: u64) -> Vec<bd.discover.Peer> needs { bd.native.System } fails {
         if now >= start + ms * 1_000 { break }
         // A lost packet should not hide a computer.
         if asked < 3 && now >= start + asked * 300_000 {
-            bd.discover.ask(sock, nonce, [])
+            bd.discover.ask(sock, nonce, names)
             asked += 1
         }
         ears.wait(50)
         while bd.link.receive(sock, mut packet) is .Some(from) {
-            if bd.discover.read_answer(packet, nonce, from, bd.link.now_us()) is .Some(peer) { found.heard(peer) }
+            let .Some(peer) = bd.discover.read_answer(packet, nonce, from, bd.link.now_us()) else { continue }
+            peer.tailnet = bd.tailnet.has(from)
+            found.heard(peer)
         }
     }
-    std.mem.take(mut found.list)
+    found.shown()
 }

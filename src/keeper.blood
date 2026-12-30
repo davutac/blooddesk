@@ -74,7 +74,10 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
                         }
                     }
                     desk.askers.with { mut a =>
-                        for ip in askers { a.heard(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), 0), heard_us) }
+                        for ip in askers {
+                            let from = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), 0)
+                            a.heard(from, heard_us, bd.tailnet.has(from))
+                        }
                     }
                 }
             }

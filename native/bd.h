@@ -139,6 +139,11 @@ uint32_t bd_displays(BdDisplay *out, size_t max);
 uint32_t bd_display_name(uint32_t key, uint8_t *buf, size_t len); // what people call that monitor, in UTF-8. 0: the system does not say
 void bd_screen(BdDisplay *out);                       // the screen this program is on
 int32_t bd_is_on_link(uint32_t ipv4);                 // in a subnet of one of our interfaces
+uint32_t bd_tailnet(void);                            // our own address in a tailnet, from local OS tables only. 0: we are in none
+uint32_t bd_tunnel(uint32_t at);                      // the number of the tunnel with that address of ours. 0 also when in any doubt
+uint32_t bd_programs(uint8_t *buf, size_t len);       // the folder where only administrators install programs. Nothing on macOS
+typedef struct { uint32_t ipv4, through, port; } BdSender; // `through` is the number of the interface it came in on
+int32_t bd_receive(uint64_t socket, uint8_t *buf, size_t len, BdSender *out); // the next IPv4 packet: its length, or -1 for none
 // The primary interfaces, from local OS tables only. IPv4 fields are in host order, IPv6 in
 // network order. A gateway must be on the same subnet. Zero means unavailable.
 typedef struct { uint32_t ipv4, gateway; uint8_t ipv6[16]; } BdNetwork;

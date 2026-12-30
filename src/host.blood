@@ -50,6 +50,9 @@ const BATCH: u64 = 16
 const LOSSY_US: u64 = 10_000_000
 /// Between looks for someone who has used the code.
 const LOOK_EVERY_US: u64 = 2_000_000
+/// Between questions to Tailscale which computers are the owner's, and while it cannot say.
+const OWN_EVERY_US: u64 = 30_000_000
+const OWN_SOON_US: u64 = 1_000_000
 /// The first of the monitors that the test picture stands for.
 const TEST_KEY: u32 = 101
 pub const NO_EXCHANGE: str = "BloodDesk’s online service can’t be reached. Check your connection and try again."
@@ -138,6 +141,8 @@ pub struct Desk {
     pub kept: Atomic<bool>
     /// Other computers here that look for company.
     pub askers: std.sync.Mutex<bd.discover.Askers>
+    /// Which computers on the tailnet are the owner's, while those need no password.
+    own: std.sync.Mutex<bd.tailnet.Own>
     mail: std.sync.Mutex<Mail>
     lookup: std.sync.Mutex<Lookup>
     /// Sharing has ended, for now or for good.
@@ -171,6 +176,7 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Opti
         kept: Atomic.new(false)
         over: Atomic.new(false)
         askers: std.sync.Mutex.new(bd.discover.Askers {})
+        own: std.sync.Mutex.new(bd.tailnet.Own {})
         mail: std.sync.Mutex.new(Mail {})
         lookup: std.sync.Mutex.new(.Idle)
         links: std.sync.Mutex.new([])
@@ -187,11 +193,12 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Opti
 priv fn Desk.is_over(d: Desk) -> bool { d.stop.load(.Acquire) || d.over.load(.Acquire) }
 
 pub fn Desk.close(move d: Desk) {
-    let Desk { config, status, orders, askers, mail, lookup, links, history, shells, .. } = move d
+    let Desk { config, status, orders, askers, own, mail, lookup, links, history, shells, .. } = move d
     let _ = std.sync.Mutex.into_inner(move config)
     let _ = std.sync.Mutex.into_inner(move orders)
     let _ = std.sync.Mutex.into_inner(move status)
     let _ = std.sync.Mutex.into_inner(move askers)
+    let _ = std.sync.Mutex.into_inner(move own)
     let _ = std.sync.Mutex.into_inner(move mail)
     let _ = std.sync.Mutex.into_inner(move lookup)
     let _ = std.sync.Mutex.into_inner(move links)
@@ -268,6 +275,8 @@ priv struct Caller {
     again: [u8; 32]
     lock: bd.password.Lock
     secret: Secret
+    /// The number of the interface their hello came in on.
+    through: u32 = 0
     reply: std.bytes.Bytes
     until_us: u64
     /// Was told to go. Stays only until that message is acknowledged.
@@ -515,7 +524,30 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
         defer post.join_ok()
         let shells = fork { run_shells(desk, sock) }
         defer shells.join_ok()
+        let tailnet = fork { know_own(desk) }
+        defer tailnet.join_ok()
         serve(desk, sock, me, port, o)?
+    }
+}
+
+/// Without an answer nobody is known to be theirs, whoever was before.
+fn Desk.learn(desk: Desk, own: Option<bd.tailnet.Own>) { desk.own.with { mut o => o = own.clone() ?? bd.tailnet.Own {} } }
+
+/// Keeps asking Tailscale which computers are the owner's, as long as those need no password. Tailscale may take a
+/// moment to answer, so `serve` must not ask it.
+priv fn know_own(desk: Desk) needs { bd.native.System } {
+    let next_us: u64 = 0
+    while !desk.is_over() {
+        let now = bd.link.now_us()
+        if desk.config.with({ c => c.own_account }) == 0 {
+            if next_us != 0 { desk.own.with { mut o => o = bd.tailnet.Own {} } }
+            next_us = 0
+        } else if now >= next_us {
+            let own = bd.tailnet.look_own()
+            next_us = now + if own.is_some() { OWN_EVERY_US } else { OWN_SOON_US }
+            desk.learn(own)
+        }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => return }
     }
 }
 
@@ -578,7 +610,7 @@ priv fn open_room(invite: [u8], server: str, key: str) -> std.Result<(str, bd.co
     .Err(.Taken)
 }
 
-/// Tells anyone on this network who asks that this computer is here.
+/// Tells anyone on this network or the tailnet who asks that this computer is here.
 priv fn answer_queries(desk: Desk, me: bd.crypt.Identity, port: u16) needs { bd.native.System } {
     while !desk.is_over() {
         // Another BloodDesk on this computer may answer already. Connecting by address still works.
@@ -604,14 +636,17 @@ priv fn hear_queries(desk: Desk, me: bd.crypt.Identity, port: u16) needs { bd.na
         ears.wait(250)
         while bd.link.receive(sock, mut packet) is .Some(from) {
             let .Some(nonce) = bd.discover.read_query(packet) else { continue }
-            if !is_local(from) { continue }
-            desk.askers.with { mut a => a.heard(from, bd.link.now_us()) }
+            // Being found is all that a tailnet gets here. It is not this network: see `Server.door`.
+            let tailnet = bd.tailnet.has(from)
+            if !tailnet && !is_local(from) { continue }
+            desk.askers.with { mut a => a.heard(from, bd.link.now_us(), tailnet) }
             if !desk.config.with({ c => c.sharing }) { continue }
             bd.link.transmit(sock, from, bd.discover.answer(nonce, port, os_code(), me.public, desk.name))
         }
     }
 }
 
+/// Whether that is on this network, where the owner may let everyone in. A tunnel, such as Tailscale's, is not.
 priv fn is_local(a: std.sys.SocketAddr) -> bool needs { bd.native.Native } {
     match a {
         .V4 { ip, .. } => bd.native.Native.is_on_link(ip.bits()) != 0
@@ -665,8 +700,8 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
         s.renew(desk)?
         // Bounded, so that a flood cannot keep time from passing.
         for _i in 0..512u64 {
-            let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
-            s.on_packet(desk, sock, from, packet, false)
+            let .Some((from, through)) = bd.link.receive_through(sock.main, mut packet) else { break }
+            s.on_packet(desk, sock, from, packet, false, through)
         }
         // The owner's window may just have said something. Apply that too before admitting anybody by code.
         s.follow_orders(desk, sock)
@@ -675,7 +710,7 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
                 if !ears.has_invited(v6) { continue }
                 for _i in 0..256u64 {
                     let .Some(from) = sock.receive_invited(v6, mut packet) else { break }
-                    s.on_packet(desk, sock, from, packet, true)
+                    s.on_packet(desk, sock, from, packet, true, 0)
                 }
             }
         }
@@ -700,7 +735,7 @@ priv fn Server.is_busy(s: Server, desk: Desk) -> bool {
     s.callers.any({ c => !c.link.outbox.is_idle() }) || s.keepers.any({ k => !k.link.outbox.is_idle() }) || desk.links.with { l => l.any({ x => !x.outbox.is_idle() }) }
 }
 
-priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: std.sys.SocketAddr, packet: [u8], invited: bool) needs { bd.native.System } {
+priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: std.sys.SocketAddr, packet: [u8], invited: bool, through: u32) needs { bd.native.System } {
     if packet.is_empty() { return }
     if invited && packet[0] != bd.wire.P_HELLO && packet[0] != bd.wire.P_DATA {
         if s.invitation.active() {
@@ -711,7 +746,7 @@ priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from:
         return
     }
     if packet[0] == bd.wire.P_HELLO {
-        s.on_hello(desk, sock, from, packet, invited)
+        s.on_hello(desk, sock, from, packet, invited, through)
         return
     }
     let .Some(session) = bd.crypt.session_of(packet) else { return }
@@ -735,7 +770,7 @@ priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from:
 
 priv fn Server.guest_of(s: Server, session: u32) -> Option<u64> { s.guests.find_index { g => g.session == session } }
 
-priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: std.sys.SocketAddr, packet: [u8], invited: bool) needs { bd.native.System } {
+priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: std.sys.SocketAddr, packet: [u8], invited: bool, through: u32) needs { bd.native.System } {
     let client = bd.crypt.hello_client(packet) catch { _ => return }
     let now = bd.link.now_us()
     if invited && !s.invitation.hello(from, packet, now, bd.p2p.now_s()) { return }
@@ -753,7 +788,7 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
     }
     s.hellos += 1
     if s.hellos > HELLOS_PER_S { return }
-    let (lock, secret) = s.door(desk, from, invited)
+    let (lock, secret) = s.door(desk, from, invited, through)
     let session = bd.crypt.random_u32() catch { _ => return }
     let a = bd.crypt.Answer {
         session, identity: s.me.public, salt: secret.salt, mem_kib: bd.crypt.KDF_MEM_KIB
@@ -769,19 +804,20 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
         link: bd.link.Link { session, peer: from, invited, sealer: move sealer }
         opener: move opener
         inbox: bd.channel.Inbox { limit: STRANGER_MSG_MAX }
-        binding, again, lock, secret
+        binding, again, lock, secret, through
         reply: move reply
         until_us: now + PATIENCE_US
     })
 }
 
-/// What someone from there has to show right now, and what that is checked against.
-priv fn Server.door(s: Server, desk: Desk, from: std.sys.SocketAddr, invited: bool) -> (bd.password.Lock, Secret) needs { bd.native.Native } {
-    let (open_lan, chosen) = desk.config.with { c =>
-        (c.open_lan, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
+/// What someone from there has to show right now, and what that is checked against. Their hello came in on `through`.
+priv fn Server.door(s: Server, desk: Desk, from: std.sys.SocketAddr, invited: bool, through: u32) -> (bd.password.Lock, Secret) needs { bd.native.Native, bd.native.Routes } {
+    let (open_lan, account, chosen) = desk.config.with { c =>
+        (c.open_lan, c.own_account, if c.use_chosen { read_secret(c.chosen) } else { Option<Secret>.None })
     }
     // The owner has let an invited visitor in already.
-    let lock: bd.password.Lock = if invited || open_lan && is_local(from) { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
+    let open = invited || open_lan && is_local(from) || desk.own.with({ o => o.has(from, through, account) })
+    let lock: bd.password.Lock = if open { .Open } else if chosen.is_some() { .Chosen } else { .Rotating }
     (lock, chosen ?? s.rotating)
 }
 
@@ -918,7 +954,7 @@ priv fn Server.tell_keepers(mut s: Server, desk: Desk, sock: bd.link.Sockets) ne
         s.access_us = now
     }
     let access = s.access
-    let askers = desk.askers.with { mut a => a.recent(now).map { ip => ip.bits() } }
+    let askers = desk.askers.with { mut a => a.recent(now, true).map { ip => ip.bits() } }
     let (news, sights) = desk.status.with { st =>
         (bd.wire.Msg.State { password: st.password.clone(), viewers: st.viewers.clone(), access, askers },
             bd.wire.Msg.Sights { at: st.watched, all: st.sights.clone() })
@@ -969,7 +1005,7 @@ priv fn Server.judge(s: Server, desk: Desk, i: u64, proof: [u8], decodes: u32, b
         if !std.crypto.ct_eq(proof, bd.crypt.prove(c.secret.key, c.binding)) { return .Some(.WrongPassword) }
     }
     // The password may have changed since they said hello, or now they need one. They start over and see.
-    let (lock, secret) = s.door(desk, c.link.peer, c.link.invited)
+    let (lock, secret) = s.door(desk, c.link.peer, c.link.invited, c.through)
     let asks = lock is .Chosen || lock is .Rotating && back.is_none()
     if lock != c.lock || asks && secret.key != c.secret.key { return .Some(.WrongPassword) }
     // Only someone who may come in learns what this computer can do.

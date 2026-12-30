@@ -40,6 +40,9 @@ pub struct Known {
     pub queue_us: u32 = 0
     /// A server carries the visit.
     pub relayed: bool = false
+    /// The visit goes over a tailnet, and how, once Tailscale has said so.
+    pub tailnet: bool = false
+    pub way: Option<bd.tailnet.Way> = .None
     /// Packets that came, and those of them that had to be sent again, since the visit began.
     pub received: u64 = 0
     pub repaired: u64 = 0
@@ -106,16 +109,28 @@ pub fn Meter.tell(mut m: Meter, now_us: u64, k: Known, shown: [Shown]) -> str {
         ("Delay", delay)
         ("Decoding", middle(move decoding))
         ("Round trip", if k.relayed { "${ms(k.rtt_us)}, relayed" } else { ms(k.rtt_us) })
-        ("Network queue", ms(k.queue_us))
-        ("Packet loss", if got == 0 { NOTHING } else { "${tenths(lost * 100_000 / got)}%" })
-        ("Sound", m.sound(k.sound, begun))
     ]
+    // It explains the round trip.
+    if k.tailnet { lines.push(("Tailscale", way(k.way))) }
+    lines.push(("Network queue", ms(k.queue_us)))
+    lines.push(("Packet loss", if got == 0 { NOTHING } else { "${tenths(lost * 100_000 / got)}%" }))
+    lines.push(("Sound", m.sound(k.sound, begun)))
     m.from_us = now_us
     m.bytes = 0
     m.frames = 0
     m.received = k.received
     m.repaired = k.repaired
     std.text.join(lines.map({ l => "${l.0}\t${l.1}" }), "\n")
+}
+
+/// How Tailscale gets there. The region is the short name that Tailscale has for it.
+priv fn way(w: Option<bd.tailnet.Way>) -> str {
+    match w {
+        .Some(.Direct) => "direct"
+        .Some(.Peer) => "through a peer relay"
+        .Some(.Relay(where_to)) => "relayed ($where_to)"
+        .None => NOTHING
+    }
 }
 
 /// Counts gaps from when the numbers were first wanted.

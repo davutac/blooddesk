@@ -138,6 +138,61 @@ test "two people see the same computer at once" {
     }
 }
 
+/// What Tailscale says from now on of the way to 100.64.0.1.
+priv fn lead(state: std.sync.Shared<std.sync.Mutex<bd.tailnet.Pretense>>, port: u16, way: str) {
+    let said = bd.tailnet.status("Running", bd.tailnet.others([bd.tailnet.theirs("100.64.0.1", 7, bd.tailnet.json(",'Active':true$way"))]))
+    std.sync.Shared.with_mutex<bd.tailnet.Pretense, ()>(state, |mut p: bd.tailnet.Pretense| {
+        p.port = port
+        p.from = std.sys.Ipv4Addr.from_bits(bd.tailnet.HERE + 1)
+        p.said = said
+    })
+}
+
+priv fn asked(state: std.sync.Shared<std.sync.Mutex<bd.tailnet.Pretense>>) -> u64 {
+    std.sync.Shared.with_mutex<bd.tailnet.Pretense, u64>(state, |mut p: bd.tailnet.Pretense| -> u64 { p.asked })
+}
+
+@tag("video")
+test "a visit over a tailnet asks Tailscale for the way only while someone looks at the numbers" {
+    let state = std.sync.Shared.new_mutex<bd.tailnet.Pretense>(bd.tailnet.Pretense {})
+    defer std.sync.Shared.release_mutex<bd.tailnet.Pretense>(move state)
+    let (tunnel, joined, program) = (state.share(), state.share(), state.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { bd.tailnet.Tunnel(move tunnel), bd.tailnet.Program(move program) } {
+            let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE }, "Attic")
+            defer desk.close()
+            let ann = Book.new("Ann", .None, bd.config.ViewerConfig {}, .None)
+            defer ann.close()
+            let seat = Seat.new(1)
+            defer seat.close()
+            scope {
+                let served = fork {
+                    let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                    r.is_some()
+                }
+                defer { let _ = served.join_ok() }
+                defer desk.stop.store(true, .Release)
+                assert within(8_000) { desk.status.with { st => st.port != 0 } }
+                let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+                lead(state, port, ",'CurAddr':'10.0.0.2:41641'")
+                seat.begin(Order { to: "100.64.0.1:$port", password: .Some(password), hidden: true, measure: true })
+                let visit = fork { seat.serve(ann) }
+                defer visit.join_ok()
+                defer seat.leave()
+                assert within(8_000) { seat.look().stage is .Live && frames(seat) > 5 }
+                assert asked(state) == 0 && seat.look().stats.is_empty()
+                seat.stats.store(true, .Release)
+                assert within(4_000) { seat.look().stats.contains("Tailscale\tdirect") }
+                seat.stats.store(false, .Release)
+                assert within(4_000) { seat.look().stats.is_empty() && seat.way.with { w => w.is_none() } }
+                lead(state, port, "")
+                seat.stats.store(true, .Release)
+                assert within(4_000) { seat.look().stats.contains("Tailscale\trelayed (fra)") }
+            }
+        }
+    }
+}
+
 /// What the visitors `names` see, as the owner decides while they are here.
 priv fn show(desk: bd.host.Desk, name: str, shown: [u32]) {
     let at = desk.status.with { st => st.viewers.find_index { v => v.name == name } }
