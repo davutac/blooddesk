@@ -563,6 +563,7 @@ pub fn Seat.serve(seat: Seat, book: Book) needs { bd.native.System, std.sys.Dns 
     seat.stats.store(prefs.stats, .Release)
     seat.hdr.store(prefs.hdr, .Release)
     seat.codecs.store(o.codecs, .Release)
+    seat.toil.store(0, .Release)
     seat.can_hdr.store((o.hdr || !o.hidden && screen.hdr != 0) && bd.native.Native.decoders() & bd.wire.CODECS_HDR != 0, .Release)
     seat.want.with { mut w =>
         w.now = bd.wire.Want { profile: profile_of(prefs.profile), screen_w: screen.w, screen_h: screen.h, hz: screen.hz }

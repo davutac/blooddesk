@@ -295,7 +295,7 @@ pub fn is_h264(codec: u32) -> bool { codec & CODECS_H264 != 0 }
 /// What people call a codec.
 pub fn codec_name(codec: u32) -> str {
     let name = if is_av1(codec) { "AV1" } else if is_h264(codec) { "H.264" } else if codec == CODEC_HEVC_422 { "HEVC 4:2:2" } else { "HEVC" }
-    if codec & CODECS_HDR != 0 { "$name HDR" } else if codec & CODEC_SOFT != 0 { "$name without the graphics chip" } else { name }
+    if codec & CODECS_HDR != 0 { "$name HDR" } else if codec & CODEC_SOFT != 0 { "$name in software" } else { name }
 }
 
 pub fn encode(m: Msg) -> Vec<u8> {

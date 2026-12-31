@@ -11,7 +11,7 @@ test "every codec has a name, and fits next to the key frame bit" {
         bits |= codec
     }
     // This one never gets into a packet.
-    assert codec_name(CODEC_H264 | CODEC_SOFT) == "H.264 without the graphics chip"
+    assert codec_name(CODEC_H264 | CODEC_SOFT) == "H.264 in software"
     assert bits == CODECS_PLAIN | CODECS_HDR && CODECS_PLAIN & CODECS_HDR == 0 && bits < 128
 }
 

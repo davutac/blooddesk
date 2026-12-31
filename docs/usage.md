@@ -287,7 +287,7 @@ when much of it moves.
 - Nobody can join a visit if the processor of someone who is already there, or of the shared computer, would have to take
   over from its graphics chip for that.
 
-The statistics say "H.264 without the graphics chip" while either computer does this.
+The statistics say "H.264 in software" while either computer does this.
 
 **HDR.** When the display being shared is in HDR and one of your screens can show HDR, the picture comes in
 HDR, in ten bits. White stays as bright as the rest of your screen, and only what is brighter than white
