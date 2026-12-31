@@ -446,6 +446,7 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .Go { .. } => s.push("go")
                 .ChangeOwn => s.push("change")
                 .RevealDraft => s.push("reveal")
+                .RevealPassword { tab } => s.push("reveal $tab")
                 .OpenTailnet { account, whole } => s.push("open tailnet to $account${if whole { " and everyone" } else { "" }}")
                 .ChangeServer => s.push("change server")
                 .SaveServer => s.push("save server")
@@ -1233,8 +1234,9 @@ test "Return works from the address, both password prompts, and retry" {
     for chosen in [true, false] {
         let c = with_tabs(1, MIN_W)
         c.tabs[0].face.stage = .Asking { chosen, note: "", fingerprint: "" }
-        c.tabs[0].typed.set("abc-def-ghj")
-        c.tabs[0].hidden.text = "abcdefgh"
+        c.tabs[0].hidden.set("abc-def-ghj")
+        assert submit(mut c) == "go"
+        c.tabs[0].reveal_password()
         assert submit(mut c) == "go"
     }
     let d = with_tabs(1, MIN_W)
@@ -1330,6 +1332,21 @@ test "the pencil opens the password editor and revealing a draft is optional" {
     assert prompt_id(a) == row.child("visible")
     assert press(a, row.child("show"), .None, .None) == "reveal"
     assert press(a, row.child("cancel"), .None, .None) == "Page.Settings"
+}
+
+test "the password for a visit is dots until the eye shows it" {
+    for chosen in [true, false] {
+        let a = with_tabs(1, MIN_W)
+        a.front = 1
+        a.tabs[0].face.stage = .Asking { chosen, note: "", fingerprint: "" }
+        a.tabs[0].hidden.set("abc-def-ghj")
+        let row = root_id().child("page1").child("words").child("password")
+        assert prompt_id(a) == row.child("hidden") && w_has(a, row.child("hidden")) && !w_has(a, row.child("typed"))
+        assert press(a, row.child("show"), .None, .None) == "reveal 1"
+        a.tabs[0].reveal_password()
+        assert prompt_id(a) == row.child("typed") && w_has(a, row.child("typed")) && !w_has(a, row.child("hidden"))
+        assert press(a, row.child("show"), .None, .None) == "reveal 1"
+    }
 }
 
 test "the server for codes can be changed, but not to something that is none" {

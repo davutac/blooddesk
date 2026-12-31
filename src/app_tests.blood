@@ -524,3 +524,39 @@ test "a password in the open is covered up whenever something else comes to the 
         assert a.draft.text == "sword fish"
     }
 }
+
+/// A tab in front that asks for a password.
+priv fn asked() -> App { App { name: "x", front: 1, tabs: [visit(1, "a", "", .Asking { chosen: true, note: "", fingerprint: "" }), visit(2, "b", "", .Live)] } }
+
+test "the password for a visit is the same one as dots and in the open" {
+    let a = asked()
+    a.edit(.Hidden { tab: 1 }, change(a.tabs[0].hidden.dots, .Type, "sword"))
+    assert a.tabs[0].hidden.dots.value == "•••••" && a.tabs[0].typed.value.is_empty()
+    assert a.field(.Hidden { tab: 1 }).is_some() && a.field(.Typed { tab: 1 }).is_none()
+    a.tabs[0].reveal_password()
+    assert a.tabs[0].typed.value == "sword"
+    assert a.field(.Hidden { tab: 1 }).is_none() && a.field(.Typed { tab: 1 }).is_some()
+    a.edit(.Typed { tab: 1 }, change(a.tabs[0].typed, .Paste, "fish\n"))
+    assert a.tabs[0].password(true) == "swordfish"
+    a.tabs[0].reveal_password()
+    assert a.tabs[0].typed.value.is_empty() && a.tabs[0].password(true) == "swordfish"
+    // Something that was still on its way to the field changes nothing.
+    a.edit(.Typed { tab: 1 }, change(a.tabs[0].typed, .Type, "x"))
+    assert a.tabs[0].password(true) == "swordfish"
+}
+
+test "only the spaces around a rotating password do not count" {
+    let a = asked()
+    a.tabs[0].hidden.set(" abc ")
+    assert a.tabs[0].password(true) == " abc " && a.tabs[0].password(false) == "abc"
+}
+
+test "the password for a visit is covered up once something else comes to the front" {
+    for home in [true, false] {
+        let a = asked()
+        a.tabs[0].hidden.set("swordfish")
+        a.tabs[0].reveal_password()
+        if home { let _ = a.go_home() } else { a.bring(2) }
+        assert !a.tabs[0].show_typed && a.tabs[0].typed.value.is_empty() && a.tabs[0].hidden.text == "swordfish"
+    }
+}

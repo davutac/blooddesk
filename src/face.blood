@@ -294,9 +294,7 @@ pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
         if a.typing_in(i).is_some() { return terminal_id() }
         let page = root_id().child("page${t.id}").child("words")
         if t.face.stage is .Ended { .. } { return page.child("do").child("again") }
-        if t.face.stage is .Asking { chosen, .. } {
-            return page.child("password").child(if chosen { "hidden" } else { "typed" })
-        }
+        if t.face.stage is .Asking { .. } { return page.child("password").child(if t.show_typed { "typed" } else { "hidden" }) }
     } else if win is .Main && a.page is .Settings && a.naming {
         return cards_id().child("online").child("name").child("server")
     } else if win is .Main && a.page is .Settings && a.choosing {
@@ -526,6 +524,17 @@ priv fn icon_button(name: str, which: Icon, size: f32, color: u32, over: u32, mo
     v.col(name, ui.Box { style, w: pt(size), h: pt(size), align: .Center, justify: .Center }) { mut v => icon("icon", which, color, mut v) }
     v.on_click(move msg)
     v.describe(0, name)
+}
+
+/// Shows or hides the password in the field before it.
+priv fn eye_button(shown: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let style = row_style_on(PICKED, v.scope_id().child("show"), mut v)
+    v.stack("show", ui.Box { style, w: pt(36.0), h: pt(36.0), pad: ui.Insets.all(10.0) }) { mut v =>
+        icon("eye", .Eye, SOFT, mut v)
+        if shown { icon("bar", .Bar, SOFT, mut v) }
+    }
+    v.on_click(move msg)
+    v.describe(0, if shown { "Hide password" } else { "Show password" })
 }
 
 // ---------------------------------------------------------------- band
@@ -2552,17 +2561,18 @@ priv fn after(label: str, tab: u32, mut v: ui.View<bd.app.Msg>) {
 }
 
 priv fn draw_password(t: bd.app.Tab, chosen: bool, mut v: ui.View<bd.app.Msg>) {
-    let empty = if chosen { t.hidden.text.is_empty() } else { t.typed.value.trim().is_empty() }
+    let empty = t.password(chosen).is_empty()
     v.spacer("air0", pt(1.0), pt(10.0))
-    v.row("password", ui.Box { w: pt(PROMPT_W), h: pt(FIELD_H), gap: 8.0 }) { mut v =>
-        let style = field_style(v.scope_id().child(if chosen { "hidden" } else { "typed" }), empty, mut v)
+    v.row("password", ui.Box { w: pt(PROMPT_W), h: pt(FIELD_H), gap: 8.0, align: .Center }) { mut v =>
+        let style = field_style(v.scope_id().child(if t.show_typed { "typed" } else { "hidden" }), t.hidden.text.is_empty(), mut v)
         let spec = ui.FieldSpec { h: pt(FIELD_H), style }
-        if chosen {
-            text_line("hidden", "Password", .Hidden { tab: t.id }, t.hidden.dots, spec, mut v)
-        } else {
+        if t.show_typed {
             text_line("typed", "Password", .Typed { tab: t.id }, t.typed, spec, mut v)
+        } else {
+            text_line("hidden", "Password", .Hidden { tab: t.id }, t.hidden.dots, spec, mut v)
         }
         if !empty { v.on_key(.Enter, ui.Mods {}, .Go { tab: t.id }) }
+        eye_button(t.show_typed, .RevealPassword { tab: t.id }, mut v)
         main_button("connect", "Connect", 96.0, FIELD_H, !empty, .Go { tab: t.id }, mut v)
     }
 }
@@ -2785,13 +2795,7 @@ priv fn draw_kind(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
                 text_line("draft", "New password", .DraftHidden, a.draft.dots, spec, mut v)
             }
             if ready { v.on_key(.Enter, ui.Mods {}, .SaveOwn) }
-            let eye = row_style_on(PICKED, v.scope_id().child("show"), mut v)
-            v.stack("show", ui.Box { style: eye, w: pt(36.0), h: pt(36.0), pad: ui.Insets.all(10.0) }) { mut v =>
-                icon("eye", .Eye, SOFT, mut v)
-                if a.show_draft { icon("bar", .Bar, SOFT, mut v) }
-            }
-            v.on_click(.RevealDraft)
-            v.describe(0, if a.show_draft { "Hide password" } else { "Show password" })
+            eye_button(a.show_draft, .RevealDraft, mut v)
             quiet_button("cancel", "Cancel", .Open { page: .Settings }, mut v)
             main_button("save", "Save", 76.0, FIELD_H, ready, .SaveOwn, mut v)
         }

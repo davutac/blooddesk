@@ -192,6 +192,8 @@ for changing your own. The visitor then has to start over. Both computers need a
 otherwise the visit ends when the connection drops. So does a visit [with a code](#over-the-internet), which needs
 a new code.
 
+When you visit a computer, the password you type shows as dots. The eye next to it shows or hides what you typed.
+
 On a first visit, compare the fingerprint in the password prompt with the one in Settings on the other
 computer. The button next to the fingerprint in Settings copies it. If BloodDesk warns that the identity
 has changed, close the tab unless you can verify the new fingerprint. What you copied before a first visit
