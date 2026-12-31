@@ -520,6 +520,11 @@ static void close_encoder(Encoder **which) {
     Encoder *e = *which;
     *which = NULL;
     if (!e) return;
+    // A fault in NVIDIA's driver (seen in 32.0.16.2147): what its encoder still does with a picture, on a thread of
+    // Windows, does not keep the encoder alive. Freed too early, it crashes the program. So it answers them all first,
+    // which takes milliseconds, and one that does not is never freed.
+    for (ULONGLONG from = GetTickCount64(); e->inside > 0 && GetTickCount64() - from < 500 && WaitForSingleObject(e->listener, 1) == WAIT_TIMEOUT;) {}
+    if (e->inside > 0) IMFTransform_AddRef(e->unit);
     if (e->unit) IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_COMMAND_FLUSH, 0);
     IMFShutdown *end = NULL;
     if (e->unit && SUCCEEDED(IMFTransform_QueryInterface(e->unit, &IID_IMFShutdown, (void **)&end))) IMFShutdown_Shutdown(end);
@@ -682,6 +687,7 @@ static Fate encode(Encoder *e, ID3D11Texture2D *picture, float white, DXGI_MODE_
         InterlockedDecrement(&e->room);
         InterlockedIncrement(&e->inside);
         hr = IMFTransform_ProcessInput(e->unit, 0, s, 0);
+        if (FAILED(hr)) InterlockedDecrement(&e->inside);
         e->next = (e->next + 1) % FRAMES;
     }
     DROP(flat);
