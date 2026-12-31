@@ -155,20 +155,21 @@ test "a click with Control opens it on a Mac, and a plain one never does" {
 }
 
 /// A visit that waits for a password.
-priv fn asking(chosen: bool) -> bd.app.App {
+priv fn asking(shown: bool) -> bd.app.App {
     let a = with_tabs(1, WIDTH)
     a.front = 1
-    a.tabs[0].face.stage = .Asking { chosen, note: "", fingerprint: "" }
+    a.tabs[0].face.stage = .Asking { chosen: false, note: "", fingerprint: "" }
+    a.tabs[0].show_typed = shown
     a
 }
 
 test "every field has the menu, also in a window of its own" {
-    for chosen in [true, false] {
-        let line: bd.app.Line = if chosen { .Hidden { tab: 1 } } else { .Typed { tab: 1 } }
-        let d = desk(asking(chosen))
+    for shown in [true, false] {
+        let line: bd.app.Line = if shown { .Typed { tab: 1 } } else { .Hidden { tab: 1 } }
+        let d = desk(asking(shown))
         d.press(prompt_id(d.a), .Right)
         assert d.a.editing is .Some(e) && e.line == line && d.w.rect_of(panel_id()).is_some()
-        let b = asking(chosen)
+        let b = asking(shown)
         b.front = 0
         b.tabs[0].own = .Some(bd.app.Own { size: ui.Size.new(WIDTH, HEIGHT), width: WIDTH, height: HEIGHT, opened: true })
         let win = bd.app.Win.Visit { tab: 1 }
