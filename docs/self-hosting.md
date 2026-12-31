@@ -64,8 +64,8 @@ type the new one into the computers that should go on.
 ## The relay
 
 Once the host clicks Allow, both computers try every direct route for three seconds. Only if none works does
-the visit go through your server. It stays there until it ends, and **Statistics** says "relayed"
-as its route. The server passes on encrypted packets. It cannot see or change what is in them,
+the visit go through your server. **Statistics** says "relayed" as its route then. It stays there
+unless the connection drops: both then try every route again, and go on with the first one that works. The server passes on encrypted packets. It cannot see or change what is in them,
 and they do not tell it the name of your computer.
 
 A relayed visit uses your server's traffic, and once in each direction: a picture of 20 Mbit/s is 20 in and
@@ -94,8 +94,8 @@ This also gets the latest Node and Caddy with their security fixes, so do it now
 BloodDesk has nothing new. Without a domain, it is the command from [below](#without-a-domain) instead of
 the last two.
 
-Codes that are waiting at that moment stay good: the host leaves them there again. Direct visits go on, but
-relayed ones end.
+Codes that are waiting at that moment stay good: the host leaves them there again. Direct visits go on, and
+relayed ones reconnect if the server is back within five minutes.
 
 ## Without a domain
 
