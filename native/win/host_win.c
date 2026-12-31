@@ -521,9 +521,11 @@ static void close_encoder(Encoder **which) {
     *which = NULL;
     if (!e) return;
     // A fault in NVIDIA's driver (seen in 32.0.16.2147): what its encoder still does with a picture, on a thread of
-    // Windows, does not keep the encoder alive. Freed too early, it crashes the program. So it answers them all first,
-    // which takes milliseconds, and one that does not is never freed.
-    for (ULONGLONG from = GetTickCount64(); e->inside > 0 && GetTickCount64() - from < 500 && WaitForSingleObject(e->listener, 1) == WAIT_TIMEOUT;) {}
+    // Windows, does not keep the encoder alive. Freed too early, it crashes the program. So it first answers them all,
+    // which takes milliseconds. One that does not is shut down, but its memory is never freed.
+    HANDLE either[] = {e->listener, wake}; // the listener sets the second for every answer
+    for (ULONGLONG now = GetTickCount64(), last = now + 500; e->inside > 0 && now < last; now = GetTickCount64())
+        if (WaitForMultipleObjects(2, either, FALSE, (DWORD)(last - now)) != WAIT_OBJECT_0 + 1) break;
     if (e->inside > 0) IMFTransform_AddRef(e->unit);
     if (e->unit) IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_COMMAND_FLUSH, 0);
     IMFShutdown *end = NULL;
