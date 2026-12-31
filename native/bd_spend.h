@@ -38,7 +38,8 @@ static inline void bd_spend_start(BdSpend *s, uint32_t kbps, uint32_t fps, uint3
 static inline uint32_t bd_spend_qp(BdSpend *s, int key) {
     // Someone who types changes little. Another window is a new picture, and so is the first one of a film, even after
     // text that scrolled. What the others take is known by then.
-    double least = key || (s->changed > 0.125 && s->changed > 2 * s->before) ? bd_qp_new(s) : s->changed > 0.002 ? BD_QP_MOVING : BD_QP_STILL;
+    int is_new = key || (s->changed > 0.125 && s->changed > 2 * s->before) || (s->changed > 0.85 && s->before <= 0.85);
+    double least = is_new ? bd_qp_new(s) : s->changed > 0.002 ? BD_QP_MOVING : BD_QP_STILL;
     s->qp = bd_within(s->qp, least, BD_QP_MOST);
     return (uint32_t)(s->qp + 0.5);
 }

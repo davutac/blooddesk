@@ -139,10 +139,12 @@ int main(void) {
     next(300000, 1, 0, 33333);
     CHECK(qp >= 25);
     // Nor does a film after text that scrolled.
-    for (int i = 0; i < 60; i++) next(5000, 0.3, 0, 33333);
-    CHECK(qp == 20);
-    next(300000, 1, 0, 33333);
-    CHECK(qp >= 25);
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 60; i++) next(5000, k ? 0.77 : 0.3, 0, 33333);
+        CHECK(qp == 20);
+        next(300000, 1, 0, 33333);
+        CHECK(qp >= 25);
+    }
     // However little there is to draw, it is never finer than what the encoder can write.
     for (int i = 0; i < 1000; i++) next(0, i % 2, 0, i % 3 * 5000000), ({ if (qp < 16 || qp > 46) return 99; });
     bd_spend_start(&s, 0, 0, 1920, 1080);
