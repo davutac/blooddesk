@@ -179,6 +179,8 @@ pub struct Desk {
     displays_changed: Atomic<bool>
     /// Kilobits per second the encoder is set to.
     kbps: Atomic<u32>
+    /// How long the processor takes for a picture, on average, in microseconds. 0: it does not encode, or just began.
+    labor: Atomic<u32>
     /// The latest frame, and which monitor it shows, as `bd.native.Display.key`.
     made: std.sync.Mutex<Option<(u32, bd.wire.Made)>>
 }
@@ -210,6 +212,7 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Opti
         capture_lost: Atomic.new(false)
         displays_changed: Atomic.new(false)
         kbps: Atomic.new(0)
+        labor: Atomic.new(0)
         made: std.sync.Mutex.new(.None)
     }
 }
@@ -340,7 +343,8 @@ priv struct Sight {
     /// As `Native.is_bare` says.
     bare: i32
     displays: u64
-    /// The chip that has the desktop has an encoder for them.
+    /// The chip that has the desktop has an encoder for them. The processor does not count: with the virtual monitor it
+    /// may be another chip.
     encodes: bool
 }
 
@@ -471,6 +475,8 @@ priv struct Stage {
     hdr: bool = false
     key_frame_us: u64 = 0
     restart_us: u64 = 0
+    /// What the video costs the processor, where that makes it.
+    toil: bd.rate.Toil = bd.rate.Toil {}
 }
 
 /// The owner's window, looking at the BloodDesk in the background.
@@ -1061,7 +1067,7 @@ priv fn Server.sight(s: Server, decodes: u32) -> Sight needs { bd.native.Native,
         let up = s.dawn_us == 0 || s.sunrise_us != 0 && bd.link.now_us() >= s.sunrise_us
         return Sight { bare: -1, displays: if up { 1 } else { 0 }, encodes: true }
     }
-    Sight { bare: bd.native.Native.is_bare(), displays: bd.native.displays().len(), encodes: s.can_show(decodes) }
+    Sight { bare: bd.native.Native.is_bare(), displays: bd.native.displays().len(), encodes: s.can_show(decodes, true) }
 }
 
 /// Whether someone who knocked at `since_us` has to wait for the virtual monitor, which this asks for. That takes
@@ -1279,6 +1285,7 @@ priv fn Server.judge(s: Server, desk: Desk, i: u64, proof: [u8], decodes: u32, b
     if lock != c.lock || asks && secret.key != c.secret.key { return .Some(.WrongPassword) }
     // Only someone who may come in learns what this computer can do.
     if !s.can_show(decodes & s.common()) { return .Some(.NoCodec) }
+    if !bd.rate.is_spared(bd.native.Native.encoders() & ~bd.wire.CODECS_HDR, s.guests.map({ g => g.decodes }), decodes) { return .Some(.NoCodec) }
     // Whoever comes back before anyone noticed takes their own place.
     let own: u64 = if back is .Some(visit) && s.guests.any({ g => g.visit == visit }) { 1 } else { 0 }
     if s.guests.len() - own >= GUESTS_MAX { return .Some(.Full) }
@@ -1300,9 +1307,11 @@ priv fn Server.refuse(mut s: Server, sock: bd.link.Sockets, i: u64, why: bd.wire
     s.callers[i].link.tell(sock, .Refused { why, tries_left: left.to_u8() })
 }
 
-/// Whether there is a picture for someone with these codecs, also once this computer is no longer in HDR.
-priv fn Server.can_show(s: Server, decodes: u32) -> bool needs { bd.native.Native } {
-    bd.rate.choose_codec(bd.native.Native.encoders() & ~bd.wire.CODECS_HDR, decodes, .Auto).is_some()
+/// Whether there is a picture for someone with these codecs, also once this computer is no longer in HDR. With `on_chip`
+/// one that the processor would have to make does not count.
+priv fn Server.can_show(s: Server, decodes: u32, on_chip: bool = false) -> bool needs { bd.native.Native } {
+    let .Some(codec) = bd.rate.choose_codec(bd.native.Native.encoders() & ~bd.wire.CODECS_HDR, decodes, .Auto) else { return false }
+    !on_chip || codec & bd.wire.CODEC_SOFT == 0
 }
 
 /// The codecs for the display they look at. Without HDR there, its codecs would only cost time.
@@ -1317,9 +1326,7 @@ priv fn Server.codec_for(s: Server, decodes: u32, p: bd.wire.Profile) -> u32 nee
 
 /// The codecs everyone who is in can show.
 priv fn Server.common(s: Server) -> u32 {
-    let bits: u32 = std.u32.MAX
-    for g in s.guests { bits &= g.decodes }
-    bits
+    bd.rate.common(s.guests.map({ g => g.decodes }))
 }
 
 /// The displays there are to share. The test picture has three, so that there is something to choose from.
@@ -1663,9 +1670,8 @@ priv fn Server.apply(mut s: Server, desk: Desk, sock: bd.link.Sockets) -> bool n
     let asleep = s.stage.asleep
     let lookers = [g.governor for g in s.guests if !g.blind || asleep]
     if lookers.is_empty() { return false }
-    let common: u32 = std.u32.MAX
-    for g in s.guests { if !g.blind || asleep { common &= g.decodes } }
-    let p = bd.rate.together(lookers, s.encodes(), common)
+    let common = bd.rate.common([g.decodes for g in s.guests if !g.blind || asleep])
+    let p = bd.rate.together(lookers, s.encodes(), common, s.stage.toil.step)
     // What each of them reports from here on is about this one.
     for g in mut s.guests { if !g.blind || asleep { g.governor.set_codec(p.codec) } }
     let next = bd.native.Capture {
@@ -1682,6 +1688,8 @@ priv fn Server.apply(mut s: Server, desk: Desk, sock: bd.link.Sockets) -> bool n
         true
     }
     desk.kbps.store(p.kbps, .Relaxed)
+    // What the last ones took says nothing about these.
+    if news { desk.labor.store(0, .Relaxed) }
     if bd.native.Native.capture_start(next) == 0 { desk.capture_lost.store(true, .Release) }
     s.stage.capture = .Some(next)
     if news {
@@ -2368,6 +2376,10 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
     if s.guests.is_empty() { return }
     s.tell_acts(desk, sock, now)
     for i in 0..s.guests.len() { s.type_on(i, now) }
+    if s.stage.capture is .Some(c) && c.codec & bd.wire.CODEC_SOFT != 0 {
+        let sharp = s.guests.any({ g => !g.blind && g.governor.want.profile is .Quality })
+        if s.stage.toil.look(bd.rate.encoding_load(desk.labor.load(.Relaxed), sharp), bd.rate.BY_SIZE, now) { let _ = s.apply(desk, sock) }
+    }
     // The system may only speak up about displays during a capture, and not always then. Whoever sees nothing should not
     // wait for that, nor should someone who sits down at a monitor.
     if now > s.stage.looked_us + MISSED_EVERY_US {
@@ -2560,6 +2572,7 @@ priv fn pump(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
             if count == 0 || count > bd.video.MAX_CHUNKS { continue }
             let one = bd.wire.Made { ts: ev.ts, took_us: bd.stats.since(ev.ts, bd.native.Native.clock_us()), kbps: desk.kbps.load(.Relaxed) }
             desk.made.with { mut m => m = .Some((ev.c, one)) }
+            if ev.d != 0 { desk.labor.store(bd.rate.averaged(desk.labor.load(.Relaxed), ev.d), .Relaxed) }
             frame = frame.wrapping_add(1)
             let head = bd.video.Head { key: ev.a != 0, codec: ev.b, frame, index: 0, count: count.to_u16(), ts: ev.ts }
             // A viewer can ask for a lost chunk before the whole frame has gone out.

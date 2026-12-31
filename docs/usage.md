@@ -270,8 +270,24 @@ computers have it in hardware, otherwise HEVC (also called H.265), and H.264 whe
 H.264 is for older computers. It looks a little less sharp on the same connection, and comes without HDR, with at most
 60 pictures a second, or 30 in 4K, and no larger than 4096 × 2160, or 1920 × 1080 if one of the graphics chips takes no
 more. When several people look at the same screen, all of them get the best one that every one of their computers can
-show. There is no software fallback: the graphics chip of the shared computer has to encode one of the three, and the
-other one has to decode the same.
+show.
+
+**Without a graphics chip for it.** The graphics chip of the shared computer has to encode one of the three, and the other
+one has to decode the same. On Windows, where a chip cannot do any H.264, the processor does it instead. That is the very
+last choice: two computers with a codec in common in their chips never use it. It is slower, and the picture looks worse
+when much of it moves.
+
+- The picture is at most 1920 × 1080, with 30 pictures a second. On a slow processor fewer come, and then smaller ones, so
+  that it neither falls behind nor has no time left for anything else. Quality keeps the size longer and shows
+  fewer pictures instead.
+- Expect a warm computer, a loud fan and a battery that empties faster, on the shared computer more than on the other one.
+  Encoding takes far more work than decoding. A still picture costs next to nothing.
+- The computer still needs a graphics chip with a driver for Direct3D 11 that handles video. Many virtual machines have
+  none.
+- Nobody can join a visit if the processor of someone who is already there, or of the shared computer, would have to take
+  over from its graphics chip for that.
+
+The statistics say "H.264 without the graphics chip" while either computer does this.
 
 **HDR.** When the display being shared is in HDR and one of your screens can show HDR, the picture comes in
 HDR, in ten bits. White stays as bright as the rest of your screen, and only what is brighter than white
@@ -451,7 +467,7 @@ began then, until all visitors have left once.
   that has to stay private off for everyone new.
 - Shortcuts that the system keeps for itself, such as Command-Tab or the Windows key, stay on your side.
 - Some versions of Windows need the HEVC or AV1 Video Extension from the Microsoft Store to show either. Without them
-  they get H.264, if the graphics chips of both computers have that.
+  they get H.264.
 - Versions that do not know H.264 yet still need AV1 or HEVC on both computers.
 - Without "Share in the background", nobody can visit after a restart until someone has signed in and
   started BloodDesk. On a Mac someone always has to sign in first.

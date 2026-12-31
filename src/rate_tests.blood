@@ -371,3 +371,102 @@ test "everyone gets a codec they all have" {
     assert together([picky, plain], all, hevc | av1).codec == av1
     assert together([picky, plain], all, hevc).codec == hevc
 }
+
+test "the processor only does what no graphics chip can" {
+    let (hevc, av1, small, large, soft) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_AV1, bd.wire.CODEC_H264, bd.wire.CODEC_H264_LARGE, bd.wire.CODEC_SOFT)
+    let bits: [u32; 5] = [hevc, bd.wire.CODEC_HEVC_422, av1, bd.wire.CODEC_HEVC_HDR, bd.wire.CODEC_AV1_HDR]
+    for p in [bd.wire.Profile.Auto, .Fast, .Quality] {
+        // Whatever two chips share, one that lets the processor do H.264 chooses as before.
+        for mine in 0..32u64 {
+            for theirs in 0..32u64 {
+                let (a, b): (u32, u32) = (0, 0)
+                for i in 0..5u64 {
+                    if mine >> i & 1 != 0 { a |= bits[i] }
+                    if theirs >> i & 1 != 0 { b |= bits[i] }
+                }
+                let before = choose_codec(a, b, p)
+                for (x, y) in [(small | soft, small | soft), (small | soft, small | large), (small | large, small | soft)] {
+                    let now = choose_codec(a | x, b | y, p)
+                    if before.is_some() { assert now == before } else { assert now == .Some(small | x & soft) }
+                }
+            }
+        }
+        // Only the host's own processor counts here.
+        assert choose_codec(small | large, small | soft, p) == .Some(small)
+        assert choose_codec(small | soft, small | large, p) == .Some(small | soft)
+        assert choose_codec(soft, soft, p) == .None
+    }
+}
+
+test "nobody who comes in takes the graphics chip away from the others" {
+    let (hevc, small, large, soft) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_H264, bd.wire.CODEC_H264_LARGE, bd.wire.CODEC_SOFT)
+    let (new, old) = (hevc | small | large, small | soft)
+    // Chips on both ends go on, whatever the newcomer has.
+    assert is_spared(new, [new, new], old)
+    // This host, or someone who is in, would have to do without.
+    assert !is_spared(hevc | small | soft, [new], old)
+    assert !is_spared(new, [new, hevc | small | soft], old)
+    // They do already, or there is nobody.
+    assert is_spared(small | soft, [new], old)
+    assert is_spared(new, [old], new) && is_spared(new, [old], old)
+    assert is_spared(hevc | small | soft, [], old)
+    // Someone who shares what the others have changes nothing.
+    assert is_spared(hevc | small | soft, [hevc | small | soft], new)
+}
+
+test "a processor that makes the video gets a small part of the work" {
+    let soft = bd.wire.CODEC_H264 | bd.wire.CODEC_SOFT
+    for p in [bd.wire.Profile.Auto, .Fast, .Quality] {
+        let g = Governor.new(bd.wire.Want { profile: p, screen_w: 5120, screen_h: 2880, hz: 120 }, soft, 5120, 2880, 120)
+        let _ = settle(mut g, 1_000_000, 60)
+        let plan = g.plan()
+        assert plan == Plan { codec: soft, w: 1920, h: 1080, fps: 30, kbps: 20_000 }
+        // Each step makes it smaller, for one and for several.
+        for (step, w, h) in [(0u32, 1920u32, 1080u32), (1, 1440, 810), (2, 960, 540)] {
+            for n in 1..3u64 {
+                let all: Vec<Governor> = [g for _i in 0..n]
+                let it = together(all, soft, bd.wire.CODEC_H264, step)
+                assert (it.w, it.h, it.fps) == (w, h, 30) && it.codec == soft
+                // A graphics chip does not get tired.
+                assert together(all, bd.wire.CODEC_H264, bd.wire.CODEC_H264, step).w == 1920
+            }
+        }
+    }
+}
+
+test "a slow processor gets less to do, and more again when it has time" {
+    let t = Toil {}
+    // The first ones say nothing.
+    assert !t.look(500, BY_SIZE, 900_000) && !t.look(0, BY_SIZE, 1_000_000)
+    assert !t.look(500, BY_SIZE, 2_000_000) && t.look(500, BY_SIZE, 2_100_000) && t.step == 1
+    // It has a moment to show what that is good for.
+    assert !t.look(300, BY_SIZE, 3_000_000) && t.look(300, BY_SIZE, 3_200_000) && t.step == 2
+    // There is nothing below that.
+    assert !t.look(9_000, BY_SIZE, 60_000_000) && t.step == 2
+    // 40 percent here would be 90 one step up, which is too close.
+    assert !t.look(40, BY_SIZE, 70_000_000)
+    assert t.look(20, BY_SIZE, 71_000_000) && t.step == 1
+    assert !t.look(20, BY_SIZE, 75_000_000) && t.look(20, BY_SIZE, 81_100_000) && t.step == 0
+    assert !t.look(20, BY_SIZE, 200_000_000)
+    assert encoding_load(33_000, false) == 100 && encoding_load(33_000, true) == 33 && encoding_load(0, true) == 0
+    assert encoding_load(10, false) == 1
+    assert averaged(0, 800) == 800 && averaged(800, 1_600) == 900 && averaged(0, 0) == 1
+}
+
+test "a viewer whose processor decodes asks for less" {
+    let want = bd.wire.Want { screen_w: 3840, screen_h: 2160, hz: 144 }
+    assert (eased(want, 0).screen_w, eased(want, 0).screen_h, eased(want, 0).hz) == (1920, 1080, 30)
+    assert (eased(want, 2).screen_w, eased(want, 2).screen_h, eased(want, 2).hz) == (960, 540, 30)
+    let sharp = bd.wire.Want { profile: .Quality, ..want }
+    for (step, hz) in [(0u32, 30u32), (1, 20), (2, 10)] {
+        let asked = eased(sharp, step)
+        assert asked == bd.wire.Want { hz, ..sharp }
+        // The host goes along with that, and keeps every pixel.
+        let plan = Governor.new(asked, bd.wire.CODEC_H264, 1920, 1080, 60).plan()
+        assert (plan.w, plan.h, plan.fps) == (1920, 1080, hz)
+        // As long as decoding takes up the same part of the time, there is no reason for another step.
+        assert decoding_load(20_000 * 30 / hz, .Quality, step) == 100
+    }
+    // Someone who looks elsewhere still asks for next to nothing.
+    assert eased(bd.wire.Want { hz: 1, ..want }, 0).hz == 1
+}

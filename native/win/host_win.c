@@ -1,5 +1,5 @@
-// Windows host: Desktop Duplication -> video processor -> hardware encoder, system sound, input
-// injection, pointer shapes.
+// Windows host: Desktop Duplication -> video processor -> hardware encoder, or the one of Windows itself where the chip
+// has none, system sound, input injection, pointer shapes.
 #include "../bd_bits.h"
 #include "../bd_hand.h"
 #include "../bd_keys.h"
@@ -395,6 +395,9 @@ typedef struct {
     ID3D11Texture2D *frames[FRAMES];
     uint32_t next;
     LONGLONG time; // microseconds that never wrap, equal to the capture time in the low 32 bits
+    BOOL soft;       // the processor does it, on the thread that calls. Then the second of `frames` is one it can read
+    uint32_t began;  // when it began with this one
+    uint32_t took;   // and how long the last one took
 } Encoder;
 
 static HANDLE wake; // something changed for the capture thread
@@ -420,6 +423,11 @@ static BOOL turn_knob(Encoder *e, const GUID *what, VARTYPE type, uint32_t value
     if (type == VT_BOOL) v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
     else v.ulVal = value;
     return e->knobs && SUCCEEDED(ICodecAPI_SetValue(e->knobs, what, &v));
+}
+
+static uint32_t labor(const Encoder *e) {
+    uint32_t took = e->soft ? bd_clock_us() - e->began : 0;
+    return e->soft && !took ? 1 : took;
 }
 
 // Hands one encoded frame on: units with their length in front, instead of start codes between them.
@@ -452,7 +460,7 @@ static void send_frame(Encoder *e, const uint8_t *data, size_t len, BOOL key, ui
             p += 4 + n;
         }
     if (p == buf) free(buf);
-    else bd_push_owned(out, (BdEvent){.kind = BD_VIDEO, .a = key, .b = e->codec, .c = e->key, .ts = ts, .len = (uint32_t)(p - buf)}, buf);
+    else bd_push_owned(out, (BdEvent){.kind = BD_VIDEO, .a = key, .b = e->codec, .c = e->key, .d = labor(e), .ts = ts, .len = (uint32_t)(p - buf)}, buf);
 }
 
 static void collect(Encoder *e) {
@@ -567,12 +575,14 @@ static IMFMediaType *video_type(GUID sub, const Encoder *e) {
 
 static BOOL set_up(Encoder *e, const BdCapture *c) {
     IMFAttributes *at = NULL;
-    if (FAILED(IMFActivate_ActivateObject(e->maker, &IID_IMFTransform, (void **)&e->unit)) || FAILED(IMFTransform_GetAttributes(e->unit, &at))) return FALSE;
-    IMFAttributes_SetUINT32(at, &MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-    IMFAttributes_SetUINT32(at, &MF_LOW_LATENCY, TRUE);
-    IMFAttributes_Release(at);
+    if (FAILED(IMFActivate_ActivateObject(e->maker, &IID_IMFTransform, (void **)&e->unit)) || (FAILED(IMFTransform_GetAttributes(e->unit, &at)) && !e->soft)) return FALSE;
+    if (at) {
+        if (!e->soft) IMFAttributes_SetUINT32(at, &MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        IMFAttributes_SetUINT32(at, &MF_LOW_LATENCY, TRUE);
+        IMFAttributes_Release(at);
+    }
     // Fails for an encoder on another graphics card than the display.
-    if (FAILED(IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)e->gpu->manager))) return FALSE;
+    if (!e->soft && FAILED(IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)e->gpu->manager))) return FALSE;
     if (FAILED(IMFTransform_QueryInterface(e->unit, &IID_ICodecAPI, (void **)&e->knobs))) e->knobs = NULL;
     // Not every encoder has every knob. What it cannot do it does its own way.
     if (!turn_knob(e, &KNOB_MODE, VT_UI4, eAVEncCommonRateControlMode_LowDelayVBR)) turn_knob(e, &KNOB_MODE, VT_UI4, eAVEncCommonRateControlMode_CBR);
@@ -595,11 +605,17 @@ static BOOL set_up(Encoder *e, const BdCapture *c) {
     }
     DROP(to);
     DROP(from);
-    return ok && SUCCEEDED(IMFTransform_QueryInterface(e->unit, &IID_IMFMediaEventGenerator, (void **)&e->news));
+    return ok && (e->soft || SUCCEEDED(IMFTransform_QueryInterface(e->unit, &IID_IMFMediaEventGenerator, (void **)&e->news)));
 }
 
 static BOOL make_frames(Encoder *e) {
     D3D11_TEXTURE2D_DESC d = {.Width = e->w, .Height = e->h, .MipLevels = 1, .ArraySize = 1, .Format = e->codec & BD_HDR ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER};
+    if (e->soft) {
+        d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(ID3D11Device_CreateTexture2D(e->gpu->device, &d, NULL, &e->frames[0]))) return FALSE;
+        d.BindFlags = 0, d.Usage = D3D11_USAGE_STAGING, d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        return SUCCEEDED(ID3D11Device_CreateTexture2D(e->gpu->device, &d, NULL, &e->frames[1]));
+    }
     for (int i = 0; i < FRAMES; i++) {
         if (SUCCEEDED(ID3D11Device_CreateTexture2D(e->gpu->device, &d, NULL, &e->frames[i]))) continue;
         d.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -630,24 +646,57 @@ static UINT32 find_encoders(BdGpu *gpu, uint32_t codec, IMFActivate ***list) {
     return SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, kind, &from, &to, list, &n)) ? n : 0;
 }
 
-// Opens the first hardware encoder that works on `gpu`. `trial` only finds out whether there is one.
+// The one that Windows has for any computer.
+static UINT32 find_soft_encoders(IMFActivate ***list) {
+    MFT_REGISTER_TYPE_INFO from = {MFMediaType_Video, MFVideoFormat_NV12}, to = {MFMediaType_Video, MFVideoFormat_H264};
+    UINT32 n = 0;
+    return SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, &from, &to, list, &n)) ? n : 0;
+}
+
+// Opens the first encoder that works on `gpu`, or with BD_SOFT in the processor. `trial` only finds out whether there
+// is one.
 static Encoder *open_encoder(BdGpu *gpu, const BdCapture *c, BOOL trial) {
     IMFActivate **list = NULL;
-    UINT32 n = find_encoders(gpu, c->codec, &list);
+    BOOL soft = (c->codec & BD_SOFT) != 0;
+    UINT32 n = soft ? find_soft_encoders(&list) : find_encoders(gpu, c->codec, &list);
     Encoder *e = NULL;
     for (UINT32 i = 0; i < n; i++) {
         if (e || !(e = calloc(1, sizeof *e))) {
             IMFActivate_Release(list[i]);
             continue;
         }
-        e->maker = list[i], e->gpu = gpu, e->codec = c->codec, e->w = c->w, e->h = c->h, e->fps = c->fps;
+        e->maker = list[i], e->gpu = gpu, e->codec = c->codec & ~(uint32_t)BD_SOFT, e->soft = soft, e->w = c->w, e->h = c->h, e->fps = c->fps;
         if (!set_up(e, c)) close_encoder(&e);
     }
     CoTaskMemFree(list);
     if (!e || trial) return e;
-    if (make_frames(e) && SUCCEEDED(IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) && SUCCEEDED(IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) e->listener = CreateThread(NULL, 0, listen, e, 0, NULL);
-    if (!e->listener) close_encoder(&e);
+    BOOL ok = make_frames(e) && SUCCEEDED(IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) && SUCCEEDED(IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+    if (ok && soft) e->room = 1; // for good: it is done with one before it gets the next
+    else if (ok) e->listener = CreateThread(NULL, 0, listen, e, 0, NULL);
+    if (!ok || (!soft && !e->listener)) close_encoder(&e);
     return e;
+}
+
+// A frame in ordinary memory, where the processor can get at it.
+static HRESULT fetch(Encoder *e, ID3D11Texture2D *frame, IMFMediaBuffer **b) {
+    ID3D11Resource *flat = (ID3D11Resource *)e->frames[1];
+    D3D11_MAPPED_SUBRESOURCE from;
+    BYTE *to = NULL;
+    DWORD len = e->w * e->h / 2 * 3;
+    HRESULT hr = MFCreateMemoryBuffer(len, b);
+    if (FAILED(hr)) return hr;
+    ID3D11DeviceContext_CopyResource(e->gpu->context, flat, (ID3D11Resource *)frame);
+    if (FAILED(hr = ID3D11DeviceContext_Map(e->gpu->context, flat, 0, D3D11_MAP_READ, 0, &from))) return hr;
+    // Waiting for the chip is no work.
+    e->began = bd_clock_us();
+    if (SUCCEEDED(hr = IMFMediaBuffer_Lock(*b, &to, NULL, NULL))) {
+        // The colours follow the last line, half as many lines as there are.
+        for (uint32_t y = 0; y < e->h / 2 * 3; y++) memcpy(to + (size_t)y * e->w, (const BYTE *)from.pData + (size_t)y * from.RowPitch, e->w);
+        IMFMediaBuffer_Unlock(*b);
+        IMFMediaBuffer_SetCurrentLength(*b, len);
+    }
+    ID3D11DeviceContext_Unmap(e->gpu->context, flat, 0);
+    return hr;
 }
 
 typedef enum { SENT, BEHIND, BROKEN } Fate;
@@ -669,8 +718,9 @@ static Fate encode(Encoder *e, ID3D11Texture2D *picture, float white, DXGI_MODE_
     IMFMediaBuffer *b = NULL;
     IMF2DBuffer *flat = NULL;
     HRESULT hr = MFCreateSample(&s);
-    if (SUCCEEDED(hr)) hr = MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)frame, 0, FALSE, &b);
-    if (SUCCEEDED(hr) && SUCCEEDED(IMFMediaBuffer_QueryInterface(b, &IID_IMF2DBuffer, (void **)&flat))) {
+    if (SUCCEEDED(hr) && e->soft) hr = fetch(e, frame, &b);
+    else if (SUCCEEDED(hr)) hr = MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)frame, 0, FALSE, &b);
+    if (SUCCEEDED(hr) && !e->soft && SUCCEEDED(IMFMediaBuffer_QueryInterface(b, &IID_IMF2DBuffer, (void **)&flat))) {
         DWORD len = 0;
         if (SUCCEEDED(IMF2DBuffer_GetContiguousLength(flat, &len))) IMFMediaBuffer_SetCurrentLength(b, len);
     }
@@ -679,10 +729,13 @@ static Fate encode(Encoder *e, ID3D11Texture2D *picture, float white, DXGI_MODE_
         IMFSample_SetSampleTime(s, e->time * 10);
         IMFSample_SetSampleDuration(s, 10000000 / (e->fps ? e->fps : 60));
         if (key) turn_knob(e, &KNOB_KEY_NOW, VT_UI4, 1);
-        InterlockedDecrement(&e->room);
+        if (!e->soft) InterlockedDecrement(&e->room);
         InterlockedIncrement(&e->inside);
         hr = IMFTransform_ProcessInput(e->unit, 0, s, 0);
-        e->next = (e->next + 1) % FRAMES;
+        if (!e->soft) e->next = (e->next + 1) % FRAMES;
+        // It may first say what comes out, which is not a picture yet.
+        for (int i = 0; SUCCEEDED(hr) && e->soft && e->inside && i < 4; i++) collect(e);
+        if (e->soft) e->inside = 0, e->took = labor(e);
     }
     DROP(flat);
     DROP(b);
@@ -690,16 +743,31 @@ static Fate encode(Encoder *e, ID3D11Texture2D *picture, float white, DXGI_MODE_
     return SUCCEEDED(hr) ? SENT : BROKEN;
 }
 
+static volatile LONG softened; // as bd_soften has it
+
+int32_t bd_soften(uint32_t what) {
+    InterlockedExchange(&softened, (LONG)what);
+    bd_encoders_forget();
+    return 1;
+}
+int bd_is_softened(uint32_t what) { return ((uint32_t)softened & what) != 0; }
+
 static uint32_t try_encoders(IDXGIAdapter *on) {
     uint32_t found = 0;
     BdGpu g;
     if (!bd_open_gpu(&g, on)) return 0;
     static const uint32_t ALL[] = {BD_HEVC, BD_AV1, BD_HEVC_HDR, BD_AV1_HDR, BD_H264, BD_H264_LARGE};
-    for (size_t i = 0; i < ARRAYSIZE(ALL); i++) {
+    for (size_t i = 0; i < ARRAYSIZE(ALL) && !bd_is_softened(1); i++) {
         BdCapture c = {.codec = ALL[i], .w = 1920, .h = 1080, .fps = 60, .kbps = 20000};
         if (ALL[i] == BD_H264_LARGE) c.w = 4096, c.h = 2160, c.fps = 28; // as many as src/rate.blood asks for
         Encoder *e = open_encoder(&g, &c, TRUE);
         if (e) found |= ALL[i];
+        close_encoder(&e);
+    }
+    // Only a chip without any H.264 leaves that to the processor.
+    if (!(found & BD_AVC)) {
+        Encoder *e = open_encoder(&g, &(BdCapture){.codec = BD_H264 | BD_SOFT, .w = 1920, .h = 1080, .fps = 30, .kbps = 10000}, TRUE);
+        if (e) found |= BD_H264 | BD_SOFT;
         close_encoder(&e);
     }
     bd_close_gpu(&g);
@@ -713,6 +781,7 @@ static struct {
     ULONGLONG retry_at;
 } known[8];
 static uint32_t known_count;
+static volatile LONG capturing; // the capture thread is there
 
 void bd_encoders_forget(void) {
     AcquireSRWLockExclusive(&trying);
@@ -722,7 +791,8 @@ void bd_encoders_forget(void) {
 
 // Those of the graphics chip that draws the main display, which changes when a display on another chip
 // takes its place. Windows can start the host at the sign-in screen before the driver is ready.
-// Keep working encoders, but let a later connection retry a failed probe on the very same chip.
+// Keep working encoders, but let a later connection retry a failed probe on the very same chip. The one in the processor
+// is no reason to stop looking for a better one, except during a visit.
 uint32_t bd_encoders(void) {
     AcquireSRWLockExclusive(&trying);
     if (!wake) wake = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -732,13 +802,13 @@ uint32_t bd_encoders(void) {
     if (n) IDXGIAdapter1_GetDesc1(s[0].adapter, &d);
     while (i < known_count && memcmp(&known[i].chip, &d.AdapterLuid, sizeof(LUID))) i++;
     uint32_t codecs = i < known_count ? known[i].codecs : 0;
-    if (i == known_count || (known[i].retry_at && GetTickCount64() >= known[i].retry_at)) {
+    if (i == known_count || (known[i].retry_at && GetTickCount64() >= known[i].retry_at && !(known[i].codecs & BD_SOFT && capturing))) {
         codecs = try_encoders(n ? (IDXGIAdapter *)s[0].adapter : NULL);
         if (i < ARRAYSIZE(known)) {
             known[i].chip = d.AdapterLuid;
             known[i].codecs = codecs;
             // Every visit needs a codec that also works with HDR off.
-            known[i].retry_at = codecs & (BD_HEVC | BD_AV1 | BD_AVC) ? 0 : GetTickCount64() + 1000;
+            known[i].retry_at = codecs & (BD_HEVC | BD_AV1 | BD_AVC) && !(codecs & BD_SOFT) ? 0 : GetTickCount64() + 1000;
             if (i == known_count) known_count++;
         }
     }
@@ -1539,7 +1609,7 @@ static DWORD WINAPI capture(void *unused) {
         // What it still has inside belongs to the display it was opened for.
         if (e && e->key != s.shows) close_encoder(&e);
         // An encoder spends its bits per frame, so it has to know roughly how many there will be.
-        if (e && (next.codec != e->codec || next.w != e->w || next.h != e->h || next.fps > e->fps || (next.fps >= 10 && next.fps * 2 < e->fps))) close_encoder(&e);
+        if (e && ((next.codec & ~(uint32_t)BD_SOFT) != e->codec || !(next.codec & BD_SOFT) != !e->soft || next.w != e->w || next.h != e->h || next.fps > e->fps || (next.fps >= 10 && next.fps * 2 < e->fps))) close_encoder(&e);
         if (e && (next.kbps != c.kbps || next.fps != c.fps)) turn_knob(e, &KNOB_RATE, VT_UI4, bits(e, &next));
         if (s.grab.pointer && next.cursor != c.cursor) s.grab.pointer->lpVtbl->put(s.grab.pointer, next.cursor != 0);
         if (s.away && next.cursor != c.cursor) go_far(&s, &next);
@@ -1549,6 +1619,8 @@ static DWORD WINAPI capture(void *unused) {
             if (!ok) break;
             e->key = s.shows;
             key = again_from_now = TRUE;
+            // Copying the screen takes next to nothing. Encoding must not come before what the people here do.
+            SetThreadPriority(GetCurrentThread(), e->soft ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_HIGHEST);
         }
         if (asked) {
             // On a still screen no new frame is coming, so send the last one again.
@@ -1619,6 +1691,9 @@ static DWORD WINAPI capture(void *unused) {
             uint32_t period = 1000000 / c.fps;
             due = (int32_t)(now - due) > (int32_t)period ? now + period : due + period;
         } else due = now;
+        // The processor also has others to serve. It rests as long as it worked, so on a slow one fewer pictures come,
+        // and none of them has to wait.
+        if (e->soft && until(bd_clock_us() + e->took) > until(due)) due = bd_clock_us() + e->took;
         if (c.audio && c.synthetic && s.painted % 2) {
             int16_t pcm[BD_BLOCK * 2];
             // Not silence, which would not be sent, but nothing anyone could hear.
@@ -1656,6 +1731,7 @@ int32_t bd_capture_start(const BdCapture *c) {
     if (!worker) {
         pointer_hash = 0;
         worker = CreateThread(NULL, 0, capture, NULL, 0, NULL);
+        InterlockedExchange(&capturing, worker != NULL);
     } else SetEvent(wake);
     BOOL ok = worker != NULL;
     ReleaseSRWLockExclusive(&starting);
@@ -1672,6 +1748,7 @@ void bd_capture_stop(void) {
         WaitForSingleObject(worker, INFINITE);
         CloseHandle(worker);
         worker = NULL;
+        InterlockedExchange(&capturing, FALSE);
     }
     ReleaseSRWLockExclusive(&starting);
     bd_input_release(3);
