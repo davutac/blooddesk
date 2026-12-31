@@ -682,6 +682,14 @@ static UINT32 find_encoders(BdGpu *gpu, uint32_t codec, IMFActivate ***list) {
     return SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, kind, &from, &to, list, &n)) ? n : 0;
 }
 
+static BOOL has_encoder(BdGpu *gpu, uint32_t codec) {
+    IMFActivate **list = NULL;
+    UINT32 n = find_encoders(gpu, codec, &list);
+    for (UINT32 i = 0; i < n; i++) IMFActivate_Release(list[i]);
+    CoTaskMemFree(list);
+    return n > 0;
+}
+
 // The one that Windows has for any computer.
 static UINT32 find_soft_encoders(IMFActivate ***list) {
     MFT_REGISTER_TYPE_INFO from = {MFMediaType_Video, MFVideoFormat_NV12}, to = {MFMediaType_Video, MFVideoFormat_H264};
@@ -728,7 +736,7 @@ static HRESULT fetch(Encoder *e, ID3D11Texture2D *frame, IMFMediaBuffer **b) {
     if (SUCCEEDED(hr = IMFMediaBuffer_Lock(*b, &to, NULL, NULL))) {
         // The colours follow the last line, half as many lines as there are.
         for (uint32_t y = 0; y < e->h / 2 * 3; y++) memcpy(to + (size_t)y * e->w, (const BYTE *)from.pData + (size_t)y * from.RowPitch, e->w);
-        e->spend.changed = bd_look(e->last, to, e->w, e->h, e->w);
+        e->spend.changed = bd_changed(e->last, to, e->w, e->h, e->w);
         IMFMediaBuffer_Unlock(*b);
         IMFMediaBuffer_SetCurrentLength(*b, len);
     }
@@ -802,8 +810,9 @@ static uint32_t try_encoders(IDXGIAdapter *on) {
         if (e) found |= ALL[i];
         close_encoder(&e);
     }
-    // Only a chip without any H.264 leaves that to the processor.
-    if (!(found & BD_AVC)) {
+    // Only a chip without any H.264 leaves that to the processor. One that has it and fails may just be busy, as some
+    // take only so many videos at a time, and will do it later.
+    if (!(found & BD_AVC) && (bd_is_softened(1) || !has_encoder(&g, BD_H264))) {
         Encoder *e = open_encoder(&g, &(BdCapture){.codec = BD_H264 | BD_SOFT, .w = 1920, .h = 1080, .fps = 30, .kbps = 10000}, TRUE);
         if (e) found |= BD_H264 | BD_SOFT;
         close_encoder(&e);

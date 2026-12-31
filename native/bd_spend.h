@@ -36,9 +36,9 @@ static inline void bd_spend_start(BdSpend *s, uint32_t kbps, uint32_t fps, uint3
 
 // Which one the next picture gets.
 static inline uint32_t bd_spend_qp(BdSpend *s, int key) {
-    // Someone who types changes little. Another window is a new picture, and so is the first one of a film. What the
-    // others take is known by then.
-    double least = key || (s->changed > 0.125 && s->before <= 0.125) ? bd_qp_new(s) : s->changed > 0.002 ? BD_QP_MOVING : BD_QP_STILL;
+    // Someone who types changes little. Another window is a new picture, and so is the first one of a film, even after
+    // text that scrolled. What the others take is known by then.
+    double least = key || (s->changed > 0.125 && s->changed > 2 * s->before) ? bd_qp_new(s) : s->changed > 0.002 ? BD_QP_MOVING : BD_QP_STILL;
     s->qp = bd_within(s->qp, least, BD_QP_MOST);
     return (uint32_t)(s->qp + 0.5);
 }
@@ -58,7 +58,7 @@ static inline void bd_spend_took(BdSpend *s, uint32_t bytes, int key, uint32_t p
 static inline uint32_t bd_looks(uint32_t w, uint32_t h) { return ((w + BD_LOOK_EVERY - 1) / BD_LOOK_EVERY) * ((h + BD_LOOK_EVERY - 1) / BD_LOOK_EVERY); }
 
 // Compares the brightness of a picture with that of the last one, of which `last` has kept bd_looks() pixels.
-static inline double bd_look(uint8_t *last, const uint8_t *luma, uint32_t w, uint32_t h, uint32_t stride) {
+static inline double bd_changed(uint8_t *last, const uint8_t *luma, uint32_t w, uint32_t h, uint32_t stride) {
     uint32_t n = 0, other = 0;
     for (uint32_t y = 0; y < h; y += BD_LOOK_EVERY)
         for (uint32_t x = 0; x < w; x += BD_LOOK_EVERY, n++) {

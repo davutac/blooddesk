@@ -34,7 +34,8 @@ test "without a graphics chip for it the processor carries a picture" {
             if encodes & decodes & bd.wire.CODEC_H264 == 0 { continue }
             let got = run(Options { seconds: 2, codecs: bd.wire.CODECS_H264, soft: what })?
             if got is .Err(why) { std.sys.Stdio.eprintln("$what: $why") }
-            assert got.is_ok()
+            // Key frames alone would be about six a second.
+            assert got is .Ok(r) && r.fps > 12.0
         }
     }
 }

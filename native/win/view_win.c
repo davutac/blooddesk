@@ -378,7 +378,21 @@ static IMFSample *make_room(Pane *p) {
     IMFMediaBuffer *b = NULL;
     if (!p->room && SUCCEEDED(IMFTransform_GetOutputStreamInfo(p->decoder, 0, &info)) && SUCCEEDED(MFCreateMemoryBuffer(info.cbSize, &b)) && SUCCEEDED(MFCreateSample(&p->room))) IMFSample_AddBuffer(p->room, b);
     DROP(b);
+    // It refuses one that still says how long the last frame was.
+    if (p->room && SUCCEEDED(IMFSample_GetBufferByIndex(p->room, 0, &b))) IMFMediaBuffer_SetCurrentLength(b, 0);
+    DROP(b);
     return p->room;
+}
+
+// The decoder leaves what lies beyond the edges at zero, which is green. A chip that looks past them when it makes the
+// picture smaller should find more of the same. The colours follow the last line, in pairs.
+static void fill_edges(BYTE *data, UINT w, UINT h, UINT seen_w, UINT seen_h) {
+    if (!seen_w || !seen_h || seen_w > w || seen_h > h) return;
+    for (int colours = 0; colours < 2; colours++, data += (size_t)w * h, h /= 2, seen_h /= 2) {
+        for (UINT y = 0; seen_w < w && y < seen_h; y++)
+            for (UINT x = seen_w; x < w; x++) data[(size_t)y * w + x] = data[(size_t)y * w + x - 1 - colours];
+        for (UINT y = seen_h; y < h; y++) memcpy(data + (size_t)y * w, data + (size_t)(seen_h - 1) * w, w);
+    }
 }
 
 // Puts a frame from there onto the chip, which draws it.
@@ -400,6 +414,7 @@ static BOOL keep_copy(Pane *p, IMFSample *s) {
         ok = SUCCEEDED(ID3D11Device_CreateTexture2D(p->gpu.device, &d, NULL, &p->copy));
     }
     if (ok) {
+        fill_edges(data, p->copy_w, p->copy_h, p->stream_w, p->stream_h);
         ID3D11DeviceContext_UpdateSubresource(p->gpu.context, (ID3D11Resource *)p->copy, 0, NULL, data, p->copy_w, 0);
         ID3D11Texture2D_AddRef(p->copy);
         set_picture(p, p->copy, 0, s);
