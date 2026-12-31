@@ -3,6 +3,7 @@
 #include "../bd_bits.h"
 #include "../bd_hand.h"
 #include "../bd_keys.h"
+#include "../bd_spend.h"
 #include "../bd_sound.h"
 #include "bd_helper.h"
 #include "bd_monitor.h"
@@ -398,6 +399,10 @@ typedef struct {
     BOOL soft;       // the processor does it, on the thread that calls. Then the second of `frames` is one it can read
     uint32_t began;  // when it began with this one
     uint32_t took;   // and how long the last one took
+    BdSpend spend;
+    uint8_t last[240 * 135]; // a few pixels of the last picture, which is no larger than src/rate.blood allows
+    BOOL whole;     // it is a key frame
+    uint32_t bytes; // of it
 } Encoder;
 
 static HANDLE wake; // something changed for the capture thread
@@ -413,6 +418,10 @@ static const GUID KNOB_HASTE = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0
 static const GUID KNOB_B_FRAMES = {0x8d390aac, 0xdc5c, 0x4200, {0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2}};  // AVEncMPVDefaultBPictureCount
 static const GUID KNOB_KEY_EVERY = {0x95f31b26, 0x95a4, 0x41aa, {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}}; // AVEncMPVGOPSize
 static const GUID KNOB_KEY_NOW = {0x398c1b98, 0x8353, 0x475a, {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};   // AVEncVideoForceKeyFrame
+static const GUID KNOB_QP = {0x2cb5696b, 0x23fb, 0x4ce1, {0xa0, 0xf9, 0xef, 0x5b, 0x90, 0xfd, 0x55, 0xca}};        // AVEncVideoEncodeQP
+static const GUID KNOB_THREADS = {0xb0c8bf60, 0x16f7, 0x4951, {0xa3, 0x0b, 0x1d, 0xb1, 0x60, 0x92, 0x93, 0xd6}};   // AVEncNumWorkerThreads
+static const GUID KNOB_CARE = {0x98332df8, 0x03cd, 0x476b, {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};      // AVEncCommonQualityVsSpeed
+static const GUID KNOB_CABAC = {0xee6cad62, 0xd305, 0x4248, {0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8}};     // AVEncH264VCABACEnable
 
 static GUID type_of(uint32_t codec) { return codec & (BD_AV1 | BD_AV1_HDR) ? MFVideoFormat_AV1 : codec & BD_AVC ? MFVideoFormat_H264 : MFVideoFormat_HEVC; }
 static GUID frame_type(uint32_t codec) { return codec & BD_HDR ? MFVideoFormat_P010 : MFVideoFormat_NV12; }
@@ -423,6 +432,13 @@ static BOOL turn_knob(Encoder *e, const GUID *what, VARTYPE type, uint32_t value
     if (type == VT_BOOL) v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
     else v.ulVal = value;
     return e->knobs && SUCCEEDED(ICodecAPI_SetValue(e->knobs, what, &v));
+}
+
+// The encoder in the processor takes nothing but this type.
+static BOOL turn_fineness(Encoder *e, uint32_t qp) {
+    VARIANT v = {0};
+    v.vt = VT_UI8, v.ullVal = qp;
+    return e->knobs && SUCCEEDED(ICodecAPI_SetValue(e->knobs, &KNOB_QP, &v));
 }
 
 static uint32_t labor(const Encoder *e) {
@@ -495,6 +511,7 @@ static void collect(Encoder *e) {
         LONGLONG t = 0;
         IMFSample_GetUINT32(o.pSample, &MFSampleExtension_CleanPoint, &key);
         IMFSample_GetSampleTime(o.pSample, &t);
+        e->bytes = len, e->whole = key != 0;
         if (len) send_frame(e, data, len, key != 0, (uint32_t)(uint64_t)(t / 10));
         IMFMediaBuffer_Unlock(b);
     }
@@ -573,6 +590,21 @@ static IMFMediaType *video_type(GUID sub, const Encoder *e) {
     return t;
 }
 
+// The one in the processor. How finely it draws has to be set before the types, or the first picture ignores it.
+static BOOL set_up_soft(Encoder *e, const BdCapture *c) {
+    SYSTEM_INFO cores;
+    GetSystemInfo(&cores);
+    uint32_t half = cores.dwNumberOfProcessors / 2;
+    if (bd_looks(c->w, c->h) > sizeof e->last) return FALSE;
+    bd_spend_start(&e->spend, c->kbps, c->fps, c->w, c->h);
+    // The others are for the people who sit there.
+    turn_knob(e, &KNOB_THREADS, VT_UI4, half < 1 ? 1 : half > 4 ? 4 : half);
+    // Never 100, the quickest: with that it writes pictures that no decoder can read.
+    turn_knob(e, &KNOB_CARE, VT_UI4, 33);
+    turn_knob(e, &KNOB_CABAC, VT_BOOL, 1);
+    return turn_knob(e, &KNOB_MODE, VT_UI4, eAVEncCommonRateControlMode_Quality) && turn_fineness(e, bd_spend_qp(&e->spend, TRUE));
+}
+
 static BOOL set_up(Encoder *e, const BdCapture *c) {
     IMFAttributes *at = NULL;
     if (FAILED(IMFActivate_ActivateObject(e->maker, &IID_IMFTransform, (void **)&e->unit)) || (FAILED(IMFTransform_GetAttributes(e->unit, &at)) && !e->soft)) return FALSE;
@@ -585,8 +617,12 @@ static BOOL set_up(Encoder *e, const BdCapture *c) {
     if (!e->soft && FAILED(IMFTransform_ProcessMessage(e->unit, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)e->gpu->manager))) return FALSE;
     if (FAILED(IMFTransform_QueryInterface(e->unit, &IID_ICodecAPI, (void **)&e->knobs))) e->knobs = NULL;
     // Not every encoder has every knob. What it cannot do it does its own way.
-    if (!turn_knob(e, &KNOB_MODE, VT_UI4, eAVEncCommonRateControlMode_LowDelayVBR)) turn_knob(e, &KNOB_MODE, VT_UI4, eAVEncCommonRateControlMode_CBR);
-    turn_knob(e, &KNOB_RATE, VT_UI4, c->kbps * 1000);
+    if (e->soft) {
+        if (!set_up_soft(e, c)) return FALSE;
+    } else {
+        if (!turn_knob(e, &KNOB_MODE, VT_UI4, eAVEncCommonRateControlMode_LowDelayVBR)) turn_knob(e, &KNOB_MODE, VT_UI4, eAVEncCommonRateControlMode_CBR);
+        turn_knob(e, &KNOB_RATE, VT_UI4, c->kbps * 1000);
+    }
     turn_knob(e, &KNOB_HASTE, VT_BOOL, 1);
     turn_knob(e, &KNOB_B_FRAMES, VT_UI4, 0);
     // Key frames only when the viewer needs one.
@@ -597,7 +633,7 @@ static BOOL set_up(Encoder *e, const BdCapture *c) {
         IMFMediaType_SetUINT32(to, &MF_MT_AVG_BITRATE, c->kbps * 1000);
         // Main in eight bits, and in ten. AV1 counts them the same way, but only wants to hear of ten.
         BOOL h264 = (e->codec & BD_AVC) != 0;
-        if (e->codec != BD_AV1) IMFMediaType_SetUINT32(to, &MF_MT_MPEG2_PROFILE, h264 ? eAVEncH264VProfile_High : e->codec & BD_HDR ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8);
+        if (e->codec != BD_AV1) IMFMediaType_SetUINT32(to, &MF_MT_MPEG2_PROFILE, e->soft ? eAVEncH264VProfile_Main : h264 ? eAVEncH264VProfile_High : e->codec & BD_HDR ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8);
         ok = SUCCEEDED(IMFTransform_SetOutputType(e->unit, 0, to, 0));
         // Not every old one has the profile with the best picture.
         if (!ok && h264) ok = SUCCEEDED(IMFMediaType_SetUINT32(to, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main)) && SUCCEEDED(IMFTransform_SetOutputType(e->unit, 0, to, 0));
@@ -692,6 +728,7 @@ static HRESULT fetch(Encoder *e, ID3D11Texture2D *frame, IMFMediaBuffer **b) {
     if (SUCCEEDED(hr = IMFMediaBuffer_Lock(*b, &to, NULL, NULL))) {
         // The colours follow the last line, half as many lines as there are.
         for (uint32_t y = 0; y < e->h / 2 * 3; y++) memcpy(to + (size_t)y * e->w, (const BYTE *)from.pData + (size_t)y * from.RowPitch, e->w);
+        e->spend.changed = bd_look(e->last, to, e->w, e->h, e->w);
         IMFMediaBuffer_Unlock(*b);
         IMFMediaBuffer_SetCurrentLength(*b, len);
     }
@@ -729,13 +766,14 @@ static Fate encode(Encoder *e, ID3D11Texture2D *picture, float white, DXGI_MODE_
         IMFSample_SetSampleTime(s, e->time * 10);
         IMFSample_SetSampleDuration(s, 10000000 / (e->fps ? e->fps : 60));
         if (key) turn_knob(e, &KNOB_KEY_NOW, VT_UI4, 1);
-        if (!e->soft) InterlockedDecrement(&e->room);
+        if (e->soft) turn_fineness(e, bd_spend_qp(&e->spend, key)), e->bytes = 0;
+        else InterlockedDecrement(&e->room);
         InterlockedIncrement(&e->inside);
         hr = IMFTransform_ProcessInput(e->unit, 0, s, 0);
         if (!e->soft) e->next = (e->next + 1) % FRAMES;
         // It may first say what comes out, which is not a picture yet.
         for (int i = 0; SUCCEEDED(hr) && e->soft && e->inside && i < 4; i++) collect(e);
-        if (e->soft) e->inside = 0, e->took = labor(e);
+        if (e->soft) e->inside = 0, e->took = labor(e), bd_spend_took(&e->spend, e->bytes, e->whole, step);
     }
     DROP(flat);
     DROP(b);
@@ -1608,9 +1646,10 @@ static DWORD WINAPI capture(void *unused) {
         }
         // What it still has inside belongs to the display it was opened for.
         if (e && e->key != s.shows) close_encoder(&e);
-        // An encoder spends its bits per frame, so it has to know roughly how many there will be.
-        if (e && ((next.codec & ~(uint32_t)BD_SOFT) != e->codec || !(next.codec & BD_SOFT) != !e->soft || next.w != e->w || next.h != e->h || next.fps > e->fps || (next.fps >= 10 && next.fps * 2 < e->fps))) close_encoder(&e);
-        if (e && (next.kbps != c.kbps || next.fps != c.fps)) turn_knob(e, &KNOB_RATE, VT_UI4, bits(e, &next));
+        // An encoder of a chip spends its bits per frame, so it has to know roughly how many there will be.
+        if (e && ((next.codec & ~(uint32_t)BD_SOFT) != e->codec || !(next.codec & BD_SOFT) != !e->soft || next.w != e->w || next.h != e->h || (!e->soft && (next.fps > e->fps || (next.fps >= 10 && next.fps * 2 < e->fps))))) close_encoder(&e);
+        if (e && e->soft) bd_spend_rate(&e->spend, next.kbps, next.fps);
+        else if (e && (next.kbps != c.kbps || next.fps != c.fps)) turn_knob(e, &KNOB_RATE, VT_UI4, bits(e, &next));
         if (s.grab.pointer && next.cursor != c.cursor) s.grab.pointer->lpVtbl->put(s.grab.pointer, next.cursor != 0);
         if (s.away && next.cursor != c.cursor) go_far(&s, &next);
         c = next;
