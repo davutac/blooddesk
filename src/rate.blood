@@ -9,6 +9,10 @@ const SMOOTH_PIXELS: u64 = 5_000_000
 /// Twice the frames look as sharp as before with half as many bits again. With less than this they would not.
 const SMOOTH_KBPS: u32 = 24_000
 
+/// Where the processor has to make the video, it gets no more pictures and bits than this. Both take time.
+const SOFT_FPS: u32 = 30
+const SOFT_KBPS: u32 = 20_000
+
 /// How the encoder should run right now.
 @derive(Copy, Eq, Show)
 pub struct Plan {
@@ -45,9 +49,10 @@ pub struct Governor {
     calm_us: u64 = 0
 }
 
-/// The best codec both ends have in hardware, or nothing. HDR comes first: whoever offers it has something
+/// The best codec both ends have, or nothing. HDR comes first: whoever offers it has something
 /// to show, or to show it on. AV1 is the most efficient. Quality prefers HEVC 4:2:2, which keeps the edges of
-/// coloured text sharp. H.264 needs the most bits, so it is only for when there is nothing else.
+/// coloured text sharp. H.264 needs the most bits, so it is only for when there is nothing else. A processor only offers
+/// it where the graphics chip does not, and then it is the last one here. `CODEC_SOFT` comes along if that is the host's.
 pub fn choose_codec(encodes: u32, decodes: u32, p: bd.wire.Profile) -> Option<u32> {
     let both = encodes & decodes
     if both & bd.wire.CODEC_AV1_HDR != 0 { return .Some(bd.wire.CODEC_AV1_HDR) }
@@ -56,8 +61,24 @@ pub fn choose_codec(encodes: u32, decodes: u32, p: bd.wire.Profile) -> Option<u3
     if both & bd.wire.CODEC_AV1 != 0 { return .Some(bd.wire.CODEC_AV1) }
     if both & bd.wire.CODEC_HEVC != 0 { return .Some(bd.wire.CODEC_HEVC) }
     if both & bd.wire.CODEC_H264_LARGE != 0 { return .Some(bd.wire.CODEC_H264_LARGE) }
-    if both & bd.wire.CODEC_H264 != 0 { return .Some(bd.wire.CODEC_H264) }
+    if both & bd.wire.CODEC_H264 != 0 { return .Some(bd.wire.CODEC_H264 | encodes & bd.wire.CODEC_SOFT) }
     .None
+}
+
+/// The codecs that all of these have.
+pub fn common(all: [u32]) -> u32 {
+    let bits: u32 = std.u32.MAX
+    for one in all { bits &= one }
+    bits
+}
+
+/// Whether someone with these codecs can join `there` without a processor having to take over what a graphics chip does
+/// for those who are in. Everyone gets the same video, so one of them can change it for all.
+pub fn is_spared(encodes: u32, there: [u32], decodes: u32) -> bool {
+    let now = choose_codec(encodes, common(there), .Auto) ?? 0
+    let next = choose_codec(encodes, common(there) & decodes, .Auto) ?? 0
+    if there.is_empty() || bd.wire.is_h264(now) || !bd.wire.is_h264(next) { return true }
+    next & bd.wire.CODEC_SOFT == 0 && !there.any({ d => d & bd.wire.CODEC_SOFT != 0 })
 }
 
 pub fn Governor.new(want: bd.wire.Want, codec: u32, w: u32, h: u32, hz: u32) -> Governor {
@@ -69,7 +90,10 @@ pub fn Governor.new(want: bd.wire.Want, codec: u32, w: u32, h: u32, hz: u32) -> 
 priv fn Governor.limits(g: Governor) -> Limits {
     let l = limits(g.want.profile)
     // Level 4.2, which is what every chip with H.264 can be asked for, ends a little above this.
-    if g.codec == bd.wire.CODEC_H264 { return Limits { start: std.num.min(l.start, 50_000), max: std.num.min(l.max, 50_000), ..l } }
+    if g.codec & bd.wire.CODEC_H264 != 0 {
+        let most: u32 = if is_soft(g.codec) { SOFT_KBPS } else { 50_000 }
+        return Limits { start: std.num.min(l.start, most), max: std.num.min(l.max, most), ..l }
+    }
     if g.may_be_smooth() { Limits { start: l.start * 3 / 2, max: l.max * 3 / 2, ..l } } else { l }
 }
 
@@ -93,15 +117,18 @@ priv fn Governor.size(g: Governor) -> (u32, u32) {
     fit(g.display_w, g.display_h, std.num.min(max_w, most_w), std.num.min(max_h, most_h))
 }
 
+priv fn is_soft(codec: u32) -> bool { codec & bd.wire.CODEC_SOFT != 0 }
+
 /// The largest picture a codec is used for.
 priv fn largest(codec: u32) -> (u32, u32) {
-    if codec == bd.wire.CODEC_H264 { (1920, 1080) } else if codec == bd.wire.CODEC_H264_LARGE { (4096, 2160) } else { (8192, 8192) }
+    if codec & bd.wire.CODEC_H264 != 0 { (1920, 1080) } else if codec == bd.wire.CODEC_H264_LARGE { (4096, 2160) } else { (8192, 8192) }
 }
 
 /// How many of these pictures a second a codec is used for. H.264 is for older chips, and the decoder that comes with
 /// Windows only promises its level 5.1: that many blocks of 16 x 16.
 priv fn most_fps(codec: u32, w: u32, h: u32) -> u32 {
     if !bd.wire.is_h264(codec) { return 120 }
+    if is_soft(codec) { return SOFT_FPS }
     std.num.min(983_040 / std.num.max((w + 15) / 16 * ((h + 15) / 16), 1), 60)
 }
 
@@ -155,7 +182,8 @@ priv fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 /// How many pictures a second the connection and both screens are good for, whatever their size.
 priv fn Governor.pace(g: Governor) -> u32 {
     // A viewer that is looking elsewhere asks for next to nothing.
-    let least: u32 = if g.want.hz < 10 { 1 } else { 30 }
+    // No screen is as slow as 20 Hz, but `eased` asks for that.
+    let least: u32 = if g.want.hz < 10 { 1 } else if g.want.hz <= 20 && bd.wire.is_h264(g.codec) { 10 } else { 30 }
     let hz = std.num.clamp(std.num.min(g.want.hz, g.display_hz), least, 120)
     match g.want.profile {
         .Fast => hz
@@ -173,16 +201,19 @@ pub fn Governor.plan(g: Governor) -> Plan {
 }
 
 /// One plan for several viewers of the same picture. It is as large as the one with the largest screen can
-/// use, and no more than the slowest connection carries. `common` are the codecs all of them have.
-pub fn together(all: [Governor], encodes: u32, common: u32) -> Plan requires !all.is_empty() {
+/// use, and no more than the slowest connection carries. `common` are the codecs all of them have, and `toil` is the
+/// step of the `Toil` of this computer, for when its processor makes the video.
+pub fn together(all: [Governor], encodes: u32, common: u32, toil: u32 = 0) -> Plan requires !all.is_empty() {
     let sharp = all.any({ g => g.want.profile is .Quality })
     // Nobody gets in who has none in common with the others.
     let codec = choose_codec(encodes, common, if sharp { .Quality } else { .Auto }) ?? all[0].codec
+    let least = if is_soft(codec) { toil } else { 0 }
     let first = all[0]
     first.set_codec(codec)
+    first.shrink = std.num.max(first.shrink, least)
     let out = first.plan()
     if all.len() == 1 { return out }
-    let (w, h, shrink, fps): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    let (w, h, shrink, fps): (u32, u32, u32, u32) = (0, 0, least, 0)
     let fast = true
     for g in all {
         // That codec may allow for less than their own.
@@ -288,6 +319,75 @@ pub fn Governor.set_display(mut g: Governor, w: u32, h: u32, hz: u32) {
     g.display_hz = hz
     g.start_over()
     g.resized(before)
+}
+
+/// What each step of a `Toil` saves, in percent of the last: pictures with three quarters and half of the lines, or fewer
+/// of them, as `eased` asks for.
+pub const BY_SIZE: [u32; 3] = [100, 178, 400]
+pub const BY_RATE: [u32; 3] = [100, 150, 300]
+const EASED_HZ: [u32; 3] = [30, 20, 10]
+
+/// How long a step gets to show what it is good for, and how long all has to be well before the one before it gets
+/// another try.
+const TOIL_US: u64 = 1_000_000
+const REST_US: u64 = 10_000_000
+
+/// How far a picture has to come down so that a processor keeps up which does the work of a graphics chip.
+@derive(Copy, Eq, Show)
+pub struct Toil {
+    /// 0, 1 or 2.
+    pub step: u32 = 0
+    since_us: u64 = 0
+}
+
+/// Learns how busy the processor is with this step, in percent of what it may be. 0: nobody knows yet. `saves` is
+/// `BY_SIZE` or `BY_RATE`. Answers whether the step is another one now.
+pub fn Toil.look(mut t: Toil, load: u32, saves: [u32; 3], now_us: u64) -> bool {
+    if load == 0 || t.since_us == 0 {
+        t.since_us = now_us
+        return false
+    }
+    let i = t.step.to_u64()
+    if load > 100 && t.step < 2 && now_us > t.since_us + TOIL_US {
+        t.step += 1
+    } else if t.step > 0 && now_us > t.since_us + REST_US && load.to_u64() * saves[i].to_u64() / saves[i - 1].to_u64() < 60 {
+        // Only with room to spare, so that it does not come right back.
+        t.step -= 1
+    } else {
+        return false
+    }
+    t.since_us = now_us
+    true
+}
+
+/// The `load` of a host whose processor takes that long for a picture. It gets half of the time, so this decides how many
+/// there are. With fewer than 15 a second they become smaller. Whoever wants sharp ones waits longer for that.
+pub fn encoding_load(took_us: u32, sharp: bool) -> u32 {
+    let most: u32 = if sharp { 100_000 } else { 33_000 }
+    percent(took_us, most)
+}
+
+/// The same for a viewer, who has to take in all that come.
+pub fn decoding_load(took_us: u32, p: bd.wire.Profile, step: u32) -> u32 {
+    let rate = if p is .Quality { BY_RATE[step.to_u64()] } else { 100 }
+    percent(took_us, 200 * rate)
+}
+
+priv fn percent(part: u32, whole: u32) -> u32 { std.num.clamp(part.to_u64() * 100 / whole.to_u64(), if part == 0 { 0 } else { 1 }, 10_000).to_u32() }
+
+/// Takes one more time into a moving average. 0: there is none yet.
+pub fn averaged(before_us: u32, took_us: u32) -> u32 {
+    let took = std.num.max(took_us, 1)
+    if before_us == 0 { took } else { ((before_us.to_u64() * 7 + took.to_u64()) / 8).to_u32() }
+}
+
+/// What a viewer asks for whose processor decodes. Quality keeps every pixel and gives up pictures instead.
+pub fn eased(want: bd.wire.Want, step: u32) -> bd.wire.Want {
+    let i = std.num.min(step, 2)
+    if want.profile is .Quality { return bd.wire.Want { hz: std.num.min(want.hz, EASED_HZ[i.to_u64()]), ..want } }
+    // The picture is never larger than this, however large the screen is.
+    let (w, h) = (std.num.min(want.screen_w, 1920), std.num.min(want.screen_h, 1080))
+    bd.wire.Want { hz: std.num.min(want.hz, EASED_HZ[0]), screen_w: w * (4 - i) / 4, screen_h: h * (4 - i) / 4, ..want }
 }
 
 /// A report can cover just the last few packets of a frame. Count losses over four reports

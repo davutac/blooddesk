@@ -12,7 +12,8 @@ With [Tailscale](docs/usage.md#tailscale) on both, they also list each other whe
 On different networks without it, [get a code](docs/usage.md#over-the-internet) on one computer, type it on the other,
 and click Allow. There’s no account and no manual port forwarding.
 
-- Hardware-encoded video in AV1 or HEVC, up to 120 pictures a second, with HDR, and in H.264 for older computers
+- Hardware-encoded video in AV1 or HEVC, up to 120 pictures a second, with HDR, and in H.264 for older computers, on
+  Windows also [without a graphics chip for it](docs/usage.md)
 - Sound, a shared clipboard for text and pictures, and up to eight visitors at once
 - [Terminals](docs/usage.md#terminal) of the other computer in tabs below its picture, for visitors you allow that
 - [Actions](docs/usage.md#actions) such as Ctrl+Alt+Del, locking the screen or a restart
@@ -26,8 +27,9 @@ and click Allow. There’s no account and no manual port forwarding.
 | macOS 15+, Apple silicon | [Disk image](https://github.com/davutac/blooddesk/releases/latest/download/BloodDesk-mac-arm64.dmg) |
 | Windows 10 or 11, x64 | [Setup](https://github.com/davutac/blooddesk/releases/latest/download/BloodDesk-windows-setup.exe) or [portable](https://github.com/davutac/blooddesk/releases/latest/download/BloodDesk-windows-portable.exe) |
 
-Both need a graphics chip that handles AV1, HEVC or H.264: the shared computer has to encode it, and the other one to
-decode it. Most chips of the last ten years do.
+BloodDesk is made for graphics chips that handle AV1, HEVC or H.264: the shared computer has to encode it, and the other one
+to decode it. Most chips of the last ten years do. Where one cannot, Windows lets the processor do it. That is slower,
+warms up the computer and drains its battery.
 
 The Windows files have no certificate, so Windows warns about them the first time. On a Mac you want to
 control, allow Screen Recording and Accessibility when BloodDesk asks.

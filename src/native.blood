@@ -227,6 +227,9 @@ pub shareable extern service Native {
     /// Has the next `encoders` try them all again, which takes a moment. Some come later than others after a start.
     fn encoders_forget() = "bd_encoders_forget";
     fn decoders() -> u32 = "bd_decoders";
+    /// To try out what happens without a graphics chip that can encode (1), decode (2) or either (3). 0: this system has
+    /// no use for that.
+    fn soften(what: u32) -> i32 = "bd_soften";
     fn access() -> u32 = "bd_access";
     fn ask_access(what: u32) = "bd_ask_access";
     /// In the browser. Only for what `bd.terminal.is_web` lets through.

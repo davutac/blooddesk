@@ -106,6 +106,10 @@ pub const CODECS_HDR: u32 = 24
 pub const CODEC_H264: u32 = 32
 pub const CODEC_H264_LARGE: u32 = 64
 pub const CODECS_H264: u32 = CODEC_H264 | CODEC_H264_LARGE
+/// Not a codec of its own, and never in a packet of video: next to `CODEC_H264` it says that the processor does the work,
+/// because the graphics chip has no H.264. `Msg.Auth.decodes` says so of the viewer, `Msg.Stream.codec` of the host.
+/// Someone who does not know it passes over it.
+pub const CODEC_SOFT: u32 = 256
 /// Those that also work with HDR off. Every visit needs one of them.
 pub const CODECS_PLAIN: u32 = CODEC_HEVC | CODEC_HEVC_422 | CODEC_AV1 | CODECS_H264
 
@@ -291,7 +295,7 @@ pub fn is_h264(codec: u32) -> bool { codec & CODECS_H264 != 0 }
 /// What people call a codec.
 pub fn codec_name(codec: u32) -> str {
     let name = if is_av1(codec) { "AV1" } else if is_h264(codec) { "H.264" } else if codec == CODEC_HEVC_422 { "HEVC 4:2:2" } else { "HEVC" }
-    if codec & CODECS_HDR != 0 { "$name HDR" } else { name }
+    if codec & CODECS_HDR != 0 { "$name HDR" } else if codec & CODEC_SOFT != 0 { "$name in software" } else { name }
 }
 
 pub fn encode(m: Msg) -> Vec<u8> {

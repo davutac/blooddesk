@@ -15,6 +15,8 @@ pub struct Options {
     pub hdr: bool = false
     /// As `bd.viewer.Order.codecs`.
     pub codecs: u32 = std.u32.MAX
+    /// As if the graphics chip could not do something, as `Native.soften` has it.
+    pub soft: u32 = 0
 }
 
 @derive(Eq, Show)
@@ -46,6 +48,7 @@ priv fn ms(us: u32) -> f64 { (us.to_f64() / 10.0).round() / 100.0 }
 
 /// Answers what was measured, or why nothing was.
 pub fn run(o: Options) -> std.Result<Result, str> needs { bd.native.System, std.sys.Dns, ui.WindowHost } fails { std.os.Errno } {
+    if o.soft != 0 && bd.native.Native.soften(o.soft) == 0 { return .Err("every Mac has a chip for video") }
     let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }
     let desk = bd.host.Desk.new(move config, "Self-test")
     defer desk.close()

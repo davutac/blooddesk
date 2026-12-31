@@ -22,6 +22,9 @@ typedef struct {
     volatile LONG counting; // the numbers over the picture need BD_SHOWN
     // Session thread.
     IMFTransform *decoder;
+    BOOL soft;        // the processor does it. Then `room` takes each frame in ordinary memory, and `copy` on the chip
+    IMFSample *room;
+    UINT copy_w, copy_h;
     uint32_t codec, stream_w, stream_h;
     LONGLONG time; // microseconds that never wrap, equal to the capture time in the low 32 bits
     SRWLOCK lock;  // guards the rest, up to the main thread's part
@@ -29,6 +32,7 @@ typedef struct {
     BdBlit blit;
     BdPaint paint;
     IMFSample *sample; // keeps the decoder from drawing over the picture
+    ID3D11Texture2D *copy;
     ID3D11Texture2D *picture;
     UINT slice;
     int full; // the picture uses the full range
@@ -244,12 +248,14 @@ static void close_decoder(Pane *p) {
     if (!p->decoder) return;
     IMFTransform_ProcessMessage(p->decoder, MFT_MESSAGE_COMMAND_FLUSH, 0);
     DROP(p->decoder);
+    DROP(p->room);
 }
 
 static void close_gpu(Pane *p) {
     close_decoder(p);
     AcquireSRWLockExclusive(&p->lock);
     drop_picture(p);
+    DROP(p->copy);
     DROP(p->chain);
     p->serial++;
     p->drawn = FALSE;
@@ -276,9 +282,14 @@ static BOOL take_output(Pane *p, const GUID *kind) {
         IMFMediaType_GetGUID(t, &MF_MT_SUBTYPE, &sub);
         BOOL good = (kind ? IsEqualGUID(&sub, kind) : IsEqualGUID(&sub, &MFVideoFormat_NV12) || IsEqualGUID(&sub, &MFVideoFormat_P010)) && SUCCEEDED(IMFTransform_SetOutputType(p->decoder, 0, t, 0));
         UINT32 range = 0;
+        UINT64 size = 0;
         IMFMediaType_GetUINT32(t, &MF_MT_VIDEO_NOMINAL_RANGE, &range);
+        IMFMediaType_GetUINT64(t, &MF_MT_FRAME_SIZE, &size);
         DROP(t);
         if (!good) continue;
+        // With the lines that only fill up the last blocks.
+        p->copy_w = (UINT)(size >> 32), p->copy_h = (UINT)size;
+        DROP(p->room);
         AcquireSRWLockExclusive(&p->lock);
         p->full = range == MFNominalRange_0_255;
         ReleaseSRWLockExclusive(&p->lock);
@@ -316,7 +327,9 @@ static BOOL try_decoder(Pane *p, IMFActivate *maker, uint32_t codec, const BdHea
         IMFAttributes_Release(at);
     }
     GUID sub = type_of(codec);
-    BOOL ok = aware && SUCCEEDED(IMFTransform_ProcessMessage(p->decoder, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)p->gpu.manager)) && SUCCEEDED(MFCreateMediaType(&t));
+    // Without a device the same decoder leaves it to the processor.
+    p->soft = codec & BD_AVC && bd_decoders() & BD_SOFT;
+    BOOL ok = (p->soft || (aware && SUCCEEDED(IMFTransform_ProcessMessage(p->decoder, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)p->gpu.manager)))) && SUCCEEDED(MFCreateMediaType(&t));
     if (ok) {
         IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
         IMFMediaType_SetGUID(t, &MF_MT_SUBTYPE, &sub);
@@ -345,15 +358,81 @@ static BOOL open_decoder(Pane *p, uint32_t codec, const BdHeader *h) {
     return p->decoder != NULL;
 }
 
+// Shows a new picture from now on, which belongs to the pane then. The lock is held.
+static void set_picture(Pane *p, ID3D11Texture2D *t, UINT slice, IMFSample *s) {
+    LONGLONG at = 0;
+    IMFSample_GetSampleTime(s, &at);
+    drop_picture(p);
+    p->picture = t, p->slice = slice;
+    p->picture_w = p->stream_w, p->picture_h = p->stream_h, p->hdr = (p->codec & BD_HDR) != 0;
+    p->picture_ts = (uint32_t)(uint64_t)(at / 10), p->decoded_us = bd_clock_us();
+}
+
+static void tell_decoded(Pane *p) {
+    if (p->view.hidden && is_measured(p)) bd_push(&bd_queues[side_of(p)], (BdEvent){.kind = BD_SHOWN, .ts = p->picture_ts, .a = p->decoded_us}, NULL, 0);
+}
+
+// A sample for the processor to decode into, the same one every time.
+static IMFSample *make_room(Pane *p) {
+    MFT_OUTPUT_STREAM_INFO info = {0};
+    IMFMediaBuffer *b = NULL;
+    if (!p->room && SUCCEEDED(IMFTransform_GetOutputStreamInfo(p->decoder, 0, &info)) && SUCCEEDED(MFCreateMemoryBuffer(info.cbSize, &b)) && SUCCEEDED(MFCreateSample(&p->room))) IMFSample_AddBuffer(p->room, b);
+    DROP(b);
+    // It refuses one that still says how long the last frame was.
+    if (p->room && SUCCEEDED(IMFSample_GetBufferByIndex(p->room, 0, &b))) IMFMediaBuffer_SetCurrentLength(b, 0);
+    DROP(b);
+    return p->room;
+}
+
+// The decoder leaves what lies beyond the edges at zero, which is green. A chip that looks past them when it makes the
+// picture smaller should find more of the same. The colours follow the last line, in pairs.
+static void fill_edges(BYTE *data, UINT w, UINT h, UINT seen_w, UINT seen_h) {
+    if (!seen_w || !seen_h || seen_w > w || seen_h > h) return;
+    for (int colours = 0; colours < 2; colours++, data += (size_t)w * h, h /= 2, seen_h /= 2) {
+        for (UINT y = 0; seen_w < w && y < seen_h; y++)
+            for (UINT x = seen_w; x < w; x++) data[(size_t)y * w + x] = data[(size_t)y * w + x - 1 - colours];
+        for (UINT y = seen_h; y < h; y++) memcpy(data + (size_t)y * w, data + (size_t)(seen_h - 1) * w, w);
+    }
+}
+
+// Puts a frame from there onto the chip, which draws it.
+static BOOL keep_copy(Pane *p, IMFSample *s) {
+    IMFMediaBuffer *b = NULL;
+    BYTE *data = NULL;
+    DWORD len = 0;
+    if (FAILED(IMFSample_GetBufferByIndex(s, 0, &b)) || FAILED(IMFMediaBuffer_Lock(b, &data, NULL, &len))) {
+        DROP(b);
+        return FALSE;
+    }
+    AcquireSRWLockExclusive(&p->lock);
+    D3D11_TEXTURE2D_DESC d = {0};
+    if (p->copy) ID3D11Texture2D_GetDesc(p->copy, &d);
+    BOOL ok = p->copy_w && p->copy_h && (uint64_t)p->copy_w * p->copy_h * 3 / 2 <= len;
+    if (ok && (d.Width != p->copy_w || d.Height != p->copy_h)) {
+        DROP(p->copy);
+        d = (D3D11_TEXTURE2D_DESC){.Width = p->copy_w, .Height = p->copy_h, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_NV12, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET};
+        ok = SUCCEEDED(ID3D11Device_CreateTexture2D(p->gpu.device, &d, NULL, &p->copy));
+    }
+    if (ok) {
+        fill_edges(data, p->copy_w, p->copy_h, p->stream_w, p->stream_h);
+        ID3D11DeviceContext_UpdateSubresource(p->gpu.context, (ID3D11Resource *)p->copy, 0, NULL, data, p->copy_w, 0);
+        ID3D11Texture2D_AddRef(p->copy);
+        set_picture(p, p->copy, 0, s);
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+    IMFMediaBuffer_Unlock(b);
+    DROP(b);
+    if (ok) tell_decoded(p);
+    return ok;
+}
+
 // Keeps a decoded frame as the pane's picture. A frame that is not on the GPU was not decoded there.
 static BOOL keep(Pane *p, IMFSample *s) {
     IMFMediaBuffer *b = NULL;
     IMFDXGIBuffer *g = NULL;
     ID3D11Texture2D *t = NULL;
     UINT slice = 0;
-    LONGLONG at = 0;
     BOOL ok = SUCCEEDED(IMFSample_GetBufferByIndex(s, 0, &b)) && SUCCEEDED(IMFMediaBuffer_QueryInterface(b, &IID_IMFDXGIBuffer, (void **)&g)) && SUCCEEDED(IMFDXGIBuffer_GetResource(g, &IID_ID3D11Texture2D, (void **)&t)) && SUCCEEDED(IMFDXGIBuffer_GetSubresourceIndex(g, &slice));
-    IMFSample_GetSampleTime(s, &at);
     DROP(g);
     DROP(b);
     if (!ok) {
@@ -361,13 +440,11 @@ static BOOL keep(Pane *p, IMFSample *s) {
         return FALSE;
     }
     AcquireSRWLockExclusive(&p->lock);
-    drop_picture(p);
+    set_picture(p, t, slice, s);
     IMFSample_AddRef(s);
-    p->sample = s, p->picture = t, p->slice = slice;
-    p->picture_w = p->stream_w, p->picture_h = p->stream_h, p->hdr = (p->codec & BD_HDR) != 0;
-    p->picture_ts = (uint32_t)(uint64_t)(at / 10), p->decoded_us = bd_clock_us();
+    p->sample = s;
     ReleaseSRWLockExclusive(&p->lock);
-    if (p->view.hidden && is_measured(p)) bd_push(&bd_queues[side_of(p)], (BdEvent){.kind = BD_SHOWN, .ts = p->picture_ts, .a = p->decoded_us}, NULL, 0);
+    tell_decoded(p);
     return TRUE;
 }
 
@@ -377,11 +454,13 @@ static BOOL drain(Pane *p) {
     while (ok) {
         MFT_OUTPUT_DATA_BUFFER o = {0};
         DWORD status = 0;
+        // On the chip it brings its own.
+        if (p->soft && (o.pSample = make_room(p))) IMFSample_AddRef(o.pSample);
         HRESULT hr = IMFTransform_ProcessOutput(p->decoder, 0, 1, &o, &status);
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE || hr == MF_E_TRANSFORM_TYPE_NOT_SET) ok = choose_output(p, p->codec);
         else if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) hr = S_FALSE;
         else if (FAILED(hr)) ok = FALSE;
-        else if (o.pSample) ok = keep(p, o.pSample), any |= ok;
+        else if (o.pSample) ok = p->soft ? keep_copy(p, o.pSample) : keep(p, o.pSample), any |= ok;
         DROP(o.pEvents);
         DROP(o.pSample);
         if (hr == S_FALSE) break;
@@ -472,7 +551,7 @@ void bd_view_clear(uint32_t view) {
     ReleaseSRWLockExclusive(&p->lock);
 }
 
-static uint32_t can_decode;
+static uint32_t can_decode, can_soften; // the second: what the processor does when it has to
 
 static BOOL CALLBACK ask_decoders(INIT_ONCE *once, void *param, void **result) {
     (void)once, (void)param, (void)result;
@@ -500,6 +579,13 @@ static BOOL CALLBACK ask_decoders(INIT_ONCE *once, void *param, void **result) {
         CoTaskMemFree(list);
         if (n) can_decode |= ALL[i].codec;
     }
+    IMFActivate **list = NULL;
+    UINT32 n = find_decoders(BD_H264, &list);
+    for (UINT32 k = 0; k < n; k++) IMFActivate_Release(list[k]);
+    CoTaskMemFree(list);
+    if (n) can_soften = BD_H264 | BD_SOFT;
+    // Only a chip without any H.264 leaves that to the processor.
+    if (!(can_decode & BD_AVC)) can_decode |= can_soften;
     bd_close_gpu(&g);
     return TRUE;
 }
@@ -507,7 +593,7 @@ static BOOL CALLBACK ask_decoders(INIT_ONCE *once, void *param, void **result) {
 uint32_t bd_decoders(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, ask_decoders, NULL, NULL);
-    return can_decode;
+    return bd_is_softened(2) ? can_soften : can_decode;
 }
 
 // ---------------------------------------------------------------- sound

@@ -15,7 +15,7 @@ BloodDesk: a small, fast remote desktop for macOS and Windows.
   blooddesk helper on|off         let visitors answer administrator prompts on Windows, or no longer
   blooddesk selftest              measure this computer with a test picture
       [--seconds N] [--profile auto|fast|quality] [--codec av1|hevc|h264] [--hdr] [--window] [--port N]
-      [--via HOST:PORT]
+      [--via HOST:PORT] [--software encode|decode|both]
   blooddesk licenses              show the license of BloodDesk, and those of what it is made with
 
 BLOODDESK_PASSWORD, when set, is used by `connect`. A code needs no password.
@@ -293,6 +293,8 @@ priv fn selftest(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std.s
             let all = [("av1", bd.wire.CODEC_AV1 | bd.wire.CODEC_AV1_HDR), ("hevc", bd.wire.CODEC_HEVC | bd.wire.CODEC_HEVC_422 | bd.wire.CODEC_HEVC_HDR), ("h264", bd.wire.CODECS_H264)]
             let .Some(at) = all.find_index({ c => c.0 == value }) else { return say("--codec takes av1, hevc or h264") }
             o.codecs = all[at].1
+        } else if flag == "--software" {
+            o.soft = if value == "encode" { 1 } else if value == "decode" { 2 } else if value == "both" { 3 } else { return say("--software takes encode, decode or both") }
         } else {
             return say("selftest does not know “$flag”")
         }

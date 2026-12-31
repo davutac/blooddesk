@@ -174,6 +174,8 @@ pub struct Seat {
     can_hdr: Atomic<bool>
     /// As `Order.codecs`.
     codecs: Atomic<u32>
+    /// 0, or while the processor here decodes the picture, one more than the step of the `bd.rate.Toil` that it takes.
+    toil: Atomic<u32>
     hdr: Atomic<bool>
     scale: Atomic<u32>
     rtt_us: Atomic<u32>
@@ -215,6 +217,7 @@ pub fn Seat.new(side: u32) -> Seat {
         swap: Atomic.new(false)
         can_hdr: Atomic.new(false)
         codecs: Atomic.new(std.u32.MAX)
+        toil: Atomic.new(0)
         hdr: Atomic.new(true)
         scale: Atomic.new(0)
         rtt_us: Atomic.new(0)
@@ -415,7 +418,7 @@ pub fn points(f: Face) -> bool {
 
 /// The codecs to ask for. HDR is only among them for someone who can see the difference and wants to.
 priv fn Seat.decodes(seat: Seat) -> u32 needs { bd.native.Native } {
-    let all = bd.native.Native.decoders() & seat.codecs.load(.Acquire)
+    let all = bd.native.Native.decoders() & (seat.codecs.load(.Acquire) | bd.wire.CODEC_SOFT)
     if seat.can_hdr.load(.Acquire) && seat.hdr.load(.Acquire) { all } else { all & ~bd.wire.CODECS_HDR }
 }
 
@@ -457,8 +460,9 @@ priv fn Seat.on_link(seat: Seat, f: |mut bd.link.Link| -> ()) {
 /// What to ask the host for, if that is news.
 priv fn Seat.wish(seat: Seat) -> Option<bd.wire.Want> {
     let front = seat.front.load(.Acquire)
+    let toil = seat.toil.load(.Acquire)
     seat.want.with { mut w =>
-        let next = w.now
+        let next = if toil == 0 { w.now } else { bd.rate.eased(w.now, toil - 1) }
         if !front {
             next.hz = AWAY_HZ
             next.audio = false
@@ -513,6 +517,10 @@ priv struct Session {
     /// The stream, as the host announced it.
     picture: str = ""
     fps: u32 = 0
+    /// The processor here decodes H.264, how long it takes for a picture on average, and what that leads to.
+    soft: bool = false
+    labor_us: u32 = 0
+    toil: bd.rate.Toil = bd.rate.Toil {}
     /// Someone wants the numbers.
     counting: bool = false
     /// What the host cannot reach on its own computer, and what the person here was told about it.
@@ -566,6 +574,7 @@ pub fn Seat.serve(seat: Seat, book: Book) needs { bd.native.System, std.sys.Dns 
     seat.stats.store(prefs.stats, .Release)
     seat.hdr.store(prefs.hdr, .Release)
     seat.codecs.store(o.codecs, .Release)
+    seat.toil.store(0, .Release)
     seat.can_hdr.store((o.hdr || !o.hidden && screen.hdr != 0) && bd.native.Native.decoders() & bd.wire.CODECS_HDR != 0, .Release)
     seat.want.with { mut w =>
         w.now = bd.wire.Want { profile: profile_of(prefs.profile), screen_w: screen.w, screen_h: screen.h, hz: screen.hz }
@@ -1013,7 +1022,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         let recall = if asked.display == 0 { last.size } else { bd.wire.Size {} }
         let invited_from: Option<std.sys.SocketAddr> = if meeting.is_some() { .Some(to) } else { .None }
         let relayed = if meeting is .Some(m) { m.path.routes.relay == .Some(to) } else { false }
-        let s = Session { session: answer.session, relayed, tailnet: bd.tailnet.has(to), invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall, takes_back: kept }
+        let s = Session { session: answer.session, relayed, tailnet: bd.tailnet.has(to), invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall, takes_back: kept, soft: decodes & bd.wire.CODEC_SOFT != 0 }
         let end_us = until ?? std.u64.MAX
         while s.phase is .Waiting && !seat.stop.load(.Acquire) && bd.link.now_us() < end_us && s.step(seat, book, sock, mut ears) {}
         match s.phase {
@@ -1216,7 +1225,7 @@ priv fn refusal(why: bd.wire.Refusal, host: str) -> Parting {
     match why {
         .WrongPassword => Parting { title: "Wrong password" }
         .LockedOut => Parting { title: "Too many wrong passwords", text: "$host is not taking more guesses from here for a while." }
-        .NoCodec => Parting { title: "No common video codec", text: "BloodDesk needs AV1, HEVC or H.264 in hardware on both computers, and the same one. If $host runs Windows without a monitor, it may also need the virtual one from Settings there." }
+        .NoCodec => Parting { title: "No common video codec", text: "Both computers need AV1, HEVC or H.264, and the same one. The newest version of BloodDesk on both may help. If $host runs Windows without a monitor, it may also need the virtual one from Settings there." }
         .Full => Parting { title: "$host is full", text: "As many people are connected as BloodDesk lets in at once." }
         .NoCapture => Parting { title: "$host may not record its screen", text: "Its owner has to allow BloodDesk under Screen Recording in System Settings." }
     }
@@ -1304,8 +1313,30 @@ pub fn Session.show(mut s: Session, seat: Seat) needs { bd.native.System } {
         if f.key { s.wants_whole = false }
         let _ = seat.received.fetch_add(f.data.len(), .Relaxed)
         if s.counting { s.meter.hand(f.ts, bd.native.Native.clock_us(), seat.front.load(.Acquire)) }
+        let from_us = bd.link.now_us()
         bd.native.Native.view_video(seat.side, f.data, f.codec, flag(f.key), f.ts)
+        s.rest(seat, f.codec, bd.link.now_us(), from_us)
     }
+}
+
+/// Asks for less once decoding in the processor takes too long. A picture that is late makes all that follow late.
+priv fn Session.rest(mut s: Session, seat: Seat, codec: u32, now_us: u64, from_us: u64) needs { bd.native.Native } {
+    let soft = s.soft && bd.wire.is_h264(codec)
+    if !soft {
+        if seat.toil.load(.Relaxed) == 0 { return }
+        s.toil = bd.rate.Toil {}
+        s.labor_us = 0
+    } else {
+        let p = seat.want.with { w => w.now.profile }
+        s.labor_us = bd.rate.averaged(s.labor_us, std.num.min(now_us - from_us, 1_000_000).to_u32())
+        let changed = s.toil.look(bd.rate.decoding_load(s.labor_us, p, s.toil.step), if p is .Quality { bd.rate.BY_RATE } else { bd.rate.BY_SIZE }, now_us)
+        if changed { s.labor_us = 0 }
+    }
+    let next = if soft { s.toil.step + 1 } else { 0 }
+    if seat.toil.load(.Relaxed) == next { return }
+    seat.toil.store(next, .Release)
+    // `control` tells the host.
+    bd.native.Native.poke(seat.side)
 }
 
 pub fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, m: bd.wire.Msg) needs { bd.native.System } {
@@ -1337,7 +1368,7 @@ pub fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.
             seat.face.with { mut f => f.can = bits }
         }
         .Stream { codec, w, h, fps } => {
-            let name = bd.wire.codec_name(codec)
+            let name = bd.wire.codec_name(if s.soft && bd.wire.is_h264(codec) { codec | bd.wire.CODEC_SOFT } else { codec })
             s.picture = "$w × $h, $name"
             s.fps = fps
             seat.face.with { mut f => f.stream = "$w × $h, $fps fps, $name" }

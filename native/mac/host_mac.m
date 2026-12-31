@@ -602,6 +602,7 @@ void bd_key_frame(void) {
     });
 }
 
+int32_t bd_soften(uint32_t what) { return (void)what, 0; } // every Mac has a chip for it
 void bd_encoders_forget(void) {}
 uint32_t bd_encoders(void) {
     static uint32_t found;
