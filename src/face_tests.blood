@@ -558,6 +558,18 @@ test "the keys can only be swapped where the keyboard is used" {
     }
 }
 
+test "the pointer can be switched off at any time, if the other computer shows one" {
+    let point = list_id().child("control").child("point")
+    let without = bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CONTROL
+    for (o, said) in [
+        (bd.viewer.Options { can_point: true, uses: without }, "${bd.native.MENU_POINT}=0"), (bd.viewer.Options { can_point: true, may: without }, "${bd.native.MENU_POINT}=0")
+        (bd.viewer.Options { can_point: true, uses: without, point: false }, "${bd.native.MENU_POINT}=1")
+        (bd.viewer.Options { can_point: true }, "${bd.native.MENU_POINT}=0"), (bd.viewer.Options { uses: without }, "")
+    ] {
+        assert press(with_options(o.clone(), HEIGHT), point, .None, .None) == said
+    }
+}
+
 test "the button for full screen says which keys do the same" {
     let a = with_options(bd.viewer.Options {}, HEIGHT)
     let full = list_id().child("do").child("full")

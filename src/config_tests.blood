@@ -32,13 +32,14 @@ test "what was chosen for a computer stays with it" {
             k.size = size
             k.display = 1
             k.volume = 35
+            k.point = false
             k.cards = "020000000001"
         }
         c.use_only(id, bd.wire.ALLOW_MOUSE | bd.wire.ALLOW_AUDIO)
     }
     c.pin("10.0.0.3", "bb", "Barn", 2)
     c.pin("10.0.0.4", "aa", "Attic", 2)
-    assert c.about("aa") == Known { addr: "10.0.0.4", identity: "aa", name: "Attic", os: 2, size, display: 1, volume: 35, uses: .Some(bd.wire.ALLOW_MOUSE | bd.wire.ALLOW_AUDIO), cards: "020000000001" }
+    assert c.about("aa") == Known { addr: "10.0.0.4", identity: "aa", name: "Attic", os: 2, size, display: 1, volume: 35, point: false, uses: .Some(bd.wire.ALLOW_MOUSE | bd.wire.ALLOW_AUDIO), cards: "020000000001" }
     // The other one was not visited yet when that was chosen.
     assert c.about("bb") == Known { addr: "10.0.0.3", identity: "bb", name: "Barn", os: 2 }
     assert c.uses_of("bb") == bd.wire.ALLOW_ALL
@@ -202,6 +203,8 @@ test "a computer is heard at 80% until something else is chosen, and never at mo
         std.sys.write_text("/viewer.json", "{\"known\":[{\"addr\":\"\",\"identity\":\"aa\",\"name\":\"\"},{\"addr\":\"\",\"identity\":\"bb\",\"name\":\"\",\"volume\":200}]}")?
         let c = load_viewer("/")
         assert c.about("aa").volume == 80 && c.about("bb").volume == 100 && c.about("cc").volume == 80
+        // Older versions did not ask.
+        assert c.about("aa").point && c.about("cc").point
     }
 }
 

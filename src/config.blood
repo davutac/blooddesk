@@ -119,6 +119,8 @@ pub struct Known {
     pub uses: Option<u8> = .None
     /// How loud its sound is played here, in percent.
     pub volume: u8 = 80
+    /// Show the people there where the person here clicks, when that does not click there.
+    pub point: bool = true
     /// What wakes it, as `bd.wake.read` takes it. Empty while it has not said.
     pub cards: str = ""
 }

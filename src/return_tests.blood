@@ -341,6 +341,22 @@ test "the tries to go on get further apart, but not much" {
 }
 
 @tag("video")
+test "whether clicks show a pointer stays with the computer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            visiting(settings()?, .None, 0) { _desk, seat =>
+                if !(within(3_000) { seat.options().can_point }) { return "that computer shows none" }
+                if !seat.options().point { return "it starts switched off" }
+                bd.native.Native.view_pick(seat.side, bd.native.MENU_POINT, 0)
+                if !(within(3_000) { !seat.options().point && !seat.look().point }) { return "it did not change" }
+                let kept = within(3_000) { bd.config.load_viewer("home").known.any({ k => !k.point }) }
+                if kept { "" } else { "nobody remembers it" }
+            }
+        }
+    }
+}
+
+@tag("video")
 test "how loud a computer is played stays with it" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { std.sys.MemFs } {
