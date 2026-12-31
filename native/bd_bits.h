@@ -18,7 +18,7 @@ static inline uint32_t bd_bits(BdBits *b, int n) {
     return v;
 }
 
-// Exp-Golomb, as HEVC counts.
+// Exp-Golomb, as HEVC and H.264 count.
 static inline uint32_t bd_golomb(BdBits *b) {
     int zeros = 0;
     while (zeros < 31 && b->at < b->bits && !bd_bits(b, 1)) zeros++;
@@ -33,20 +33,24 @@ typedef struct {
     uint32_t brief, w_bits, h_bits, id_bits, order_bits, tools, motion;
 } BdHeader;
 
-// `sps` is a whole unit with its two byte header. Returns 0 for one that makes no sense.
-static inline int bd_hevc_header(const uint8_t *sps, size_t len, BdHeader *out) {
-    uint8_t raw[128];
+// Undoes the escaping in a unit from `from` on: 00 00 03 stands for 00 00. Returns how much of `raw` that fills.
+static inline size_t bd_unescape(const uint8_t *unit, size_t from, size_t len, uint8_t *raw, size_t room) {
     size_t n = 0;
-    // Undo the escaping: 00 00 03 stands for 00 00.
-    for (size_t i = 2, zeros = 0; i < len && n < sizeof raw; i++) {
-        if (zeros >= 2 && sps[i] == 3) {
+    for (size_t i = from, zeros = 0; i < len && n < room; i++) {
+        if (zeros >= 2 && unit[i] == 3) {
             zeros = 0;
             continue;
         }
-        zeros = sps[i] ? 0 : zeros + 1;
-        raw[n++] = sps[i];
+        zeros = unit[i] ? 0 : zeros + 1;
+        raw[n++] = unit[i];
     }
-    BdBits b = {raw, n * 8, 0};
+    return n;
+}
+
+// `sps` is a whole unit with its two byte header. Returns 0 for one that makes no sense.
+static inline int bd_hevc_header(const uint8_t *sps, size_t len, BdHeader *out) {
+    uint8_t raw[128];
+    BdBits b = {raw, bd_unescape(sps, 2, len, raw, sizeof raw) * 8, 0};
     bd_bits(&b, 4);
     uint32_t subs = bd_bits(&b, 3);
     bd_bits(&b, 1);
@@ -66,6 +70,68 @@ static inline int bd_hevc_header(const uint8_t *sps, size_t len, BdHeader *out) 
     if (bd_bits(&b, 1)) {
         uint32_t ux = chroma == 1 || chroma == 2 ? 2 : 1, uy = chroma == 1 ? 2 : 1;
         uint32_t x = (bd_golomb(&b) + bd_golomb(&b)) * ux, y = (bd_golomb(&b) + bd_golomb(&b)) * uy;
+        if (x >= w || y >= h) return 0;
+        w -= x, h -= y;
+    }
+    out->w = w, out->h = h;
+    return b.at <= b.bits && w >= 16 && h >= 16 && w <= 16384 && h <= 16384;
+}
+
+// The type of a unit in HEVC, or in H.264, whose header is only one byte.
+enum { BD_HEVC_SPS = 33, BD_HEVC_AUD = 35, BD_H264_SPS = 7, BD_H264_PPS = 8, BD_H264_AUD = 9 };
+static inline int bd_unit_type(uint8_t head, int h264) { return h264 ? head & 0x1F : head >> 1 & 0x3F; }
+
+// `sps` is a whole unit with its one byte header. Returns 0 for one that makes no sense.
+static inline int bd_h264_header(const uint8_t *sps, size_t len, BdHeader *out) {
+    uint8_t raw[256];
+    BdBits b = {raw, bd_unescape(sps, 1, len, raw, sizeof raw) * 8, 0};
+    *out = (BdHeader){.profile = bd_bits(&b, 8)};
+    bd_bits(&b, 8);
+    out->level = bd_bits(&b, 8);
+    bd_golomb(&b);
+    uint32_t chroma = 1;
+    // Baseline, Main and Extended do not say how they store colours, because there is only one way.
+    if (out->profile != 66 && out->profile != 77 && out->profile != 88) {
+        chroma = bd_golomb(&b);
+        if (chroma > 3) return 0;
+        if (chroma == 3) bd_bits(&b, 1);
+        bd_golomb(&b), bd_golomb(&b);
+        bd_bits(&b, 1);
+        uint32_t lists = bd_bits(&b, 1) ? chroma == 3 ? 12 : 8 : 0;
+        for (uint32_t i = 0; i < lists; i++) {
+            if (!bd_bits(&b, 1)) continue;
+            for (int32_t k = 0, last = 8, next = 8; k < (i < 6 ? 16 : 64); k++) {
+                if (next) {
+                    uint32_t v = bd_golomb(&b);
+                    next = (last + (int32_t)(v & 1 ? (v & 511) / 2 + 1 : 256 - (v & 511) / 2)) & 255;
+                }
+                if (next) last = next;
+            }
+        }
+    }
+    bd_golomb(&b);
+    uint32_t order = bd_golomb(&b);
+    if (order == 0) bd_golomb(&b);
+    else if (order == 1) {
+        bd_bits(&b, 1);
+        bd_golomb(&b), bd_golomb(&b);
+        uint32_t n = bd_golomb(&b);
+        if (n > 255) return 0;
+        while (n--) bd_golomb(&b);
+    }
+    bd_golomb(&b);
+    bd_bits(&b, 1);
+    // In blocks of 16. Interlaced pictures count their lines in pairs.
+    uint32_t w = bd_golomb(&b), h = bd_golomb(&b), pairs = 2 - bd_bits(&b, 1);
+    if (w >= 1024 || h >= 1024) return 0;
+    w = (w + 1) * 16, h = (h + 1) * 16 * pairs;
+    if (pairs == 2) bd_bits(&b, 1);
+    bd_bits(&b, 1);
+    if (bd_bits(&b, 1)) {
+        uint32_t cut[4];
+        for (int i = 0; i < 4; i++)
+            if ((cut[i] = bd_golomb(&b)) > 16384) return 0;
+        uint32_t x = (cut[0] + cut[1]) * (chroma == 1 || chroma == 2 ? 2 : 1), y = (cut[2] + cut[3]) * (chroma == 1 ? 2 : 1) * pairs;
         if (x >= w || y >= h) return 0;
         w -= x, h -= y;
     }

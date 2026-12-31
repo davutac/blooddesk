@@ -1,5 +1,18 @@
 namespace bd.wire
 
+test "every codec has a name, and fits next to the key frame bit" {
+    let all = [
+        (CODEC_HEVC, "HEVC"), (CODEC_HEVC_422, "HEVC 4:2:2"), (CODEC_AV1, "AV1"), (CODEC_HEVC_HDR, "HEVC HDR"),
+        (CODEC_AV1_HDR, "AV1 HDR"), (CODEC_H264, "H.264"), (CODEC_H264_LARGE, "H.264"),
+    ]
+    let bits: u32 = 0
+    for (codec, name) in all {
+        assert codec_name(codec) == name
+        bits |= codec
+    }
+    assert bits == CODECS_PLAIN | CODECS_HDR && CODECS_PLAIN & CODECS_HDR == 0 && bits < 128
+}
+
 test "messages survive a round trip" {
     let all: Vec<Msg> = [
         .Auth { proof: [1, 2, 3], name: "Ada", decodes: CODEC_HEVC | CODEC_AV1, want: Want {} },

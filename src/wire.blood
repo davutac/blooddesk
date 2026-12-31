@@ -101,6 +101,13 @@ pub const CODEC_AV1: u32 = 4
 pub const CODEC_HEVC_HDR: u32 = 8
 pub const CODEC_AV1_HDR: u32 = 16
 pub const CODECS_HDR: u32 = 24
+/// For graphics chips that are too old for the others, or have no decoder for them in Windows. The first is only
+/// for pictures up to 1920 x 1080, because some chips take no larger ones, the other for up to 4096 x 2160.
+pub const CODEC_H264: u32 = 32
+pub const CODEC_H264_LARGE: u32 = 64
+pub const CODECS_H264: u32 = CODEC_H264 | CODEC_H264_LARGE
+/// Those that also work with HDR off. Every visit needs one of them.
+pub const CODECS_PLAIN: u32 = CODEC_HEVC | CODEC_HEVC_422 | CODEC_AV1 | CODECS_H264
 
 pub const OS_MAC: u8 = 1
 pub const OS_WINDOWS: u8 = 2
@@ -279,9 +286,11 @@ pub fn flip(bits: u8, bit: u8) -> u8 { if bits & bit == bit { bits & ~bit } else
 
 pub fn is_av1(codec: u32) -> bool { codec & (CODEC_AV1 | CODEC_AV1_HDR) != 0 }
 
+pub fn is_h264(codec: u32) -> bool { codec & CODECS_H264 != 0 }
+
 /// What people call a codec.
 pub fn codec_name(codec: u32) -> str {
-    let name = if is_av1(codec) { "AV1" } else if codec == CODEC_HEVC_422 { "HEVC 4:2:2" } else { "HEVC" }
+    let name = if is_av1(codec) { "AV1" } else if is_h264(codec) { "H.264" } else if codec == CODEC_HEVC_422 { "HEVC 4:2:2" } else { "HEVC" }
     if codec & CODECS_HDR != 0 { "$name HDR" } else { name }
 }
 

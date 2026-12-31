@@ -40,6 +40,8 @@ pub struct Order {
     pub measure: bool = false
     /// Takes HDR, whether or not a screen here can show it.
     pub hdr: bool = false
+    /// Asks for no other codecs than these, some of `bd.wire.CODEC_*`, to try them out.
+    pub codecs: u32 = std.u32.MAX
     /// Ends when the connection is lost, instead of trying to go on.
     pub once: bool = false
 }
@@ -166,6 +168,8 @@ pub struct Seat {
     swap: Atomic<bool>
     /// This computer can show HDR, and the person wants that.
     can_hdr: Atomic<bool>
+    /// As `Order.codecs`.
+    codecs: Atomic<u32>
     hdr: Atomic<bool>
     scale: Atomic<u32>
     rtt_us: Atomic<u32>
@@ -205,6 +209,7 @@ pub fn Seat.new(side: u32) -> Seat {
         over: Atomic.new(false)
         swap: Atomic.new(false)
         can_hdr: Atomic.new(false)
+        codecs: Atomic.new(std.u32.MAX)
         hdr: Atomic.new(true)
         scale: Atomic.new(0)
         rtt_us: Atomic.new(0)
@@ -400,7 +405,7 @@ pub fn points(f: Face) -> bool {
 
 /// The codecs to ask for. HDR is only among them for someone who can see the difference and wants to.
 priv fn Seat.decodes(seat: Seat) -> u32 needs { bd.native.Native } {
-    let all = bd.native.Native.decoders()
+    let all = bd.native.Native.decoders() & seat.codecs.load(.Acquire)
     if seat.can_hdr.load(.Acquire) && seat.hdr.load(.Acquire) { all } else { all & ~bd.wire.CODECS_HDR }
 }
 
@@ -549,6 +554,7 @@ pub fn Seat.serve(seat: Seat, book: Book) needs { bd.native.System, std.sys.Dns 
     seat.scale.store(prefs.scale, .Relaxed)
     seat.stats.store(prefs.stats, .Release)
     seat.hdr.store(prefs.hdr, .Release)
+    seat.codecs.store(o.codecs, .Release)
     seat.can_hdr.store((o.hdr || !o.hidden && screen.hdr != 0) && bd.native.Native.decoders() & bd.wire.CODECS_HDR != 0, .Release)
     seat.want.with { mut w =>
         w.now = bd.wire.Want { profile: profile_of(prefs.profile), screen_w: screen.w, screen_h: screen.h, hz: screen.hz }
@@ -1117,7 +1123,7 @@ priv fn refusal(why: bd.wire.Refusal, host: str) -> Parting {
     match why {
         .WrongPassword => Parting { title: "Wrong password" }
         .LockedOut => Parting { title: "Too many wrong passwords", text: "$host is not taking more guesses from here for a while." }
-        .NoCodec => Parting { title: "No common video codec", text: "BloodDesk needs HEVC or AV1 in hardware on both computers. If $host runs Windows without a monitor, it may also need the virtual one from Settings there." }
+        .NoCodec => Parting { title: "No common video codec", text: "BloodDesk needs AV1, HEVC or H.264 in hardware on both computers, and the same one. If $host runs Windows without a monitor, it may also need the virtual one from Settings there." }
         .Full => Parting { title: "$host is full", text: "As many people are connected as BloodDesk lets in at once." }
         .NoCapture => Parting { title: "$host may not record its screen", text: "Its owner has to allow BloodDesk under Screen Recording in System Settings." }
     }

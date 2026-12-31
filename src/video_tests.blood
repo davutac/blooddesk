@@ -214,6 +214,9 @@ test "only well formed units reach the decoder" {
     assert !units_ok([0, 0, 0, 2, 1, 2, 0], bd.wire.CODEC_HEVC)
     assert !units_ok([255, 255, 255, 255, 1, 2], bd.wire.CODEC_HEVC)
     assert !units_ok([0, 0, 0, 0], bd.wire.CODEC_HEVC)
+    // H.264 comes the same way.
+    assert units_ok([0, 0, 0, 2, 0x67, 2, 0, 0, 0, 3, 0x68, 2, 3], bd.wire.CODEC_H264)
+    assert !units_ok([0, 0, 0, 9, 0x67, 2], bd.wire.CODEC_H264_LARGE)
 }
 
 test "AV1 units are checked before native code sees them" {

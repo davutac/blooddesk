@@ -77,11 +77,13 @@ static void on_encoded(void *ctx, void *src, OSStatus status, VTEncodeInfoFlags 
     CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
     const uint8_t *set[8];
     size_t set_len[8], sets = 0, extra = 0;
-    if (key && CMFormatDescriptionGetMediaSubType(fd) == kCMVideoCodecType_HEVC) {
-        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, 0, NULL, NULL, &sets, NULL);
+    FourCharCode type = CMFormatDescriptionGetMediaSubType(fd);
+    if (key && type != kCMVideoCodecType_AV1) {
+        OSStatus (*get)(CMFormatDescriptionRef, size_t, const uint8_t **, size_t *, size_t *, int *) = type == kCMVideoCodecType_H264 ? CMVideoFormatDescriptionGetH264ParameterSetAtIndex : CMVideoFormatDescriptionGetHEVCParameterSetAtIndex;
+        get(fd, 0, NULL, NULL, &sets, NULL);
         if (sets > 8) sets = 8;
         for (size_t i = 0; i < sets; i++) {
-            if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, i, &set[i], &set_len[i], NULL, NULL)) return;
+            if (get(fd, i, &set[i], &set_len[i], NULL, NULL)) return;
             extra += 4 + set_len[i];
         }
     }
@@ -113,15 +115,18 @@ static void close_encoder(void) {
 
 // 4:2:2 would keep coloured text sharp in HDR too, but takes the encoder far too long.
 static CFStringRef profile_of(uint32_t codec) {
+    // By itself the encoder keeps the level of the rate it began with, also once that is too low. src/rate.blood stays below these.
+    if (codec & BD_AVC) return codec == BD_H264 ? kVTProfileLevel_H264_High_4_2 : kVTProfileLevel_H264_High_5_1;
     return codec == BD_HEVC_422 ? kVTProfileLevel_HEVC_Main42210_AutoLevel : codec == BD_HEVC_HDR ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel;
 }
+
+static CMVideoCodecType type_of(uint32_t codec) { return codec & BD_AVC ? kCMVideoCodecType_H264 : codec == BD_AV1 ? kCMVideoCodecType_AV1 : kCMVideoCodecType_HEVC; }
 
 static BOOL open_encoder(uint32_t w, uint32_t h) {
     if (encoder && enc_w == w && enc_h == h && enc_codec == want.codec) return YES;
     close_encoder();
     NSDictionary *spec = @{(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES};
-    CMVideoCodecType type = want.codec == BD_AV1 ? kCMVideoCodecType_AV1 : kCMVideoCodecType_HEVC;
-    OSStatus s = VTCompressionSessionCreate(NULL, (int32_t)w, (int32_t)h, type, (__bridge CFDictionaryRef)spec, NULL, NULL, on_encoded, (void *)(uintptr_t)opened, &encoder);
+    OSStatus s = VTCompressionSessionCreate(NULL, (int32_t)w, (int32_t)h, type_of(want.codec), (__bridge CFDictionaryRef)spec, NULL, NULL, on_encoded, (void *)(uintptr_t)opened, &encoder);
     (void)spec.count; // keeps the dictionary alive across the call above
     if (s) {
         encoder = NULL;
@@ -554,6 +559,8 @@ int32_t bd_capture_start(const BdCapture *c) {
     dispatch_sync(work, ^{
         BOOL running = stream || ticker;
         BOOL same_source = running && next.display == want.display && next.key == want.key && next.synthetic == want.synthetic && (next.codec == BD_HEVC_HDR) == (want.codec == BD_HEVC_HDR);
+        // Someone who needs H.264 may not be able to decode the last frame of before, which can be larger.
+        if ((next.codec & BD_AVC) != (want.codec & BD_AVC)) same_source = NO;
         BOOL same_picture = same_source && next.w == want.w && next.h == want.h && next.codec == want.codec && next.fps == want.fps && next.audio == want.audio && next.cursor == want.cursor;
         want = next;
         if (same_picture) {
@@ -607,6 +614,7 @@ uint32_t bd_encoders(void) {
             uint32_t type = [e[(id)kVTVideoEncoderList_CodecType] unsignedIntValue];
             if (type == kCMVideoCodecType_HEVC) found |= BD_HEVC;
             if (type == kCMVideoCodecType_AV1) found |= BD_AV1;
+            if (type == kCMVideoCodecType_H264) found |= BD_AVC; // of any size on Apple silicon
         }
         if (list) CFRelease(list);
         if (found & BD_HEVC) {

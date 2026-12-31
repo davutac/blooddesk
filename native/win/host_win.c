@@ -411,7 +411,7 @@ static const GUID KNOB_B_FRAMES = {0x8d390aac, 0xdc5c, 0x4200, {0xb5, 0x7f, 0x81
 static const GUID KNOB_KEY_EVERY = {0x95f31b26, 0x95a4, 0x41aa, {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}}; // AVEncMPVGOPSize
 static const GUID KNOB_KEY_NOW = {0x398c1b98, 0x8353, 0x475a, {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};   // AVEncVideoForceKeyFrame
 
-static GUID type_of(uint32_t codec) { return codec & (BD_AV1 | BD_AV1_HDR) ? MFVideoFormat_AV1 : MFVideoFormat_HEVC; }
+static GUID type_of(uint32_t codec) { return codec & (BD_AV1 | BD_AV1_HDR) ? MFVideoFormat_AV1 : codec & BD_AVC ? MFVideoFormat_H264 : MFVideoFormat_HEVC; }
 static GUID frame_type(uint32_t codec) { return codec & BD_HDR ? MFVideoFormat_P010 : MFVideoFormat_NV12; }
 
 static BOOL turn_knob(Encoder *e, const GUID *what, VARTYPE type, uint32_t value) {
@@ -432,8 +432,8 @@ static void send_frame(Encoder *e, const uint8_t *data, size_t len, BOOL key, ui
     UINT32 head_len = 0;
     const uint8_t *unit;
     size_t at = 0, n = 0, count = 0;
-    BOOL has_sets = FALSE;
-    while (bd_annexb_next(data, len, &at, &unit, &n)) count++, has_sets |= n && unit[0] >> 1 == 33;
+    BOOL has_sets = FALSE, h264 = (e->codec & BD_AVC) != 0;
+    while (bd_annexb_next(data, len, &at, &unit, &n)) count++, has_sets |= n && bd_unit_type(unit[0], h264) == (h264 ? BD_H264_SPS : BD_HEVC_SPS);
     // Some encoders keep the parameter sets to themselves.
     IMFMediaType *type = NULL;
     if (key && !has_sets && SUCCEEDED(IMFTransform_GetOutputCurrentType(e->unit, 0, &type))) {
@@ -446,7 +446,7 @@ static void send_frame(Encoder *e, const uint8_t *data, size_t len, BOOL key, ui
     const struct { const uint8_t *data; size_t len; } parts[] = {{head, head_len}, {data, len}};
     for (int i = 0; i < 2; i++)
         for (at = 0; bd_annexb_next(parts[i].data, parts[i].len, &at, &unit, &n);) {
-            if (n < 2 || unit[0] >> 1 == 35) continue; // access unit delimiters say nothing
+            if (n < 2 || bd_unit_type(unit[0], h264) == (h264 ? BD_H264_AUD : BD_HEVC_AUD)) continue; // access unit delimiters say nothing
             p[0] = (uint8_t)(n >> 24), p[1] = (uint8_t)(n >> 16), p[2] = (uint8_t)(n >> 8), p[3] = (uint8_t)n;
             memcpy(p + 4, unit, n);
             p += 4 + n;
@@ -544,7 +544,8 @@ static void close_encoder(Encoder **which) {
 // An encoder spends its bits per frame. When fewer come than it was told, each may have more of them.
 static uint32_t bits(const Encoder *e, const BdCapture *c) {
     uint32_t told = c->fps >= 10 && c->fps < e->fps ? e->fps : c->fps;
-    return (uint32_t)((uint64_t)c->kbps * 1000 * told / (c->fps ? c->fps : 1));
+    uint64_t rate = (uint64_t)c->kbps * 1000 * told / (c->fps ? c->fps : 1), most = e->codec == BD_H264 ? 50000000 : UINT32_MAX; // as in src/rate.blood
+    return (uint32_t)(rate < most ? rate : most);
 }
 
 static IMFMediaType *video_type(GUID sub, const Encoder *e) {
@@ -585,8 +586,12 @@ static BOOL set_up(Encoder *e, const BdCapture *c) {
     if (ok) {
         IMFMediaType_SetUINT32(to, &MF_MT_AVG_BITRATE, c->kbps * 1000);
         // Main in eight bits, and in ten. AV1 counts them the same way, but only wants to hear of ten.
-        if (e->codec != BD_AV1) IMFMediaType_SetUINT32(to, &MF_MT_MPEG2_PROFILE, e->codec & BD_HDR ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8);
-        ok = SUCCEEDED(IMFTransform_SetOutputType(e->unit, 0, to, 0)) && SUCCEEDED(IMFTransform_SetInputType(e->unit, 0, from, 0));
+        BOOL h264 = (e->codec & BD_AVC) != 0;
+        if (e->codec != BD_AV1) IMFMediaType_SetUINT32(to, &MF_MT_MPEG2_PROFILE, h264 ? eAVEncH264VProfile_High : e->codec & BD_HDR ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8);
+        ok = SUCCEEDED(IMFTransform_SetOutputType(e->unit, 0, to, 0));
+        // Not every old one has the profile with the best picture.
+        if (!ok && h264) ok = SUCCEEDED(IMFMediaType_SetUINT32(to, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main)) && SUCCEEDED(IMFTransform_SetOutputType(e->unit, 0, to, 0));
+        ok = ok && SUCCEEDED(IMFTransform_SetInputType(e->unit, 0, from, 0));
     }
     DROP(to);
     DROP(from);
@@ -603,12 +608,32 @@ static BOOL make_frames(Encoder *e) {
     return TRUE;
 }
 
+// The hardware encoders for this, only those of the chip itself where Windows can tell: starting one of another maker
+// takes a quarter of a second, and then it fails.
+static UINT32 find_encoders(BdGpu *gpu, uint32_t codec, IMFActivate ***list) {
+    MFT_REGISTER_TYPE_INFO from = {MFMediaType_Video, frame_type(codec)}, to = {MFMediaType_Video, type_of(codec)};
+    const UINT32 kind = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    IMFAttributes *only = NULL;
+    IDXGIDevice *device = NULL;
+    IDXGIAdapter *chip = NULL;
+    DXGI_ADAPTER_DESC d;
+    UINT32 n = 0;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(gpu->device, &IID_IDXGIDevice, (void **)&device)) && SUCCEEDED(IDXGIDevice_GetAdapter(device, &chip)) && SUCCEEDED(IDXGIAdapter_GetDesc(chip, &d)) && SUCCEEDED(MFCreateAttributes(&only, 1)) &&
+        SUCCEEDED(IMFAttributes_SetBlob(only, &MFT_ENUM_ADAPTER_LUID, (const UINT8 *)&d.AdapterLuid, sizeof d.AdapterLuid)) && FAILED(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, kind, &from, &to, only, list, &n))) n = 0;
+    DROP(only);
+    DROP(chip);
+    DROP(device);
+    if (n) return n;
+    // An old driver may not say which chip it is for.
+    CoTaskMemFree(*list);
+    *list = NULL;
+    return SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, kind, &from, &to, list, &n)) ? n : 0;
+}
+
 // Opens the first hardware encoder that works on `gpu`. `trial` only finds out whether there is one.
 static Encoder *open_encoder(BdGpu *gpu, const BdCapture *c, BOOL trial) {
-    MFT_REGISTER_TYPE_INFO from = {MFMediaType_Video, frame_type(c->codec)}, to = {MFMediaType_Video, type_of(c->codec)};
     IMFActivate **list = NULL;
-    UINT32 n = 0;
-    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &from, &to, &list, &n))) return NULL;
+    UINT32 n = find_encoders(gpu, c->codec, &list);
     Encoder *e = NULL;
     for (UINT32 i = 0; i < n; i++) {
         if (e || !(e = calloc(1, sizeof *e))) {
@@ -669,9 +694,10 @@ static uint32_t try_encoders(IDXGIAdapter *on) {
     uint32_t found = 0;
     BdGpu g;
     if (!bd_open_gpu(&g, on)) return 0;
-    static const uint32_t ALL[] = {BD_HEVC, BD_AV1, BD_HEVC_HDR, BD_AV1_HDR};
-    for (int i = 0; i < 4; i++) {
+    static const uint32_t ALL[] = {BD_HEVC, BD_AV1, BD_HEVC_HDR, BD_AV1_HDR, BD_H264, BD_H264_LARGE};
+    for (size_t i = 0; i < ARRAYSIZE(ALL); i++) {
         BdCapture c = {.codec = ALL[i], .w = 1920, .h = 1080, .fps = 60, .kbps = 20000};
+        if (ALL[i] == BD_H264_LARGE) c.w = 4096, c.h = 2160, c.fps = 28; // as many as src/rate.blood asks for
         Encoder *e = open_encoder(&g, &c, TRUE);
         if (e) found |= ALL[i];
         close_encoder(&e);
@@ -712,7 +738,7 @@ uint32_t bd_encoders(void) {
             known[i].chip = d.AdapterLuid;
             known[i].codecs = codecs;
             // Every visit needs a codec that also works with HDR off.
-            known[i].retry_at = codecs & (BD_HEVC | BD_AV1) ? 0 : GetTickCount64() + 1000;
+            known[i].retry_at = codecs & (BD_HEVC | BD_AV1 | BD_AVC) ? 0 : GetTickCount64() + 1000;
             if (i == known_count) known_count++;
         }
     }

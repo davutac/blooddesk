@@ -292,7 +292,7 @@ static BOOL take_output(Pane *p, const GUID *kind) {
 static BOOL choose_output(Pane *p, uint32_t codec) { return (codec & BD_HDR && take_output(p, &MFVideoFormat_P010)) || take_output(p, NULL); }
 
 static BOOL is_av1(uint32_t codec) { return codec & (BD_AV1 | BD_AV1_HDR); }
-static GUID type_of(uint32_t codec) { return is_av1(codec) ? MFVideoFormat_AV1 : MFVideoFormat_HEVC; }
+static GUID type_of(uint32_t codec) { return is_av1(codec) ? MFVideoFormat_AV1 : codec & BD_AVC ? MFVideoFormat_H264 : MFVideoFormat_HEVC; }
 
 static UINT32 find_decoders(uint32_t codec, IMFActivate ***list) {
     MFT_REGISTER_TYPE_INFO from = {MFMediaType_Video, type_of(codec)};
@@ -430,10 +430,13 @@ static BOOL read_header(const uint8_t *data, size_t len, uint32_t codec, BdHeade
         }
         return ok;
     }
+    BOOL h264 = (codec & BD_AVC) != 0;
     for (; at + 6 <= len; at += 4 + n) {
         n = (size_t)data[at] << 24 | (size_t)data[at + 1] << 16 | (size_t)data[at + 2] << 8 | data[at + 3];
         if (n > len - at - 4) return FALSE;
-        if ((data[at + 4] >> 1 & 0x3F) == 33) return bd_hevc_header(data + at + 4, n, h);
+        int type = bd_unit_type(data[at + 4], h264);
+        if (h264 && type == BD_H264_SPS) return bd_h264_header(data + at + 4, n, h);
+        if (!h264 && type == BD_HEVC_SPS) return bd_hevc_header(data + at + 4, n, h);
     }
     return FALSE;
 }
@@ -476,15 +479,22 @@ static BOOL CALLBACK ask_decoders(INIT_ONCE *once, void *param, void **result) {
     static const GUID HEVC_MAIN = {0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
     static const GUID HEVC_MAIN10 = {0x107af0e0, 0xef1a, 0x4d19, {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}};
     static const GUID AV1_MAIN = {0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
+    static const GUID H264_HIGH = {0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
     BdGpu g;
     if (!bd_open_gpu(&g, NULL)) return TRUE;
-    const struct { uint32_t codec; const GUID *profile; } ALL[] = {{BD_HEVC, &HEVC_MAIN}, {BD_AV1, &AV1_MAIN}, {BD_HEVC_HDR, &HEVC_MAIN10}, {BD_AV1_HDR, &AV1_MAIN}};
-    for (int i = 0; i < 4; i++) {
+    // Those with a size are only for chips that take pictures as large as that.
+    const struct { uint32_t codec; const GUID *profile; UINT w, h; } ALL[] = {
+        {BD_HEVC, &HEVC_MAIN}, {BD_AV1, &AV1_MAIN}, {BD_HEVC_HDR, &HEVC_MAIN10}, {BD_AV1_HDR, &AV1_MAIN}, {BD_H264, &H264_HIGH, 1920, 1080}, {BD_H264_LARGE, &H264_HIGH, 4096, 2160},
+    };
+    for (size_t i = 0; i < ARRAYSIZE(ALL); i++) {
         // The graphics card has to know how, and Windows needs a decoder that drives it. HEVC and AV1
         // come from the Microsoft Store when the maker of the computer left them out.
         BOOL can = FALSE;
         IMFActivate **list = NULL;
         if (FAILED(ID3D11VideoDevice_CheckVideoDecoderFormat(g.video, ALL[i].profile, ALL[i].codec & BD_HDR ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12, &can)) || !can) continue;
+        D3D11_VIDEO_DECODER_DESC d = {*ALL[i].profile, ALL[i].w, ALL[i].h, DXGI_FORMAT_NV12};
+        UINT ways = 0;
+        if (d.SampleWidth && (FAILED(ID3D11VideoDevice_GetVideoDecoderConfigCount(g.video, &d, &ways)) || !ways)) continue;
         UINT32 n = find_decoders(ALL[i].codec, &list);
         for (UINT32 k = 0; k < n; k++) IMFActivate_Release(list[k]);
         CoTaskMemFree(list);
