@@ -137,7 +137,7 @@ come from the code, which is never sent there, so the service can’t read the m
 let anyone in. While you use it, it does see the IP address of both computers and that they have the
 same code. It runs on Cloudflare, which keeps records of its own: for up to 31 days, a sample of the
 requests with the IP address and the time, but not the code or the messages. BloodDesk only contacts
-the service once you get or enter a code. The [source](../exchange) is part of this repository.
+the service once you get or enter a code, and not to go on with a visit. The [source](../exchange) is part of this repository.
 
 **What the address server sees.** A router usually hides which address and port others see. So a
 computer behind one also asks `stun.cloudflare.com`, a public server of Cloudflare, which answers with
@@ -159,22 +159,24 @@ IPv4 address, ask the local IPv4 router for a temporary port, or use global IPv6
 computers. If the host can only connect out over IPv4, the visitor can offer a reachable IPv4 address.
 If neither has one, both send to the address that the other’s router shows, which makes most home
 routers let the answers in (UDP hole punching). Once you allow the visit, both computers try every
-route they have and stay on the first that works. So if IPv6 is blocked somewhere, IPv4 can still
+route they have and go on with the first that works. They stay on it unless the connection drops, and then
+try all of them again. So if IPv6 is blocked somewhere, IPv4 can still
 carry the visit, and the other way round.
 
 **Temporary ports.** Getting or entering a code can ask your own router for a UDP mapping
 using [PCP](https://www.rfc-editor.org/rfc/rfc6887.html) or [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html).
 BloodDesk requests two minutes at a time and accepts leases from 30 seconds to five minutes.
 It renews a lease as needed and requests removal when the last code or visit using that port
-ends. If the app quits unexpectedly or the removal packet gets lost, the router’s lease expires
+ends. After a lost connection it keeps the port for as long as the visitor may come back, and asks for it
+again if the router dropped it. If the app quits unexpectedly or the removal packet gets lost, the router’s lease expires
 on its own. BloodDesk never requests a permanent rule or maps the ordinary LAN port.
 
 **If it fails.** Some routers, and many mobile and company networks, show a different port to each
 destination or block UDP. If even one of the computers is behind one of those, it may take a reachable
 IPv4 address on the other side, or IPv6 on both. Without that, try a different network or use a direct
 address through a VPN. BloodDesk’s own service is no relay, but [your own server](self-hosting.md#the-relay)
-is one. If either computer changes networks, start again with a new
-code.
+is one. If the connection drops during a visit, both computers [try to go on](#passwords-and-permissions) without a
+new code.
 
 ### Passwords and permissions
 
@@ -183,14 +185,19 @@ after every visit, unless you set your own. You can also let everybody on your o
 a password. That is off until you turn it on. [A tailnet](#tailscale) does not count as your own network. It has a
 switch for itself, which is off too.
 
-**If the connection drops.** A visit by name or address keeps the last picture and tries for a minute to go
-on, for example after a change of network. It needs no password for that, even though the other computer may
-have a new one by then: the two agreed on a secret of their own during the visit, which is good for 90 seconds
-after the loss, and the visitor may do what they could before. If the owner disconnects the visitor or turns
-sharing off in the meantime, it is no longer good. The same goes for "New password", unless you set your own, and
-for changing your own. The visitor then has to start over. Both computers need a version that can do this,
-otherwise the visit ends when the connection drops. So does a visit [with a code](#over-the-internet), which needs
-a new code.
+**If the connection drops.** After 8 seconds without a word from the other computer, a visit keeps the last picture
+and tries for five minutes to go on. It needs no password for that, even though the other computer may have a new one
+by then: the two agreed on a secret of their own during the visit, which is good for five and a half minutes after
+the loss, and the visitor may do what they could before. If the owner disconnects the visitor or turns sharing off in
+the meantime, it is no longer good. The same goes for "New password", unless you set your own, and for changing your
+own. The visitor then has to start over. Both computers need a version that can do this, otherwise the visit ends
+sooner.
+
+A visit [with a code](#over-the-internet) goes on in the same way, without a new code and without anyone clicking
+Allow again. "New password" does not change that, because it never had one. The two try the routes that they found
+through the code. So it can go on after an outage, but often not after one of the computers has moved to another
+network or its router has got another address: that may take a new code. It always does after the other computer or
+its BloodDesk has restarted.
 
 When you visit a computer, the password you type shows as dots. The eye next to it shows or hides what you typed.
 
