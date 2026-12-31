@@ -1043,7 +1043,7 @@ priv fn Server.opens(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, p
     }
     // An encoder that was not ready when they were tried may be by now. Nobody is watching who would notice that.
     let now = bd.link.now_us()
-    if refusal is .Some(.NoCodec) && s.guests.is_empty() && decodes & (bd.wire.CODEC_HEVC | bd.wire.CODEC_AV1) != 0 && now > s.tried_us + TRIED_US {
+    if refusal is .Some(.NoCodec) && s.guests.is_empty() && decodes & bd.wire.CODECS_PLAIN != 0 && now > s.tried_us + TRIED_US {
         s.tried_us = now
         bd.native.Native.encoders_forget()
         refusal = s.judge(desk, i, proof, decodes, visit)
@@ -1067,7 +1067,7 @@ priv fn Server.sight(s: Server, decodes: u32) -> Sight needs { bd.native.Native,
 /// Whether someone who knocked at `since_us` has to wait for the virtual monitor, which this asks for. That takes
 /// seconds, and the others who are here or want to come in must not feel it.
 priv fn Server.awaits_dawn(mut s: Server, want: bd.wire.Want, decodes: u32, since_us: u64) -> bool needs { bd.native.System } {
-    if !s.guests.is_empty() || decodes & (bd.wire.CODEC_HEVC | bd.wire.CODEC_AV1) == 0 { return false }
+    if !s.guests.is_empty() || decodes & bd.wire.CODECS_PLAIN == 0 { return false }
     let now = bd.link.now_us()
     if now < s.dusk_us { return false }
     let sight = s.sight(decodes)
@@ -1660,9 +1660,14 @@ priv fn Server.apply(mut s: Server, desk: Desk, sock: bd.link.Sockets) -> bool n
     }
     // Those who see nothing of it do not slow down the others. But a display that sleeps only wakes for a capture, and
     // says who it is for once it is awake.
-    let lookers = [g.governor for g in s.guests if !g.blind || s.stage.asleep]
+    let asleep = s.stage.asleep
+    let lookers = [g.governor for g in s.guests if !g.blind || asleep]
     if lookers.is_empty() { return false }
-    let p = bd.rate.together(lookers, s.encodes(), s.common())
+    let common: u32 = std.u32.MAX
+    for g in s.guests { if !g.blind || asleep { common &= g.decodes } }
+    let p = bd.rate.together(lookers, s.encodes(), common)
+    // What each of them reports from here on is about this one.
+    for g in mut s.guests { if !g.blind || asleep { g.governor.set_codec(p.codec) } }
     let next = bd.native.Capture {
         display: s.stage.display.to_u32(), codec: p.codec, w: p.w, h: p.h, fps: p.fps, kbps: p.kbps
         audio: flag(s.guests.any({ g => g.governor.want.audio && g.gets & bd.wire.ALLOW_AUDIO != 0 }))
@@ -1805,7 +1810,7 @@ priv fn Server.look_again(mut s: Server) needs { bd.native.Native } {
     let encodes = s.encodes()
     for g in mut s.guests {
         g.governor.set_display(d.w, d.h, d.hz)
-        g.governor.codec = bd.rate.choose_codec(encodes, g.decodes, g.governor.want.profile) ?? bd.wire.CODEC_HEVC
+        g.governor.set_codec(bd.rate.choose_codec(encodes, g.decodes, g.governor.want.profile) ?? bd.wire.CODEC_HEVC)
     }
 }
 

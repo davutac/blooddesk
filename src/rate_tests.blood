@@ -89,6 +89,88 @@ test "the best shared hardware codec wins" {
     assert choose_codec(hevc, av1, .Auto) == .None
 }
 
+test "H.264 is only for when there is nothing else, and the large one comes first" {
+    let (hevc, av1, small, large) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_AV1, bd.wire.CODEC_H264, bd.wire.CODEC_H264_LARGE)
+    for p in [bd.wire.Profile.Auto, .Fast, .Quality] {
+        assert choose_codec(hevc | small | large, hevc | small | large, p) == .Some(hevc)
+        assert choose_codec(av1 | small, av1 | small, p) == .Some(av1)
+        assert choose_codec(hevc | small | large, av1 | small | large, p) == .Some(large)
+        assert choose_codec(hevc | small | large, small, p) == .Some(small)
+        // An older program at the other end knows neither.
+        assert choose_codec(small | large, hevc | av1, p) == .None
+    }
+}
+
+test "H.264 stays within what older chips can do" {
+    for p in [bd.wire.Profile.Auto, .Fast, .Quality] {
+        let want = bd.wire.Want { profile: p, screen_w: 5120, screen_h: 2880, hz: 120 }
+        let small = Governor.new(want, bd.wire.CODEC_H264, 5120, 2880, 120).plan()
+        assert (small.w, small.h, small.fps) == (1920, 1080, 60)
+        // Level 5.1 has room for 30 of these a second, and for 60 of those that most screens show.
+        let large = Governor.new(want, bd.wire.CODEC_H264_LARGE, 5120, 2880, 120).plan()
+        assert (large.w, large.h, large.fps) == (if p is .Fast { (1920, 1080, 60) } else { (3840, 2160, 30) })
+        assert Governor.new(want, bd.wire.CODEC_H264_LARGE, 2560, 1440, 120).plan().fps == 60
+        // On its side it is no taller.
+        assert Governor.new(want, bd.wire.CODEC_H264_LARGE, 2880, 5120, 120).plan().h <= 2160
+    }
+    // Whoever could have more gets no more either while someone who needs H.264 looks at the same picture.
+    let (hevc, small) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_H264)
+    let old = governor(.Auto)
+    old.set_codec(small)
+    for all in [[governor(.Quality), old], [old, governor(.Quality)], [governor(.Fast), governor(.Fast)]] {
+        let p = together(all, hevc | small, small)
+        assert p.codec == small && p.w <= 1920 && p.h <= 1080 && p.fps == 60
+    }
+}
+
+test "H.264 for older chips never gets more bits than those take" {
+    let g = Governor.new(bd.wire.Want { profile: .Quality, screen_w: 1920, screen_h: 1080, hz: 60 }, bd.wire.CODEC_H264, 1920, 1080, 60)
+    let _ = settle(mut g, 1_000_000, 60)
+    assert g.plan().kbps == 50_000
+    let had = governor(.Quality)
+    let _ = settle(mut had, 1_000_000, 60)
+    assert had.plan().kbps == 150_000
+    had.set_codec(bd.wire.CODEC_H264)
+    assert had.plan().kbps == 50_000
+    // What the connection carries is still known when they need no H.264 any more.
+    had.set_codec(bd.wire.CODEC_HEVC)
+    assert had.plan().kbps == 150_000
+    // A connection that turns out to be slow cuts what was really sent.
+    had.set_codec(bd.wire.CODEC_H264)
+    assert had.on_report(bd.wire.Report { kbps: 40_000, queue_us: 50_000 }, 100_000_000) && had.plan().kbps == 32_000
+}
+
+test "sharing H.264 does not make the picture smaller than the connection needs" {
+    let (hevc, small) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_H264)
+    let want = bd.wire.Want { screen_w: 5120, screen_h: 2880, hz: 60 }
+    let old = Governor.new(want, small, 5120, 2880, 60)
+    let new = Governor.new(want, hevc, 5120, 2880, 60)
+    let slow = bd.wire.Report { kbps: 10_000, queue_us: 120_000 }
+    assert old.on_report(slow, 1_000_000) && new.on_report(slow, 1_000_000)
+    // Alone, that one gives up half of a much larger picture.
+    assert new.plan().w == 2560
+    for all in [[old, old], [old, new], [new, old]] {
+        let p = together(all, hevc | small, small)
+        assert (p.w, p.h) == (1920, 1080)
+    }
+    // Nor does it when the monitor changes at the same moment.
+    new.set_display(1920, 1080, 60)
+    new.set_codec(small)
+    assert new.plan().w == 1920
+    // A picture that is smaller for a slow connection has room for more of them a second, also for several.
+    let slowed = Governor.new(bd.wire.Want { screen_w: 3840, screen_h: 2160, hz: 60 }, bd.wire.CODEC_H264_LARGE, 3840, 2160, 60)
+    assert slowed.on_report(slow, 1_000_000)
+    let alone = slowed.plan()
+    assert (alone.w, alone.h, alone.fps) == (2880, 1620, 53)
+    assert together([slowed, slowed], bd.wire.CODEC_H264_LARGE, bd.wire.CODEC_H264_LARGE) == alone
+    // Someone who looks elsewhere does not lift the limit for a large picture.
+    let large = bd.wire.CODEC_H264_LARGE
+    let away = Governor.new(bd.wire.Want { hz: 1, ..want }, large, 5120, 2880, 60)
+    let near = Governor.new(bd.wire.Want { screen_w: 1920, screen_h: 1080, hz: 60 }, large, 5120, 2880, 60)
+    let p = together([near, away], large, large)
+    assert (p.w, p.fps) == (3840, 30)
+}
+
 test "HDR comes first where both ends have it" {
     let (hevc, sharp, av1) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_HEVC_422, bd.wire.CODEC_AV1)
     let (hevc_hdr, av1_hdr) = (bd.wire.CODEC_HEVC_HDR, bd.wire.CODEC_AV1_HDR)
@@ -232,7 +314,7 @@ test "alone, a viewer gets their own plan" {
     let bits = bd.wire.CODEC_HEVC | bd.wire.CODEC_AV1
     for p in [bd.wire.Profile.Fast, .Auto, .Quality] {
         let g = governor(p)
-        assert together([g], bits, bits) == g.plan()
+        assert together([g], bits, bits) == Plan { codec: bd.wire.CODEC_AV1, ..g.plan() }
     }
 }
 
@@ -282,9 +364,9 @@ test "everyone gets a codec they all have" {
     let (hevc, sharp, av1) = (bd.wire.CODEC_HEVC, bd.wire.CODEC_HEVC_422, bd.wire.CODEC_AV1)
     let all = hevc | sharp | av1
     let picky = governor(.Quality)
-    picky.codec = sharp
+    picky.set_codec(sharp)
     let plain = governor(.Auto)
-    plain.codec = av1
+    plain.set_codec(av1)
     assert together([plain, picky], all, all).codec == sharp
     assert together([picky, plain], all, hevc | av1).codec == av1
     assert together([picky, plain], all, hevc).codec == hevc

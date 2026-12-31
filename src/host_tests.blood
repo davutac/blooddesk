@@ -231,6 +231,62 @@ test "what one visitor may do is nothing to the others" {
 }
 
 @tag("video")
+test "only who sees the picture has a say in its codec" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let (new, old) = (bd.wire.CODEC_HEVC | bd.wire.CODECS_H264, bd.wire.CODECS_H264)
+        let both = bd.native.Native.encoders() & bd.native.Native.decoders()
+        // Nothing to choose from here.
+        if both & bd.wire.CODEC_HEVC == 0 || both & old == 0 { return }
+        let home = bd.crypt.random32()?
+        let (ann, bob) = (bd.crypt.Identity.from_seed(bd.crypt.random32()?), bd.crypt.Identity.from_seed(bd.crypt.random32()?))
+        let config = bd.config.HostConfig { seed: std.enc.hex_str(home), allow: 0 }
+        let me = bd.crypt.Identity.from_seed(home).public
+        // There is no monitor that both may see.
+        config.reveal(std.enc.hex_str(ann.known_to(me)), "Ann", bd.config.Screens { hidden: [102, 103], shown: [101] })
+        config.reveal(std.enc.hex_str(bob.known_to(me)), "Bob", bd.config.Screens { hidden: [101, 103], shown: [102] })
+        let desk = Desk.new(move config, "Attic")
+        defer desk.close()
+        let (hers, his) = (bd.viewer.Book.new("Ann", .Some(ann), bd.config.ViewerConfig {}, .None), bd.viewer.Book.new("Bob", .Some(bob), bd.config.ViewerConfig {}, .None))
+        defer hers.close()
+        defer his.close()
+        let (one, two) = (bd.viewer.Seat.new(3), bd.viewer.Seat.new(4))
+        defer one.close()
+        defer two.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try run(desk, HERE)
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert soon() { desk.status.with { st => st.port != 0 } }
+            let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+            let order = bd.viewer.Order { to: "127.0.0.1:$port", password: .Some(password.clone()), hidden: true }
+            one.begin(bd.viewer.Order { codecs: new, ..order.clone() })
+            let first = fork { one.serve(hers) }
+            defer first.join_ok()
+            defer one.leave()
+            assert soon() { one.look().stream.ends_with("HEVC") }
+            two.begin(bd.viewer.Order { codecs: old, ..order.clone() })
+            let second = fork { two.serve(his) }
+            defer second.join_ok()
+            defer two.leave()
+            assert soon() { allowed(desk, "Bob").is_some() && desk.links.with { l => l.any({ x => x.blind }) } }
+            // A change that must not come would have by the time she has seen some more.
+            let had = one.received.load(.Relaxed)
+            assert soon() { one.received.load(.Relaxed) > had + 200_000 }
+            assert one.look().stream.ends_with("HEVC")
+            let at = desk.status.with { st => st.viewers[st.viewers.find_index({ v => v.name == "Bob" }) ?? 0].session }
+            desk.reveal(at, bd.config.Screens { shown: [101, 102] })
+            assert soon() { one.look().stream.ends_with("H.264") && two.look().stream.ends_with("H.264") }
+            // Once he is gone, she has the better one again.
+            desk.dismiss(at)
+            assert soon() { one.look().stream.ends_with("HEVC") }
+        }
+    }
+}
+
+@tag("video")
 test "what a visitor does not want stays off, also the next time" {
     provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let home = std.test.TempDir.with_prefix("blooddesk")?
@@ -539,7 +595,7 @@ test "nobody is in before it is known who they are, and then they see what the o
             let .Some((answer, keys)) = bd.viewer.greet(stop, sock, mut ears, to) else { assert false; return }
             let bd.crypt.Keys { sealer, opener, .. } = move keys
             let link = bd.link.Link { session: answer.session, peer: to, sealer: move sealer }
-            link.tell(sock, .Auth { proof: [], name: "Ann", decodes: bd.wire.CODEC_HEVC, want: bd.wire.Want {} })
+            link.tell(sock, .Auth { proof: [], name: "Ann", decodes: bd.wire.CODECS_PLAIN, want: bd.wire.Want {} })
             // It takes one message after the other, so once it has the second, it is done with the first.
             assert arrives(mut link, mut opener, sock, mut ears)
             link.tell(sock, .Want(bd.wire.Want {}))
@@ -633,7 +689,7 @@ test "whoever comes to a monitor that is not for them hears nothing of how thing
                     let bd.crypt.Keys { sealer, opener, .. } = move keys
                     let link = bd.link.Link { session: answer.session, peer: to, sealer: move sealer }
                     let inbox = bd.channel.Inbox { limit: bd.wire.MSG_MAX }
-                    link.tell(sock, .Auth { proof: [], name: name.clone(), decodes: bd.wire.CODEC_HEVC, want: bd.wire.Want {} })
+                    link.tell(sock, .Auth { proof: [], name: name.clone(), decodes: bd.wire.CODECS_PLAIN, want: bd.wire.Want {} })
                     link.tell(sock, .Me(ids[k].to_vec()))
                     let said = hears(mut link, mut opener, mut inbox, sock, mut ears, 700)
                     assert desk.links.with { l => l.len() == k + 1 }

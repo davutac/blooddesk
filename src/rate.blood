@@ -47,7 +47,7 @@ pub struct Governor {
 
 /// The best codec both ends have in hardware, or nothing. HDR comes first: whoever offers it has something
 /// to show, or to show it on. AV1 is the most efficient. Quality prefers HEVC 4:2:2, which keeps the edges of
-/// coloured text sharp.
+/// coloured text sharp. H.264 needs the most bits, so it is only for when there is nothing else.
 pub fn choose_codec(encodes: u32, decodes: u32, p: bd.wire.Profile) -> Option<u32> {
     let both = encodes & decodes
     if both & bd.wire.CODEC_AV1_HDR != 0 { return .Some(bd.wire.CODEC_AV1_HDR) }
@@ -55,6 +55,8 @@ pub fn choose_codec(encodes: u32, decodes: u32, p: bd.wire.Profile) -> Option<u3
     if p is .Quality && both & bd.wire.CODEC_HEVC_422 != 0 { return .Some(bd.wire.CODEC_HEVC_422) }
     if both & bd.wire.CODEC_AV1 != 0 { return .Some(bd.wire.CODEC_AV1) }
     if both & bd.wire.CODEC_HEVC != 0 { return .Some(bd.wire.CODEC_HEVC) }
+    if both & bd.wire.CODEC_H264_LARGE != 0 { return .Some(bd.wire.CODEC_H264_LARGE) }
+    if both & bd.wire.CODEC_H264 != 0 { return .Some(bd.wire.CODEC_H264) }
     .None
 }
 
@@ -66,6 +68,8 @@ pub fn Governor.new(want: bd.wire.Want, codec: u32, w: u32, h: u32, hz: u32) -> 
 
 priv fn Governor.limits(g: Governor) -> Limits {
     let l = limits(g.want.profile)
+    // Level 4.2, which is what every chip with H.264 can be asked for, ends a little above this.
+    if g.codec == bd.wire.CODEC_H264 { return Limits { start: std.num.min(l.start, 50_000), max: std.num.min(l.max, 50_000), ..l } }
     if g.may_be_smooth() { Limits { start: l.start * 3 / 2, max: l.max * 3 / 2, ..l } } else { l }
 }
 
@@ -74,7 +78,7 @@ priv fn Governor.may_be_smooth(g: Governor) -> bool {
     let (w, h) = g.size()
     // Someone who is looking elsewhere will be back.
     let hz = if g.want.hz < 10 { g.display_hz } else { std.num.min(g.want.hz, g.display_hz) }
-    g.want.profile is .Auto && hz > 60 && w.to_u64() * h.to_u64() <= SMOOTH_PIXELS
+    g.want.profile is .Auto && hz > 60 && !bd.wire.is_h264(g.codec) && w.to_u64() * h.to_u64() <= SMOOTH_PIXELS
 }
 
 /// The size of the picture on a good connection.
@@ -85,7 +89,20 @@ priv fn Governor.size(g: Governor) -> (u32, u32) {
         // Every pixel, whatever the viewer's screen.
         .Quality => (8192, 8192)
     }
-    fit(g.display_w, g.display_h, max_w, max_h)
+    let (most_w, most_h) = largest(g.codec)
+    fit(g.display_w, g.display_h, std.num.min(max_w, most_w), std.num.min(max_h, most_h))
+}
+
+/// The largest picture a codec is used for.
+priv fn largest(codec: u32) -> (u32, u32) {
+    if codec == bd.wire.CODEC_H264 { (1920, 1080) } else if codec == bd.wire.CODEC_H264_LARGE { (4096, 2160) } else { (8192, 8192) }
+}
+
+/// How many of these pictures a second a codec is used for. H.264 is for older chips, and the decoder that comes with
+/// Windows only promises its level 5.1: that many blocks of 16 x 16.
+priv fn most_fps(codec: u32, w: u32, h: u32) -> u32 {
+    if !bd.wire.is_h264(codec) { return 120 }
+    std.num.min(983_040 / std.num.max((w + 15) / 16 * ((h + 15) / 16), 1), 60)
 }
 
 /// Another screen, or another wish, may allow for more. Until the connection has shown what it carries, that
@@ -135,30 +152,42 @@ priv fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     (std.num.max(nw & ~1u64, 2).to_u32(), std.num.max(nh & ~1u64, 2).to_u32())
 }
 
-pub fn Governor.plan(g: Governor) -> Plan {
-    let (w, h) = g.size()
-    let quarters: u32 = 4 - g.shrink
+/// How many pictures a second the connection and both screens are good for, whatever their size.
+priv fn Governor.pace(g: Governor) -> u32 {
     // A viewer that is looking elsewhere asks for next to nothing.
     let least: u32 = if g.want.hz < 10 { 1 } else { 30 }
     let hz = std.num.clamp(std.num.min(g.want.hz, g.display_hz), least, 120)
-    let fps = match g.want.profile {
+    match g.want.profile {
         .Fast => hz
         .Auto => if g.kbps < 3_000 { std.num.min(hz, 30) } else if g.kbps >= SMOOTH_KBPS && g.may_be_smooth() { hz } else { std.num.min(hz, 60) }
         .Quality => std.num.min(hz, 60)
     }
-    Plan { codec: g.codec, w: w * quarters / 4 & ~1u32, h: h * quarters / 4 & ~1u32, fps, kbps: g.kbps }
+}
+
+pub fn Governor.plan(g: Governor) -> Plan {
+    let quarters: u32 = 4 - g.shrink
+    let (full_w, full_h) = g.size()
+    let (w, h) = (full_w * quarters / 4 & ~1u32, full_h * quarters / 4 & ~1u32)
+    // The connection may be known to carry more than this codec is used for.
+    Plan { codec: g.codec, w, h, fps: std.num.min(g.pace(), most_fps(g.codec, w, h)), kbps: std.num.min(g.kbps, g.limits().max) }
 }
 
 /// One plan for several viewers of the same picture. It is as large as the one with the largest screen can
 /// use, and no more than the slowest connection carries. `common` are the codecs all of them have.
 pub fn together(all: [Governor], encodes: u32, common: u32) -> Plan requires !all.is_empty() {
-    let first = all[0].plan()
-    if all.len() == 1 { return first }
-    let out = first
+    let sharp = all.any({ g => g.want.profile is .Quality })
+    // Nobody gets in who has none in common with the others.
+    let codec = choose_codec(encodes, common, if sharp { .Quality } else { .Auto }) ?? all[0].codec
+    let first = all[0]
+    first.set_codec(codec)
+    let out = first.plan()
+    if all.len() == 1 { return out }
     let (w, h, shrink, fps): (u32, u32, u32, u32) = (0, 0, 0, 0)
-    let sharp = false
     let fast = true
     for g in all {
+        // That codec may allow for less than their own.
+        let g = g
+        g.set_codec(codec)
         let p = Governor { shrink: 0, ..g }.plan()
         if p.w.to_u64() * p.h.to_u64() > w.to_u64() * h.to_u64() {
             w = p.w
@@ -166,17 +195,15 @@ pub fn together(all: [Governor], encodes: u32, common: u32) -> Plan requires !al
         }
         shrink = std.num.max(shrink, g.shrink)
         out.kbps = std.num.min(out.kbps, p.kbps)
-        sharp = sharp || g.want.profile is .Quality
         fast = fast && g.want.profile is .Fast
         // Someone who is looking elsewhere does not slow down the others.
-        if g.want.hz >= 10 { fps = if fps == 0 { p.fps } else { std.num.min(fps, p.fps) } }
+        if g.want.hz >= 10 { fps = if fps == 0 { g.pace() } else { std.num.min(fps, g.pace()) } }
     }
     out.w = w * (4 - shrink) / 4 & ~1u32
     out.h = h * (4 - shrink) / 4 & ~1u32
     if !fast && out.kbps < SMOOTH_KBPS { fps = std.num.min(fps, 60) }
     if fps != 0 { out.fps = fps }
-    // Nobody gets in who has none in common with the others.
-    out.codec = choose_codec(encodes, common, if sharp { .Quality } else { .Auto }) ?? out.codec
+    out.fps = std.num.min(out.fps, most_fps(codec, out.w, out.h))
     out
 }
 
@@ -185,6 +212,12 @@ priv fn Governor.needs_kbps(g: Governor) -> u32 {
     let g0 = Governor { shrink: 0, ..g }
     let p = g0.plan()
     (p.w.to_u64() * p.h.to_u64() / 1_000).to_u32()
+}
+
+/// The resolution steps to give up at this bitrate.
+priv fn Governor.steps(g: Governor) -> u32 {
+    let need = g.needs_kbps()
+    if g.kbps >= need { 0 } else if g.kbps >= need / 2 { 1 } else { 2 }
 }
 
 /// Learns from one viewer report. Answers whether the plan may have changed.
@@ -198,7 +231,8 @@ pub fn Governor.on_report(mut g: Governor, r: bd.wire.Report, now_us: u64) -> bo
         if now_us < g.changed_us + SETTLE_US { return false }
         let keep: u64 = if r.queue_us > 100_000 || r.loss > 200 { 60 } else { 80 }
         // What actually arrived is the best estimate of what fits.
-        let fits = std.num.min(g.kbps.to_u64(), std.num.max(r.kbps.to_u64(), g.kbps.to_u64() / 2))
+        let sent = std.num.min(g.kbps, lim.max).to_u64()
+        let fits = std.num.min(sent, std.num.max(r.kbps.to_u64(), sent / 2))
         g.kbps = std.num.max((fits * keep / 100).to_u32(), lim.min)
     } else {
         if r.queue_us > 10_000 || r.loss > 10 { g.calm_us = now_us }
@@ -213,15 +247,30 @@ pub fn Governor.on_report(mut g: Governor, r: bd.wire.Report, now_us: u64) -> bo
     g.changed_us = now_us
     if g.want.profile is .Auto {
         let need = g.needs_kbps()
-        let steps: u32 = if g.kbps >= need { 0 } else if g.kbps >= need / 2 { 1 } else { 2 }
+        let steps = g.steps()
         // Shrink at once, grow back only with room to spare, so that the size does not flap.
         if steps > g.shrink || g.kbps > need / (g.shrink + 1) * 3 / 2 { g.shrink = steps }
     }
     true
 }
 
+/// What was given up of a picture of another size says nothing about the one now.
+priv fn Governor.resized(mut g: Governor, before: (u32, u32)) {
+    if g.want.profile is .Auto && g.size() != before { g.shrink = if g.changed_us == 0 { 0 } else { g.steps() } }
+}
+
+/// Plans for another codec, such as the one that several viewers share.
+pub fn Governor.set_codec(mut g: Governor, codec: u32) {
+    if codec == g.codec { return }
+    let before = g.size()
+    g.codec = codec
+    g.start_over()
+    g.resized(before)
+}
+
 /// Takes new wishes from the viewer.
 pub fn Governor.set_want(mut g: Governor, want: bd.wire.Want, codec: u32) {
+    let before = g.size()
     if want.profile != g.want.profile {
         g.shrink = 0
         g.changed_us = 0
@@ -229,13 +278,16 @@ pub fn Governor.set_want(mut g: Governor, want: bd.wire.Want, codec: u32) {
     g.want = want
     g.codec = codec
     g.start_over()
+    g.resized(before)
 }
 
 pub fn Governor.set_display(mut g: Governor, w: u32, h: u32, hz: u32) {
+    let before = g.size()
     g.display_w = w
     g.display_h = h
     g.display_hz = hz
     g.start_over()
+    g.resized(before)
 }
 
 /// A report can cover just the last few packets of a frame. Count losses over four reports

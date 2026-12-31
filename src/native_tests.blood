@@ -48,3 +48,41 @@ test "both halves agree on every function and structure between them" {
         assert agree
     }
 }
+
+/// Headers that x264 and a Mac made: plain, interlaced, with a part cut off at the edges, and in the main profile.
+priv const HEADERS: str = """
+#include "bd_bits.h"
+static const struct { uint32_t w, h, len; uint8_t sps[32]; } ALL[] = {
+    {1280, 720, 26, {0x67, 0x42, 0xc0, 0x1f, 0xd9, 0x00, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x83, 0x24, 0x80}},
+    {1920, 1080, 27, {0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x04, 0x4f, 0xde, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x07, 0x83, 0xe2, 0xc5, 0xb2, 0xc0}},
+    {2462, 1600, 27, {0x67, 0x64, 0x00, 0x32, 0xac, 0xd9, 0x40, 0x26, 0x80, 0xc9, 0xeb, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xf0, 0x3c, 0x60, 0xc6, 0x58}},
+    {1920, 1080, 26, {0x67, 0x4d, 0x40, 0x28, 0xec, 0xa0, 0x3c, 0x01, 0x13, 0xf2, 0xe0, 0x22, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x78, 0x1e, 0x30, 0x63, 0x2c}},
+    {1920, 1080, 12, {0x27, 0x64, 0x00, 0x28, 0xac, 0x56, 0x80, 0x78, 0x02, 0x27, 0xe5, 0x40}},
+};
+int main(void) {
+    for (int i = 0; i < 5; i++) {
+        BdHeader h;
+        if (bd_unit_type(ALL[i].sps[0], 1) != BD_H264_SPS || !bd_h264_header(ALL[i].sps, ALL[i].len, &h) || h.w != ALL[i].w || h.h != ALL[i].h) return 1 + i;
+        // Cut off before the size there is none.
+        if (bd_h264_header(ALL[i].sps, 5, &h)) return 11 + i;
+    }
+    return 0;
+}
+"""
+
+test "the size of an H.264 picture is read from its header" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bd-native")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        let file = folder.join("headers.c")?
+        // Windows wants the ending, and nobody else minds it.
+        let program = folder.join("headers.exe")?
+        std.sys.write_text(file, HEADERS)?
+        let clang = std.sys.command(std.r#test.find_clang())
+        clang.args = ["-std=c23", "-I", "native", "-o", program.clone(), file]
+        let made = std.sys.Process.run_status(clang)?
+        if !(made.status is .Code { code: 0 }) { std.sys.Stdio.eprintln(made.stderr) }
+        assert made.status is .Code { code: 0 }
+        assert std.sys.Process.run_status(std.sys.command(program))?.status is .Code { code: 0 }
+    }
+}

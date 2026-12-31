@@ -5,3 +5,16 @@ test "delays are summed up in milliseconds" {
     let d = summarize([(100 - i) * 1_000 for i in 0..100u32])
     assert d.half == 51.0 && d.most == 96.0 && d.worst == 100.0
 }
+
+@tag("video")
+test "every codec that this computer has carries a picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere, ui.WindowHost } {
+        let both = bd.native.Native.encoders() & bd.native.Native.decoders()
+        for codec in [bd.wire.CODEC_AV1, bd.wire.CODEC_HEVC, bd.wire.CODEC_H264, bd.wire.CODEC_H264_LARGE] {
+            if both & codec == 0 { continue }
+            let got = run(Options { seconds: 2, codecs: codec })?
+            if got is .Err(why) { std.sys.Stdio.eprintln("${bd.wire.codec_name(codec)}: $why") }
+            assert got.is_ok()
+        }
+    }
+}

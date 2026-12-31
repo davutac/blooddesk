@@ -321,19 +321,24 @@ static BOOL use_format(Pane *v, CMVideoFormatDescriptionRef f, BOOL hdr) {
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
-// Splits off the parameter sets in front of a key frame. Blood already checked every length.
-static size_t hevc_sets(const uint8_t *data, size_t len, CMVideoFormatDescriptionRef *f) {
+// Splits off the parameter sets in front of a key frame, with what some encoders say before them. Blood already
+// checked every length.
+static size_t take_sets(const uint8_t *data, size_t len, BOOL h264, CMVideoFormatDescriptionRef *f) {
     const uint8_t *set[8];
-    size_t set_len[8], n = 0, at = 0;
+    size_t set_len[8], n = 0, at = 0, end = 0;
     while (at + 5 <= len) {
         uint32_t size = be32(data + at);
-        int type = data[at + 4] >> 1 & 0x3F;
-        if (type < 32 || type > 34 || n == 8) break;
-        set[n] = data + at + 4, set_len[n++] = size;
+        int type = bd_unit_type(data[at + 4], h264);
+        // The picture itself starts here.
+        if ((h264 ? type && type < 6 : type < 32) || n == 8) break;
+        BOOL is_set = h264 ? type == BD_H264_SPS || type == BD_H264_PPS : type <= 34;
+        if (is_set) set[n] = data + at + 4, set_len[n++] = size;
         at += 4 + size;
+        if (is_set) end = at;
     }
-    if (n >= 3) CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, n, set, set_len, 4, NULL, f);
-    return at;
+    if (h264 && n >= 2) CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, n, set, set_len, 4, f);
+    if (!h264 && n >= 3) CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, n, set, set_len, 4, NULL, f);
+    return end;
 }
 
 // Builds a format from the sequence header in front of an AV1 key frame.
@@ -366,7 +371,7 @@ void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t code
     Pane *v = pane_of(view);
     CMVideoFormatDescriptionRef f = NULL;
     BOOL av1 = (codec & (BD_AV1 | BD_AV1_HDR)) != 0, hdr = (codec & BD_HDR) != 0;
-    size_t skip = key && !av1 ? hevc_sets(data, len, &f) : 0;
+    size_t skip = key && !av1 ? take_sets(data, len, (codec & BD_AVC) != 0, &f) : 0;
     uint8_t *copy = malloc(len - skip + 1);
     if (!copy) return;
     size_t n = len - skip;
@@ -415,6 +420,7 @@ uint32_t bd_decoders(void) {
     if (d) d |= BD_HEVC_422 | BD_HEVC_HDR;
 #endif
     if (VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) d |= BD_AV1 | BD_AV1_HDR;
+    if (VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) d |= BD_AVC;
     return d;
 }
 

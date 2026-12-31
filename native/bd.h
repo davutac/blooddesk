@@ -38,7 +38,8 @@ enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };
 enum { BD_WINDOWS = 16 };
 // The HDR ones: 10 bits, BT.2020 colours, the PQ curve, limited range. The white of ordinary windows is
 // always BD_WHITE nits, whatever it is on the screen that is shared, and is put at one's own white again.
-enum { BD_HEVC = 1, BD_HEVC_422 = 2, BD_AV1 = 4, BD_HEVC_HDR = 8, BD_AV1_HDR = 16, BD_HDR = BD_HEVC_HDR | BD_AV1_HDR };
+// H.264 is for pictures up to 1920 x 1080, or the large one up to 4096 x 2160. The stream is the same.
+enum { BD_HEVC = 1, BD_HEVC_422 = 2, BD_AV1 = 4, BD_HEVC_HDR = 8, BD_AV1_HDR = 16, BD_HDR = BD_HEVC_HDR | BD_AV1_HDR, BD_H264 = 32, BD_H264_LARGE = 64, BD_AVC = BD_H264 | BD_H264_LARGE };
 #define BD_WHITE 203
 enum { BD_CAN_CAPTURE = 1, BD_CAN_CONTROL = 2, BD_WALLED = 4, BD_PUBLIC = 8 }; // the last two: the firewall keeps others out, or does so because this network counts as public
 enum { BD_TAB_HOME = 0, BD_TAB_HANGS = 1, BD_TAB_OPENS = 2 }; // it goes to its place in the band, hangs from the mouse, or becomes the next window to open

@@ -266,8 +266,12 @@ someone there clicks on it. That click also reaches what is under the pointer. B
 **Picture.** Fast favours speed, Quality favours sharp text, and Auto follows the connection. Auto sends 60
 pictures a second, and up to 120 when both screens show that many, the picture has at most five megapixels
 and the connection carries the extra bits, so that none of them is less sharp. AV1 is used when both
-computers have it in hardware, otherwise HEVC. There is no software fallback, so both need a graphics chip
-that can do one of the two.
+computers have it in hardware, otherwise HEVC (also called H.265), and H.264 when they have neither in common.
+H.264 is for older computers. It looks a little less sharp on the same connection, and comes without HDR, with at most
+60 pictures a second, or 30 in 4K, and no larger than 4096 × 2160, or 1920 × 1080 if one of the graphics chips takes no
+more. When several people look at the same screen, all of them get the best one that every one of their computers can
+show. There is no software fallback: the graphics chip of the shared computer has to encode one of the three, and the
+other one has to decode the same.
 
 **HDR.** When the display being shared is in HDR and one of your screens can show HDR, the picture comes in
 HDR, in ten bits. White stays as bright as the rest of your screen, and only what is brighter than white
@@ -446,7 +450,9 @@ began then, until all visitors have left once.
   settings, so after deleting those they count as new. Keep someone out with the password, and switch a monitor
   that has to stay private off for everyone new.
 - Shortcuts that the system keeps for itself, such as Command-Tab or the Windows key, stay on your side.
-- Some versions of Windows need the HEVC or AV1 Video Extension from the Microsoft Store.
+- Some versions of Windows need the HEVC or AV1 Video Extension from the Microsoft Store to show either. Without them
+  they get H.264, if the graphics chips of both computers have that.
+- Versions that do not know H.264 yet still need AV1 or HEVC on both computers.
 - Without "Share in the background", nobody can visit after a restart until someone has signed in and
   started BloodDesk. On a Mac someone always has to sign in first.
 - Ctrl+Alt+Del, which some companies ask for at sign-in, takes "Administrator prompts" on that computer.

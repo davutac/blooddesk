@@ -267,8 +267,8 @@ pub fn Assembler.repair(mut a: Assembler, now_us: u64, rtt_us: u64, ask: (u32, [
     }
 }
 
-/// Whether `data` is well formed for its codec: length-prefixed HEVC units, or AV1 OBUs that each
-/// carry their size. It came over the network, so it is checked here before native code walks it.
+/// Whether `data` is well formed for its codec: length-prefixed HEVC or H.264 units, or AV1 OBUs that
+/// each carry their size. It came over the network, so it is checked here before native code walks it.
 pub fn units_ok(data: [u8], codec: u32) -> bool {
     if bd.wire.is_av1(codec) { return obus_ok(data) }
     let at: u64 = 0
