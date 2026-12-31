@@ -48,6 +48,7 @@ void bd_close_gpu(BdGpu *g);
 int bd_blit(BdGpu *g, BdBlit *b, const BdPicture *p);
 void bd_close_blit(BdBlit *b);
 uint32_t bd_us(int64_t ticks);               // performance counter ticks on bd_clock_us's clock
+int bd_is_softened(uint32_t what);           // bd_soften was asked for that
 
 // In paint_win.c, with shaders: what the video processor does wrongly or not at all.
 typedef struct {

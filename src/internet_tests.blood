@@ -43,7 +43,14 @@ priv struct Routers {
     host_key: str = KEY
     guest_key: str = KEY
     joined: Vec<u16> = []
+    /// What each of those named last, and when it was last heard of. Only two that name the same hear each other.
+    secrets: Vec<(u16, Vec<u8>, u64)> = []
+    /// To this port only small packets get through, and only by way of the server. How many others did not.
+    deaf: u16 = 0
+    dropped: u64 = 0
     carried: u64 = 0
+    /// How those start that are still on their way, and between which ports.
+    under_way: Vec<(u16, u16, Vec<u8>)> = []
     /// The port of a real one on this computer, which takes the place of the one here.
     real: u16 = 0
     /// What the server must never get to see.
@@ -56,12 +63,27 @@ priv struct Routers {
     asked: Vec<u16> = []
     removed: u64 = 0
     requests: u64 = 0
+    /// Nothing gets through to anyone.
+    cut: bool = false
+    /// Who tried to send something meanwhile.
+    silenced: Vec<u16> = []
+    /// How far the clocks of both computers are ahead.
+    ahead_us: u64 = 0
+    /// Routers have forgotten what they mapped, and someone may still want to remove that.
+    forgot: bool = false
+    /// Where NATs showed computers before that, which leads nowhere now.
+    former: Vec<std.sys.SocketAddr> = []
+    /// Ports that a router mapped anew, and to another one than before because nobody asked for that.
+    another: Vec<u16> = []
+    /// Routers refuse to map a port to one that they are asked for.
+    picky: bool = false
 }
 
 /// Where the other computer sees packets from `port` come from.
 priv fn Routers.external(st: Routers, port: u16) -> std.sys.SocketAddr {
     for addr in st.direct { if addr.port() == port { return addr } }
     let peer = outside(port)
+    if st.another.contains(port) { return peer.with_port(port ^ 0x1000) }
     if st.assigned.contains(port) { peer.with_port(port ^ 0x2000) } else if st.fickle.contains(port) { peer.with_port(port ^ 0x4000) } else { peer }
 }
 
@@ -77,8 +99,22 @@ priv fn holds(b: [u8], part: [u8]) -> bool {
     false
 }
 
+/// Whether the server takes `src` into the visit that `secret` stands for. As in `exchange/server/relay.ts`, nobody gets
+/// into another one while both sides of their last one were heard of in the last ten seconds.
+priv fn Routers.admits(mut st: Routers, src: u16, secret: Vec<u8>, now: u64) -> bool {
+    let last: Vec<u8> = []
+    let fresh = false
+    for (port, named, seen) in st.secrets { if port == src { last = named.clone(); fresh = now < seen + 10_000_000 } }
+    if fresh && last != secret && st.secrets.any({ x => x.0 != src && x.1 == last && now < x.2 + 10_000_000 }) { return false }
+    let others = [x.0 for x in st.secrets if x.0 != src && x.1 == secret && now < x.2 + 10_000_000]
+    if others.len() >= 2 { return false }
+    st.secrets.retain { x => x.0 != src && (x.1 != secret || others.contains(x.0)) }
+    st.secrets.push((src, secret.clone(), now))
+    true
+}
+
 /// What the server does with a packet that is no question about an address: where it goes, and what is in it.
-priv fn Routers.pass(mut st: Routers, src: u16, b: [u8]) -> (u16, Vec<u8>) {
+priv fn Routers.pass(mut st: Routers, src: u16, b: [u8], now: u64) -> (u16, Vec<u8>) {
     for part in st.hidden { assert !holds(b, part) }
     if b.len() == 88 && b[0..8] == std.bytes.of_str("bd relay") {
         assert st.relay
@@ -86,13 +122,23 @@ priv fn Routers.pass(mut st: Routers, src: u16, b: [u8]) -> (u16, Vec<u8>) {
         let cookie: [u8; 16] = [(src & 255).to_u8() | 1; 16]
         if b[40..56] == cookie {
             if b[56..] != std.crypto.hmac_sha256(std.bytes.of_str(KEY), b[0..56]) { out.push(2); return (src, out) }
-            if !st.joined.contains(src) { st.joined.push(src) }
-            out.push(1)
+            let is_in = st.admits(src, b[8..40].to_vec(), now)
+            if is_in && !st.joined.contains(src) { st.joined.push(src) }
+            out.push(if is_in { 1 } else { 0 })
         } else { for c in cookie { out.push(c) } }
         return (src, out)
     }
     if !st.joined.contains(src) { return (0, []) }
-    for port in st.joined { if port != src { st.carried += 1; return (port, b.to_vec()) } }
+    let secret: Vec<u8> = []
+    for (port, named, seen) in mut st.secrets { if port == src { seen = now; secret = named.clone() } }
+    for (port, named, _) in st.secrets {
+        if port == src || named != secret { continue }
+        if port == st.deaf && b.len() > 32 { st.dropped += 1; return (0, []) }
+        st.carried += 1
+        if st.under_way.len() >= 512 { let _ = st.under_way.try_remove(0) }
+        st.under_way.push((src, port, b[0..std.num.min(b.len(), 32)].to_vec()))
+        return (port, b.to_vec())
+    }
     (0, [])
 }
 
@@ -117,12 +163,25 @@ priv fn Routers.mapping(mut st: Routers, b: [u8]) -> std.bytes.Bytes {
     let port = std.bytes.load_u16_be(b, if st.pmp { 4 } else { 40 })
     assert port >= 1024 && (seconds == 120 || seconds == 0)
     if seconds == 0 {
-        assert st.mapped.contains(port)
+        assert st.mapped.contains(port) || st.forgot
         st.mapped.retain { p => p != port }
         st.removed += 1
         return move reply
     }
     st.requests += 1
+    let suggested = std.bytes.load_u16_be(b, if st.pmp { 6 } else { 42 })
+    if st.picky && !st.mapped.contains(port) && suggested != (if st.pmp { port } else { 0 }) {
+        reply.push_u32_be(if st.pmp { 0x0081_0002 } else { 0x0281_0002 })
+        reply.push_u32_be(3)
+        reply.push_u32_be(if st.pmp { port.to_u32() << 16 } else { 0 })
+        for _i in 0..(if st.pmp { 1u64 } else { 12u64 }) { reply.push_u32_be(0) }
+        return move reply
+    }
+    if st.forgot && !st.mapped.contains(port) && st.assigned.contains(port) && !st.another.contains(port) &&
+        suggested != st.external(port).port() {
+        st.former.push(st.external(port))
+        st.another.push(port)
+    }
     if !st.mapped.contains(port) { st.mapped.push(port) }
     if !st.assigned.contains(port) { st.assigned.push(port) }
     let external = st.external(port)
@@ -152,7 +211,7 @@ priv layer Names(known: bool, server: str): std.sys.Dns {
     }
 }
 
-priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): std.sys.Net needs { std.sys.Net } {
+priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
     fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
         let local = if addr is .V6 { .. } { std.sys.SocketAddr.localhost_v6(addr.port()) } else { std.sys.SocketAddr.localhost(addr.port()) }
         std.sys.Net.bind(fd, local)?
@@ -165,6 +224,11 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
 
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         let src = std.sys.Net.local_port(fd)?
+        let now = std.sys.Clock.now() / 1_000
+        if std.sync.Shared.with_mutex<Routers, bool>(state, |mut st: Routers| -> bool {
+            if st.cut && !st.silenced.contains(src) { st.silenced.push(src) }
+            st.cut
+        }) { return bytes.len() }
         if addr == ROUTER {
             let response = std.sync.Shared.with_mutex<Routers, std.bytes.Bytes>(state, |mut st: Routers| -> std.bytes.Bytes { st.mapping(bytes) })
             if !response.is_empty() { let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(src), response)? }
@@ -181,7 +245,7 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
             })
             if real != 0 { return std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(real), bytes)? }
             let (to, packet) = std.sync.Shared.with_mutex<Routers, (u16, Vec<u8>)>(state, |mut st: Routers| -> (u16, Vec<u8>) {
-                if !bd.stun.is_question(bytes) { return st.pass(src, bytes) }
+                if !bd.stun.is_question(bytes) { return st.pass(src, bytes, now) }
                 st.asked.push(src)
                 (src, std.bytes.Bytes.into_vec(bd.stun.answer(bytes, outside(src), st.relay, if st.own { KEY } else { "" })))
             })
@@ -191,7 +255,8 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
         if addr == std.sys.SocketAddr.localhost(addr.port()) { return std.sys.Net.send_to(fd, addr, bytes)? }
         let to = std.sync.Shared.with_mutex<Routers, u16>(state, |mut st: Routers| -> u16 {
             let dst = if addr is .V4 { ip, .. } && ip.bits() >> 16 == 0x0B01 { (ip.bits() & 65535).to_u16() } else { addr.port() }
-            assert bd.p2p.usable(addr) && (addr == st.external(dst) || addr == outside(dst) && st.asked.contains(dst))
+            assert bd.p2p.usable(addr) && (addr == st.external(dst) || addr == outside(dst) && st.asked.contains(dst) || st.former.contains(addr))
+            if st.deaf != 0 && (src == st.deaf || dst == st.deaf) { return 0 }
             if st.broken == .Some(if addr is .V6 { .. } { .Six } else { .Four }) { return 0 }
             if !st.opened.contains((src, dst)) { st.opened.push((src, dst)) }
             if !st.sent.contains((src, addr)) { st.sent.push((src, addr)) }
@@ -212,14 +277,23 @@ priv layer BehindRouters(move state: std.sync.Shared<std.sync.Mutex<Routers>>): 
             got.addr = if kind == 0x0101 || kind == 0x6264 { CLOUD } else { ROUTER }
         } else {
             got.addr = std.sync.Shared.with_mutex<Routers, std.sys.SocketAddr>(state, |mut st: Routers| -> std.sys.SocketAddr {
-                // Where the relay is needed, nothing arrives directly.
                 if src == st.real { return CLOUD }
-                if st.real == 0 && st.carried > 0 && st.joined.contains(src) && st.joined.contains(dst) { return CLOUD }
+                let start = into.view_range(0, std.num.min(into.len(), 32)).to_vec()
+                if st.under_way.find_index({ x => x.0 == src && x.1 == dst && x.2 == start }) is .Some(i) {
+                    let _ = st.under_way.try_remove(i)
+                    return CLOUD
+                }
                 if st.opened.contains((src, dst)) { st.external(src) } else { std.sys.SocketAddr.localhost(src) }
             })
         }
         got
     }
+    ..
+}
+
+/// Lets time pass that nobody has to wait for.
+priv layer Later(move state: std.sync.Shared<std.sync.Mutex<Routers>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + std.sync.Shared.with_mutex<Routers, u64>(state, |mut st: Routers| -> u64 { st.ahead_us }) * 1_000 }
     ..
 }
 
@@ -285,9 +359,9 @@ test "another code works while someone is here, also after this computer got ano
                     desk.invite(.Allow)
                     assert within(8_000) { frames(seat) > 5 }
                     assert soon(desk, { st => st is .Idle })
-                    std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| {
+                    let former = std.sync.Shared.with_mutex<Routers, Vec<u16>>(routers, |mut st: Routers| -> Vec<u16> {
                         st.home = WIFI.ipv4 + 1
-                        st.asked.clear()
+                        std.mem.replace(mut st.asked, [])
                     })
                     std.sync.Shared.with_mutex<bd.native.Network, ()>(here, |mut n: bd.native.Network| { n.ipv4 = WIFI.ipv4 + 1 })
                     if v6 {
@@ -300,10 +374,9 @@ test "another code works while someone is here, also after this computer got ano
                         }
                         let ports = std.sync.Shared.with_mutex<Routers, Vec<u16>>(routers, |mut st: Routers| -> Vec<u16> { st.asked.clone() })
                         if on == .Six {
-                            // Each time through a new socket for IPv4, because nobody is on that.
-                            let first = ports[0]
-                            ports.retain { p => p != first }
-                            assert !ports.is_empty() && !ports.any({ p => p != ports[0] })
+                            // Through a new socket for IPv4 at the new address. That one stays, because the visitor may
+                            // come back there.
+                            assert !ports.is_empty() && !ports.any({ p => p != ports[0] || former.contains(p) })
                         } else {
                             // Never through the one that the visitor is on.
                             assert ports.is_empty()
@@ -722,6 +795,472 @@ test "with IPv4 and IPv6 on both sides, the one that works carries the visit" {
         for broken in [Family.Four, Family.Six] {
             try_route(near, far, true, .Connected, Routers { broken: .Some(broken) })?
             try_route(far, near, true, .Connected, Routers { broken: .Some(broken) })?
+        }
+    }
+}
+
+/// What else happens while the connection is lost.
+@derive(Copy, Eq)
+priv enum Twist {
+    Nothing
+    /// The host's NAT shows another port after that.
+    OtherPort
+    /// What carried the visit stays broken, and the other one of IPv4 and IPv6 works. The owner makes codes that nobody
+    /// uses, during the visit and while the connection is lost.
+    OtherFamily
+    /// The owner makes another code, which nobody uses.
+    NewCode
+    /// The owner asks for one while the host has no network.
+    NoNetwork
+    /// As `OtherFamily`, but without codes, and another program has the visitor's port by then.
+    PortTaken
+    /// None of that: the router maps a port only after the visit has started, for the next code.
+    MappedLater
+    /// Nor that: the router forgets the port during the visit, and the next code has it mapped again.
+    Forgotten
+    /// So many seconds pass.
+    Later(u64)
+}
+
+/// Nothing gets through any more, every router and server forgets what it knew, and enough time passes to notice.
+priv fn cut_off(routers: std.sync.Shared<std.sync.Mutex<Routers>>) {
+    std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| {
+        st.cut = true
+        st.sent.clear()
+        st.opened.clear()
+        st.joined.clear()
+        st.secrets.clear()
+        st.mapped.clear()
+        st.forgot = true
+        st.carried = 0
+        st.ahead_us += 9_000_000
+    })
+}
+
+priv fn unused_code(desk: bd.host.Desk) needs { bd.native.System } {
+    let _ = code_of(desk)
+    desk.invite(.Cancel)
+    assert soon(desk, { st => st is .Idle })
+}
+
+/// Loses the connection of a visit with a code for so long that both sides notice, and has it come back.
+priv fn try_return(host: bd.native.Network, visitor: bd.native.Network, move world: Routers = Routers {}, server: str = "", twist: Twist = .Nothing)
+    needs { bd.native.System } fails { std.os.Errno } {
+    world.own = !server.is_empty()
+    let relayed = world.relay
+    let routers = std.sync.Shared.new_mutex<Routers>(move world)
+    defer std.sync.Shared.release_mutex<Routers>(move routers)
+    let (handle, clock) = (routers.share(), routers.share())
+    let here = std.sync.Shared.new_mutex<bd.native.Network>(host)
+    defer std.sync.Shared.release_mutex<bd.native.Network>(move here)
+    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone(), key: if server.is_empty() { "" } else { KEY.clone() } })
+    defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
+    let door = rooms.share()
+    provide { Later(move clock), BehindRouters(move handle), Names(true, if server.is_empty() { "stun.cloudflare.com" } else { bd.code.host_of(server) }), bd.code.Memory(move door) } {
+        let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0, server: server.clone(), server_key: KEY.clone() }, ATTIC)
+        defer desk.close()
+        let book = Book.new("Guest", .None, bd.config.ViewerConfig {}, .None)
+        defer book.close()
+        let seat = Seat.new(5)
+        defer seat.close()
+        scope {
+            let served = fork {
+                let moving = here.share()
+                provide { Moving(move moving) } {
+                    let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, synthetic: true, quiet: true })
+                    r.is_some()
+                }
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert within(5_000) { desk.status.with { st => st.port != 0 } }
+            seat.begin(Order { code: code_of(desk), server: server.clone(), server_key: KEY.clone(), hidden: true, measure: true })
+            let visited = fork {
+                provide { bd.gateway.Route(visitor) } { seat.serve(book) }
+            }
+            defer visited.join_ok()
+            defer seat.leave()
+            assert soon(desk, { st => st is .Asking { .. } })
+            desk.invite(.Allow)
+            assert within(8_000) { frames(seat) > 5 }
+            let visit = first(desk)
+            if twist is .Forgotten {
+                std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| {
+                    assert st.requests == 1 && st.mapped.len() == 1
+                    st.mapped.clear()
+                    st.forgot = true
+                })
+                let _ = code_of(desk)
+                assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.mapped.len() == 1 && st.another.is_empty() })
+                assert seat.look().stage is .Live
+                return
+            }
+            if twist is .MappedLater {
+                std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| {
+                    assert st.requests == 1 && st.mapped.is_empty()
+                    st.excessive = false
+                })
+                let _ = code_of(desk)
+                assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.requests == 2 && !st.mapped.is_empty() })
+                return
+            }
+            if twist is .OtherFamily { unused_code(desk) }
+            let taken: Option<std.os.Fd> = if twist is .PortTaken {
+                let port = std.sync.Shared.with_mutex<Routers, u16>(routers, |mut st: Routers| -> u16 { st.asked[1] })
+                (try std.sys.bind_udp(std.sys.SocketAddr.localhost(port))).ok()
+            } else { .None }
+            defer { if move taken is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+            assert taken.is_some() == (twist is .PortTaken)
+            cut_off(routers)
+            assert both_lost(desk, seat)
+            if twist is .OtherFamily { unused_code(desk) }
+            if twist is .NoNetwork {
+                std.sync.Shared.with_mutex<bd.native.Network, ()>(here, |mut n: bd.native.Network| { n = bd.native.Network {} })
+                desk.invite(.Start(bd.p2p.VERSION))
+                assert soon(desk, { st => st is .Failed(_) })
+                desk.invite(.Cancel)
+                assert soon(desk, { st => st is .Idle })
+                std.sync.Shared.with_mutex<bd.native.Network, ()>(here, |mut n: bd.native.Network| { n = host })
+            }
+            if twist is .Later(seconds) {
+                // The host has noticed when it calls the visitor back. From then on it counts.
+                std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| { st.silenced.clear() })
+                assert within(3_000) { std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.silenced.contains(st.asked[0]) }) }
+                std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| { st.ahead_us += seconds * 1_000_000 })
+                if seconds >= 300 {
+                    assert within(3_000) { seat.look().stage is .Ended { text: "It did not come back within five minutes.", .. } }
+                    return
+                }
+                // By now what the router mapped is over too, on both sides.
+                assert !within(500) { !(seat.look().stage is .Reconnecting) }
+            }
+            let before = frames(seat)
+            std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| {
+                st.cut = false
+                // It asked first.
+                if twist is .OtherPort { st.fickle.push(st.asked[0]) }
+                // The visitor's NAT shows another port, which the host does not know, so only the mapped one helps.
+                if twist is .Later(_) {
+                    st.former.push(outside(st.asked[1]))
+                    st.fickle.push(st.asked[1])
+                }
+                if twist is .OtherFamily || twist is .PortTaken { st.broken = .Some(if st.broken == .Some(.Four) { .Six } else { .Four }) }
+                // The host still has that one.
+                if twist is .PortTaken { st.mapped.push(st.asked[0]) }
+            })
+            // The code can still be used by someone else after this one is back.
+            if twist is .NewCode { let _ = code_of(desk) }
+            assert within(12_000) { seat.look().stage is .Live && names(desk) == ["Guest"] && frames(seat) > before + 5 }
+            assert desk.status.with { st => if twist is .NewCode { st.invitation is .Ready { .. } } else { st.invitation is .Idle } }
+            if twist is .NewCode {
+                desk.invite(.Cancel)
+                assert soon(desk, { st => st is .Idle })
+            }
+            // The owner sees the same visit as before, and did not have to allow it again.
+            assert first(desk) == visit
+            assert std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { (st.carried > 0) == relayed })
+            // Another code neither ends the visit nor is taken for it.
+            let _ = code_of(desk)
+            desk.invite(.Cancel)
+            assert soon(desk, { st => st is .Idle }) && names(desk) == ["Guest"]
+            desk.dismiss(visit)
+            assert within(3_000) { seat.look().stage is .Ended { .. } && names(desk).is_empty() }
+            assert within(3_000) { std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.mapped.is_empty() }) }
+        }
+    }
+}
+
+@tag("video")
+test "a visit with a code goes on after both NATs have forgotten it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(HOME, AWAY)?
+    }
+}
+
+@tag("video")
+test "a visit with a code goes on though the host's NAT shows another port" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(HOME, AWAY, Routers { lenient: true }, "", .OtherPort)?
+    }
+}
+
+@tag("video")
+test "a visit with a code goes on almost until five minutes are over, with a port that has to be mapped again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(WIFI, AWAY, Routers {}, "", .Later(290))?
+    }
+}
+
+@tag("video")
+test "a visit with a code is over after five minutes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(HOME, AWAY, Routers {}, "", .Later(300))?
+    }
+}
+
+@tag("video")
+test "a visit with a code goes on over IPv6" {
+    let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
+    let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(bd.native.Network { ipv6: six }, bd.native.Network { ipv6: six_away })?
+    }
+}
+
+@tag("video")
+test "a visit with a code goes on over IPv4 when IPv6 breaks" {
+    let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
+    let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        // The first time it is the host whose router maps a port, and then the visitor. The host's NAT shows others another
+        // port then than it showed the server, so it only works if the visitor asks for the mapped one again.
+        try_return(bd.native.Network { ipv6: six, ..WIFI }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Four) }, "", .OtherFamily)?
+        try_return(bd.native.Network { ipv6: six, ..HOME }, bd.native.Network { ipv6: six_away, ..WIFI }, Routers { broken: .Some(.Four), symmetric: [HOME.ipv4] }, "", .OtherFamily)?
+    }
+}
+
+@tag("video")
+test "a visit with a code goes on over IPv6 when IPv4 breaks" {
+    let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
+    let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(bd.native.Network { ipv6: six, ..HOME }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Six) }, "", .OtherFamily)?
+    }
+}
+
+@tag("video")
+test "a visit that a server of one's own carries goes on after that has forgotten it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(HOME, AWAY, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true }, "desk.example.com")?
+    }
+}
+
+@tag("video")
+test "a visit that a server of one's own carries goes on while there is another code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(HOME, AWAY, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true }, "desk.example.com", .NewCode)?
+    }
+}
+
+/// Lets six times as much time pass as it takes, until something is so.
+priv fn hurry(routers: std.sync.Shared<std.sync.Mutex<Routers>>, seconds: u64, is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _i in 0..seconds * 4 {
+        if is_so() { return true }
+        std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| { st.ahead_us += 208_000 })
+        std.tasks.sleep(std.time.millis(42)) catch { _ => return false }
+    }
+    false
+}
+
+/// Two visitors lose the connection, and only the second one tries to go on, for which they need the server. `relayed`: it
+/// carried them before that too. `deaf`: the first one tries as well, but cannot hear the answers, and with `relayed` the
+/// second one has only just got a code.
+priv fn try_second(relayed: bool, deaf: bool = false) needs { bd.native.System } fails { std.os.Errno } {
+    let server = "desk.example.com"
+    let routers = std.sync.Shared.new_mutex<Routers>(Routers { relay: true, own: true })
+    defer std.sync.Shared.release_mutex<Routers>(move routers)
+    let (handle, clock) = (routers.share(), routers.share())
+    let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone(), key: KEY.clone() })
+    defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
+    let door = rooms.share()
+    provide { Later(move clock), BehindRouters(move handle), Names(true, server), bd.code.Memory(move door) } {
+        let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0, server: server.clone(), server_key: KEY.clone() }, ATTIC)
+        defer desk.close()
+        let book = Book.new("Guest", .None, bd.config.ViewerConfig {}, .None)
+        defer book.close()
+        let (early, late) = (Seat.new(4), Seat.new(5))
+        defer early.close()
+        defer late.close()
+        scope {
+            let served = fork {
+                provide { bd.gateway.Route(HOME) } {
+                    let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, synthetic: true, quiet: true })
+                    r.is_some()
+                }
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert within(5_000) { desk.status.with { st => st.port != 0 } }
+            // The first one is there directly, and gives up without the host hearing of it.
+            early.begin(Order { code: code_of(desk), server: server.clone(), server_key: KEY.clone(), hidden: true, measure: true })
+            let one = fork {
+                provide { bd.gateway.Route(AWAY) } { early.serve(book) }
+            }
+            defer one.join_ok()
+            defer early.leave()
+            assert soon(desk, { st => st is .Asking { .. } })
+            desk.invite(.Allow)
+            assert within(8_000) { frames(early) > 5 }
+            cut_off(routers)
+            assert both_lost(desk, early)
+            if !deaf {
+                early.leave()
+                assert within(3_000) { !early.taken() }
+            }
+            std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| {
+                st.cut = false
+                st.narrow = relayed
+                if deaf { st.deaf = st.asked[1] }
+            })
+            if deaf { assert within(8_000) { std.sync.Shared.with_mutex<Routers, bool>(routers, |mut st: Routers| -> bool { st.dropped >= 2 }) } }
+            late.begin(Order { code: code_of(desk), server: server.clone(), server_key: KEY.clone(), hidden: true, measure: true })
+            let other = fork {
+                provide { bd.gateway.Route(AWAY) } { late.serve(book) }
+            }
+            defer other.join_ok()
+            defer late.leave()
+            assert soon(desk, { st => st is .Asking { .. } })
+            desk.invite(.Allow)
+            if deaf && relayed {
+                assert hurry(routers, 30) { frames(late) > 5 }
+                return
+            }
+            assert within(10_000) { frames(late) > 5 }
+            cut_off(routers)
+            assert both_lost(desk, late)
+            let before = frames(late)
+            std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| {
+                st.cut = false
+                st.narrow = true
+            })
+            if deaf {
+                assert hurry(routers, 45) { late.look().stage is .Live && frames(late) > before + 5 }
+                return
+            }
+            if !relayed {
+                // By then it is the turn of the first one, and later no longer.
+                assert !within(4_000) { late.look().stage is .Live }
+                std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| { st.ahead_us += 16_000_000 })
+            }
+            assert within(10_000) { late.look().stage is .Live && frames(late) > before + 5 }
+        }
+    }
+}
+
+@tag("video")
+test "whoever a server of one's own carried has it back before someone who was there directly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_second(true)?
+    }
+}
+
+@tag("video")
+test "someone who does not come back keeps a server of one's own from others only for a while" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_second(false)?
+    }
+}
+
+@tag("video")
+test "someone who cannot hear the host does not keep a server of one's own from others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_second(false, true)?
+    }
+}
+
+@tag("video")
+test "someone who cannot hear the host does not keep a server of one's own from someone with a new code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_second(true, true)?
+    }
+}
+
+@tag("video")
+test "a visit with a code goes on though someone asked for another one while there was no network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(HOME, AWAY, Routers {}, "", .NoNetwork)?
+    }
+}
+
+@tag("video")
+test "a visit with a code goes on over IPv4 though another program has the visitor's port" {
+    let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
+    let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(bd.native.Network { ipv6: six, ..WIFI }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Four) }, "", .PortTaken)?
+    }
+}
+
+@tag("video")
+test "another code can use a port that the router did not map for the first one" {
+    let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
+    let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(bd.native.Network { ipv6: six, ..WIFI }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Four), excessive: true }, "", .MappedLater)?
+    }
+}
+
+@tag("video")
+test "another code does not count on a port that the router has forgotten" {
+    let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
+    let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        try_return(bd.native.Network { ipv6: six, ..WIFI }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Four) }, "", .Forgotten)?
+        try_return(WIFI, AWAY, Routers {}, "", .Forgotten)?
+    }
+}
+
+test "a port that the router forgot is mapped again, elsewhere if it does not want to give the same one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        for (pmp, picky, checks) in [(false, false, true), (false, true, true), (false, true, false), (true, false, true), (true, true, true), (true, true, false)] {
+            let router = std.sync.Shared.new_mutex<Routers>(Routers { pmp })
+            defer std.sync.Shared.release_mutex<Routers>(move router)
+            let handle = router.share()
+            provide { BehindRouters(move handle) } {
+                let c = bd.gateway.Client {}
+                defer c.close()
+                c.start(WIFI, 51000)
+                assert within(1_000) { c.tick(0); c.mapped().is_some() }
+                let first = c.mapped()
+                std.sync.Shared.with_mutex<Routers, ()>(router, |mut st: Routers| {
+                    st.mapped.clear()
+                    st.forgot = true
+                    st.picky = picky
+                    st.cut = !checks
+                })
+                let now: u64 = 1_000_000
+                if checks {
+                    c.check()
+                    assert c.pending()
+                } else {
+                    // Nobody checks, and the router does not answer until the lease is over.
+                    for ms in [61_000u64, 62_000, 63_000, 64_000, 65_000] { c.tick(ms * 1_000) }
+                    assert c.lost()
+                    std.sync.Shared.with_mutex<Routers, ()>(router, |mut st: Routers| { st.cut = false })
+                    now = 66_000_000
+                    c.revive(now)
+                }
+                assert within(2_000) { c.tick(now); now += 20_000; !c.pending() && c.mapped().is_some() }
+                assert (c.mapped() == first) == !picky
+                assert std.sync.Shared.with_mutex<Routers, bool>(router, |mut st: Routers| -> bool { st.mapped == [51000] })
+            }
+        }
+    }
+}
+
+test "a port that the router did not renew is asked for again, but not one that it never gave" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+        for given in [true, false] {
+            let router = std.sync.Shared.new_mutex<Routers>(Routers { cut: !given })
+            defer std.sync.Shared.release_mutex<Routers>(move router)
+            let handle = router.share()
+            provide { BehindRouters(move handle) } {
+                let c = bd.gateway.Client {}
+                defer c.close()
+                c.start(WIFI, 51000)
+                if given { assert within(1_000) { c.tick(0); c.mapped().is_some() } }
+                std.sync.Shared.with_mutex<Routers, ()>(router, |mut st: Routers| { st.cut = true })
+                for ms in [61_000u64, 62_000, 63_000, 64_000, 65_000] { c.tick(ms * 1_000) }
+                assert c.mapped().is_none() && !c.pending() && c.lost() == given
+                std.sync.Shared.with_mutex<Routers, ()>(router, |mut st: Routers| { st.cut = false })
+                c.revive(66_000_000)
+                assert c.pending() == given
+                assert within(if given { 1_000 } else { 100 }) { c.tick(66_000_000); c.mapped().is_some() } == given
+                // Nobody wants it any more after this.
+                c.stop()
+                c.revive(99_000_000)
+                assert !c.pending()
+            }
         }
     }
 }

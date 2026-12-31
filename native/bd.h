@@ -7,7 +7,7 @@
 
 // Events the host side raises.
 enum {
-    BD_VIDEO = 1,       // a: key frame, b: codec, c: key of the display, ts: capture time, payload: length-prefixed units
+    BD_VIDEO = 1,       // a: key frame, b: codec, c: key of the display, d: how long the processor took to encode it, in us, or 0 if it did not, ts: capture time, payload: length-prefixed units
     BD_AUDIO = 2,       // payload: 5 ms of 48 kHz stereo s16, or nothing when silence follows. On BD_SOUND's queue
     BD_CLIPBOARD = 3,   // payload: UTF-8
     BD_CURSOR = 4,      // a: w << 16 | h, b: hot x << 16 | hot y, c: scale, payload: RGBA. w = 0 hides it
@@ -29,7 +29,7 @@ enum {
     BD_POKE = 28        // nothing happened: whoever waits should look around
 };
 enum { BD_TYPED = 29 }; // only for bd_input. a: a character, whatever keys there are for it
-enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8, BD_MENU_ACT = 9, BD_MENU_REFRESH = 10, BD_MENU_VOLUME = 11 };
+enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8, BD_MENU_ACT = 9, BD_MENU_REFRESH = 10, BD_MENU_VOLUME = 11, BD_MENU_POINT = 12 };
 // Events belong to a side: the host, or one of the views, which are 1 to BD_VIEWS. What the host hears has
 // its own, so that it never waits for a picture to go out.
 enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };
@@ -39,7 +39,8 @@ enum { BD_WINDOWS = 16 };
 // The HDR ones: 10 bits, BT.2020 colours, the PQ curve, limited range. The white of ordinary windows is
 // always BD_WHITE nits, whatever it is on the screen that is shared, and is put at one's own white again.
 // H.264 is for pictures up to 1920 x 1080, or the large one up to 4096 x 2160. The stream is the same.
-enum { BD_HEVC = 1, BD_HEVC_422 = 2, BD_AV1 = 4, BD_HEVC_HDR = 8, BD_AV1_HDR = 16, BD_HDR = BD_HEVC_HDR | BD_AV1_HDR, BD_H264 = 32, BD_H264_LARGE = 64, BD_AVC = BD_H264 | BD_H264_LARGE };
+// Where the graphics chip has no H.264, SOFT comes with the small one: the processor does the work. No event has it.
+enum { BD_HEVC = 1, BD_HEVC_422 = 2, BD_AV1 = 4, BD_HEVC_HDR = 8, BD_AV1_HDR = 16, BD_HDR = BD_HEVC_HDR | BD_AV1_HDR, BD_H264 = 32, BD_H264_LARGE = 64, BD_AVC = BD_H264 | BD_H264_LARGE, BD_SOFT = 256 };
 #define BD_WHITE 203
 enum { BD_CAN_CAPTURE = 1, BD_CAN_CONTROL = 2, BD_WALLED = 4, BD_PUBLIC = 8 }; // the last two: the firewall keeps others out, or does so because this network counts as public
 enum { BD_TAB_HOME = 0, BD_TAB_HANGS = 1, BD_TAB_OPENS = 2 }; // it goes to its place in the band, hangs from the mouse, or becomes the next window to open
@@ -122,6 +123,7 @@ uint32_t bd_clock_us(void);
 void bd_encoders_forget(void); // the next bd_encoders tries them all again
 uint32_t bd_encoders(void);
 uint32_t bd_decoders(void);
+int32_t bd_soften(uint32_t what);                     // from now on as if the graphics chip could not encode (1), decode (2) or either (3). 0: the processor never does that here
 uint32_t bd_access(void);
 void bd_ask_access(uint32_t what);
 void bd_open_link(const uint8_t *url, size_t len);    // in the browser. Whoever asks has seen to it that it is one for that

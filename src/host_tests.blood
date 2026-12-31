@@ -712,3 +712,77 @@ test "whoever comes to a monitor that is not for them hears nothing of how thing
         }
     }
 }
+
+test "whoever goes on with a visit by code has to prove that it was theirs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
+        defer desk.close()
+        let me = bd.crypt.Identity.from_seed([7; 32])
+        let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0101), 41000)
+        let at = bd.p2p.Routes { four: .Some(peer) }
+        let invitation = bd.p2p.Host {}
+        invitation.start(0)
+        invitation.offer(me, at, 1, 100)
+        let .Some(invite) = bd.p2p.read_invite(invitation.invite) else { assert false }
+        let .Some((_, path)) = invite.reply(invitation.invite, at, [9; 32]) else { assert false }
+        let passage = Passage { path: path.clone(), server_key: "" }
+        let secret = Secret { salt: [1; 16], key: [2; 32] }
+        let s = Server { me, name: "Attic", synthetic: true, rotating: secret }
+        let hello = bd.crypt.offer()?
+        path.stamp(mut hello)
+        assert Server.passage_of(s, peer, hello.packet).is_none()
+        let (again, screens) = ([3u8; 32], desk.config.with { c => c.screens_for("") })
+        s.absent.push(Absent { visit: 5, lock: .Open, again, key: secret.key, id: "", allow: 0, screens, until_us: std.u64.MAX, at: .Some(peer), passage: .Some(passage.clone()) })
+        assert Server.passage_of(s, peer, hello.packet) is .Some((5, _))
+        // Without the key of that code nobody gets that far.
+        assert Server.passage_of(s, peer, bd.crypt.offer()?.packet).is_none()
+        let a = bd.crypt.Answer { session: 9, identity: me.public, salt: secret.salt, mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Open, name: "Attic" }
+        let (reply, keys) = bd.crypt.accept(hello.packet, me, a)?
+        let bd.crypt.Keys { sealer, opener, binding, .. } = move keys
+        s.callers.push(Caller {
+            client: 1, link: bd.link.Link { session: 9, peer, invited: true, sealer: move sealer }, opener: move opener, inbox: bd.channel.Inbox {}
+            binding, again: [4; 32], lock: .Open, secret, passage: .Some(passage), goes_on: .Some(5), reply: move reply, until_us: std.u64.MAX
+        })
+        let proof = bd.crypt.prove(again, binding)
+        assert Server.returns(s, 0, proof) is .Some(b) && b.visit == 5
+        let nothing: Vec<u8> = []
+        for wrong in [nothing, bd.crypt.prove([4; 32], binding).to_vec()] {
+            assert Server.returns(s, 0, wrong).is_none()
+            assert Server.judge(s, desk, 0, wrong, bd.wire.CODEC_HEVC, .None) is .Some(.WrongPassword)
+        }
+        // Nor is it good for another visit, or for someone who did not come that way.
+        s.callers[0].goes_on = .Some(6)
+        assert Server.returns(s, 0, proof).is_none()
+        s.callers[0].goes_on = .None
+        s.callers[0].link.invited = false
+        assert Server.returns(s, 0, proof).is_none()
+    }
+}
+
+test "several who lost the connection take turns at a relay, and each relay has its own" {
+    provide { std.sys.Host, bd.native.Native } {
+        let me = bd.crypt.Identity.from_seed([7; 32])
+        let (one, two) = (std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0101), 3478), std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0102), 3478))
+        let away = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0103), 41000)
+        let s = Server { me, name: "Attic", synthetic: true, rotating: Secret { salt: [1; 16], key: [2; 32] } }
+        // The last one was at the first relay when the connection dropped.
+        for (visit, relay, at) in [(1u32, one, away), (2u32, one, away), (3u32, two, away), (4u32, one, one)] {
+            let path = bd.p2p.Path { routes: bd.p2p.Routes { relay: .Some(relay) }, key: [visit.to_u8(); 32] }
+            s.absent.push(Absent { visit, lock: .Open, again: [3; 32], key: [2; 32], id: "", allow: 0, screens: bd.config.Screens {}, at: .Some(at), passage: .Some(Passage { path, server_key: "" }) })
+        }
+        let order: Vec<u32> = []
+        for i in 0..5u64 {
+            let now = 1_000_000 + i * 15_000_000
+            Server.take_turns(mut s, now)
+            assert s.turns.len() == 2
+            let turn = s.turns[0].visit
+            order.push(turn)
+            assert Server.may_relay(s, one, turn, now) && Server.may_relay(s, two, 3, now) && !Server.may_relay(s, two, 1, now)
+            for other in [1u32, 2, 4] { assert other == turn || !Server.may_relay(s, one, other, now) }
+            // It does not change before it is over.
+            Server.take_turns(mut s, now + 14_000_000)
+            assert s.turns[0].visit == turn
+        }
+        assert order == [4, 1, 2, 4, 1]
+    }
+}

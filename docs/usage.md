@@ -137,7 +137,7 @@ come from the code, which is never sent there, so the service can’t read the m
 let anyone in. While you use it, it does see the IP address of both computers and that they have the
 same code. It runs on Cloudflare, which keeps records of its own: for up to 31 days, a sample of the
 requests with the IP address and the time, but not the code or the messages. BloodDesk only contacts
-the service once you get or enter a code. The [source](../exchange) is part of this repository.
+the service once you get or enter a code, and not to go on with a visit. The [source](../exchange) is part of this repository.
 
 **What the address server sees.** A router usually hides which address and port others see. So a
 computer behind one also asks `stun.cloudflare.com`, a public server of Cloudflare, which answers with
@@ -159,22 +159,24 @@ IPv4 address, ask the local IPv4 router for a temporary port, or use global IPv6
 computers. If the host can only connect out over IPv4, the visitor can offer a reachable IPv4 address.
 If neither has one, both send to the address that the other’s router shows, which makes most home
 routers let the answers in (UDP hole punching). Once you allow the visit, both computers try every
-route they have and stay on the first that works. So if IPv6 is blocked somewhere, IPv4 can still
+route they have and go on with the first that works. They stay on it unless the connection drops, and then
+try all of them again. So if IPv6 is blocked somewhere, IPv4 can still
 carry the visit, and the other way round.
 
 **Temporary ports.** Getting or entering a code can ask your own router for a UDP mapping
 using [PCP](https://www.rfc-editor.org/rfc/rfc6887.html) or [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html).
 BloodDesk requests two minutes at a time and accepts leases from 30 seconds to five minutes.
 It renews a lease as needed and requests removal when the last code or visit using that port
-ends. If the app quits unexpectedly or the removal packet gets lost, the router’s lease expires
+ends. After a lost connection it keeps the port for as long as the visitor may come back, and asks for it
+again if the router dropped it. If the app quits unexpectedly or the removal packet gets lost, the router’s lease expires
 on its own. BloodDesk never requests a permanent rule or maps the ordinary LAN port.
 
 **If it fails.** Some routers, and many mobile and company networks, show a different port to each
 destination or block UDP. If even one of the computers is behind one of those, it may take a reachable
 IPv4 address on the other side, or IPv6 on both. Without that, try a different network or use a direct
 address through a VPN. BloodDesk’s own service is no relay, but [your own server](self-hosting.md#the-relay)
-is one. If either computer changes networks, start again with a new
-code.
+is one. If the connection drops during a visit, both computers [try to go on](#passwords-and-permissions) without a
+new code.
 
 ### Passwords and permissions
 
@@ -183,14 +185,19 @@ after every visit, unless you set your own. You can also let everybody on your o
 a password. That is off until you turn it on. [A tailnet](#tailscale) does not count as your own network. It has a
 switch for itself, which is off too.
 
-**If the connection drops.** A visit by name or address keeps the last picture and tries for a minute to go
-on, for example after a change of network. It needs no password for that, even though the other computer may
-have a new one by then: the two agreed on a secret of their own during the visit, which is good for 90 seconds
-after the loss, and the visitor may do what they could before. If the owner disconnects the visitor or turns
-sharing off in the meantime, it is no longer good. The same goes for "New password", unless you set your own, and
-for changing your own. The visitor then has to start over. Both computers need a version that can do this,
-otherwise the visit ends when the connection drops. So does a visit [with a code](#over-the-internet), which needs
-a new code.
+**If the connection drops.** After 8 seconds without a word from the other computer, a visit keeps the last picture
+and tries for five minutes to go on. It needs no password for that, even though the other computer may have a new one
+by then: the two agreed on a secret of their own during the visit, which is good for five and a half minutes after
+the loss, and the visitor may do what they could before. If the owner disconnects the visitor or turns sharing off in
+the meantime, it is no longer good. The same goes for "New password", unless you set your own, and for changing your
+own. The visitor then has to start over. Both computers need a version that can do this, otherwise the visit ends
+sooner.
+
+A visit [with a code](#over-the-internet) goes on in the same way, without a new code and without anyone clicking
+Allow again. "New password" does not change that, because it never had one. The two try the routes that they found
+through the code. So it can go on after an outage, but often not after one of the computers has moved to another
+network or its router has got another address: that may take a new code. It always does after the other computer or
+its BloodDesk has restarted.
 
 When you visit a computer, the password you type shows as dots. The eye next to it shows or hides what you typed.
 
@@ -262,6 +269,8 @@ what they mean: click somewhere in the picture, or hold the button down and drag
 sees a pointer there with the visitor's user name, or both names if that computer has an older version, in a
 colour that this connection got at random. It disappears five seconds after the visitor lets go, or when
 someone there clicks on it. That click also reaches what is under the pointer. Both computers need a BloodDesk that knows about pointing.
+A visitor who does not want that switches off "Show my pointer" under Options. A click in the picture then
+does nothing while they do not control the computer. It can be changed at any time, and is remembered for each computer.
 
 **Picture.** Fast favours speed, Quality favours sharp text, and Auto follows the connection. Auto sends 60
 pictures a second, and up to 120 when both screens show that many, the picture has at most five megapixels
@@ -270,8 +279,26 @@ computers have it in hardware, otherwise HEVC (also called H.265), and H.264 whe
 H.264 is for older computers. It looks a little less sharp on the same connection, and comes without HDR, with at most
 60 pictures a second, or 30 in 4K, and no larger than 4096 × 2160, or 1920 × 1080 if one of the graphics chips takes no
 more. When several people look at the same screen, all of them get the best one that every one of their computers can
-show. There is no software fallback: the graphics chip of the shared computer has to encode one of the three, and the
-other one has to decode the same.
+show.
+
+**Without a graphics chip for it.** The graphics chip of the shared computer has to encode one of the three, and the other
+one has to decode the same. On Windows, where a chip cannot do any H.264, the processor does it instead. That is the very
+last choice: two computers with a codec in common in their chips never use it, and a chip that has H.264 but is busy or
+fails does not count as one without. It is slower, and text looks a little less sharp.
+
+- The picture is at most 1920 × 1080, with 30 pictures a second. On a slow processor fewer come, and then smaller ones, so
+  that it neither falls behind nor has no time left for anything else. Quality keeps the size longer and shows
+  fewer pictures instead.
+- On a fast desktop computer from 2025, encoding and decoding together kept about half of one processor core busy, and the
+  delay was much the same as with the graphics chip. How well it goes on a computer that is old enough to need it has not been
+  measured. Expect a warmer computer, a louder fan and a battery that empties faster while much of the picture moves.
+  Nothing is sent while it stands still.
+- The computer still needs a graphics chip with a driver for Direct3D 11 that handles video. Many virtual machines have
+  none.
+- Nobody can join a visit if the processor of someone who is already there, or of the shared computer, would have to take
+  over from its graphics chip for that.
+
+The statistics say "H.264 in software" while either computer does this.
 
 **HDR.** When the display being shared is in HDR and one of your screens can show HDR, the picture comes in
 HDR, in ten bits. White stays as bright as the rest of your screen, and only what is brighter than white
@@ -451,7 +478,7 @@ began then, until all visitors have left once.
   that has to stay private off for everyone new.
 - Shortcuts that the system keeps for itself, such as Command-Tab or the Windows key, stay on your side.
 - Some versions of Windows need the HEVC or AV1 Video Extension from the Microsoft Store to show either. Without them
-  they get H.264, if the graphics chips of both computers have that.
+  they get H.264.
 - Versions that do not know H.264 yet still need AV1 or HEVC on both computers.
 - Without "Share in the background", nobody can visit after a restart until someone has signed in and
   started BloodDesk. On a Mac someone always has to sign in first.

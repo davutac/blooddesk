@@ -70,19 +70,94 @@ int main(void) {
 }
 """
 
+/// Whether a C program finds nothing wrong. It ends with 0 then, or else with the number of what it found.
+priv fn is_content(source: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.with_prefix("bd-native")?
+    defer { std.r#test.TempDir.close_quiet(move folder) }
+    let file = folder.join("program.c")?
+    // Windows wants the ending, and nobody else minds it.
+    let program = folder.join("program.exe")?
+    std.sys.write_text(file, source)?
+    let clang = std.sys.command(std.r#test.find_clang())
+    clang.args = ["-std=c23", "-I", "native", "-o", program.clone(), file]
+    let made = std.sys.Process.run_status(clang)?
+    if !(made.status is .Code { code: 0 }) { std.sys.Stdio.eprintln(made.stderr) }
+    assert made.status is .Code { code: 0 }
+    let code = if std.sys.Process.run_status(std.sys.command(program))?.status is .Code { code } { code.to_i64() } else { -1 }
+    if code != 0 { std.sys.Stdio.eprintln("ended with $code") }
+    code == 0
+}
+
 test "the size of an H.264 picture is read from its header" {
-    provide { std.sys.Host } {
-        let folder = std.r#test.TempDir.with_prefix("bd-native")?
-        defer { std.r#test.TempDir.close_quiet(move folder) }
-        let file = folder.join("headers.c")?
-        // Windows wants the ending, and nobody else minds it.
-        let program = folder.join("headers.exe")?
-        std.sys.write_text(file, HEADERS)?
-        let clang = std.sys.command(std.r#test.find_clang())
-        clang.args = ["-std=c23", "-I", "native", "-o", program.clone(), file]
-        let made = std.sys.Process.run_status(clang)?
-        if !(made.status is .Code { code: 0 }) { std.sys.Stdio.eprintln(made.stderr) }
-        assert made.status is .Code { code: 0 }
-        assert std.sys.Process.run_status(std.sys.command(program))?.status is .Code { code: 0 }
+    provide { std.sys.Host } { assert is_content(HEADERS)? }
+}
+
+/// Stands in for the encoder: 6 steps of QP halve what a picture takes. Ends with the line that found something wrong.
+priv const SPENDING: str = """
+#include "bd_spend.h"
+#define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+static BdSpend s;
+static uint32_t qp;
+// `detail` is what a picture takes at QP 20.
+static double next(double detail, double changed, int key, uint32_t passed) {
+    s.changed = changed;
+    qp = bd_spend_qp(&s, key);
+    double bytes = detail * changed * exp2((20.0 - qp) / 6) + 100;
+    bd_spend_took(&s, (uint32_t)bytes, key, passed);
+    return bytes;
+}
+static double second(double detail, uint32_t passed) { // in kbit/s
+    double all = 0;
+    uint32_t n = 1000000 / passed;
+    for (uint32_t i = 0; i < n; i++) all += next(detail, 1, 0, passed);
+    return all * 8 / 1000;
+}
+#line 1
+int main(void) {
+    bd_spend_start(&s, 5000, 30, 1920, 1080);
+    next(300000, 1, 1, 33333);
+    second(60000, 33333);
+    double kbps = second(60000, 33333);
+    CHECK(kbps > 4500 && kbps < 5500);
+    bd_spend_rate(&s, 1000, 30);
+    second(60000, 33333), kbps = second(60000, 33333);
+    CHECK(kbps > 900 && kbps < 1100);
+    bd_spend_rate(&s, 5000, 30);
+    second(60000, 33333), second(60000, 33333), kbps = second(60000, 33333);
+    CHECK(kbps > 4500 && kbps < 5500);
+    // A slow processor makes 12 pictures in the time of 30, and uses the whole connection too.
+    second(60000, 83333), second(60000, 83333), second(60000, 83333), kbps = second(60000, 83333);
+    CHECK(kbps > 4500 && kbps < 5500);
+    // Once it stands still, five more pictures make it sharp.
+    bd_spend_start(&s, 10000, 30, 1920, 1080);
+    next(100000, 1, 1, 33333);
+    for (int i = 0; i < 5; i++) next(20000, 0, 0, 60000);
+    CHECK(qp == 16);
+    // Typing keeps it fine. Another window does not cost what it would at that QP.
+    next(50000, 0.01, 0, 33333);
+    CHECK(qp == 20);
+    next(300000, 1, 0, 33333);
+    CHECK(qp >= 25);
+    // Nor does a film after text that scrolled.
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 60; i++) next(5000, k ? 0.77 : 0.3, 0, 33333);
+        CHECK(qp == 20);
+        next(300000, 1, 0, 33333);
+        CHECK(qp >= 25);
     }
+    // However little there is to draw, it is never finer than what the encoder can write.
+    for (int i = 0; i < 1000; i++) next(0, i % 2, 0, i % 3 * 5000000), ({ if (qp < 16 || qp > 46) return 99; });
+    bd_spend_start(&s, 0, 0, 1920, 1080);
+    for (int i = 0; i < 100; i++) next(1e6, 1, 0, 0);
+    CHECK(qp == 46);
+    uint8_t last[4] = {0}, luma[16 * 9] = {0};
+    CHECK(bd_looks(16, 9) == 4 && bd_changed(last, luma, 16, 9, 16) == 0);
+    luma[8 * 16 + 8] = 200;
+    CHECK(bd_changed(last, luma, 16, 9, 16) == 0.25 && bd_changed(last, luma, 16, 9, 16) == 0);
+    return 0;
+}
+"""
+
+test "a processor that makes the video keeps to the bitrate" {
+    provide { std.sys.Host } { assert is_content(SPENDING)? }
 }

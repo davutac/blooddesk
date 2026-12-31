@@ -19,6 +19,8 @@ pub struct Client {
     /// Shows the server that this address is really ours.
     cookie: [u8; 16] = [0; 16]
     due_us: u64 = 0
+    /// The server has us in this visit.
+    pub joined: bool = false
     /// The server has another key.
     pub refused: bool = false
 }
@@ -48,6 +50,7 @@ pub fn Client.hear(mut c: Client, from: std.sys.SocketAddr, packet: [u8], now: u
     let at = JOIN.len()
     if c.server != .Some(from) || packet.len() <= at || packet[0..at] != std.bytes.of_str(JOIN) { return }
     if packet.len() == at + 1 {
+        c.joined = packet[at] == 1
         c.refused = packet[at] == 2
         if packet[at] != 0 { c.due_us = now + RENEW_US }
     } else if packet.len() == at + COOKIE && packet[at..] != c.cookie {

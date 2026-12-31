@@ -18,3 +18,24 @@ test "every codec that this computer has carries a picture" {
         }
     }
 }
+
+@tag("video")
+test "without a graphics chip for it the processor carries a picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere, ui.WindowHost } {
+        // Encoding, decoding, and both.
+        for what in 1..4u32 {
+            // Not on a Mac.
+            if bd.native.Native.soften(what) == 0 { return }
+            defer { let _ = bd.native.Native.soften(0) }
+            let (encodes, decodes) = (bd.native.Native.encoders(), bd.native.Native.decoders())
+            let here = bd.wire.CODEC_H264 | bd.wire.CODEC_SOFT
+            assert what & 1 == 0 || encodes == here
+            assert what & 2 == 0 || decodes == here
+            if encodes & decodes & bd.wire.CODEC_H264 == 0 { continue }
+            let got = run(Options { seconds: 2, codecs: bd.wire.CODECS_H264, soft: what })?
+            if got is .Err(why) { std.sys.Stdio.eprintln("$what: $why") }
+            // Key frames alone would be about six a second.
+            assert got is .Ok(r) && r.fps > 12.0
+        }
+    }
+}
