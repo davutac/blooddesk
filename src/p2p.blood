@@ -16,7 +16,7 @@ const RETURN_DETAILS: u64 = 32
 /// How long it may take to find a route and leave the invite at the exchange.
 const FINDING_US: u64 = 30_000_000
 /// A direct route that works at all does so by now. It is faster, and costs nobody anything.
-const DIRECT_US: u64 = 3_000_000
+pub const DIRECT_US: u64 = 3_000_000
 const EXPIRED: str = "The code expired. Get a new one."
 
 pub fn now_s() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 }
@@ -207,6 +207,14 @@ pub fn Path.heard(p: Path, signal: Signal, from: std.sys.SocketAddr, data: [u8])
     bd.awslc.same(p.probe(signal), data)
 }
 
+/// Where to look for the other side after the connection to it at `peer` was lost, other than at the relay. Its NAT may
+/// have shown a port there that none of the routes names.
+pub fn Path.places(p: Path, peer: std.sys.SocketAddr) -> Vec<std.sys.SocketAddr> {
+    let out = p.routes.all()
+    if p.routes.relay != .Some(peer) && !out.contains(peer) { out.push(peer) }
+    out
+}
+
 /// What both sides tell the relay, and nobody else can.
 pub fn Path.secret(p: Path) -> [u8; 32] needs { bd.native.Native } { bd.awslc.hmac(p.key, "relay") }
 
@@ -263,6 +271,8 @@ pub struct Host {
     expires: u64 = 0
     give_up_us: u64 = 0
     relay_us: u64 = 0
+    /// The relay has this computer in the visit. Before that, whatever goes there is taken for the visit it had last.
+    pub joined: bool = false
     /// The relay does not accept the owner's key.
     pub refused: bool = false
     next_us: u64 = 0
@@ -334,7 +344,8 @@ pub fn Host.relay(h: Host, now: u64) -> Option<(std.sys.SocketAddr, [u8; 32])> n
     .Some((at, p.secret()))
 }
 
-pub fn Host.veil(h: Host) -> Option<[u8; 32]> needs { bd.native.Native } { if h.path is .Some(p) { .Some(p.veil()) } else { .None } }
+/// The way to the visitor, once the owner has let them in. It stays good for their visit after the invitation is over.
+pub fn Host.way(h: Host) -> Option<Path> { h.path.clone() }
 
 /// After the owner has allowed the visit, check every route for up to twenty seconds, and the relay last.
 /// It goes on until the visitor is in: small packets may get through where larger ones do not.
@@ -349,7 +360,7 @@ pub fn Host.tick(mut h: Host, now: u64, wall: u64, send: |std.sys.SocketAddr, [u
     if h.status is .Connecting && now >= h.next_us && h.path is .Some(p) {
         h.next_us = now + 300_000
         for to in p.routes.all() { send(to, p.probe(.Host)) }
-        if now >= h.relay_us && p.routes.relay is .Some(to) { send(to, p.probe(.Host)) }
+        if h.joined && now >= h.relay_us && p.routes.relay is .Some(to) { send(to, p.probe(.Host)) }
     }
 }
 

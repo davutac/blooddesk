@@ -15,7 +15,7 @@ const LOOK_EVERY_US: u64 = 3_000_000
 /// Between questions to Tailscale how it gets there, while someone looks at the numbers.
 const WAY_EVERY_US: u64 = 5_000_000
 /// How long to try to reach a host again after the connection to it was lost.
-const RETURN_US: u64 = 60_000_000
+const RETURN_US: u64 = 300_000_000
 /// The same after the person here had it restart. For so long after that, a lost connection counts as the restart.
 const RESTART_US: u64 = 300_000_000
 /// Said with the question for a password that a visit needs to go on.
@@ -581,6 +581,29 @@ priv struct Meeting {
     identity: [u8; 32]
     expires: u64
     until_us: u64
+    /// What the relay wants to know.
+    key: str
+}
+
+/// Where the sockets of a visitor with a code are on this computer. Only one of them stays open during the visit.
+priv struct Sides {
+    main: std.sys.SocketAddr
+    /// The one for the other of IPv4 and IPv6, if there was one.
+    other: Option<std.sys.SocketAddr> = .None
+    /// Where the router mapped the one for IPv4, and in which network.
+    lease: Option<(bd.native.Network, std.sys.SocketAddr)> = .None
+}
+
+/// Goes on with the socket on which `peer` answered.
+priv fn Sides.keep(mut s: Sides, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, mut gateway: bd.gateway.Client, peer: std.sys.SocketAddr) needs { bd.native.System } {
+    sock.keep(mut ears, peer)
+    let v6 = peer is .V6 { .. }
+    if s.lease is .Some((n, _)) && gateway.mapped() is .Some(at) { s.lease = .Some((n, at)) }
+    if v6 { gateway.stop() }
+    if (s.main is .V6 { .. }) != v6 && s.other is .Some(at) {
+        s.other = .Some(s.main)
+        s.main = at
+    }
 }
 
 priv fn Meeting.expired(m: Meeting) -> bool needs { std.sys.Clock } {
@@ -622,7 +645,7 @@ priv fn verify(book: Book, raw: [u8]) -> std.Result<bd.p2p.Invite, Parting> need
 /// Prefer a normal outbound connection. Only if the host cannot take one over IPv4 do we ask
 /// this router for a lease, for the host to connect to. Both NATs may also open for each other.
 priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book: Book, room: bd.code.Room, raw: [u8], invite: bd.p2p.Invite,
-    n: bd.native.Network, local: std.sys.SocketAddr, mut gateway: bd.gateway.Client) -> std.Result<(Meeting, bd.crypt.Answer, bd.crypt.Keys), Parting> needs { bd.native.System, std.sys.Dns } {
+    n: bd.native.Network, local: std.sys.SocketAddr, mut gateway: bd.gateway.Client, mut sides: Sides) -> std.Result<(Meeting, bd.crypt.Answer, bd.crypt.Keys), Parting> needs { bd.native.System, std.sys.Dns } {
     let wall = bd.p2p.now_s()
     if invite.expires <= wall { return .Err(expired()) }
     let until_us = bd.link.now_us() + std.num.min(invite.expires - wall, bd.p2p.LIFETIME_S) * 1_000_000
@@ -663,6 +686,7 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
             mine.nat = stun.address()
         }
     }
+    sides = Sides { main: local.with_port(port), other: if local is .V4 { .. } { mine.six } else { .None }, lease: if gateway.mapped() is .Some(at) { .Some((n, at)) } else { .None } }
     let secret = bd.crypt.random32() catch { _ => return .Err(Parting { title: "Couldn’t answer the host" }) }
     let .Some((reply, path)) = invite.reply(raw, mine, secret) else { return .Err(no_address()) }
     if room.answer(bd.code.Reply { name: book.name.clone(), reply }) is .Some(why) { return .Err(no_room(why, room.server)) }
@@ -687,10 +711,7 @@ priv fn meet(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, book
     }
     // Do not leave the owner with a question about someone who is not there any more.
     if out.is_err() && !gone.load(.Acquire) { room.close() }
-    if out is .Ok((m, _, _)) {
-        sock.keep(mut ears, m.peer)
-        if m.peer is .V6 { .. } { gateway.stop() }
-    }
+    if out is .Ok((m, _, _)) { sides.keep(mut sock, mut ears, mut gateway, m.peer) }
     move out
 }
 
@@ -734,7 +755,7 @@ priv fn await_host(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, pa
             relay.hear(from, packet, now)
             if heard.contains(from) {
                 let (answer, keys) = bd.crypt.finish(offer, packet, .Some(path.veil())) catch { _ => continue }
-                return .Ok((Meeting { path: path.clone(), peer: from, identity: invite.identity, expires: invite.expires, until_us }, move answer, move keys))
+                return .Ok((Meeting { path: path.clone(), peer: from, identity: invite.identity, expires: invite.expires, until_us, key: key.clone() }, move answer, move keys))
             }
             if heard.len() < HEARD_MAX && path.heard(.Host, from, packet) {
                 heard.push(from)
@@ -747,6 +768,61 @@ priv fn await_host(seat: Seat, sock: bd.link.Sockets, mut ears: bd.link.Ears, pa
         }
     }
     .Err(Parting { title: "Cancelled" })
+}
+
+/// Finds the host again after the connection to it at `peer` was lost, and changes that to where it answers. The code is
+/// used up by now, but the two still have the key and the routes that it led to. That may be over IPv6 after a visit over
+/// IPv4, or the other way round. Nothing after `end_us` or `stop`.
+priv fn meet_again(seat: Seat, mut sock: bd.link.Sockets, mut ears: bd.link.Ears, m: Meeting, mut sides: Sides, mut peer: std.sys.SocketAddr, mut gateway: bd.gateway.Client, end_us: u64)
+    -> Option<(bd.crypt.Answer, bd.crypt.Keys)> needs { bd.native.System } {
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    let offer = bd.crypt.offer() catch { _ => return .None }
+    m.path.stamp(mut offer)
+    // The hello also opens the routers on this side, so no other checks are needed.
+    let places = m.path.places(peer)
+    let known = places.len()
+    let relay = bd.relay.Client {}
+    if m.path.routes.relay is .Some(at) {
+        relay.start(at, m.key, m.path.secret(), bd.link.now_us())
+        places.push(at)
+        known += 1
+    }
+    let hello_us: u64 = 0
+    while !seat.stop.load(.Acquire) {
+        let now = bd.link.now_us()
+        if now >= end_us { return .None }
+        gateway.revive(now)
+        gateway.tick(now)
+        relay.tick(now) { to, p => sock.reach(to, p) }
+        if now >= hello_us {
+            hello_us = now + 500_000
+            // Without a network its address may be gone for now.
+            if sides.other is .Some(before) && sock.reopen(mut ears, before) is .Some(at) {
+                sides.other = .Some(at)
+                if at is .V4 { .. } && sides.lease is .Some((n, last)) { gateway.resume(n, at.port(), last) }
+            }
+            for to in places { sock.reach(to, offer.packet) }
+        }
+        ears.wait(50)
+        let v6 = sides.main is .V4 { .. }
+        for i in 0..128u64 {
+            let got = if i < 64 { bd.link.receive(sock.main, mut packet) } else { sock.receive_invited(v6, mut packet) }
+            let .Some(from) = got else { continue }
+            relay.hear(from, packet, now)
+            if places.contains(from) {
+                let met = bd.crypt.finish(offer, packet, .Some(m.path.veil())) catch { _ => continue }
+                peer = from
+                sides.keep(mut sock, mut ears, mut gateway, from)
+                return .Some(move met)
+            }
+            // Its NAT may show another port by now.
+            if places.len() < known + HEARD_MAX && m.path.heard(.Host, from, packet) {
+                places.push(from)
+                hello_us = 0
+            }
+        }
+    }
+    .None
 }
 
 /// The whole visit. Answers why it ended, or nothing when the person left.
@@ -782,9 +858,10 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     let gateway = bd.gateway.Client {}
     defer gateway.close()
     let meeting: Option<Meeting> = .None
+    let sides = Sides { main: local }
     let greeting: Option<(bd.crypt.Answer, bd.crypt.Keys)> = .None
     let to = if request is .Some((room, raw, invite)) {
-        match meet(seat, mut sock, mut ears, book, room, raw, invite, n, local, mut gateway) {
+        match meet(seat, mut sock, mut ears, book, room, raw, invite, n, local, mut gateway, mut sides) {
             .Err(e) => return .Some(e)
             .Ok((m, answer, keys)) => {
                 let peer = m.peer
@@ -813,15 +890,18 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     let farewell: Option<Parting> = .None
     while !seat.stop.load(.Acquire) {
         seat.at(if until.is_some() { .Reconnecting } else { .Reaching })
-        let .Some((answer, keys)) = (if meeting.is_some() { greeting.take() } else { greet(seat.stop, sock, mut ears, to, until ?? std.u64.MAX) }) else {
+        let greeted_by: Option<(bd.crypt.Answer, bd.crypt.Keys)> = if meeting is .Some(m) {
+            if until is .Some(end) { meet_again(seat, mut sock, mut ears, m, mut sides, mut to, mut gateway, end) } else { greeting.take() }
+        } else { greet(seat.stop, sock, mut ears, to, until ?? std.u64.MAX) }
+        let .Some((answer, keys)) = move greeted_by else {
             if seat.stop.load(.Acquire) { return .None }
-            if meeting.is_some() { return .Some(Parting { title: "No answer from the host", text: bd.p2p.UNREACHABLE }) }
+            if meeting.is_some() && until.is_none() { return .Some(Parting { title: "No answer from the host", text: bd.p2p.UNREACHABLE }) }
             if until is .Some(end) {
                 if !seat.rest(tries, end) { return if seat.stop.load(.Acquire) { .None } else { .Some(gave_up(seat.look())) } }
                 farewell = .None
                 tries += 1
                 // It may have another address by now, or this computer another network.
-                to = resolve(o.to) ?? to
+                if meeting.is_none() { to = resolve(o.to) ?? to }
                 continue
             }
             return .Some(Parting {
@@ -832,7 +912,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         // It answers right away, so it was never gone.
         if farewell.is_some() { return farewell }
         if meeting is .Some(m) {
-            if m.expired() { return .Some(expired()) }
+            if until.is_none() && m.expired() { return .Some(expired()) }
             if !matches_invite(m.identity, answer) {
                 return .Some(Parting { title: "Host verification failed", text: "The computer that answered is not the one that made the code." })
             }
@@ -920,7 +1000,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         // That size was chosen for the first display.
         let recall = if asked.display == 0 { last.size } else { bd.wire.Size {} }
         let invited_from: Option<std.sys.SocketAddr> = if meeting.is_some() { .Some(to) } else { .None }
-        let relayed = if meeting is .Some(m) { m.path.routes.relay == .Some(m.peer) } else { false }
+        let relayed = if meeting is .Some(m) { m.path.routes.relay == .Some(to) } else { false }
         let s = Session { session: answer.session, relayed, tailnet: bd.tailnet.has(to), invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall, takes_back: kept }
         let end_us = until ?? std.u64.MAX
         while s.phase is .Waiting && !seat.stop.load(.Acquire) && bd.link.now_us() < end_us && s.step(seat, book, sock, mut ears) {}
@@ -1001,8 +1081,8 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         let restarts = seat.restarts()
         // Some say goodbye before they restart.
         let gone = if s.is_lost() { s.takes_back || restarts } else { restarts && s.phase is .Over(.HostEnded) }
-        // A code is only good for one connection.
-        if gone && !seat.stop.load(.Acquire) && meeting.is_none() && !o.once {
+        // After a restart that computer no longer knows who came with a code.
+        if gone && !seat.stop.load(.Acquire) && !(restarts && meeting.is_some()) && !o.once {
             seat.hold(restarts)
             cut = true
             until = .Some(bd.link.now_us() + if restarts { RESTART_US } else { RETURN_US })
@@ -1050,15 +1130,16 @@ priv fn still_fits(r: Return, a: bd.crypt.Answer) -> bool {
 /// How long to wait before the next try, after `tries` of them.
 priv fn pause_us(tries: u64) -> u64 { 1_000_000 << std.num.min(tries, 2) }
 
-/// Waits before the next try. Answers whether there should be one.
+/// Waits before the next try, and less than usual if there is little time left for it. Answers whether there should be one.
 priv fn Seat.rest(seat: Seat, tries: u64, until_us: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
-    let next_us = bd.link.now_us() + pause_us(tries)
-    if next_us >= until_us { return false }
+    let now = bd.link.now_us()
+    if now >= until_us { return false }
+    let next_us = now + std.num.min(pause_us(tries), (until_us - now) / 2)
     while bd.link.now_us() < next_us {
         if seat.stop.load(.Acquire) { return false }
         std.tasks.sleep(std.time.millis(50)) catch { _ => return false }
     }
-    !seat.stop.load(.Acquire)
+    !seat.stop.load(.Acquire) && bd.link.now_us() < until_us
 }
 
 /// Leaves the last picture there, and nothing that still acts on the other computer.
@@ -1092,7 +1173,7 @@ priv fn Seat.drain(seat: Seat) -> Option<Vec<bd.wire.Msg>> needs { bd.native.Nat
 
 priv fn lost(host: str, text: str = "") -> Parting { Parting { title: "The connection to $host was lost", text: text.clone() } }
 priv fn gave_up(f: Face) -> Parting {
-    if !f.restarting { return lost(f.host, "It did not come back within a minute.") }
+    if !f.restarting { return lost(f.host, "It did not come back within five minutes.") }
     Parting { title: "${f.host} has not come back yet", text: "It was restarted from here five minutes ago. Someone may have to sign in there first." }
 }
 priv fn not_back(host: str) -> Parting { lost(host, "$host does not go on with this visit. You can start a new one.") }

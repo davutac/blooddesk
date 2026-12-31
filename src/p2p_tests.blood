@@ -113,9 +113,9 @@ test "the owner lets the visitor in and cancelling revokes all proofs" {
         assert !h.hello(actual, another.packet, 100, 100)
         assert h.hello(actual, hello.packet, 110, 100)
         // Only one of the routes may work both ways, so she may try them all.
-        assert h.hello(AWAY, hello.packet, 120, 100) && h.veil() == .Some(p.veil())
+        assert h.hello(AWAY, hello.packet, 120, 100) && (if h.way() is .Some(way) { way.veil() == p.veil() } else { false })
         h.stop()
-        assert h.status is .Idle && h.path.is_none() && h.veil().is_none() && h.invite.is_empty() && !h.active()
+        assert h.status is .Idle && h.way().is_none() && h.invite.is_empty() && !h.active()
         assert !h.ask("Ann", reply)
         h.allow(130, 100)
         assert !h.hello(actual, hello.packet, 140, 100)
@@ -282,6 +282,9 @@ test "a relay comes last, and only if both sides know the same one" {
         assert h.relay(DIRECT_US + 20) == .Some((server, p.secret())) && p.secret() != Path { routes: Routes {}, key: [1; 32] }.secret()
         h.tick(30, 100) { _to, _b => assert false }
         h.tick(DIRECT_US, 100) { _to, _b => assert false }
+        // Until it has this computer in the visit, anything that goes there would keep an earlier one alive.
+        h.tick(DIRECT_US + 20, 100) { _to, _b => assert false }
+        h.joined = true
         let tried: u64 = 0
         h.tick(DIRECT_US + 300_000, 100) { to, b => assert to == server && p.heard(.Host, server, b); tried += 1 }
         assert tried == 1

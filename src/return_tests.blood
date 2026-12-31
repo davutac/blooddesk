@@ -312,6 +312,30 @@ test "only the same computer that asks for the same thing gets what was good for
     assert !still_fits(r, a)
 }
 
+@tag("video")
+test "the tries to go on last until the five minutes are over" {
+    let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
+    defer std.sync.Shared.release_mutex<Routers>(move routers)
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let (handle, clock) = (cut.share(), routers.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Cable(move handle), Later(move clock), std.sys.MemFs } {
+            visiting(settings()?, .None, 0) { desk, seat =>
+                pull(cut, .All)
+                std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| { st.ahead_us += 9_000_000 })
+                // The viewer cannot have noticed any earlier.
+                let start = bd.link.now_us()
+                if !both_lost(desk, seat) { return "nobody noticed" }
+                std.sync.Shared.with_mutex<Routers, ()>(routers, |mut st: Routers| { st.ahead_us += 294_500_000 })
+                if !(within(8_000) { seat.look().stage is .Ended { .. } }) { return "it goes on" }
+                let took = bd.link.now_us() - start
+                if took < 299_950_000 { "it gave up after $took us" } else { "" }
+            }
+        }
+    }
+}
+
 test "the tries to go on get further apart, but not much" {
     assert [pause_us(n) for n in [0u64, 1, 2, 3, 60]] == [1_000_000, 2_000_000, 4_000_000, 4_000_000, 4_000_000]
 }

@@ -23,8 +23,14 @@ const MANNERS_US: u64 = 3_000_000
 const HICCUP_US: u64 = 1_500_000
 /// How long someone whose connection was lost can come back without the password. A little longer than
 /// viewers try, because the two do not notice at the same time.
-const ABSENT_US: u64 = 90_000_000
+const ABSENT_US: u64 = 330_000_000
 const ABSENT_MAX: u64 = 16
+const NO_ROUTE: str = "No internet route. Check your network and try again."
+/// Between calls to someone who came with a code and lost the connection. NATs forget a way after half a minute or more.
+const CALL_EVERY_US: u64 = 1_000_000
+/// How long one of several who lost the connection has the relay. It does not let this computer change to another visitor
+/// before the last one has been silent for ten seconds.
+const RELAY_TURN_US: u64 = 15_000_000
 const KEEPERS_MAX: u64 = 4
 /// The owner's window hears at least this often from the BloodDesk in the background.
 const TELL_EVERY_US: u64 = 2_000_000
@@ -289,6 +295,13 @@ priv struct Secret {
     key: [u8; 32]
 }
 
+/// What someone who came with a code shares with this computer until their visit is over.
+priv struct Passage {
+    path: bd.p2p.Path
+    /// As `Server.server_key` was then.
+    server_key: str
+}
+
 /// Someone who has said hello. Only the password message is accepted from here.
 priv struct Caller {
     client: u32
@@ -302,6 +315,10 @@ priv struct Caller {
     secret: Secret
     /// The number of the interface their hello came in on.
     through: u32 = 0
+    /// Only with a code.
+    passage: Option<Passage> = .None
+    /// They came with a code earlier, and may only go on with this visit. The invitation there is now is not theirs.
+    goes_on: Option<u32> = .None
     reply: std.bytes.Bytes
     until_us: u64
     /// Was told to go. Stays only until that message is acknowledged.
@@ -378,6 +395,7 @@ priv struct Guest {
     home: str
     /// Internet visits stay on their authenticated endpoint and separate socket.
     invited_from: Option<std.sys.SocketAddr> = .None
+    passage: Option<Passage> = .None
     /// What the owner lets them do, and what they want to.
     allow: u8
     uses: u8 = bd.wire.ALLOW_ALL
@@ -432,16 +450,37 @@ priv struct Absent {
     allow: u8
     screens: bd.config.Screens
     until_us: u64 = 0
+    /// Only of someone who came with a code: where they were last, and how they get back.
+    at: Option<std.sys.SocketAddr> = .None
+    passage: Option<Passage> = .None
+    call_us: u64 = 0
+    /// Not in use before `relay_us`, because a direct way is better.
+    relay: bd.relay.Client = bd.relay.Client {}
+    relay_us: u64 = 0
+    /// When they last had their turn there.
+    tried_us: u64 = 0
+}
+
+/// The visit that has the relay at `at`, and until when others who lost the connection have to wait.
+@derive(Copy)
+priv struct Turn {
+    at: std.sys.SocketAddr
+    visit: u32
+    until_us: u64
 }
 
 /// Whether this one is good for `c`, who has to show nothing else then. A password that the owner chose must
-/// still be the same one.
+/// still be the same one. Whoever came with a code comes back to that visit in the same way, and nobody else does.
 priv fn Absent.fits(a: Absent, c: Caller, proof: [u8]) -> bool needs { bd.native.Native } {
+    if a.passage.is_some() != c.link.invited || (c.goes_on ?? a.visit) != a.visit { return false }
     a.lock == c.lock && (!(a.lock is .Chosen) || a.key == c.secret.key) && bd.awslc.same(proof, bd.crypt.prove(a.again, c.binding))
 }
 
 priv fn Guest.absent(g: Guest) -> Absent {
-    Absent { visit: g.visit, lock: g.lock, again: g.again, key: g.key, id: g.id.clone(), allow: g.allow, screens: g.screens.clone() }
+    Absent {
+        visit: g.visit, lock: g.lock, again: g.again, key: g.key, id: g.id.clone(), allow: g.allow, screens: g.screens.clone()
+        at: g.invited_from, passage: g.passage.clone()
+    }
 }
 
 /// What all guests share.
@@ -495,6 +534,8 @@ priv struct Server {
     /// It is time for a new one, which `renew` makes. Unlike `Desk.rotate` this shuts out nobody who may come back.
     turn: bool = false
     absent: Vec<Absent> = []
+    /// Which of those has a relay.
+    turns: Vec<Turn> = []
     invitation: bd.p2p.Host = bd.p2p.Host {}
     /// The server of that invitation, whatever the owner changes in the meantime.
     exchange: str = ""
@@ -865,6 +906,7 @@ priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from:
             s.relay.hear(from, packet, bd.link.now_us())
             s.invitation.hear(from, packet, bd.link.now_us(), bd.p2p.now_s()) { to, p => sock.send(true, to, p) }
         }
+        for a in mut s.absent { a.relay.hear(from, packet, bd.link.now_us()) }
         return
     }
     if packet[0] == bd.wire.P_HELLO {
@@ -895,7 +937,19 @@ priv fn Server.guest_of(s: Server, session: u32) -> Option<u64> { s.guests.find_
 priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: std.sys.SocketAddr, packet: [u8], invited: bool, through: u32) needs { bd.native.System } {
     let client = bd.crypt.hello_client(packet) catch { _ => return }
     let now = bd.link.now_us()
-    if invited && !s.invitation.hello(from, packet, now, bd.p2p.now_s()) { return }
+    let passage: Option<Passage> = .None
+    let goes_on: Option<u32> = .None
+    if invited {
+        if s.invitation.hello(from, packet, now, bd.p2p.now_s()) {
+            passage = .Some(Passage { path: s.invitation.way() ?? return, server_key: s.server_key.clone() })
+        } else {
+            let (visit, theirs) = s.passage_of(from, packet) ?? return
+            // An answer would keep the relay from whoever has it now.
+            if theirs.path.routes.relay == .Some(from) && !s.may_relay(from, visit, now) { return }
+            goes_on = .Some(visit)
+            passage = .Some(theirs)
+        }
+    }
     let sharing = desk.config.with { c => c.sharing }
     // The owner's window has to get through to turn it on again.
     if !sharing && (invited || !is_ours(from)) { return }
@@ -916,7 +970,7 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
         session, identity: s.me.public, salt: secret.salt, mem_kib: bd.crypt.KDF_MEM_KIB
         iterations: bd.crypt.KDF_ITERATIONS, lock, name: s.name.clone()
     }
-    let veil: Option<[u8; 32]> = if invited { .Some(s.invitation.veil() ?? return) } else { .None }
+    let veil: Option<[u8; 32]> = if passage is .Some(p) { .Some(p.path.veil()) } else { .None }
     let (reply, keys) = bd.crypt.accept(packet, s.me, a, veil) catch { _ => return }
     sock.send(invited, from, reply)
     if s.callers.len() >= CALLERS_MAX { let _ = s.callers.try_remove(0) }
@@ -926,10 +980,21 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
         link: bd.link.Link { session, peer: from, invited, sealer: move sealer }
         opener: move opener
         inbox: bd.channel.Inbox { limit: STRANGER_MSG_MAX }
-        binding, again, lock, secret, through
+        binding, again, lock, secret, through, passage, goes_on
         reply: move reply
         until_us: now + PATIENCE_US
     })
+}
+
+/// Which visit with a code this hello is from. Its connection was lost, though that may not have been noticed here yet.
+pub fn Server.passage_of(s: Server, from: std.sys.SocketAddr, packet: [u8]) -> Option<(u32, Passage)> needs { bd.native.Native } {
+    for g in s.guests {
+        if g.may_return && g.passage is .Some(p) && p.path.valid_hello(from, packet) { return .Some((g.visit, p.clone())) }
+    }
+    for a in s.absent {
+        if a.passage is .Some(p) && p.path.valid_hello(from, packet) { return .Some((a.visit, p.clone())) }
+    }
+    .None
 }
 
 /// What someone from there has to show right now, and what that is checked against. Their hello came in on `through`.
@@ -986,7 +1051,7 @@ priv fn Server.on_caller(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u6
 
 priv fn Server.cancel_invite(mut s: Server, why: str = "") {
     s.invitation.stop(why)
-    s.callers.retain { c => !c.link.invited || c.done }
+    s.callers.retain { c => !c.link.invited || c.done || c.goes_on.is_some() }
 }
 
 /// The message of a caller who wants to come in.
@@ -1033,7 +1098,7 @@ priv fn Server.hear(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
 priv fn Server.opens(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, proof: [u8], decodes: u32, want: bd.wire.Want, since_us: u64) -> Way needs { bd.native.System } {
     if s.home is .Some(dir) { desk.read_again(dir) }
     if !desk.config.with({ c => c.sharing }) { return .Out }
-    if s.callers[i].link.invited && !(s.invitation.active() && s.invitation.fresh(bd.link.now_us(), bd.p2p.now_s())) { return .Out }
+    if s.callers[i].link.invited && s.callers[i].goes_on.is_none() && !(s.invitation.active() && s.invitation.fresh(bd.link.now_us(), bd.p2p.now_s())) { return .Out }
     let visit: Option<u32> = if s.returns(i, proof) is .Some(b) { .Some(b.visit) } else { .None }
     let refusal = s.judge(desk, i, proof, decodes, visit)
     // Only for someone who may come in otherwise. It can also change the answer.
@@ -1251,11 +1316,11 @@ priv fn Server.tell_keepers(mut s: Server, desk: Desk, sock: bd.link.Sockets) ne
 
 /// Whose visit this caller goes on with after the connection was lost, if they prove that it was theirs. That
 /// may be before anyone here has noticed.
-priv fn Server.returns(s: Server, i: u64, proof: [u8]) -> Option<Absent> needs { bd.native.Native, std.sys.Clock } {
+pub fn Server.returns(s: Server, i: u64, proof: [u8]) -> Option<Absent> needs { bd.native.Native, std.sys.Clock } {
     let c: view Caller = s.callers[i]
-    if c.link.invited || proof.is_empty() { return .None }
+    if proof.is_empty() { return .None }
     for g in s.guests {
-        if g.may_return && g.invited_from.is_none() && g.absent().fits(c, proof) { return .Some(g.absent()) }
+        if g.may_return && g.absent().fits(c, proof) { return .Some(g.absent()) }
     }
     let now = bd.link.now_us()
     for a in s.absent {
@@ -1265,10 +1330,10 @@ priv fn Server.returns(s: Server, i: u64, proof: [u8]) -> Option<Absent> needs {
 }
 
 /// Why this caller may not come in, if so. `back` is the visit of someone who `returns`, and needs no password.
-priv fn Server.judge(s: Server, desk: Desk, i: u64, proof: [u8], decodes: u32, back: Option<u32>) -> Option<bd.wire.Refusal> needs { bd.native.System } {
+pub fn Server.judge(s: Server, desk: Desk, i: u64, proof: [u8], decodes: u32, back: Option<u32>) -> Option<bd.wire.Refusal> needs { bd.native.System } {
     let c: view Caller = s.callers[i]
     // Nobody has to prove anything here, except that a visit still goes on. This one does not.
-    if c.lock is .Open && back.is_none() && !proof.is_empty() { return .Some(.WrongPassword) }
+    if c.lock is .Open && back.is_none() && (!proof.is_empty() || c.goes_on.is_some()) { return .Some(.WrongPassword) }
     if !(c.lock is .Open) && back.is_none() {
         if s.guard.is_locked(c.link.peer.ip().text(), bd.link.now_us()) { return .Some(.LockedOut) }
         if !bd.awslc.same(proof, bd.crypt.prove(c.secret.key, c.binding)) { return .Some(.WrongPassword) }
@@ -1294,7 +1359,7 @@ priv fn Server.refuse(mut s: Server, sock: bd.link.Sockets, i: u64, why: bd.wire
         left = tries
         if rotate { s.turn = true }
     }
-    if s.callers[i].link.invited { s.invitation.stop() }
+    if s.callers[i].link.invited && s.callers[i].goes_on.is_none() { s.invitation.stop() }
     s.callers[i].done = true
     s.callers[i].until_us = now + FAREWELL_US
     s.callers[i].link.tell(sock, .Refused { why, tries_left: left.to_u8() })
@@ -1421,10 +1486,10 @@ priv fn Server.restage(mut s: Server, desk: Desk, sock: bd.link.Sockets, all: [b
     moved
 }
 
-priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, knock: Knock, id: str, returned: Option<Absent>) needs { bd.native.System } {
+priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, knock: Knock, id: str, move returned: Option<Absent>) needs { bd.native.System } {
     let (want, decodes) = (knock.want, knock.decodes)
     let .Some(c) = s.callers.try_remove(i) else { return }
-    let Caller { link, opener, inbox, lock, again, secret, .. } = move c
+    let Caller { link, opener, inbox, lock, again, secret, passage, goes_on, .. } = move c
     let back = returned.is_some()
     // The virtual monitor may have come up in the size for someone else who waited. Another one would take seconds.
     let size = s.dawn ?? want
@@ -1433,7 +1498,7 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
     s.dawn = .None
     s.sunrise_us = 0
     let (allow, screens) = desk.config.with { c => (c.allow_for(id), c.screens_for(id)) }
-    let was = returned ?? Absent { visit: link.session, lock, again, key: secret.key, id: id.clone(), allow, screens: screens.clone() }
+    let was = move returned ?? Absent { visit: link.session, lock, again, key: secret.key, id: id.clone(), allow, screens: screens.clone() }
     if back && was.id.is_empty() && !id.is_empty() {
         // Someone who comes back gets nothing that they did not have.
         was = Absent { id: id.clone(), allow: was.allow & allow, screens: was.screens.within(screens), ..was }
@@ -1441,7 +1506,7 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
     let visit = was.visit
     s.absent.retain { a => a.visit != visit }
     let invited_from: Option<std.sys.SocketAddr> = if link.invited { .Some(link.peer) } else { .None }
-    if link.invited { s.invitation.stop() }
+    if link.invited && goes_on.is_none() { s.invitation.stop() }
     let home = link.peer.ip().text()
     // Someone who comes back did not have to know the password.
     if !back { s.guard.right_guess(home) }
@@ -1484,7 +1549,7 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
         l.push(move link)
     }
     s.guests.push(Guest {
-        session, visit, name: bd.wire.printable(knock.name), home: home.clone(), lock, invited_from, blind: closed
+        session, visit, name: bd.wire.printable(knock.name), home: home.clone(), lock, invited_from, passage, blind: closed
         again: was.again, key: was.key, id: was.id.clone(), allow: was.allow
         screens: was.screens.clone(), count, at: want.display
         opener: move opener
@@ -2095,9 +2160,7 @@ priv fn Server.review(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64) 
     s.let_go(i, lost)
     desk.on_link(session) { mut l =>
         l.gets = gets
-        // A code is only good for one connection.
-        let more = if l.invited { bd.wire.CAN_POINT } else { bd.wire.CAN_POINT | bd.wire.CAN_RETURN }
-        if news { l.tell(sock, .Allowed(may | more)) }
+        if news { l.tell(sock, .Allowed(may | bd.wire.CAN_POINT | bd.wire.CAN_RETURN)) }
     }
     true
 }
@@ -2210,19 +2273,30 @@ priv fn open_internet(sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys
     .Some(move internet)
 }
 
+/// Whether there is a socket for IPv6, or one for IPv4, at an address that this computer still has.
+priv fn Internet.is_there(i: Internet, v6: bool, n: bd.native.Network) -> bool {
+    if v6 { i.six != 0 && n.ipv6 == i.network.ipv6 } else { i.four != 0 && n.ipv4 == i.network.ipv4 }
+}
+
+/// Whether somebody who came with a code lost the connection and may come back.
+priv fn Server.is_awaited(s: Server) -> bool { s.absent.any({ a => a.at.is_some() }) }
+
 /// Whether somebody who came with a code is on the socket for IPv6, or on the one for IPv4.
 priv fn Server.is_reached(s: Server, v6: bool) -> bool {
     s.guests.any({ g => g.invited_from is .Some(at) && (at is .V6 { .. }) == v6 }) || s.callers.any({ c => c.link.invited && (c.link.peer is .V6 { .. }) == v6 })
 }
 
 /// Makes what is left of an earlier invitation good for the next one. A socket that nobody is on starts over, with the
-/// address that this computer has now. Whoever is on one keeps it.
+/// address that this computer has now. Whoever is on one keeps both: if they lose the connection, they may come back on the
+/// other one.
 priv fn Server.reopen_internet(s: Server, sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys.Ipv4Addr, mut gateway: bd.gateway.Client, old: Internet)
     -> Option<Internet> needs { bd.native.System } {
     let n = bd.native.Routes.primary()
-    let (four, six) = (s.is_reached(false), s.is_reached(true))
-    // The router opens a port for one socket at one address, and never again once that has failed.
-    if !four || gateway.lost() || (n.ipv4, n.gateway) != (old.network.ipv4, old.network.gateway) { gateway.stop() }
+    let reached = (s.is_reached(false), s.is_reached(true))
+    let kept = reached.0 || reached.1 || s.is_awaited()
+    let (four, six) = (reached.0 || kept && old.is_there(false, n), reached.1 || kept && old.is_there(true, n))
+    // The router opens a port for one socket at one address. Once that has failed, it takes another request.
+    if !four || (n.ipv4, n.gateway) != (old.network.ipv4, old.network.gateway) { gateway.stop() } else if gateway.failed() { gateway.release() } else { gateway.check() }
     if !four { sock.stop_extra(mut ears, false) }
     if !six { sock.stop_extra(mut ears, true) }
     // One that was left out the last time is still where it was.
@@ -2249,6 +2323,63 @@ priv fn Server.tick_stun(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: In
     s.stun.tick(now) { to, p => sock.send(true, to, p) }
 }
 
+/// Whether the relay at `at` is not for someone other than `visit` right now.
+pub fn Server.may_relay(s: Server, at: std.sys.SocketAddr, visit: u32, now: u64) -> bool needs { bd.native.Native } {
+    !s.is_relay_busy(at, visit, now) && !s.turns.any({ t => t.at == at && t.visit != visit })
+}
+
+/// Whether someone other than `visit` is on that relay, or on their way there with a new code.
+priv fn Server.is_relay_busy(s: Server, at: std.sys.SocketAddr, visit: u32, now: u64) -> bool needs { bd.native.Native } {
+    s.invitation.relay(now) is .Some((theirs, _)) && theirs == at || s.guests.any({ g => g.invited_from == .Some(at) && g.visit != visit })
+}
+
+/// Decides who of those who lost the connection has the relay, which can only carry one visitor to this computer. Whoever
+/// is there or on their way there with a new code goes first. The others may never come back, so each only gets a while.
+/// Visits may be from the time of different servers, and then they do not wait for each other.
+pub fn Server.take_turns(mut s: Server, now: u64) needs { bd.native.Native } {
+    let relays: Vec<std.sys.SocketAddr> = []
+    for a in s.absent {
+        if a.passage is .Some(p) && p.path.routes.relay is .Some(at) && !relays.contains(at) { relays.push(at) }
+    }
+    let turns: Vec<Turn> = []
+    for at in relays {
+        let next: Option<(u64, u32)> = .None
+        let held: Option<Turn> = .None
+        for a in s.absent {
+            let .Some(p) = a.passage else { continue }
+            if p.path.routes.relay != .Some(at) || now < a.relay_us || s.is_relay_busy(at, a.visit, now) { continue }
+            for t in s.turns { if t.at == at && t.visit == a.visit && now < t.until_us { held = .Some(t) } }
+            // Someone who was there before most likely needs it, and does not have to wait the first time.
+            let since = if a.tried_us == 0 && a.at == .Some(at) { 0 } else { a.tried_us + 1 }
+            if next is .Some((least, _)) && least <= since { continue }
+            next = .Some((since, a.visit))
+        }
+        let .Some((since, visit)) = next else { continue }
+        if held is .Some(t) && since != 0 { turns.push(t); continue }
+        turns.push(Turn { at, visit, until_us: now + RELAY_TURN_US })
+        for a in mut s.absent {
+            if a.visit == visit { a.tried_us = now }
+        }
+    }
+    s.turns = move turns
+}
+
+/// Calls those who came with a code and lost the connection, so that the routers in between let them back in.
+priv fn Server.call_back(mut s: Server, sock: bd.link.Sockets, now: u64) needs { bd.native.System } {
+    s.take_turns(now)
+    let visits = [t.visit for t in s.turns]
+    for a in mut s.absent {
+        let (.Some(p), .Some(at)) = (a.passage.clone(), a.at) else { continue }
+        if visits.contains(a.visit) && p.path.routes.relay is .Some(to) {
+            if a.relay.is_idle() { a.relay.start(to, p.server_key, p.path.secret(), now) }
+            a.relay.tick(now) { to, packet => sock.send(true, to, packet) }
+        } else { a.relay.stop() }
+        if now < a.call_us { continue }
+        a.call_us = now + CALL_EVERY_US
+        for to in p.path.places(at) { sock.send(true, to, p.path.probe(.Host)) }
+    }
+}
+
 /// Keep the internet listener open only for an outstanding invite or its visitors. The main
 /// listener never participates, even when both kinds of visit are in progress.
 priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut ears: bd.link.Ears, ip: std.sys.Ipv4Addr, mut gateway: bd.gateway.Client) needs { bd.native.System } {
@@ -2257,18 +2388,28 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
     if s.invitation.active() && (if before is .Some(i) { i.left } else { true }) {
         // What the NAT showed for the last socket says nothing about a new one.
         s.stun.stop()
-        if before is .Some(i) {
+        let n = bd.native.Routes.primary()
+        if n.ipv4 == 0 && bd.gateway.direct6(n, 1024).is_none() {
+            // There may be a network again in a moment, and then someone may still come back.
+            s.invitation.stop(NO_ROUTE)
+        } else if before is .Some(i) {
+            // Nobody comes back to an address that this computer no longer has, or keeps others out because of it.
+            let left = i.is_there(false, n) || i.is_there(true, n)
+            s.absent.retain { a => a.at.is_none() || left }
             // Without a way in for others, it is still there for whoever has one.
             s.internet = .Some(s.reopen_internet(sock, mut ears, ip, mut gateway, i) ?? i)
             if s.internet is .Some(now) && now.left { s.invitation.stop(bd.p2p.OCCUPIED) }
         } else {
-            s.internet = open_internet(sock, mut ears, ip, mut gateway, bd.native.Routes.primary(), (false, false))
-            if s.internet.is_none() { s.invitation.stop("No internet route. Check your network and try again.") }
+            s.internet = open_internet(sock, mut ears, ip, mut gateway, n, (false, false))
+            if s.internet.is_none() { s.invitation.stop(NO_ROUTE) }
         }
     }
     let now = bd.link.now_us()
     if s.internet is .Some(route) {
         let i = route
+        s.call_back(sock, now)
+        // Also for someone who was on IPv6 last. They try both.
+        if s.is_awaited() { gateway.revive(now) }
         gateway.tick(now)
         s.tick_stun(desk, sock, i, now)
         if s.invitation.active() && now >= i.check_us {
@@ -2298,11 +2439,15 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
         if s.relay.is_idle() { s.relay.start(at, s.server_key, secret, now) }
         s.relay.tick(now) { to, p => sock.send(true, to, p) }
         s.invitation.refused = s.relay.refused
+        s.invitation.joined = s.relay.joined
     } else { s.relay.stop() }
     s.sort_mail(desk, now)
     if s.internet.is_some() && !s.invitation.active() {
-        s.callers.retain { c => !c.link.invited || c.done }
-        if !s.guests.any({ g => g.invited_from.is_some() }) && !s.callers.any({ c => c.link.invited }) {
+        // A late hello from someone who is in, or was, is no reason to stay open.
+        let visits = [g.visit for g in s.guests]
+        for a in s.absent { visits.push(a.visit) }
+        s.callers.retain { c => !c.link.invited || c.done || c.goes_on is .Some(visit) && visits.contains(visit) }
+        if !s.is_reached(false) && !s.is_reached(true) && !s.is_awaited() {
             gateway.stop()
             sock.stop_listening(mut ears)
             s.internet = .None
@@ -2426,7 +2571,7 @@ priv fn Server.end(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, why
     s.point(i, bd.native.POINT_GONE)
     let .Some(g) = s.guests.try_remove(i) else { return }
     let absent = g.absent()
-    let may_return = g.may_return && g.invited_from.is_none()
+    let may_return = g.may_return
     let Guest { session, visit, name, opener, inbox, lock, .. } = move g
     let taken = desk.links.with { mut l =>
         if l.find_index({ x => x.session == session }) is .Some(at) { l.try_remove(at) } else { Option<bd.link.Link>.None }
@@ -2451,7 +2596,8 @@ priv fn Server.end(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, why
     if lock is .Rotating { s.turn = true }
     if why is .Some(.Lost) && may_return {
         if s.absent.len() >= ABSENT_MAX { let _ = s.absent.try_remove(0) }
-        s.absent.push(Absent { until_us: bd.link.now_us() + ABSENT_US, ..absent })
+        let now = bd.link.now_us()
+        s.absent.push(Absent { until_us: now + ABSENT_US, relay_us: now + bd.p2p.DIRECT_US, ..absent })
     }
     let .Some(link) = move taken else { return }
     let .Some(reason) = why else { return }

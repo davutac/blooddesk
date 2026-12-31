@@ -5,6 +5,7 @@ namespace bd.gateway
 const PORT: u16 = 5351
 const SECONDS: u32 = 120
 const UDP: u8 = 17
+const REVIVE_US: u64 = 5_000_000
 
 pub fn direct4(n: bd.native.Network, port: u16) -> Option<std.sys.SocketAddr> {
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.ipv4), port)
@@ -40,6 +41,12 @@ priv struct Rule {
     /// Even a lost response may have installed a mapping. Remove only our exact UDP port.
     requested: bool = false
     failed: bool = false
+    /// The router said no, rather than nothing.
+    refused: bool = false
+    /// It was asked for the port that it gave before.
+    hinted: bool = false
+    /// Whether it still knows the port is being checked.
+    checking: bool = false
     mapped: Option<std.sys.SocketAddr> = .None
     tries: u64 = 0
     due_us: u64 = 0
@@ -93,6 +100,7 @@ priv fn Rule.granted(mut r: Rule, ip: u32, port: u16, seconds: u32, now: u64) {
         return
     }
     r.mapped = .Some(addr)
+    r.checking = false
     r.public_ip = ip
     r.external = port
     r.end_us = now + seconds.to_u64() * 1_000_000
@@ -116,7 +124,7 @@ priv fn hear(mut r: Rule, from: std.sys.SocketAddr, p: [u8], now: u64) {
                 return
             }
             if p.len() < 24 || p[0] != 2 || p[1] != 0x81 { return }
-            if p[3] != 0 { r.failed = true; return }
+            if p[3] != 0 { r.failed = true; r.refused = true; return }
             if p.len() != 60 || p[24..36] != r.nonce || p[36] != UDP || std.bytes.load_u16_be(p, 40) != r.internal { return }
             if std.bytes.load_u64_be(p, 44) != 0 || std.bytes.load_u32_be(p, 52) != 0xFFFF { r.failed = true; return }
             r.granted(std.bytes.load_u32_be(p, 56), std.bytes.load_u16_be(p, 42), std.bytes.load_u32_be(p, 4), now)
@@ -136,7 +144,7 @@ priv fn hear(mut r: Rule, from: std.sys.SocketAddr, p: [u8], now: u64) {
         }
         .Pmp => {
             if p.len() != 16 || std.bytes.load_u16_be(p, 0) != 0x0081 || std.bytes.load_u16_be(p, 8) != r.internal { return }
-            if std.bytes.load_u16_be(p, 2) != 0 { r.failed = true; return }
+            if std.bytes.load_u16_be(p, 2) != 0 { r.failed = true; r.refused = true; return }
             r.granted(r.public_ip, std.bytes.load_u16_be(p, 10), std.bytes.load_u32_be(p, 12), now)
         }
     }
@@ -145,6 +153,12 @@ priv fn hear(mut r: Rule, from: std.sys.SocketAddr, p: [u8], now: u64) {
 pub struct Client {
     control: Option<std.os.Fd> = .None
     rule: Option<Rule> = .None
+    /// What `start` was given, and where the router mapped that port, if it ever did.
+    wanted: Option<(bd.native.Network, u16)> = .None
+    last: Option<std.sys.SocketAddr> = .None
+    /// The router did not want to map it there again, so the next request leaves that open.
+    anywhere: bool = false
+    revive_us: u64 = 0
 }
 
 pub fn Client.start(mut c: Client, n: bd.native.Network, port: u16) needs { bd.native.System } {
@@ -155,7 +169,18 @@ pub fn Client.start(mut c: Client, n: bd.native.Network, port: u16) needs { bd.n
     let fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.ipv4), 0)) catch { _ => return }
     std.sys.Net.set_nonblocking(fd, true) catch { _ => { std.sys.Net.close_quiet(move fd); return } }
     let router = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(n.gateway), PORT)
-    c.rule = .Some(Rule { local: n.ipv4, router, internal: port, nonce })
+    let rule = Rule { local: n.ipv4, router, internal: port, nonce }
+    if c.wanted is .Some((before, same)) && (before.ipv4, before.gateway, same) == (n.ipv4, n.gateway, port) {
+        // Others know that address, so ask for it again. The router decides.
+        if !c.anywhere && c.last is .Some(.V4 { ip, port: external }) {
+            rule.hinted = true
+            rule.public_ip = ip.bits()
+            rule.external = external
+        }
+    } else { c.last = .None }
+    c.anywhere = false
+    c.rule = .Some(move rule)
+    c.wanted = .Some((n, port))
     match std.mem.replace(mut c.control, .Some(move fd)) {
         .Some(old) => std.sys.Net.close_quiet(move old)
         .None => {}
@@ -167,8 +192,11 @@ pub fn Client.mapped(c: Client) -> Option<std.sys.SocketAddr> {
 }
 
 pub fn Client.pending(c: Client) -> bool {
-    c.rule is .Some(r) && !r.failed && r.mapped.is_none()
+    c.rule is .Some(r) && !r.failed && (r.mapped.is_none() || r.checking)
 }
+
+/// It gave nothing, or no longer does.
+pub fn Client.failed(c: Client) -> bool { c.rule is .Some(r) && r.failed }
 
 pub fn Client.lost(c: Client) -> bool { c.rule is .Some(r) && r.failed && r.mapped.is_some() }
 
@@ -195,10 +223,57 @@ pub fn Client.tick(mut c: Client, now: u64) needs { bd.native.System } {
         if r.requested && r.same_route() { bd.link.transmit(fd, r.router, packet(r, 0)) }
         r.requested = false
     }
+    if r.mapped.is_some() { c.last = r.mapped }
+    let again = r.failed && (r.checking || r.hinted && r.refused && r.mapped.is_none())
+    c.anywhere = again && !r.checking
+    c.rule = .Some(move r)
+    if again && c.wanted is .Some((n, port)) {
+        c.release()
+        c.start(n, port)
+    }
+}
+
+/// Finds out whether the router still knows the port, before anyone else is told of it. It may have restarted, and it is
+/// asked anew in that case. `pending` until that is over.
+pub fn Client.check(mut c: Client) {
+    let .Some(r) = c.rule.take() else { return }
+    if !r.failed && r.mapped.is_some() {
+        r.checking = true
+        r.tries = 0
+        r.due_us = 0
+    }
     c.rule = .Some(move r)
 }
 
+/// Asks for the port once more if the router had mapped it and that is over, as after a restart of the router. The
+/// address may be another one then, so this is not for one that someone still has to be told.
+pub fn Client.revive(mut c: Client, now: u64) needs { bd.native.System } {
+    if c.last.is_none() || now < c.revive_us || c.rule is .Some(r) && !r.failed { return }
+    c.revive_us = now + REVIVE_US
+    let .Some((n, port)) = c.wanted else { return }
+    let current = bd.native.Routes.primary()
+    if (current.ipv4, current.gateway) != (n.ipv4, n.gateway) { return }
+    c.release()
+    c.start(n, port)
+}
+
+/// Has `revive` ask for `port`, until the router maps it. An earlier one was at `last`, which is the best place for it.
+pub fn Client.resume(mut c: Client, n: bd.native.Network, port: u16, last: std.sys.SocketAddr) needs { bd.native.System } {
+    c.stop()
+    c.wanted = .Some((n, port))
+    c.last = .Some(last)
+    c.revive_us = 0
+}
+
 pub fn Client.stop(mut c: Client) needs { bd.native.System } {
+    c.wanted = .None
+    c.last = .None
+    c.anywhere = false
+    c.release()
+}
+
+/// Gives the port back, but `start` and `revive` can ask for the same one again.
+pub fn Client.release(mut c: Client) needs { bd.native.System } {
     let rule = c.rule.take()
     if c.control.take() is .Some(fd) {
         if rule is .Some(r) && r.requested && r.same_route() {

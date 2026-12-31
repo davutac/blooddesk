@@ -120,10 +120,23 @@ priv fn Sockets.extra(s: Sockets, v6: bool) -> view std.sync.Mutex<Option<std.os
 }
 
 pub fn Sockets.listen(s: Sockets, mut e: Ears, at: std.sys.SocketAddr) -> u16 needs { std.sys.Net, std.sys.Poll, bd.native.Native } fails { std.sys.IoError } {
+    s.open_extra(mut e, at.with_port(0))?
+}
+
+/// Opens the socket of a visitor again that `keep` closed, at the port it had if that is still free: routers may still know
+/// that one. Answers where it is, or nothing if it was open or cannot be opened now.
+pub fn Sockets.reopen(s: Sockets, mut e: Ears, at: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Poll, bd.native.Native } {
+    if s.extra(at is .V6 { .. }).with({ slot => slot.is_some() }) { return .None }
+    let port: Option<u16> = (try s.open_extra(mut e, at)).ok()
+    if port.is_none() { port = (try s.open_extra(mut e, at.with_port(0))).ok() }
+    if port is .Some(p) { .Some(at.with_port(p)) } else { .None }
+}
+
+priv fn Sockets.open_extra(s: Sockets, mut e: Ears, at: std.sys.SocketAddr) -> u16 needs { std.sys.Net, std.sys.Poll, bd.native.Native } fails { std.sys.IoError } {
     let v6 = at is .V6 { .. }
     s.extra(v6).with { mut slot =>
         if slot is .Some(fd) { return std.sys.Net.local_port(fd)? }
-        let fd = open_socket(at.with_port(0))?
+        let fd = open_socket(at)?
         errdefer std.sys.Net.close_quiet(move fd)
         let port = std.sys.Net.local_port(fd)?
         let token = std.sys.Token { raw: if v6 { 3 } else { 2 } }
@@ -172,12 +185,10 @@ pub fn Sockets.reach(s: Sockets, to: std.sys.SocketAddr, packet: [u8]) needs { s
 
 /// A visitor goes on with the socket that `peer` answered, and closes the other one.
 pub fn Sockets.keep(mut s: Sockets, mut e: Ears, peer: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll } {
-    if peer is .V6 { .. } {
-        let six = s.six.with { mut slot => slot.take() }
-        if move six is .Some(fd) {
-            let _ = try std.sys.Poll.deregister_fd(mut e.poller, s.main.borrow())
-            std.sys.Net.close_quiet(std.mem.replace(mut s.main, move fd))
-        }
+    let extra = s.extra(peer is .V6 { .. }).with { mut slot => slot.take() }
+    if move extra is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut e.poller, s.main.borrow())
+        std.sys.Net.close_quiet(std.mem.replace(mut s.main, move fd))
     }
     s.stop_listening(mut e)
 }
