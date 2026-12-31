@@ -1933,7 +1933,7 @@ priv fn panel_h(d: bd.app.Drawer) -> f32 {
             if !o.sizes.is_empty() { n += 1 }
             if o.hdr.is_some() { n += 1 }
             let picture = n.to_f32() * (PANEL_ROW + 1.0) - 1.0 + if o.scale >= 10 { PANEL_ROW } else { 0.0 }
-            let control = 3.0 * PANEL_ROW + 2.0
+            let control = 4.0 * PANEL_ROW + 3.0
             let about: f32 = if o.about.is_empty() { 0.0 } else { ABOUT_H }
             return 5.0 * PANEL_PAD + PANEL_ROW + picture + control + WINDOW_H + about
         }
@@ -2057,10 +2057,18 @@ priv fn draw_choices(a: bd.app.App, tab: u32, o: bd.viewer.Options, mut v: ui.Vi
         let about = if some == bd.wire.ALLOW_MOUSE { "Mouse only" } else if some == bd.wire.ALLOW_KEYBOARD { "Keyboard only" } else { control.about.clone() }
         option_right(control, about, o, mut v)
         line("line", mut v)
+        // It can be chosen ahead: with the mouse in use there, a click is a click.
+        switch_row("point", o.can_point && o.point, o.can_point, pick(bd.native.MENU_POINT, if o.point { 0 } else { 1 }), mut v) { mut v =>
+            v.spacer("from", pt(AFTER_ICON - 8.0), pt(1.0))
+            v.text_box("label", "Show my pointer there", .Fill, .Hug, label(13.0, TEXT, mut v))
+            v.text_box("about", "Without Control", .Hug, .Hug, label(12.0, QUIET, mut v))
+        }
+        if !o.can_point { v.describe(ui.DISABLED, "Show my pointer there, not possible with that computer") }
+        line("line2", mut v)
         // It says nothing about a keyboard that is not used there.
         let typing = o.may & o.uses & bd.wire.ALLOW_KEYBOARD != 0
         option_switch("swap", if a.own_buttons { "Swap Control and Windows key" } else { "Swap ⌘ and Control" }, o.swap, bd.native.MENU_SWAP, mut v, typing, AFTER_ICON)
-        line("line2", mut v)
+        line("line3", mut v)
         option_right(clipboard, "", o, mut v)
     }
     v.spacer("air3", pt(1.0), pt(PANEL_PAD))

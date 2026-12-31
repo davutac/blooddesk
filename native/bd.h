@@ -29,7 +29,7 @@ enum {
     BD_POKE = 28        // nothing happened: whoever waits should look around
 };
 enum { BD_TYPED = 29 }; // only for bd_input. a: a character, whatever keys there are for it
-enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8, BD_MENU_ACT = 9, BD_MENU_REFRESH = 10, BD_MENU_VOLUME = 11 };
+enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8, BD_MENU_ACT = 9, BD_MENU_REFRESH = 10, BD_MENU_VOLUME = 11, BD_MENU_POINT = 12 };
 // Events belong to a side: the host, or one of the views, which are 1 to BD_VIEWS. What the host hears has
 // its own, so that it never waits for a picture to go out.
 enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };

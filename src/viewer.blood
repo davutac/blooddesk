@@ -87,6 +87,8 @@ pub struct Face {
     pub uses: u8 = bd.wire.ALLOW_ALL
     /// The host shows where someone without the mouse points.
     pub can_point: bool = false
+    /// The person here wants that.
+    pub point: bool = true
     /// What the host would do for the person here, as `bd.wire.ACT_*`.
     pub can: u8 = 0
     /// The connection is gone because the person here had that computer restart.
@@ -159,6 +161,8 @@ pub struct Seat {
     uses: Atomic<u32>
     /// How loud its sound is played here, in percent.
     volume: Atomic<u32>
+    /// Clicks show a pointer there, where they do nothing else.
+    point: Atomic<bool>
     sizes: std.sync.Mutex<Sizes>
     /// Someone is looking at this one.
     front: Atomic<bool>
@@ -203,6 +207,7 @@ pub fn Seat.new(side: u32) -> Seat {
         whom: std.sync.Mutex.new("")
         uses: Atomic.new(bd.wire.ALLOW_ALL.to_u32())
         volume: Atomic.new(80)
+        point: Atomic.new(true)
         want: std.sync.Mutex.new(Wishes {})
         sizes: std.sync.Mutex.new(Sizes {})
         front: Atomic.new(true)
@@ -298,6 +303,9 @@ pub struct Options {
     pub may: u8 = bd.wire.ALLOW_ALL
     /// How loud its sound is played here, in percent.
     pub volume: u32 = 80
+    /// Whether clicks show a pointer there while the mouse is not used, and whether that computer can show one.
+    pub point: bool = true
+    pub can_point: bool = false
     pub swap: bool = false
     pub stats: bool = false
     /// Nothing when no screen here can show it.
@@ -327,7 +335,7 @@ pub fn Seat.options(seat: Seat) -> Options {
     let rtt = seat.rtt_us.load(.Relaxed)
     Options {
         profile: profile_code(w.profile), scale: seat.scale.load(.Relaxed), uses: f.uses, may
-        volume: seat.volume.load(.Relaxed), swap: seat.swap.load(.Relaxed), stats: seat.stats.load(.Relaxed)
+        volume: seat.volume.load(.Relaxed), point: seat.point.load(.Relaxed), can_point: f.can_point, swap: seat.swap.load(.Relaxed), stats: seat.stats.load(.Relaxed)
         hdr: if seat.can_hdr.load(.Relaxed) { .Some(seat.hdr.load(.Relaxed)) } else { .None }
         display: w.display.to_u32(), displays: f.displays.to_u32()
         size: if sizes.all.find_index({ z => z == sizes.chosen }) is .Some(i) { i.to_u32() + 1 } else { 0 }
@@ -342,6 +350,7 @@ pub fn Options.pick(mut o: Options, what: u32, value: u32) {
     if what == bd.native.MENU_SCALE { o.scale = value }
     if what == bd.native.MENU_USES { o.uses = value.to_u8() }
     if what == bd.native.MENU_VOLUME { o.volume = value }
+    if what == bd.native.MENU_POINT { o.point = value != 0 }
     if what == bd.native.MENU_DISPLAY { o.display = value }
     if what == bd.native.MENU_SIZE { o.size = value }
     if what == bd.native.MENU_SWAP { o.swap = value != 0 }
@@ -398,9 +407,10 @@ priv fn Seat.restarts(seat: Seat) -> bool needs { std.sys.Clock } {
 priv fn Seat.wants(seat: Seat, what: u8) -> bool { seat.uses.load(.Acquire) & what.to_u32() != 0 }
 
 /// Whether a click shows the people there something instead of clicking: for someone who may not use the
-/// mouse there, or does not want to. Not while the mouse is only taken, because it comes back in a moment.
+/// mouse there, or does not want to, unless they switched that off. Not while the mouse is only taken, because it
+/// comes back in a moment.
 pub fn points(f: Face) -> bool {
-    f.can_point && !(f.allow & (bd.wire.ALLOW_MOUSE | bd.wire.MOUSE_TAKEN) != 0 && f.uses & bd.wire.ALLOW_MOUSE != 0)
+    f.can_point && f.point && !(f.allow & (bd.wire.ALLOW_MOUSE | bd.wire.MOUSE_TAKEN) != 0 && f.uses & bd.wire.ALLOW_MOUSE != 0)
 }
 
 /// The codecs to ask for. HDR is only among them for someone who can see the difference and wants to.
@@ -414,6 +424,7 @@ priv fn Seat.settle(seat: Seat) needs { bd.native.Native } {
     // Both can change at the same time, so whoever comes second has to see what the first one did.
     seat.face.with { mut f =>
         f.uses = seat.uses.load(.Acquire).to_u8()
+        f.point = seat.point.load(.Acquire)
         let now = f.allow & f.uses
         bd.native.Native.view_allow(seat.side, (if points(f) { now | bd.wire.CAN_POINT } else { now }).to_u32())
         bd.native.Native.clipboard_watch(seat.side, clip_watch(f))
@@ -977,6 +988,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             seat.whom.with { mut w => w = identity.clone() }
             seat.uses.store(wanted.to_u32(), .Release)
             seat.set_volume(last.volume.to_u32())
+            seat.point.store(last.point, .Release)
             seat.want.with { mut w =>
                 w.now.display = last.display
                 w.now.audio = wanted & bd.wire.ALLOW_AUDIO != 0
@@ -1697,6 +1709,10 @@ priv fn Seat.on_menu(seat: Seat, book: Book, what: u32, value: u32) needs { bd.n
     if what == bd.native.MENU_STATS { seat.stats.store(value != 0, .Release) }
     if what == bd.native.MENU_HDR { seat.hdr.store(value != 0, .Release) }
     if what == bd.native.MENU_VOLUME { seat.set_volume(value) }
+    if what == bd.native.MENU_POINT {
+        seat.point.store(value != 0, .Release)
+        seat.settle()
+    }
     if what == bd.native.MENU_SCALE {
         seat.scale.store(value, .Relaxed)
         bd.native.Native.view_scale(seat.side, value)
@@ -1714,5 +1730,6 @@ priv fn Seat.on_menu(seat: Seat, book: Book, what: u32, value: u32) needs { bd.n
         if what == bd.native.MENU_HDR { p.hdr = value != 0 }
         if what == bd.native.MENU_DISPLAY { p.note(whom) { mut k => k.display = value.to_u8() } }
         if what == bd.native.MENU_VOLUME { p.note(whom) { mut k => k.volume = value.to_u8() } }
+        if what == bd.native.MENU_POINT { p.note(whom) { mut k => k.point = value != 0 } }
     }
 }
