@@ -281,14 +281,16 @@ show.
 
 **Without a graphics chip for it.** The graphics chip of the shared computer has to encode one of the three, and the other
 one has to decode the same. On Windows, where a chip cannot do any H.264, the processor does it instead. That is the very
-last choice: two computers with a codec in common in their chips never use it. It is slower, and the picture looks worse
-when much of it moves.
+last choice: two computers with a codec in common in their chips never use it, and a chip that has H.264 but is busy or
+fails does not count as one without. It is slower, and text looks a little less sharp.
 
 - The picture is at most 1920 × 1080, with 30 pictures a second. On a slow processor fewer come, and then smaller ones, so
   that it neither falls behind nor has no time left for anything else. Quality keeps the size longer and shows
   fewer pictures instead.
-- Expect a warm computer, a loud fan and a battery that empties faster, on the shared computer more than on the other one.
-  Encoding takes far more work than decoding. A still picture costs next to nothing.
+- On a fast desktop computer from 2025, encoding and decoding together kept about half of one processor core busy, and the
+  delay was much the same as with the graphics chip. How well it goes on a computer that is old enough to need it has not been
+  measured. Expect a warmer computer, a louder fan and a battery that empties faster while much of the picture moves.
+  Nothing is sent while it stands still.
 - The computer still needs a graphics chip with a driver for Direct3D 11 that handles video. Many virtual machines have
   none.
 - Nobody can join a visit if the processor of someone who is already there, or of the shared computer, would have to take
