@@ -2060,10 +2060,10 @@ priv fn draw_choices(a: bd.app.App, tab: u32, o: bd.viewer.Options, mut v: ui.Vi
         // It can be chosen ahead: with the mouse in use there, a click is a click.
         switch_row("point", o.can_point && o.point, o.can_point, pick(bd.native.MENU_POINT, if o.point { 0 } else { 1 }), mut v) { mut v =>
             v.spacer("from", pt(AFTER_ICON - 8.0), pt(1.0))
-            v.text_box("label", "Show my pointer there", .Fill, .Hug, label(13.0, TEXT, mut v))
+            v.text_box("label", "Show my pointer", .Fill, .Hug, label(13.0, TEXT, mut v))
             v.text_box("about", "Without Control", .Hug, .Hug, label(12.0, QUIET, mut v))
         }
-        if !o.can_point { v.describe(ui.DISABLED, "Show my pointer there, not possible with that computer") }
+        if !o.can_point { v.describe(ui.DISABLED, "Show my pointer, not possible with that computer") }
         line("line2", mut v)
         // It says nothing about a keyboard that is not used there.
         let typing = o.may & o.uses & bd.wire.ALLOW_KEYBOARD != 0
