@@ -51,6 +51,8 @@ pub const ACT_OFF: u32 = 256
 pub const MENU_REFRESH: u32 = 10
 /// In percent.
 pub const MENU_VOLUME: u32 = 11
+/// Whether a click without the mouse over there shows a pointer to the people there.
+pub const MENU_POINT: u32 = 12
 
 /// What becomes of the pointer that shows what a visitor means.
 pub const POINT_GONE: u32 = 0

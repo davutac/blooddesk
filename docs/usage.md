@@ -269,6 +269,8 @@ what they mean: click somewhere in the picture, or hold the button down and drag
 sees a pointer there with the visitor's user name, or both names if that computer has an older version, in a
 colour that this connection got at random. It disappears five seconds after the visitor lets go, or when
 someone there clicks on it. That click also reaches what is under the pointer. Both computers need a BloodDesk that knows about pointing.
+A visitor who does not want that switches off "Show my pointer" under Options. A click in the picture then
+does nothing while they do not control the computer. It can be changed at any time, and is remembered for each computer.
 
 **Picture.** Fast favours speed, Quality favours sharp text, and Auto follows the connection. Auto sends 60
 pictures a second, and up to 120 when both screens show that many, the picture has at most five megapixels
