@@ -348,6 +348,7 @@ test "what a visitor does not want stays off, also the next time" {
 test "the people here read what a visitor did, and to which kind of computer" {
     assert news(true, bd.wire.OS_WINDOWS) == "connected to your PC"
     assert news(true, bd.wire.OS_MAC) == "connected to your Mac"
+    assert wish(bd.wire.OS_WINDOWS) == "Wants to connect to your PC" && wish(bd.wire.OS_MAC) == "Wants to connect to your Mac"
     assert news(false, bd.wire.OS_WINDOWS) == "disconnected"
 }
 

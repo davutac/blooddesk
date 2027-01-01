@@ -561,7 +561,7 @@ test "either side can end it before the visit, and hears when the other one does
                         if action == "decline" { desk.invite(.Cancel) }
                         if action == "click" {
                             let (card, text) = questions(bell)[0].clone()
-                            assert text.starts_with("Ann\nWants to connect with your code\nDecline\nAllow\n4:5")
+                            assert text.starts_with("Ann\nWants to connect to your ") && text.contains("\nDecline\nAllow\n4:5")
                             // A click on a card that was there before is not about this visitor.
                             reply_to(bell, card ^ 1, bd.native.PARCEL_ACCEPTED)
                             reply_to(bell, card ^ 1, bd.native.PARCEL_DECLINED)

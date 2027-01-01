@@ -1746,6 +1746,9 @@ pub fn news(came: bool, os: u8) -> str {
     if !came { "disconnected" } else if os == bd.wire.OS_MAC { "connected to your Mac" } else { "connected to your PC" }
 }
 
+/// What someone with a code wants, below their name. Once they are in, `news` says it the same way.
+pub fn wish(os: u8) -> str { if os == bd.wire.OS_MAC { "Wants to connect to your Mac" } else { "Wants to connect to your PC" } }
+
 /// What to call a visitor, who may not have said.
 pub fn name_of(name: str) -> str { if name.is_empty() { "Visitor" } else { name.clone() } }
 
@@ -2495,7 +2498,7 @@ priv fn Server.ask_here(mut s: Server, name: str) needs { std.sys.Random, std.sy
     let now = bd.link.now_us()
     // Nobody sees what is on the buttons: that is for whoever has the screen read to them.
     let q = Question {
-        id, text: "${name_of(name)}\nWants to connect with your code\nDecline\nAllow"
+        id, text: "${name_of(name)}\n${wish(os_code())}\nDecline\nAllow"
         all_us: std.num.max(s.invitation.left(now, bd.p2p.now_s()), 1), share: 1_000, clock: s.clock(), told_us: now
     }
     q.show()
