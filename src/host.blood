@@ -19,8 +19,8 @@ const CALLERS_MAX: u64 = 64
 const CALLERS_EACH: u64 = 8
 const STRANGERS_MAX: u64 = 16
 /// Someone who has not shown in this time that their address is real never will, or has an older version, which only does so
-/// with the password.
-const SETTLE_US: u64 = 5_000_000
+/// with the password. Less than the five seconds for which viewers say hello, so that the next one still gets in.
+const SETTLE_US: u64 = 4_000_000
 const GUESTS_MAX: u64 = 8
 /// Someone who has just come does not change the size of a display that others look at already.
 const MANNERS_US: u64 = 3_000_000

@@ -1015,8 +1015,8 @@ test "those who may have made up their address get replies only while few ask" {
         assert Server.greeting(mut s, at(99), false, 9_000_000) is .Reply(.None)
         s.callers.push(someone(at(99), false, 9_000_000)?)
         // After a while a stranger has to make room, but nobody else.
-        assert Server.greeting(mut s, at(98), false, 12_999_999) is .AskAgain
-        assert Server.greeting(mut s, at(98), false, 13_000_000) is .Reply(.Some(1))
+        assert Server.greeting(mut s, at(98), false, 11_999_999) is .AskAgain
+        assert Server.greeting(mut s, at(98), false, 12_000_000) is .Reply(.Some(1))
     }
 }
 
