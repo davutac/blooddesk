@@ -284,6 +284,14 @@ void bd_stay_hidden(uint32_t ms);
 // time: BD_TRAY_FLIPPED, the visit to end, or 0 for neither.
 int64_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint32_t *visits, size_t count, const uint8_t *names, size_t names_len, const uint8_t *home, size_t home_len);
 
+// Where a view lies in its window, in points from the top left corner. Its lower corners are round: on macOS the view is
+// cut, on Windows the program draws over them.
+#define BD_PANE_ROUND 9
+typedef struct {
+    uint32_t view;
+    int32_t x, y, w, h;
+} BdPane;
+
 // Viewer. Each view draws one remote screen inside a window of the program, below the band at its top.
 // These come from the thread that owns the session:
 int32_t bd_view_open(uint32_t view, const BdView *v);
@@ -310,6 +318,15 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t covered);
 // that has the keyboard, until a click into the picture takes it back. Answers whether it has it now, or -1 while
 // there is no such window.
 int32_t bd_view_split(uint32_t window, uint32_t below, uint32_t typing);
+// Shows several views in a window at once, each in its own place, after bd_view_show said which of them is in front. None:
+// that one has all the room again. Only the one in front has the mouse, the keyboard, files and sound. A click into another
+// one brings that to the front, and does nothing else. Answers for which of them the program has to stay clear, view 1 in
+// the lowest bit.
+uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n);
+// The view that such a click has brought to the front. 0: there was none. Says it once.
+uint32_t bd_view_picked(uint32_t window);
+// What can be read from as soon as there was one, until bd_view_picked is asked. -1: there is no such thing here.
+int32_t bd_view_bell(void);
 void bd_view_pick(uint32_t view, uint32_t what, uint32_t value); // a choice from the options. The view's session hears it as BD_MENU
 // The band at the top, and the part of it that moves the window. 1: the window fills the screen.
 int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to);

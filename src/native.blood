@@ -200,6 +200,16 @@ pub struct Place {
     pub h: i32 = 0
 }
 
+/// Where a view lies in its window, in points from the top left corner.
+@repr(C) @derive(Copy, Eq, Show, abi.C)
+pub struct Pane {
+    pub view: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
 /// A tab, in points: its place in the band of the window with the tabs, if it has any, and where the mouse has it.
 @repr(C) @derive(Copy, Eq, Show, abi.C)
 pub struct TabAt {
@@ -481,6 +491,13 @@ pub shareable extern service Native {
     /// Leaves so many points under the picture to this program. With `typing` what is there has the keyboard, until a
     /// click into the picture takes it back. Answers whether it has it now, or -1 while there is no such window.
     fn view_split(window: u32, below: u32, typing: u32) -> i32 = "bd_view_split";
+    /// Shows several views in a window at once, after `view_show` said which of them is in front. None: that one has all the
+    /// room again. Answers for which of them the program has to stay clear, view 1 in the lowest bit.
+    fn view_lay(window: u32, all: [Pane]) -> u32 = "bd_view_lay";
+    /// The view that a click into it has brought to the front since. 0: none. Says it once.
+    fn view_picked(window: u32) -> u32 = "bd_view_picked";
+    /// Can be read from as soon as there is one, until `view_picked` is asked. -1: this system has no such thing.
+    fn view_bell() -> i32 = "bd_view_bell";
     fn view_pick(view: u32, what: u32, value: u32) = "bd_view_pick";
     fn band(window: u32, height: u32, from: u32, to: u32) -> i32 = "bd_band";
     fn rooms(mut out: [Place]) -> u32 = "bd_rooms";

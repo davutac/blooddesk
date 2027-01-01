@@ -1,0 +1,222 @@
+namespace bd.face
+
+priv const SPLITS: [bd.app.Split; 3] = [.Grid, .Rows, .Columns]
+
+priv fn cells(n: u64, split: bd.app.Split, w: f32, h: f32) -> Vec<ui.Rect> {
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    [p.1 for p in bd.app.Plan.even(ids, split, ui.Size.new(w, h)).places(ui.Rect.new(0.0, 0.0, w, h))]
+}
+
+/// `n` visits in one view.
+priv fn joined(n: u32, width: f32, split: bd.app.Split) -> bd.app.App {
+    let a = with_tabs(n, width)
+    for t in mut a.tabs { t.face = bd.viewer.Face { stage: .Live, host: "Mac ${t.id}", allow: bd.wire.ALLOW_ALL } }
+    a.front = 1
+    a.join(split)
+    a
+}
+
+test "the parts of a joined view fill the room, and none lies on another" {
+    for split in SPLITS {
+        for n in 1..=8u64 {
+            for (w, h) in [(MIN_W, MIN_H - BAND), (2_400.0, 1_300.0), (757.0, 1_301.0)] {
+                let all = cells(n, split, w, h)
+                let area: f32 = 0.0
+                for i in 0..all.len() {
+                    let r = all[i]
+                    assert r.w >= 1.0 && r.h > CAPTION_H && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w && r.y + r.h <= h
+                    assert r.x == std.f32.floor(r.x) && r.y == std.f32.floor(r.y)
+                    area += r.w * r.h
+                    for j in 0..i {
+                        let o = all[j]
+                        assert r.x >= o.x + o.w || o.x >= r.x + r.w || r.y >= o.y + o.h || o.y >= r.y + r.h
+                    }
+                }
+                assert all.len() == n && area == w * h
+            }
+        }
+    }
+}
+
+test "horizontally means one above the other, vertically side by side, and a grid is both" {
+    let rows = cells(2, .Rows, 1_000.0, 600.0)
+    assert rows[0].w == 1_000.0 && rows[1].y == 300.0
+    let columns = cells(2, .Columns, 1_000.0, 600.0)
+    assert columns[0].h == 600.0 && columns[1].x == 500.0
+    let four = cells(4, .Grid, 1_600.0, 1_000.0)
+    assert four[3].x == 800.0 && four[3].y == 500.0
+    // In a tall window two are larger one above the other.
+    assert cells(2, .Grid, 800.0, 1_200.0)[1].y == 600.0
+    // The last row has no hole.
+    assert cells(3, .Grid, 1_600.0, 1_000.0)[2].w == 1_600.0
+}
+
+test "the pictures of a joined view lie inside the window, under the band" {
+    for split in SPLITS {
+        let a = joined(3, WIDTH, split)
+        for full in [false, true] {
+            a.full = full
+            let spots = pane_spots(a)
+            assert spots.len() == 3
+            for p in spots { assert p.1.y >= (if full { 0.0 } else { BAND }) + CAPTION_H && p.1.y + p.1.h <= a.height && p.1.x + p.1.w <= a.width }
+        }
+    }
+    let a = joined(3, WIDTH, .Grid)
+    a.front = 0
+    assert pane_spots(a).is_empty()
+}
+
+test "the button that joins visits is there for two, and always leaves something to drag the window by" {
+    assert !joins(joined(1, WIDTH, .Grid)) && !joins(with_tabs(3, WIDTH))
+    for own_buttons in [false, true] {
+        for n in 2..=8u32 {
+            for width in [MIN_W, WIDTH, 2_400.0] {
+                let a = joined(n, width, .Grid)
+                a.own_buttons = own_buttons
+                assert width < WIDTH || joins(a)
+                // Whatever is in front, or it would come and go.
+                let there = joins(a)
+                for front in 0..=n {
+                    a.front = front
+                    let (from, to) = free_strip(a)
+                    assert width - from - to >= 24.0 && joins(a) == there
+                }
+            }
+        }
+    }
+}
+
+test "the menu joins visits and gives them their own tabs back" {
+    let list = ui.key("window").child("joining").child("place").child("panel")
+    let a = joined(2, WIDTH, .Grid)
+    assert hears(a, root_id().child("band").child("join")) == "menu"
+    a.joining = true
+    assert hears(a, list.child("grid")) == "Split.Grid" && hears(a, list.child("rows")) == "Split.Rows" && hears(a, list.child("columns")) == "Split.Columns"
+    assert hears(a, list.child("tabs")) == "apart"
+    // Nothing to undo yet.
+    a.unjoin()
+    assert w_has(a, list.child("grid")) && !w_has(a, list.child("tabs"))
+}
+
+test "a caption brings its visit to the front, and its button puts that into its own tab" {
+    let a = joined(2, WIDTH, .Columns)
+    let caption = root_id().child("panes").child("at2").child("pane").child("place").child("card").child("caption")
+    assert hears(a, caption) == "press 2" && hears(a, caption.child("end").child("Own tab")) == "part 2"
+    // In full screen there is no band, but still these.
+    a.full = true
+    assert hears(a, caption) == "press 2" && !w_has(a, root_id().child("band"))
+}
+
+test "those that share a view have one tab, and each caption can end its own visit" {
+    let a = joined(4, WIDTH, .Grid)
+    a.part(4)
+    a.front = 2
+    a.settle_joined()
+    assert hears(a, tab_id(1)) == "press 1"
+    assert hears(a, tab_id(4)) == "press 4"
+    assert !w_has(a, tab_id(2)) && !w_has(a, tab_id(3))
+    let caption = root_id().child("panes").child("at3").child("pane").child("place").child("card").child("caption")
+    assert hears(a, caption.child("end").child("Close Mac 3")) == "close 3"
+}
+
+test "the place where a visit lands is drawn just where it will be, and the tab of the others stays in the band" {
+    let a = joined(3, WIDTH, .Columns)
+    a.drag = .Some(bd.app.Drag { tab: 1, left: 0.0, hold_x: 20.0, hold_y: 6.0, moved: true, away: true, pane: true, under: 2, apart: true, land: .Beside { tab: 3, side: .Below } })
+    a.front = 2
+    let land = rect_in(a, root_id().child("panes").child("at1").child("pane").child("room").child("land"))
+    assert land.w > 0.0 && rect_in(a, tab_id(1)).w > 0.0
+    // Nothing else is there.
+    assert [p.0 for p in pane_spots(a)] == [2, 3]
+    a.drag = .None
+    a.put_beside(1, 3, .Below)
+    for p in pane_spots(a) { if p.0 == 1 { assert p.1.y - CAPTION_H - CARD_LINE == land.y && p.1.x - CARD_LINE == land.x && p.1.w + 2.0 * CARD_LINE == land.w } }
+    // Over the band, its caption is still there for the mouse.
+    a.drag = .Some(bd.app.Drag { tab: 1, left: 0.0, hold_x: 20.0, hold_y: 6.0, moved: true, away: true, pane: true, under: 2, apart: true, land: .Band { slot: 1 } })
+    a.front = 2
+    assert w_has(a, root_id().child("panes").child("at1").child("pane").child("place").child("card").child("caption")) && a.panes() == [2, 3]
+}
+
+test "the mouse keeps a visit that it pulls up to the tabs and back, at every moment of that" {
+    let caption = root_id().child("panes").child("at1").child("pane").child("place").child("card").child("caption")
+    for split in SPLITS {
+        let a = joined(3, WIDTH, split)
+        let now: u64 = 1_000_000
+        a.glide(now)
+        a.front = 2
+        let lands: [bd.app.Land; 7] = [.Stays, .Band { slot: 0 }, .Beside { tab: 2, side: .Above }, .Band { slot: 1 }, .Beside { tab: 3, side: .Left }, .Nowhere, .Beside { tab: 2, side: .Right }]
+        for land in lands {
+            a.drag = .Some(bd.app.Drag { tab: 1, left: 0.0, hold_x: 20.0, hold_y: 6.0, moved: true, away: true, pane: true, under: 2, apart: true, land })
+            // Its place opens from nothing.
+            for _ in 0..50u64 {
+                a.glide(now)
+                assert w_has(a, caption)
+                now += 10_000
+            }
+        }
+    }
+}
+
+test "between two cards is as much air as between them and the window" {
+    let a = joined(4, WIDTH, .Grid)
+    let s = pane_spots(a)
+    let edge = CARD_GAP + CARD_LINE
+    assert s[0].1.x == edge && s[2].1.x == edge && s[1].1.x + s[1].1.w == a.width - edge && s[3].1.x + s[3].1.w == a.width - edge
+    assert s[2].1.y + s[2].1.h == a.height - edge && s[3].1.y + s[3].1.h == a.height - edge && s[0].1.y == BAND + edge + CAPTION_H
+    assert s[1].1.x - s[0].1.x - s[0].1.w == SEAM && s[2].1.y - s[0].1.y - s[0].1.h == SEAM + CAPTION_H
+}
+
+test "a seam lies between two pictures and on neither of them, and two clicks even it out" {
+    let a = joined(4, WIDTH, .Grid)
+    let spots = pane_spots(a)
+    assert a.seams().len() == 3
+    for s in a.seams() {
+        let grip = rect_in(a, root_id().child("panes").child("seam${s.at}").child("grip"))
+        assert grip.w > 0.0 && grip.h > 0.0
+        for p in spots {
+            let r = p.1
+            assert grip.x >= r.x + r.w || r.x >= grip.x + grip.w || grip.y >= r.y + r.h || r.y >= grip.y + grip.h
+        }
+    }
+    assert hears(joined(2, WIDTH, .Columns), root_id().child("panes").child("seam1").child("grip")) == "on 1pull 1"
+}
+
+test "a button on the caption enlarges a visit, and another one that is always there shrinks it back" {
+    let a = joined(3, WIDTH, .Columns)
+    let caption = root_id().child("panes").child("at2").child("pane").child("place").child("card").child("caption")
+    assert hears(a, caption.child("end").child("Enlarge Mac 2")) == "enlarge 2"
+    a.enlarge(2)
+    assert hears(a, caption.child("shrink")) == "enlarge 2"
+    assert [p.0 for p in pane_spots(a)] == [2] && !w_has(a, root_id().child("panes").child("at1"))
+    a.joining = true
+    assert hears(a, ui.key("window").child("joining").child("place").child("panel").child("large")) == "enlarge 2"
+}
+
+/// What a click on the middle of something says.
+priv fn hears(a: bd.app.App, id: ui.Id) -> str {
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let .Some(r) = w.rect_of(id) else { return "nothing there" }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    let said = ""
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        w.input_with(mut said, ev, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
+            match m {
+                .Joining => s.push("menu")
+                .Join { split } => if split is .Some(how) { s.push("$how") } else { s.push("apart") }
+                .Part { tab } => s.push("part $tab")
+                .Enlarge { tab } => s.push("enlarge $tab")
+                .Show { tab } => s.push("show $tab")
+                // Already the press brings a tab to the front, as it may be the start of a pull.
+                .Pull { tab, ev, .. } => if ev.kind is .Start { s.push("press $tab") }
+                .Close { tab } => s.push("close $tab")
+                .OnSeam { at, on } => if on { s.push("on $at") }
+                .PullSeam { at, ev } => if ev.kind is .Start { s.push("pull $at") }
+                _ => s.push("else")
+            }
+            c
+        })
+    }
+    said
+}

@@ -1,0 +1,366 @@
+/// Several visits in one view: which ones, and how they share the window. In the band they are one tab. The visit in
+/// front is the one among them that has the mouse, the keyboard and the sound.
+namespace bd.app
+
+/// The ways to share the window that the menu offers.
+@derive(Copy, Eq, Show)
+pub enum Split {
+    /// In rows and columns, so that the pictures are as large as they can be.
+    Grid
+    /// One above the other.
+    Rows
+    /// Side by side.
+    Columns
+}
+
+@derive(Eq, Show)
+pub struct Joined {
+    pub plan: Plan
+    /// It came from the menu, and follows the shape of the window. None once someone has put a visit somewhere by hand.
+    pub split: Option<Split>
+    /// The one that was in front last. Their tab brings it back.
+    pub last: u32
+    /// The one that has all the room for now. The plan is still that of all of them.
+    pub large: Option<u32> = .None
+}
+
+/// What becomes of a visit that is let go where the mouse has it now.
+@derive(Copy, Eq, Show)
+pub enum Land {
+    /// The band keeps it, or it gets a window of its own.
+    Nowhere
+    /// It is over its own place.
+    Stays
+    Beside { tab: u32, side: Side }
+    /// It gets its own tab, in that place.
+    Band { slot: u64 }
+}
+
+/// The way of one visit to its place in the view, edge by edge. Edges that touch stay together that way.
+pub struct Glide {
+    pub tab: u32
+    /// Where it is, and where it was when the drawing that is on the screen was made. The picture goes there, as the
+    /// native side shows it at once.
+    pub now: ui.Rect
+    pub late: ui.Rect
+    left: ui.motion.Track
+    top: ui.motion.Track
+    right: ui.motion.Track
+    bottom: ui.motion.Track
+}
+
+/// A picture that was let go over the view grows from the mouse into its place.
+pub struct Landed {
+    pub tab: u32
+    pub x: f32
+    pub y: f32
+    /// From 0 to 1.
+    pub at: f32 = 0.0
+    way: Option<ui.motion.Track> = .None
+}
+
+/// The mouse pulls a seam: which one, and how the view was shared before.
+pub struct Haul {
+    pub seam: Seam
+    plan: Plan
+    split: Option<Split>
+}
+
+const GLIDE_S: f32 = 0.3
+/// Nobody sees the last of the way, in points.
+const NEAR_ENOUGH: f32 = 0.25
+/// The picture follows the drawing, which takes that long to be seen. Measured: with more the picture trails its frame, and
+/// with less it runs ahead.
+const GLIDE_LATE_US: u64 = 10_000
+
+/// The visits with a picture, wherever it is.
+pub fn App.pictures(a: App) -> Vec<u32> { [t.id for t in a.tabs if t.face.stage.has_picture()] }
+
+priv fn App.is_shown(a: App, tab: u32) -> bool { a.tabs.any { t => t.id == tab && t.own.is_none() && t.face.stage.has_picture() } }
+
+/// Which view this one is in.
+pub fn App.view_of(a: App, tab: u32) -> Option<u64> { a.joined.find_index { j => j.plan.tabs().contains(tab) } }
+
+/// How much room the visit in front and those next to it have, under the band and over the terminal.
+pub fn App.split_room(a: App) -> ui.Size {
+    let .Some(i) = a.front_tab() else { return ui.Size.new(1.0, 1.0) }
+    let all = a.inside(i)
+    let h = if a.seen_shelf(a.front) is .Some(k) { a.shelves[k].free(all.h) } else { all.h }
+    ui.Size.new(std.num.max(all.w, 1.0), std.num.max(h, 1.0))
+}
+
+priv fn Joined.laid(j: Joined, room: ui.Size) -> Plan { if j.split is .Some(how) { Plan.even(j.plan.tabs(), how, room) } else { j.plan.clone() } }
+
+/// How the view in front is shared, if it is, apart from what is being pulled about.
+priv fn App.plan_in_front(a: App) -> Option<Plan> { if a.view_of(a.front) is .Some(k) { .Some(a.joined[k].laid(a.split_room())) } else { .None } }
+
+/// Which one in the view in front has all the room for now. While something hangs over the view, all of them are to see,
+/// as it can go next to any of them.
+pub fn App.enlarged(a: App) -> Option<u32> {
+    if a.hanging().is_some() { return .None }
+    let k = a.view_of(a.front)?
+    a.joined[k].large
+}
+
+/// Gives this one all the room, or has it shrink back to where it was.
+pub fn App.enlarge(mut a: App, tab: u32) {
+    let .Some(k) = a.view_of(tab) else { return }
+    a.joined[k].large = if a.joined[k].large == .Some(tab) { .None } else { .Some(tab) }
+    a.haul = .None
+    a.seam = .None
+    a.front = tab
+}
+
+/// The same as it will be once the visit that hangs from the mouse is let go: the others make way for it already.
+pub fn App.shown_plan(a: App) -> Option<Plan> {
+    let plan = a.plan_in_front()
+    if a.enlarged() is .Some(tab) && plan is .Some(p) { return .Some(p.only(tab)) }
+    let .Some(d) = a.drag else { return plan }
+    if !d.apart { return plan }
+    let base = plan ?? Plan.One { tab: a.front }
+    if d.land is .Stays { return .Some(base) }
+    let rest = base.without(d.tab) ?? base
+    .Some(if d.land is .Beside { tab, side } { rest.with(d.tab, tab, side) } else { rest })
+}
+
+/// The visits that are in view together. None while something else is in front, or only one is.
+pub fn App.panes(a: App) -> Vec<u32> { if a.shown_plan() is .Some(p) { p.tabs() } else { [] } }
+
+/// The visit that hangs from the mouse over the view. Its place there is only kept free.
+pub fn App.hanging(a: App) -> Option<u32> { if a.drag is .Some(d) && d.apart { .Some(d.tab) } else { .None } }
+
+/// Those that share a view with this one, and so a tab, in the order of the tabs. Only itself if it is on its own.
+pub fn App.sharing_tab(a: App, tab: u32) -> Vec<u32> {
+    let .Some(k) = a.view_of(tab) else { return [tab] }
+    let ids = a.joined[k].plan.tabs()
+    let all = [id for id in a.docked() if ids.contains(id)]
+    // One that has just got a window of its own is still on the list.
+    if all.contains(tab) { all } else { [tab] }
+}
+
+/// What the band has tabs for, from the left. The first one of a joined view stands for all in it.
+pub fn App.band_tabs(a: App) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in a.docked() {
+        let all = a.sharing_tab(id)
+        if all[0] == id { out.push(id) }
+    }
+    out
+}
+
+/// Which visit a click on that tab brings to the front.
+pub fn App.held(a: App, tab: u32) -> u32 {
+    if a.view_of(tab) is .Some(k) && a.joined[k].plan.tabs().contains(a.joined[k].last) { a.joined[k].last } else { tab }
+}
+
+/// Shares the view in front in that way. With `.Grid`, or if there is none, it takes in all visits, also those in
+/// windows of their own.
+pub fn App.join(mut a: App, split: Split) {
+    if !(split is .Grid) && a.view_of(a.front) is .Some(k) {
+        a.joined[k].plan = a.plan_in_front() ?? a.joined[k].plan.clone()
+        a.joined[k].split = .Some(split)
+        a.joined[k].large = .None
+        return
+    }
+    let all = a.pictures()
+    if all.len() < 2 { return }
+    let front = a.front
+    for id in all { a.attach(id, .None) }
+    a.bring(if all.contains(front) { front } else { all[0] })
+    a.joined = [Joined { plan: Plan.even(all, split, a.split_room()), split: .Some(split), last: a.front }]
+}
+
+/// Gives each one in the view in front its own tab again.
+pub fn App.unjoin(mut a: App) { if a.view_of(a.front) is .Some(k) { let _ = a.joined.try_remove(k) } }
+
+/// The same for one of them. The others stay together as long as there are two.
+pub fn App.part(mut a: App, tab: u32) {
+    if a.front == tab { a.leave_band(tab) }
+    let .Some(k) = a.view_of(tab) else { return }
+    let .Some(j) = a.joined.try_remove(k) else { return }
+    let plan = j.laid(a.split_room()).without(tab)
+    if plan is .Some(p) && p is .Two { .. } { a.joined.insert(k, Joined { plan: p, split: j.split, last: j.last, large: if j.large == .Some(tab) { .None } else { j.large } }) catch { _ => {} } }
+}
+
+/// Puts a visit next to another one, in its view or in a new one for the two.
+pub fn App.put_beside(mut a: App, tab: u32, beside: u32, side: Side) {
+    // Just as `shown_plan` has it: those that stay make way from where they are. They do not share the window anew.
+    let plan = Plan.One { tab: beside }
+    if a.view_of(beside) is .Some(k) {
+        let all = a.joined[k].laid(a.split_room())
+        plan = all.without(tab) ?? all
+    }
+    a.part(tab)
+    if a.view_of(beside) is .Some(k) { let _ = a.joined.try_remove(k) }
+    a.joined.push(Joined { plan: plan.with(tab, beside, side), split: .None, last: tab })
+    a.front = tab
+}
+
+/// Takes out those that have ended or left the band. If that was the one in front, its neighbour in the view takes over.
+pub fn App.settle_joined(mut a: App) {
+    let gone: Vec<u32> = []
+    for j in a.joined { for id in j.plan.tabs() { if !a.is_shown(id) { gone.push(id) } } }
+    for id in gone { a.part(id) }
+    // Its name may be that of another one now.
+    if !gone.is_empty() || a.view_of(a.front).is_none() { a.haul = .None; a.seam = .None }
+    if a.view_of(a.front) is .Some(k) && a.hanging().is_none() {
+        a.joined[k].last = a.front
+        // Whoever goes on in another one wants to see that.
+        if a.joined[k].large != .Some(a.front) { a.joined[k].large = .None }
+    }
+    if a.drag.is_none() && a.front != a.facing {
+        a.behind = a.facing
+        a.facing = a.front
+    }
+}
+
+/// What lies under a tab that is pulled out of the band: what was in front before it, or else a neighbour. 0: nothing.
+pub fn App.beneath(a: App, tab: u32, before: u32) -> u32 {
+    if !a.is_shown(tab) { return 0 }
+    let own = a.sharing_tab(tab)
+    for id in [before, a.held(a.behind)] { if a.is_shown(id) && !own.contains(id) { return id } }
+    let all = [id for id in a.band_tabs() if own.contains(id) || a.is_shown(id)]
+    let .Some(k) = all.find_index({ id => own.contains(id) }) else { return 0 }
+    a.held(next_front(all, k))
+}
+
+/// What is under the mouse for the visit that hangs from it. It looks at the places as they were before the others made
+/// way, so that nothing moves back and forth under a mouse that stands still.
+pub fn App.landing(a: App, d: Drag, x: f32, y: f32) -> Land {
+    let top = if a.full { 0.0 } else { bd.face.BAND }
+    let room = a.split_room()
+    let plan = a.plan_in_front() ?? Plan.One { tab: a.front }
+    // The terminal belongs to what is above it.
+    let (left, down) = (std.f32.clamp(x, 0.0, room.w - 1.0), std.f32.clamp(y - top, 0.0, room.h - 1.0))
+    for p in plan.places(ui.Rect.new(0.0, 0.0, room.w, room.h)) {
+        let (tab, r) = p
+        if left < r.x || left >= r.x + r.w || down < r.y || down >= r.y + r.h { continue }
+        if tab == d.tab { return .Stays }
+        let was: Option<Side> = if d.land is .Beside { tab: old, side } && old == tab { .Some(side) } else { .None }
+        return .Beside { tab, side: side_at(r, left, down, was) }
+    }
+    .Nowhere
+}
+
+// ---------------------------------------------------------------- the seams
+
+/// Where the mouse can pull between those in view. Nowhere while one of them hangs from it.
+pub fn App.seams(a: App) -> Vec<Seam> {
+    if a.hanging().is_some() || a.enlarged().is_some() { return [] }
+    let .Some(plan) = a.plan_in_front() else { return [] }
+    let room = a.split_room()
+    plan.seams(ui.Rect.new(0.0, 0.0, room.w, room.h))
+}
+
+/// The one that the mouse has, or is on.
+pub fn App.held_seam(a: App) -> Option<Seam> {
+    if a.haul is .Some(h) { return .Some(h.seam) }
+    for s in a.seams() { if a.seam == .Some(s.at) { return .Some(s) } }
+    .None
+}
+
+/// From then on the view is shared as someone has set it by hand, and keeps that when the window changes.
+pub fn App.pull_seam(mut a: App, at: u64, ev: ui.DragEvent) {
+    let .Some(k) = a.view_of(a.front) else { a.haul = .None; return }
+    if ev.kind is .Start {
+        a.haul = .None
+        for s in a.seams() { if s.at == at { a.haul = .Some(Haul { seam: s, plan: a.joined[k].laid(a.split_room()), split: a.joined[k].split }) } }
+        return
+    }
+    let .Some(h) = a.haul else { return }
+    if ev.kind is .Cancel {
+        a.joined[k].plan = h.plan.clone()
+        a.joined[k].split = h.split
+    } else if (if h.seam.down { ev.dy } else { ev.dx }) != 0.0 && !(ev.x == -1.0 && ev.y == -1.0) {
+        let all = std.num.max(if h.seam.down { h.seam.room.h } else { h.seam.room.w }, 1.0)
+        a.joined[k].plan = h.plan.pulled(h.seam, h.seam.part + (if h.seam.down { ev.dy } else { ev.dx }) / all)
+        a.joined[k].split = .None
+    }
+    if !(ev.kind is .Move) { a.haul = .None }
+}
+
+/// Gives those on both sides of a seam the same room again.
+pub fn App.even_seam(mut a: App, at: u64) {
+    a.haul = .None
+    let .Some(k) = a.view_of(a.front) else { return }
+    for s in a.seams() {
+        if s.at == at {
+            a.joined[k].plan = a.joined[k].laid(a.split_room()).evened(s)
+            a.joined[k].split = .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------- on the way
+
+priv fn Glide.rest(tab: u32, r: ui.Rect) -> Glide {
+    let (left, top) = (ui.motion.Track.rest(r.x), ui.motion.Track.rest(r.y))
+    Glide { tab, now: r, late: r, left, top, right: ui.motion.Track.rest(r.x + r.w), bottom: ui.motion.Track.rest(r.y + r.h) }
+}
+
+priv fn Glide.head_for(mut g: Glide, r: ui.Rect, still: bool, now_us: u64) {
+    if still { g = Glide.rest(g.tab, r); return }
+    turn(mut g.left, r.x, now_us)
+    turn(mut g.top, r.y, now_us)
+    turn(mut g.right, r.x + r.w, now_us)
+    turn(mut g.bottom, r.y + r.h, now_us)
+}
+
+priv fn turn(mut t: ui.motion.Track, to: f32, now_us: u64) {
+    if t.target() != to { t.retarget(to, .Spring(motion.Spring { duration: GLIDE_S, bounce: 0.0 }), now_us * 1_000, NEAR_ENOUGH) }
+}
+
+priv fn Glide.at(g: Glide, now_us: u64) -> ui.Rect {
+    let (x, y) = (where_is(g.left, now_us), where_is(g.top, now_us))
+    ui.Rect.new(x, y, std.num.max(where_is(g.right, now_us) - x, 0.0), std.num.max(where_is(g.bottom, now_us) - y, 0.0))
+}
+
+priv fn where_is(t: ui.motion.Track, now_us: u64) -> f32 { std.f32.floor(t.sample(now_us * 1_000).x + 0.01) }
+
+priv fn Glide.moves(g: Glide, now_us: u64) -> bool {
+    let before = (now_us - std.num.min(GLIDE_LATE_US, now_us)) * 1_000
+    g.left.is_active(before) || g.top.is_active(before) || g.right.is_active(before) || g.bottom.is_active(before)
+}
+
+/// Sends the visits in view to their places, and lets the time pass on their way.
+pub fn App.glide(mut a: App, now_us: u64) {
+    let room = a.split_room()
+    let .Some(plan) = a.shown_plan() else {
+        // The next one to come next to it takes its room from there.
+        a.glides = if a.is_shown(a.front) { [Glide.rest(a.front, ui.Rect.new(0.0, 0.0, room.w, room.h))] } else { [] }
+        a.glided = room
+        a.landed = .None
+        a.gliding = false
+        return
+    }
+    let all = ui.Rect.new(0.0, 0.0, room.w, room.h)
+    let places = plan.places(all)
+    if a.hanging().is_some() && !a.glides.any({ g => g.tab == a.front }) {
+        // The tab that hangs there now was in front until now. The others were all there, under it.
+        a.glides = [Glide.rest(p.0, p.1) for p in (a.plan_in_front() ?? Plan.One { tab: a.front }).places(all)]
+    }
+    let new = [p.0 for p in places if !a.glides.any({ g => g.tab == p.0 })]
+    // With the window or a seam they go at once, and so do several that come together.
+    let still = a.calm || a.haul.is_some() || room != a.glided || new.len() > 1
+    let out: Vec<Glide> = []
+    for p in places {
+        let (tab, r) = p
+        let g = if a.glides.find_index({ g => g.tab == tab }) is .Some(k) { a.glides[k].clone() } else { Glide.rest(tab, plan.shut(tab, all) ?? r) }
+        g.head_for(r, still, now_us)
+        g.now = g.at(now_us)
+        g.late = g.at(now_us - std.num.min(GLIDE_LATE_US, now_us))
+        out.push(g)
+    }
+    a.glides = move out
+    a.glided = room
+    if a.landed is .Some(l) {
+        let way = if l.way is .Some(w) { w } else {
+            let w = ui.motion.Track.rest(0.0)
+            w.retarget(1.0, if a.calm { .Snap } else { .Spring(motion.Spring { duration: GLIDE_S, bounce: 0.0 }) }, now_us * 1_000)
+            w
+        }
+        let at = std.f32.clamp(way.sample(now_us * 1_000).x, 0.0, 1.0)
+        a.landed = if way.is_active(now_us * 1_000) && a.glides.any({ g => g.tab == l.tab }) { .Some(Landed { way: .Some(way), at, ..l }) } else { .None }
+    }
+    a.gliding = a.landed.is_some() || a.glides.any({ g => g.moves(now_us) })
+}

@@ -18,10 +18,16 @@
 #include <shlobj.h>
 #include <windowsx.h>
 
+// A part of a window, in pixels.
+typedef struct {
+    LONG x, y, w, h;
+} Spot;
+
 // One remote screen. Its session's thread opens, feeds and closes it; the main thread shows it.
 typedef struct {
     BdView view;
     volatile LONG at; // written by the main thread. The window it is in front of, and one more. 0: none
+    volatile LONG aside; // written by the main thread. Another one in the same window is in front, so it makes no sound
     volatile LONG allowed;
     volatile LONG counting; // the numbers over the picture need BD_SHOWN
     // Session thread.
@@ -51,6 +57,8 @@ typedef struct {
     uint32_t serial; // of the chain
     BOOL drawn;      // there is something on it
     double mouse_x, mouse_y;
+    BOOL laid; // it shares the window with others, and lies at `spot`. Only the main thread changes these two
+    Spot spot;
     struct { UINT count; uint32_t ts, decoded; } sent[16]; // pictures on their way to the screen
     // Main thread.
     HCURSOR cursor;
@@ -64,6 +72,7 @@ static Pane panes[BD_VIEWS + 1] = {[0 ... BD_VIEWS] = {.lock = SRWLOCK_INIT}};
 static Pane *pane_of(uint32_t view) { return &panes[view && view <= BD_VIEWS ? view : 0]; }
 static uint32_t side_of(const Pane *p) { return (uint32_t)(p - panes); }
 static BOOL is_front(const Pane *p) { return p->at != 0; }
+static BOOL is_heard(const Pane *p) { return p->at && !p->aside; }
 static BOOL is_measured(const Pane *p) { return p->view.measure || p->counting; }
 
 static void tell(Pane *p, uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
@@ -75,7 +84,7 @@ static void tell(Pane *p, uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uin
 typedef struct Visual Visual;
 typedef struct Target Target;
 typedef struct Composer Composer;
-struct Visual { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Visual *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Visual *); ULONG (STDMETHODCALLTYPE *Release)(Visual *); void *others[12]; HRESULT (STDMETHODCALLTYPE *SetContent)(Visual *, IUnknown *); } *lpVtbl; };
+struct Visual { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Visual *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Visual *); ULONG (STDMETHODCALLTYPE *Release)(Visual *); void *by_animation_x; HRESULT (STDMETHODCALLTYPE *SetOffsetX)(Visual *, float); void *by_animation_y; HRESULT (STDMETHODCALLTYPE *SetOffsetY)(Visual *, float); void *others[8]; HRESULT (STDMETHODCALLTYPE *SetContent)(Visual *, IUnknown *); HRESULT (STDMETHODCALLTYPE *AddVisual)(Visual *, Visual *, BOOL, Visual *); HRESULT (STDMETHODCALLTYPE *RemoveVisual)(Visual *, Visual *); } *lpVtbl; };
 struct Target { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Target *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Target *); ULONG (STDMETHODCALLTYPE *Release)(Target *); HRESULT (STDMETHODCALLTYPE *SetRoot)(Target *, Visual *); } *lpVtbl; };
 struct Composer { const struct { HRESULT (STDMETHODCALLTYPE *QueryInterface)(Composer *, REFIID, void **); ULONG (STDMETHODCALLTYPE *AddRef)(Composer *); ULONG (STDMETHODCALLTYPE *Release)(Composer *); HRESULT (STDMETHODCALLTYPE *Commit)(Composer *); void *others[2]; HRESULT (STDMETHODCALLTYPE *CreateTargetForHwnd)(Composer *, HWND, BOOL, Target **); HRESULT (STDMETHODCALLTYPE *CreateVisual)(Composer *, Visual **); } *lpVtbl; };
 
@@ -87,6 +96,12 @@ typedef struct {
     Target *under;
     Visual *visual;
     uint32_t on_view, on_serial;   // whose chain is on the layer
+    struct {
+        Visual *visual;
+        uint32_t serial;
+        Spot spot;
+    } parts[BD_VIEWS + 1];         // the layers on it of those that share the window
+    uint32_t picked;               // the view that a click brought to the front, and nobody knows yet
     uint32_t strip_from, strip_to; // in points
     BOOL toolkit_presses, over_picture;
     BOOL untouched;                // the view in front has not been clicked since it came there
@@ -142,7 +157,13 @@ static void report(Pane *p) {
     }
 }
 
-static BdRect rect_in(const Pane *p, double w, double h) { return bd_layout(p->view.scale, w, h, p->picture_w, p->picture_h, p->mouse_x, p->mouse_y); }
+// One of several has no room for a percentage: all of it is there to be seen.
+static uint32_t scale_of(const Pane *p) { return p->view.scale >= 10 && p->laid ? BD_FIT : p->view.scale; }
+
+static BdRect rect_in(const Pane *p, double w, double h) { return bd_layout(scale_of(p), w, h, p->picture_w, p->picture_h, p->mouse_x, p->mouse_y); }
+
+// What of the window is there for its picture.
+static Spot spot_of(const Win *o, const Pane *p) { return p->laid ? p->spot : (Spot){0, o->room_top, o->room_w, o->room_h - o->room_top - o->room_low}; }
 
 // HDR goes to the screen as light, where 1 is 80 nits. Windows fits that to any screen.
 static BOOL suit_chain(Pane *p, LONG w, LONG h) {
@@ -185,9 +206,12 @@ static void draw(Pane *p) {
     // There was one, and `bd_view_clear` took it.
     if (!p->picture && p->drawn) draw_black(p);
     if (!p->picture) return;
-    LONG w = o->room_w, h = o->room_h, top = o->room_top, room = h - top - o->room_low;
+    Spot s = spot_of(o, p);
+    LONG w = s.w, room = s.h;
     if (w < 1 || room < 1) return;
-    if (!suit_chain(p, w, h)) return;
+    // Alone, its layer is as large as the window, which shows nothing else while that changes its size.
+    LONG top = p->laid ? 0 : s.y;
+    if (!suit_chain(p, w, p->laid ? room : o->room_h)) return;
     BdRect r = rect_in(p, w, room);
     if (r.w < 1 || r.h < 1) return;
     double x0 = fmax(r.x, 0), y0 = fmax(r.y, 0), x1 = fmin(r.x + r.w, w), y1 = fmin(r.y + r.h, room);
@@ -686,15 +710,15 @@ static void hush(uint32_t view) {
 
 void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *data, size_t len) {
     Pane *p = pane_of(view);
-    if (p->view.hidden || !is_front(p)) return;
+    if (p->view.hidden || !is_heard(p)) return;
     AcquireSRWLockExclusive(&sound_lock);
     if (!speak_now) speak_now = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!speaker && speak_now) speaker = CreateThread(NULL, 0, speak, NULL, 0, NULL);
-    if (speaker && !speaking && is_front(p)) {
+    if (speaker && !speaking && is_heard(p)) {
         speaking = TRUE;
         SetEvent(speak_now);
     }
-    if (speaking && is_front(p)) {
+    if (speaking && is_heard(p)) {
         heard[side_of(p)] = TRUE;
         if (bd_sound_put(&sounds[side_of(p)], data, (uint32_t)(len / 4), lost)) bd_echo_mark();
     }
@@ -716,6 +740,7 @@ STDAPI DCompositionCreateDevice(IUnknown *device, REFIID iid, void **out);
 static Composer *composer; // one for all windows
 
 static void close_layer(Win *o) {
+    for (uint32_t i = 0; i <= BD_VIEWS; i++) DROP(o->parts[i].visual);
     DROP(o->visual);
     DROP(o->under);
     o->on_view = o->on_serial = 0;
@@ -732,27 +757,67 @@ static BOOL open_layer(Win *o) {
     return FALSE;
 }
 
-// Puts the picture of the view in front on the layer. Answers whether it can be seen there.
-static BOOL bring_forward(Win *o) {
-    if (!o->window || (!o->front && !o->on_view) || !open_layer(o)) return FALSE;
+// Puts the picture of one of several on a layer of its own, or takes it away from there. Answers whether anything changed.
+static BOOL bring_part(Win *o, uint32_t view, uint32_t *seen) {
+    Pane *p = &panes[view];
+    Visual **v = &o->parts[view].visual;
+    BOOL here = win_with(p) == o && p->laid, changed = FALSE;
+    if (!here && !*v) return FALSE;
+    AcquireSRWLockExclusive(&p->lock);
+    BOOL there = here && p->chain;
+    if (there && !p->drawn) draw(p);
+    if (there && p->drawn) *seen |= 1u << (view - 1);
+    if (!there && *v) {
+        o->visual->lpVtbl->RemoveVisual(o->visual, *v);
+        DROP(*v);
+        changed = TRUE;
+    } else if (there && (!*v || o->parts[view].serial != p->serial || memcmp(&o->parts[view].spot, &p->spot, sizeof p->spot))) {
+        // They lie next to each other, apart from a moment on the way to other places, so their order does not matter.
+        if (!*v && (FAILED(composer->lpVtbl->CreateVisual(composer, v)) || FAILED(o->visual->lpVtbl->AddVisual(o->visual, *v, TRUE, NULL)))) DROP(*v);
+        if (*v) {
+            draw(p);
+            (*v)->lpVtbl->SetOffsetX(*v, (float)p->spot.x);
+            (*v)->lpVtbl->SetOffsetY(*v, (float)p->spot.y);
+            (*v)->lpVtbl->SetContent(*v, (IUnknown *)p->chain);
+            o->parts[view].serial = p->serial, o->parts[view].spot = p->spot;
+            changed = TRUE;
+        } else *seen &= ~(1u << (view - 1));
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+    return changed;
+}
+
+// Puts the pictures of a window on its layers: of the view in front, and of those next to it. Answers which of them can
+// be seen there, view 1 in the lowest bit.
+static uint32_t bring_forward(Win *o) {
+    if (!o->window || (!o->front && !o->visual) || !open_layer(o)) return 0;
+    uint32_t seen = 0;
+    BOOL changed = FALSE;
     Pane *p = &panes[o->front];
     AcquireSRWLockExclusive(&p->lock);
-    BOOL there = o->front && p->chain;
+    BOOL there = o->front && !p->laid && p->chain;
     if (there && !p->drawn) draw(p);
-    BOOL shows = there && p->drawn;
+    if (there && p->drawn) seen |= 1u << (o->front - 1);
     if (!there && o->on_view) {
         o->visual->lpVtbl->SetContent(o->visual, NULL);
-        composer->lpVtbl->Commit(composer);
+        changed = TRUE;
         o->on_view = 0;
     } else if (there && (o->on_view != o->front || o->on_serial != p->serial)) {
         // Something else may have been in front while the window or the picture changed.
         draw(p);
         o->visual->lpVtbl->SetContent(o->visual, (IUnknown *)p->chain);
-        composer->lpVtbl->Commit(composer);
+        changed = TRUE;
         o->on_view = o->front, o->on_serial = p->serial;
     }
     ReleaseSRWLockExclusive(&p->lock);
-    return shows;
+    for (uint32_t i = 1; i <= BD_VIEWS; i++) changed |= bring_part(o, i, &seen);
+    if (changed) composer->lpVtbl->Commit(composer);
+    return seen;
+}
+
+static void draw_all(const Win *o) {
+    for (uint32_t i = 1; i <= BD_VIEWS; i++)
+        if (win_with(&panes[i]) == o) draw_again(&panes[i]);
 }
 
 // ---------------------------------------------------------------- keyboard and mouse
@@ -958,10 +1023,11 @@ static void settle_corner(Win *o) {
 
 static BOOL locate(const Win *o, Pane *p, int px, int py, uint32_t *x, uint32_t *y) {
     AcquireSRWLockExclusive(&p->lock);
-    double w = o->room_w, h = o->room_h - o->room_top - o->room_low;
-    p->mouse_x = px, p->mouse_y = py - o->room_top;
+    Spot s = spot_of(o, p);
+    double w = s.w, h = s.h;
+    p->mouse_x = px - s.x, p->mouse_y = py - s.y;
     BdRect r = rect_in(p, w, h);
-    if (p->view.scale >= 10 && (r.w > w || r.h > h)) draw(p);
+    if (scale_of(p) >= 10 && (r.w > w || r.h > h)) draw(p);
     BOOL inside = p->picture && bd_to_picture(r, p->mouse_x, p->mouse_y, x, y);
     ReleaseSRWLockExclusive(&p->lock);
     return inside;
@@ -1009,18 +1075,59 @@ static void on_button(Win *o, Pane *p, uint32_t b, BOOL down, LPARAM lp) {
     }
 }
 
-static BOOL is_over_picture(const Win *o, POINT at) { return at.y >= o->room_top && at.y < o->room_h - o->room_low; }
+static uint32_t hovers; // the view that knows of files over it, or 0
+static void stop_hovering(void);
+
+// The view that has the picture at a place in the window, or 0.
+static uint32_t view_at(const Win *o, POINT at) {
+    for (uint32_t i = 1; i <= BD_VIEWS; i++) {
+        if (win_with(&panes[i]) != o) continue;
+        Spot s = spot_of(o, &panes[i]);
+        if (at.x >= s.x && at.x < s.x + s.w && at.y >= s.y && at.y < s.y + s.h) return i;
+    }
+    return 0;
+}
+
+// It can still be seen, next to the one that is in front now.
+static void step_aside(uint32_t view) {
+    if (hovers == view) stop_hovering();
+    let_go(&panes[view]);
+    InterlockedExchange(&panes[view].aside, 1);
+    hush(view);
+}
+
+// A click or files went to one of those next to the one in front.
+static void turn_to(Win *o, uint32_t view) {
+    if (o->front) step_aside(o->front);
+    InterlockedExchange(&panes[view].aside, 0);
+    o->front = o->picked = view;
+    o->untouched = TRUE;
+    if (o->typing) o->typing = FALSE, o->taken_back = TRUE;
+    settle_ime(o);
+}
+
+static BOOL is_press(UINT msg) {
+    return msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK || msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK || msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK;
+}
 
 // The click that brings the window to the front is meant for the window, and does nothing over there. What is
 // above and under the picture takes it as always.
-static BOOL is_first_click(const Win *o, POINT at) { return o->front && GetForegroundWindow() != o->window && is_over_picture(o, at); }
+static BOOL is_first_click(const Win *o, POINT at) { return o->front && GetForegroundWindow() != o->window && view_at(o, at); }
 
 // Mouse messages that belong to the picture. Answers whether this was one.
 static BOOL on_mouse(Win *o, Pane *p, UINT msg, WPARAM wp, LPARAM lp) {
     POINT at = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     BOOL wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
     if (wheel) ScreenToClient(o->window, &at);
-    BOOL mine = p->buttons || (!o->toolkit_presses && is_over_picture(o, at));
+    uint32_t over = view_at(o, at);
+    BOOL mine = p->buttons || (!o->toolkit_presses && over == o->front);
+    if (msg == WM_MOUSEMOVE && over && !p->buttons && !o->toolkit_presses && is_full(o->window) && is_in_corner(o, at, FALSE)) show_corner(o, BD_CORNER_STAY);
+    if (!mine && over && !o->toolkit_presses && is_press(msg)) {
+        // The click that turns to another screen is for this program too, like the one that activates the window.
+        turn_to(o, over);
+        o->pressed_at = at, o->pressed_ms = GetMessageTime();
+        return TRUE;
+    }
     if (mine && !o->over_picture) CallWindowProcW(theirs, o->window, WM_MOUSELEAVE, 0, 0); // or a tab stays lit
     o->over_picture = mine;
     if (!mine) return FALSE;
@@ -1028,7 +1135,6 @@ static BOOL on_mouse(Win *o, Pane *p, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_MOUSEMOVE:
             if (locate(o, p, at.x, at.y, &x, &y) || p->buttons) tell(p, BD_MOVE, 0, 0, x, y);
-            if (!p->buttons && is_full(o->window) && is_in_corner(o, at, FALSE)) show_corner(o, BD_CORNER_STAY);
             break;
         case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP: on_button(o, p, 0, msg != WM_LBUTTONUP, lp); break;
         case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP: on_button(o, p, 1, msg != WM_RBUTTONUP, lp); break;
@@ -1045,7 +1151,6 @@ static BOOL on_mouse(Win *o, Pane *p, UINT msg, WPARAM wp, LPARAM lp) {
 
 // Nobody drags two things at once, so there is one of each. All of it belongs to the main thread.
 static IDataObject *offered;       // what is over one of our windows, if it is files
-static uint32_t hovers;            // the view that knows of them, or 0
 static uint32_t hover_x, hover_y;  // where, as it knows
 static IDropTargetHelper *painter; // shows the picture that Explorer gave them, which it leaves to whoever is below
 static FORMATETC as_files = {CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
@@ -1069,11 +1174,12 @@ static void forget_files(void) {
 }
 
 // Files are at `at`, a place on the desktop. Answers whether the picture there takes them.
-static BOOL hover(const Win *o, POINTL at, DWORD can) {
-    Pane *p = o->front && !o->covered ? &panes[o->front] : NULL;
+static BOOL hover(Win *o, POINTL at, DWORD can) {
     POINT in = {at.x, at.y};
-    uint32_t x = 0, y = 0;
-    BOOL takes = offered && can & DROPEFFECT_COPY && p && p->allowed & 64 && ScreenToClient(o->window, &in) && is_over_picture(o, in) && locate(o, p, in.x, in.y, &x, &y);
+    uint32_t x = 0, y = 0, view = !o->covered && ScreenToClient(o->window, &in) ? view_at(o, in) : 0;
+    Pane *p = view ? &panes[view] : NULL;
+    BOOL takes = offered && can & DROPEFFECT_COPY && p && p->allowed & 64 && locate(o, p, in.x, in.y, &x, &y);
+    if (takes && view != o->front) turn_to(o, view);
     if (!takes || hovers != o->front) stop_hovering();
     if (!takes) return FALSE;
     // It is asked again and again while nothing moves.
@@ -1101,7 +1207,7 @@ static ULONG STDMETHODCALLTYPE taker_held(IDropTarget *t) { return (void)t, 1; }
 
 static HRESULT STDMETHODCALLTYPE files_come(IDropTarget *t, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
     (void)keys;
-    const Win *o = &wins[t - takers];
+    Win *o = &wins[t - takers];
     POINT p = {at.x, at.y};
     // Whoever dragged before may have died on the way.
     forget_files();
@@ -1320,6 +1426,10 @@ static void put_away(uint32_t view) {
     if (hovers == view) stop_hovering();
     let_go(&panes[view]);
     InterlockedExchange(&panes[view].at, 0);
+    InterlockedExchange(&panes[view].aside, 0);
+    AcquireSRWLockExclusive(&panes[view].lock);
+    panes[view].laid = FALSE;
+    ReleaseSRWLockExclusive(&panes[view].lock);
     hush(view);
 }
 
@@ -1327,7 +1437,8 @@ static void put_away(uint32_t view) {
 static void forget(Win *o) {
     HWND corner = o->corner;
     if (o->window) RevokeDragDrop(o->window);
-    put_away(o->front);
+    for (uint32_t i = 1; i <= BD_VIEWS; i++)
+        if (win_with(&panes[i]) == o) put_away(i);
     close_layer(o);
     if (corner) DestroyWindow(corner);
     if (o->over) bd_tab_unhint();
@@ -1347,7 +1458,7 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             HCURSOR old = q->cursor;
             q->cursor = (HCURSOR)lp, q->has_cursor = TRUE;
             Win *at = win_with(q);
-            if (at && !at->covered && at->over_picture && GetForegroundWindow() == at->window) set_cursor(at, q);
+            if (at && at->front == side_of(q) && !at->covered && at->over_picture && GetForegroundWindow() == at->window) set_cursor(at, q);
             if (old) DestroyCursor(old);
             return 0;
         }
@@ -1370,7 +1481,7 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE: case WM_DPICHANGED: {
             LRESULT r = CallWindowProcW(theirs, w, msg, wp, lp);
             measure(o);
-            if (o->front) draw_again(&panes[o->front]);
+            draw_all(o);
             return r;
         }
         case WM_DISPLAYCHANGE:
@@ -1526,6 +1637,21 @@ void bd_window_new(uint32_t window, uint32_t at_mouse) {
     await();
 }
 
+// Takes a view out of any other window, and into this one.
+static void take_in(Win *o, uint32_t view) {
+    Win *other = win_with(&panes[view]);
+    if (other == o) return;
+    if (other) {
+        put_away(view);
+        if (other->front == view) other->front = 0;
+        settle_ime(other);
+        // One picture cannot be on two layers.
+        bring_forward(other);
+        settle_corner(other);
+    }
+    InterlockedExchange(&panes[view].at, (LONG)(o - wins) + 1);
+}
+
 int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
     if (window >= BD_WINDOWS) return 0;
     if (view > BD_VIEWS) view = 0;
@@ -1539,23 +1665,65 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
         if (before && o->covered) let_go(&panes[before]);
     }
     if (before != view) {
-        put_away(before);
-        Win *other = view ? win_with(&panes[view]) : NULL;
-        if (other) {
-            put_away(view);
-            other->front = 0;
-            settle_ime(other);
-            // One picture cannot be on two layers.
-            bring_forward(other);
-            settle_corner(other);
+        // If it is no longer to be seen next to others, bd_view_lay comes next and puts it away.
+        if (before && panes[before].laid) step_aside(before);
+        else put_away(before);
+        if (view) {
+            take_in(o, view);
+            InterlockedExchange(&panes[view].aside, 0);
         }
         o->front = view;
-        if (view) InterlockedExchange(&panes[view].at, (LONG)window + 1);
         o->over_picture = FALSE;
         o->untouched = TRUE;
         settle_ime(o);
     }
+    uint32_t seen = bring_forward(o);
+    return view && seen >> (view - 1) & 1;
+}
+
+// Called again and again with the same places, which are others once the window is on a screen with another scale.
+uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n) {
+    if (window >= BD_WINDOWS || !settle_in(&wins[window])) return 0;
+    Win *o = &wins[window];
+    double k = unit(o);
+    uint32_t some = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t view = all[i].view;
+        if (!view || view > BD_VIEWS) continue;
+        some |= 1u << view;
+        take_in(o, view);
+        Pane *p = &panes[view];
+        InterlockedExchange(&p->aside, view != o->front);
+        LONG x = (LONG)lround(all[i].x * k), y = (LONG)lround(all[i].y * k);
+        Spot s = {x, y, (LONG)lround((all[i].x + all[i].w) * k) - x, (LONG)lround((all[i].y + all[i].h) * k) - y};
+        if (p->laid && !memcmp(&s, &p->spot, sizeof s)) continue;
+        AcquireSRWLockExclusive(&p->lock);
+        p->laid = TRUE, p->spot = s;
+        draw(p);
+        ReleaseSRWLockExclusive(&p->lock);
+    }
+    for (uint32_t i = 1; i <= BD_VIEWS; i++) {
+        Pane *p = &panes[i];
+        if (some >> i & 1 || win_with(p) != o) continue;
+        if (i != o->front) put_away(i);
+        else if (p->laid) {
+            AcquireSRWLockExclusive(&p->lock);
+            p->laid = FALSE;
+            draw(p);
+            ReleaseSRWLockExclusive(&p->lock);
+        }
+    }
     return bring_forward(o);
+}
+
+// The toolkit waits for sockets only.
+int32_t bd_view_bell(void) { return -1; }
+
+uint32_t bd_view_picked(uint32_t window) {
+    if (window >= BD_WINDOWS) return 0;
+    uint32_t view = wins[window].picked;
+    wins[window].picked = 0;
+    return view;
 }
 
 int32_t bd_view_split(uint32_t window, uint32_t below, uint32_t typing) {
@@ -1564,7 +1732,7 @@ int32_t bd_view_split(uint32_t window, uint32_t below, uint32_t typing) {
     if (o->below != below) {
         o->below = below;
         measure(o);
-        if (o->front) draw_again(&panes[o->front]);
+        draw_all(o);
     }
     // The click came first, and the program is only now told of it.
     BOOL now = typing && !o->taken_back;
@@ -1582,7 +1750,7 @@ void bd_view_pick(uint32_t view, uint32_t what, uint32_t value) {
 
 BOOL bd_view_in_front(uint32_t view) {
     const Win *o = view ? win_with(pane_of(view)) : NULL;
-    return o && o->window && GetForegroundWindow() == o->window;
+    return o && o->front == view && o->window && GetForegroundWindow() == o->window;
 }
 
 int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to) {

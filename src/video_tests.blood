@@ -169,6 +169,13 @@ test "two missing frames do not each wait for the same retry timer" {
     assert asked == [2, 3]
 }
 
+test "nobody who waits for a part of a frame rests as long as without one" {
+    let a = Assembler {}
+    assert a.wait_ms(1_000, 4_000) == 20 && a.wait_ms(1_000, 4_000, 50) == 50
+    arrive(mut a, 0, 3, 20_000)
+    assert a.wait_ms(20_000, 4_000, 50) <= 4
+}
+
 test "a large frame still being sent in batches needs no repair" {
     let a = Assembler {}
     for i in 0..32u16 {

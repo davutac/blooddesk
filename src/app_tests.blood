@@ -250,7 +250,7 @@ test "the time in a tab counts whole minutes, and only while it is connected" {
 priv fn free(s: bd.viewer.Seat) { s.busy.store(false, .Release) }
 
 test "opening a computer twice stays with one tab, and starts over once the visit has ended" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bd.native.Native } {
         let around = Around.new("x", .None, Start {})
         defer around.close()
         let a = App { name: "x" }
@@ -380,7 +380,7 @@ test "Windows gets no title bar from the toolkit, because ours is there" {
 }
 
 test "a code opens a visit over the internet unless a computer here has that name" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, bd.native.Native } {
         let around = Around.new("One", .None, Start {})
         defer around.close()
         let a = App { name: "One", sharing: .On }
@@ -390,6 +390,8 @@ test "a code opens a visit over the internet unless a computer here has that nam
         a.open(around, bd.viewer.Order { code: "K7QF-2MPA" }, "", 0)
         assert a.front == 1 && a.tabs.len() == 1 && a.tabs[0].face.invited
         assert a.tabs[0].to.is_empty() && a.tabs[0].title() == "Internet visit"
+        // The window has asked for that, and not the thread of the visit.
+        assert around.seats[0].order.with({ mut o => o.screen.is_some() })
         assert around.jobs.try_recv() is .Ok(0)
     }
 }
@@ -475,6 +477,34 @@ test "the window with the tabs and each visit outside of it are declared" {
     sh.clear()
     shell(a, mut sh)
     assert sh.len() == before + 1
+}
+
+test "several pictures in view do not have the window look all the time, if a click rings" {
+    let a = App { name: "x", front: 1, under: true, tabs: [visit(1, "a", "", .Live), visit(2, "b", "", .Live)] }
+    let sh = ui.app.Shell.new<Win, Msg>()
+    shell(a, mut sh)
+    let calm = sh.everies[0].interval_ns
+    assert sh.fd_len() == 0
+    a.join(.Grid)
+    a.bell = 5
+    sh.clear()
+    shell(a, mut sh)
+    assert sh.fd_len() == 1 && sh.everies[0].interval_ns == calm
+    // Where nothing rings, it has to.
+    a.bell = -1
+    sh.clear()
+    shell(a, mut sh)
+    assert sh.fd_len() == 0 && sh.everies[0].interval_ns < calm
+}
+
+test "what moves is never drawn faster than the screen shows it" {
+    for hz in [60u32, 75, 120, 144, 240] {
+        let screen = 1_000_000_000 / hz.to_i64()
+        let ours = frame_ns(hz).to_i64()
+        assert ours > screen && ours < screen * 11 / 10
+    }
+    // A system that does not know says 0.
+    assert frame_ns(0).to_i64() < 40_000_000
 }
 
 test "monitors go by their names, from left to right, and two of a kind get numbers" {
