@@ -570,9 +570,27 @@ Every visitor gets terminals of their own, up to eight, which nobody at that com
 - **Keyboard.** A click into the terminal or into the picture decides which of the two gets the keys. In the
   terminal, Command-T opens another one and Command-W ends the one in front. On Windows those are Ctrl+Shift+T and
   Ctrl+Shift+W. Ctrl+Tab goes to the next one on both, and with Shift to the one before.
-- **Copy, paste and find** are Command-C, V and F on a Mac, and Ctrl+Shift+C, V and F on Windows. They use the
-  clipboard of the computer in front of you, so they need no permission. Pasting several lines asks first. A
-  program over there can only put something on your clipboard by itself while the clipboard is shared.
+- **Copy, paste and find** are Command-C, V and F on a Mac, and Ctrl+Shift+C, V and F on Windows, where the keys of its
+  own terminal work too: Ctrl+V and Shift+Insert paste, and Ctrl+C and Ctrl+Insert copy if something is selected.
+  With nothing selected, Ctrl+C stops what runs, as always. The right mouse button copies what is selected on
+  Windows, or pastes. Where a program there uses the mouse itself, hold Shift for that. They all use the clipboard
+  of the computer in front of you, so they need no permission. Pasting several lines asks first. A program over
+  there can only put something on your clipboard by itself while the clipboard is shared. Programs there that have
+  a use for Ctrl+V themselves do not get it from Windows: in Vim, Ctrl+Q does the same.
+- **More keys.** A program that fills the whole terminal, such as an editor, gets those for scrolling itself, but for
+  the ones with Command.
+
+  | | Mac | Windows |
+  | --- | --- | --- |
+  | Select all | Command-A | Ctrl+Shift+A |
+  | Next thing found, or the one before | Command-G, Shift-Command-G | Enter, Shift+Enter |
+  | Scroll by a line | Option-Command with Page Up, Page Down | Ctrl+Shift+Up, Ctrl+Shift+Down |
+  | Scroll by a page | Shift or Command with Page Up, Page Down | Shift or Ctrl+Shift with Page Up, Page Down |
+  | Scroll to the top or the end | Command-Home, Command-End | Ctrl+Shift+Home, Ctrl+Shift+End |
+  | Larger, smaller or usual letters | Command with +, - or 0 | Ctrl with +, - or 0 |
+  | Go to a tab, with 9 for the last | Command-1 to 9 | Ctrl+Alt+1 to 9 |
+  | Next tab, or the one before | Shift-Command-] and [ | Ctrl+Tab, Ctrl+Shift+Tab |
+  | Clear | Command-K | Ctrl+L, which the shell does |
 - **Links** open in the browser on your own computer, but only those to websites.
 
 Terminals end with the visit, and at once when the owner takes the permission back. "Terminal disabled" then lies

@@ -2773,6 +2773,11 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
                 match wish {
                     .Next => a.pick_terminal(around, k, a.shelves[k].next(false))
                     .Back => a.pick_terminal(around, k, a.shelves[k].next(true))
+                    .Place { nth } => {
+                        let n = a.shelves[k].all.len()
+                        let j = if nth == 9 { n } else { nth }
+                        if j <= n { a.pick_terminal(around, k, j - 1) }
+                    }
                     // Whoever holds the key down for a moment wants one.
                     _ if repeat => {}
                     .New => {
