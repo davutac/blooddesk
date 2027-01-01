@@ -481,8 +481,8 @@ takes a new one.
 ### Files
 
 **To the other computer.** Drag files or folders from your computer onto the picture. The other computer then has them at its own pointer, with
-the icon and the name of what you hold, as if someone there had picked them up. Folders open and windows take them
-as they do for any other file. Let go, and they land exactly there, and the window comes to the front if others were above it. Leave the picture with them, and nothing happens.
+the icon and the name of what you hold, as if someone there had picked them up. If other windows cover part of BloodDesk, it comes to the front as soon as the files are over the picture. Folders open and windows take them
+as they do for any other file. Let go, and they land exactly there. Leave the picture with them, and nothing happens.
 
 Or copy them on your computer and paste them in the picture, as if they had been copied over there: right-click into a folder
 or on one and choose Paste, take it from the menu, or press Ctrl+V or Command-V. They land in the folder that you paste into.
