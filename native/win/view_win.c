@@ -1236,14 +1236,24 @@ static HRESULT STDMETHODCALLTYPE files_go(IDropTarget *t) {
     return S_OK;
 }
 
+// Windows may refuse to let the keyboard go from the program that the files came from. The window comes to the
+// front either way: above everything for a moment, and then above everything that does not stay on top.
+static void come_forward(HWND w) {
+    if (SetForegroundWindow(w)) return;
+    SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 static HRESULT STDMETHODCALLTYPE files_fall(IDropTarget *t, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
     (void)keys;
     POINT p = {at.x, at.y};
     *effect = hover(&wins[t - takers], at, *effect) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     if (painter) IDropTargetHelper_Drop(painter, data, &p, *effect);
-    if (hovers) tell(&panes[hovers], BD_DROP, BD_DROP_FALLS, 0, hover_x, hover_y);
+    BOOL taken = hovers != 0;
+    if (taken) tell(&panes[hovers], BD_DROP, BD_DROP_FALLS, 0, hover_x, hover_y);
     hovers = 0;
     forget_files();
+    if (taken) come_forward(wins[t - takers].window);
     return S_OK;
 }
 

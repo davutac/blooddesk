@@ -1040,9 +1040,13 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
 - (void)draggingEnded:(id<NSDraggingInfo>)d { [self dropLeaves]; }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)d {
     uint32_t x, y;
-    if (!pane->drops || ![self locate:d.draggingLocation x:&x y:&y]) return NO;
+    if (!pane->drops || !(pane->allowed & 64) || ![self locate:d.draggingLocation x:&x y:&y]) return NO;
     pane->drops = NO;
     tell(pane, BD_DROP, BD_DROP_FALLS, 0, x, y);
+    // Finder is still the active program, and macOS may leave it that. The window comes to the front either way.
+    [self.window orderFrontRegardless];
+    [NSApp activate];
+    [self.window makeKeyAndOrderFront:nil];
     return YES;
 }
 @end
