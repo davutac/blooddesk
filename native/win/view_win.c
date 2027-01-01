@@ -1445,6 +1445,119 @@ static void forget(Win *o) {
     *o = (Win){0};
 }
 
+// ---------------------------------------------------------------- the menus
+
+static const WCHAR TOOLKIT[] = L"BloodUiWindowClass";
+
+// The window of a menu, or else one that is to become one of ours.
+static BOOL is_toolkits(HWND w, BOOL menu) {
+    WCHAR name[32];
+    return GetClassNameW(w, name, 32) && !lstrcmpW(name, TOOLKIT) && !(GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == !menu;
+}
+
+// Those that are open or on their way out. Their windows do not belong to the one they are over as far as Windows knows: it
+// would take them away together with that one, and the toolkit would not hear of it.
+#define FLOATS 8
+static struct {
+    uint32_t id;
+    HWND window;
+    Win *over;
+    BdPlace at;
+    BOOL open;
+} floats[FLOATS];
+
+static BOOL CALLBACK claim(HWND w, LPARAM to) {
+    if (!is_toolkits(w, TRUE)) return TRUE;
+    for (int i = 0; i < FLOATS; i++)
+        if (floats[i].window == w) return TRUE;
+    *(HWND *)to = w;
+    return FALSE;
+}
+
+// The one with that number. The first time that is the one nobody has asked for yet.
+static int find_float(uint32_t id) {
+    int spare = -1;
+    HWND w = NULL;
+    for (int i = 0; i < FLOATS; i++) {
+        if (floats[i].window && !IsWindow(floats[i].window)) floats[i].window = NULL;
+        if (floats[i].window && floats[i].id == id) return i;
+        if (!floats[i].window) spare = i;
+    }
+    if (spare >= 0) EnumThreadWindows(GetCurrentThreadId(), claim, (LPARAM)&w);
+    if (!w) return -1;
+    ZeroMemory(&floats[spare], sizeof floats[spare]);
+    floats[spare].id = id, floats[spare].window = w;
+    return spare;
+}
+
+// The open menu over a window, which has its keys.
+static HWND float_over(const Win *o) {
+    for (int i = 0; i < FLOATS; i++)
+        if (floats[i].open && floats[i].over == o && IsWindow(floats[i].window)) return floats[i].window;
+    return NULL;
+}
+
+// A key for a window goes to the menu that is open over it. Shortcuts stay with the window.
+static BOOL hand_on(const Win *o, UINT msg, WPARAM wp, LPARAM lp) {
+    HWND f = float_over(o);
+    if (!f || (msg != WM_KEYDOWN && msg != WM_KEYUP && msg != WM_CHAR) || GetKeyState(VK_CONTROL) < 0) return FALSE;
+    SendMessageW(f, msg, wp, lp);
+    return TRUE;
+}
+
+static void put_float(int i, BOOL raise) {
+    HWND over = floats[i].over->window;
+    // Twice, because it may arrive on a screen with another scale, and that changes its place.
+    for (int n = 0; n < 2; n++) {
+        POINT to = {0, 0};
+        double k = unit(floats[i].over);
+        ClientToScreen(over, &to);
+        SetWindowPos(floats[i].window, HWND_TOP, to.x + (LONG)lround(floats[i].at.x * k), to.y + (LONG)lround(floats[i].at.y * k), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | (raise ? 0 : SWP_NOZORDER));
+    }
+}
+
+// That window has moved, or came to the front, or went away or came back.
+static void take_along(const Win *o, const WINDOWPOS *to) {
+    for (int i = 0; i < FLOATS; i++) {
+        HWND f = floats[i].window;
+        if (!f || floats[i].over != o || !IsWindow(f)) continue;
+        BOOL gone = IsIconic(o->window) || !IsWindowVisible(o->window);
+        if (gone == !!IsWindowVisible(f)) ShowWindow(f, gone ? SW_HIDE : SW_SHOWNOACTIVATE);
+        if (!gone) put_float(i, !(to->flags & SWP_NOZORDER));
+    }
+}
+
+uint32_t bd_float_room(uint32_t window, int32_t x, int32_t y, BdPlace *out) {
+    Win *o = window < BD_WINDOWS ? &wins[window] : NULL;
+    if (!o || !o->window || IsIconic(o->window)) return 0;
+    double k = unit(o);
+    POINT in = {0, 0};
+    ClientToScreen(o->window, &in);
+    MONITORINFO on = {.cbSize = sizeof on};
+    if (!GetMonitorInfoW(MonitorFromPoint((POINT){in.x + (LONG)lround(x * k), in.y + (LONG)lround(y * k)}, MONITOR_DEFAULTTONEAREST), &on)) return 0;
+    // Nothing else is on a screen that the window fills.
+    RECT r = is_full(o->window) ? on.rcMonitor : on.rcWork;
+    *out = (BdPlace){(int32_t)lround((r.left - in.x) / k), (int32_t)lround((r.top - in.y) / k), (int32_t)((r.right - r.left) / k), (int32_t)((r.bottom - r.top) / k)};
+    return 1;
+}
+
+uint32_t bd_float(uint32_t id, uint32_t window, const BdPlace *at, uint32_t open) {
+    Win *o = window < BD_WINDOWS ? &wins[window] : NULL;
+    int i = o && o->window ? find_float(id) : -1;
+    if (i < 0) return 0;
+    HWND f = floats[i].window;
+    BOOL fresh = floats[i].over != o, moves = memcmp(&floats[i].at, at, sizeof *at) != 0;
+    floats[i].over = o, floats[i].at = *at;
+    // The toolkit has the mouse go through a window with this.
+    LONG_PTR was = GetWindowLongPtrW(f, GWL_EXSTYLE), now = open ? was & ~(LONG_PTR)WS_EX_TRANSPARENT : was | WS_EX_TRANSPARENT;
+    if (was != now) SetWindowLongPtrW(f, GWL_EXSTYLE, now);
+    floats[i].open = open != 0;
+    // Above that one, and not above other programs.
+    if (fresh) SetWindowPos(f, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (fresh || (open && moves)) put_float(i, fresh);
+    return 1;
+}
+
 static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     Win *o = win_of(w);
     if (!o) return CallWindowProcW(theirs, w, msg, wp, lp);
@@ -1484,6 +1597,11 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             draw_all(o);
             return r;
         }
+        case WM_WINDOWPOSCHANGED: {
+            LRESULT r = CallWindowProcW(theirs, w, msg, wp, lp);
+            take_along(o, (const WINDOWPOS *)lp);
+            return r;
+        }
         case WM_DISPLAYCHANGE:
             if (o == wins) bd_push(&bd_queues[BD_HOST], (BdEvent){.kind = BD_DISPLAYS}, NULL, 0);
             break;
@@ -1504,10 +1622,12 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!(lp & 1 << 30)) toggle_full(o);
                 return 0;
             }
+            if (hand_on(o, msg, wp, lp)) return 0;
             if (!p || o->typing) break;
             on_key(p, w, msg, wp, lp);
             return 0;
         case WM_CHAR: case WM_SYSCHAR: case WM_DEADCHAR: case WM_SYSDEADCHAR: case WM_UNICHAR:
+            if (hand_on(o, msg, wp, lp)) return 0;
             if (!p || o->typing) break;
             return 0;
         case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK: case WM_MOUSEMOVE: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
@@ -1538,13 +1658,6 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
     return CallWindowProcW(theirs, w, msg, wp, lp);
-}
-
-static const WCHAR TOOLKIT[] = L"BloodUiWindowClass";
-
-static BOOL is_toolkits(HWND w) {
-    WCHAR name[32];
-    return GetClassNameW(w, name, 32) && !lstrcmpW(name, TOOLKIT);
 }
 
 static LONG least(LONG a, LONG b) { return a < b ? a : b; }
@@ -1599,7 +1712,7 @@ static HHOOK waiting;
 
 static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp) {
     const CWPSTRUCT *m = (const CWPSTRUCT *)lp;
-    if (code == HC_ACTION && m->message == WM_SHOWWINDOW && m->wParam && (!wins[0].window || awaited) && is_toolkits(m->hwnd) && !win_of(m->hwnd)) {
+    if (code == HC_ACTION && m->message == WM_SHOWWINDOW && m->wParam && (!wins[0].window || awaited) && is_toolkits(m->hwnd, FALSE) && !win_of(m->hwnd)) {
         Win *o = wins[0].window ? awaited : wins;
         if (o == awaited) awaited = NULL;
         move_in(o, m->hwnd);
@@ -1609,7 +1722,7 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp) {
 
 static BOOL CALLBACK find_window(HWND w, LPARAM unused) {
     (void)unused;
-    if (is_toolkits(w) && IsWindowVisible(w)) move_in(wins, w);
+    if (is_toolkits(w, FALSE) && IsWindowVisible(w)) move_in(wins, w);
     return !wins[0].window;
 }
 

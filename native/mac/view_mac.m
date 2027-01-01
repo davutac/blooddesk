@@ -1110,6 +1110,56 @@ static void hold_still(NSEvent *e) {
     if (w->window.movable == held) w->window.movable = !held;
 }
 
+// ---------------------------------------------------------------- the menus
+
+// Those that are open or on their way out.
+#define FLOATS 8
+static struct {
+    uint32_t id;
+    __weak NSPanel *panel;
+    BOOL open;
+} floats[FLOATS];
+
+static NSView *toolkit_in(NSWindow *w);
+
+static BOOL is_float(NSWindow *w) { return [w isKindOfClass:NSPanel.class] && toolkit_in(w); }
+
+// AppKit keeps windows below the menu bar. A menu on a screen that the window fills can be higher, as can its shadow.
+static NSRect (*held_in)(id, SEL, NSRect, NSScreen *);
+static NSRect let_up(id self, SEL _cmd, NSRect to, NSScreen *on) {
+    for (int i = 0; i < FLOATS; i++)
+        if (floats[i].panel == self) return to;
+    return held_in(self, _cmd, to, on);
+}
+
+// The one with that number. The first time that is the one nobody has asked for yet.
+static int find_float(uint32_t id) {
+    int free = -1;
+    for (int i = 0; i < FLOATS; i++) {
+        if (floats[i].panel && floats[i].id == id) return i;
+        if (!floats[i].panel) free = i;
+    }
+    for (NSWindow *w in NSApp.windows) {
+        BOOL known = !is_float(w);
+        for (int i = 0; i < FLOATS; i++) known = known || floats[i].panel == w;
+        if (known || free < 0) continue;
+        floats[free].id = id, floats[free].panel = (NSPanel *)w, floats[free].open = NO;
+        return free;
+    }
+    return -1;
+}
+
+// A key for a window goes to the menu that is open over it. Shortcuts stay with the window.
+static NSEvent *to_float(NSEvent *e) {
+    if (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) return e;
+    for (int i = 0; i < FLOATS; i++) {
+        NSPanel *p = floats[i].panel;
+        if (!p || !floats[i].open || !p.visible || p.parentWindow != e.window) continue;
+        return [NSEvent keyEventWithType:e.type location:e.locationInWindow modifierFlags:e.modifierFlags timestamp:e.timestamp windowNumber:p.windowNumber context:nil characters:e.characters ?: @"" charactersIgnoringModifiers:e.charactersIgnoringModifiers ?: @"" isARepeat:e.isARepeat keyCode:e.keyCode] ?: e;
+    }
+    return e;
+}
+
 // The toolkit keeps modifier keys to itself, before any monitor hears of them. So they are read here,
 // as they leave the queue, and then go on to the toolkit.
 static NSEvent *(*take_event)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
@@ -1117,6 +1167,7 @@ static NSEvent *next_event(id self, SEL _cmd, NSEventMask mask, NSDate *until, N
     NSEvent *e = take_event(self, _cmd, mask, until, mode, dequeue);
     if (dequeue && e.type == NSEventTypeFlagsChanged) remote_key(e);
     if (dequeue) hold_still(e);
+    if (dequeue && (e.type == NSEventTypeKeyDown || e.type == NSEventTypeKeyUp)) return to_float(e);
     return e;
 }
 
@@ -1159,6 +1210,8 @@ static NSPoint corner_for(NSSize size) {
 
 // The toolkit centres a window once, before it shows it. That is where a new one gets its number, and goes elsewhere.
 static void put(NSWindow *self, SEL _cmd) {
+    // A menu may open in between.
+    if ([self isKindOfClass:NSPanel.class]) return center(self, _cmd);
     Win *w = awaited;
     awaited = NULL;
     if (!w) return center(self, _cmd);
@@ -1331,7 +1384,7 @@ static BOOL settle_in(Win *w) {
     if (w->grip) return YES;
     if (w == wins && !w->window)
         for (NSWindow *o in NSApp.windows)
-            if (toolkit_in(o) && !win_of(o)) {
+            if (toolkit_in(o) && !win_of(o) && !is_float(o)) {
                 w->window = o;
                 break;
             }
@@ -1373,10 +1426,7 @@ static void bring_forward(Win *w) {
     settle_corner(w);
 }
 
-// The canvases lie above the toolkit's view, so what it draws never has to make room.
-int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
-    if (window >= BD_WINDOWS) return 0;
-    if (view > BD_VIEWS) view = 0;
+static int32_t show(uint32_t window, uint32_t view, uint32_t under) {
     Win *w = &wins[window];
     if (!settle_in(w)) return 0;
     uint32_t before = w->front;
@@ -1408,9 +1458,15 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
     return 0;
 }
 
-// Like the one in front, they lie above all that the toolkit draws.
-uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n) {
-    if (window >= BD_WINDOWS || !settle_in(&wins[window])) return 0;
+// The canvases lie above the toolkit's view, so what it draws never has to make room. AppKit lists the windows that hang
+// on this one on the way, which would keep each menu that was ever open without a pool.
+int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
+    if (window >= BD_WINDOWS) return 0;
+    @autoreleasepool { return show(window, view > BD_VIEWS ? 0 : view, under); }
+}
+
+static uint32_t lay(uint32_t window, const BdPane *all, size_t n) {
+    if (!settle_in(&wins[window])) return 0;
     Win *w = &wins[window];
     if (n > BD_VIEWS) n = BD_VIEWS;
     if (n == w->laid_n && !memcmp(all, w->laid, n * sizeof *all)) return 0;
@@ -1443,6 +1499,12 @@ uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n) {
     w->picked = 0;
     bring_forward(w);
     return 0;
+}
+
+// Like the one in front, they lie above all that the toolkit draws.
+uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n) {
+    if (window >= BD_WINDOWS) return 0;
+    @autoreleasepool { return lay(window, all, n); }
 }
 
 uint32_t bd_view_picked(uint32_t window) {
@@ -1519,6 +1581,49 @@ NSWindow *bd_window_at(uint32_t window) { return window < BD_WINDOWS ? wins[wind
 void bd_window_fold(uint32_t window) {
     bd_tab_unhint();
     if (window && window < BD_WINDOWS && wins[window].window) bd_tab_fold(wins[window].window);
+}
+
+static NSRect inside_of(NSWindow *w) { return [w convertRectToScreen:w.contentView.bounds]; }
+
+uint32_t bd_float_room(uint32_t window, int32_t x, int32_t y, BdPlace *out) {
+    @autoreleasepool {
+        NSWindow *w = bd_window_at(window);
+        if (!w.visible) return 0;
+        NSRect in = inside_of(w);
+        NSPoint at = NSMakePoint(NSMinX(in) + x, NSMaxY(in) - y);
+        NSScreen *on = w.screen;
+        for (NSScreen *s in NSScreen.screens)
+            if (NSMouseInRect(at, s.frame, NO)) on = s;
+        if (!on) return 0;
+        // Nothing else is on a screen that the window fills.
+        NSRect room = w.styleMask & NSWindowStyleMaskFullScreen ? on.frame : on.visibleFrame;
+        *out = (BdPlace){(int32_t)lround(NSMinX(room) - NSMinX(in)), (int32_t)lround(NSMaxY(in) - NSMaxY(room)), (int32_t)lround(room.size.width), (int32_t)lround(room.size.height)};
+        return 1;
+    }
+}
+
+uint32_t bd_float(uint32_t id, uint32_t window, const BdPlace *at, uint32_t open) {
+    // Called from outside of AppKit: a list of windows that waits for a pool would keep all of them, also those that close.
+    @autoreleasepool {
+        NSWindow *w = bd_window_at(window);
+        int i = w ? find_float(id) : -1;
+        if (i < 0) return 0;
+        NSPanel *p = floats[i].panel;
+        if (p.parentWindow != w) {
+            if (!held_in) held_in = (void *)method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(constrainFrameRect:toScreen:)), (IMP)let_up);
+            // Above that one, and not above other programs.
+            p.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+            p.level = w.level;
+            p.canHide = YES;
+            [w addChildWindow:p ordered:NSWindowAbove];
+        }
+        floats[i].open = open != 0;
+        if (p.ignoresMouseEvents == (open != 0)) p.ignoresMouseEvents = !open;
+        NSRect in = inside_of(w);
+        NSPoint corner = NSMakePoint(NSMinX(in) + at->x, NSMaxY(in) - at->y);
+        if (open && (NSMinX(p.frame) != corner.x || NSMaxY(p.frame) != corner.y)) [p setFrameTopLeftPoint:corner];
+        return 1;
+    }
 }
 
 // ---------------------------------------------------------------- back to the tabs

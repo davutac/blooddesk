@@ -501,6 +501,12 @@ pub shareable extern service Native {
     fn view_pick(view: u32, what: u32, value: u32) = "bd_view_pick";
     fn band(window: u32, height: u32, from: u32, to: u32) -> i32 = "bd_band";
     fn rooms(mut out: [Place]) -> u32 = "bd_rooms";
+    /// What the screen leaves for a menu that opens at that place of a window, seen from the top left corner of its inside and in
+    /// points. 0: there is no such window.
+    fn float_room(window: u32, x: i32, y: i32, mut out: Place) -> u32 = "bd_float_room";
+    /// Puts the window of menu `id` there, seen from the same corner, and has it go along with that window from then on. With
+    /// `open` 0 it is leaving, and the mouse goes through it. 0: it has not opened yet.
+    fn float(id: u32, window: u32, at: Place, open: u32) -> u32 = "bd_float";
     fn window_put(at: Place, zoomed: u32) = "bd_window_put";
     fn window_where(mut out: Place) -> i32 = "bd_window_where";
     fn window(window: u32, what: u32) = "bd_window";

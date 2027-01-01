@@ -196,7 +196,7 @@ test "every field has the menu, also in a window of its own" {
 test "the menu stays in the window" {
     for (width, height) in [(MIN_W, MIN_H), (OWN_MIN_W, OWN_MIN_H)] {
         for (x, y) in [(0.0f32, 0.0f32), (width, 0.0), (0.0, height), (width, height), (width / 2.0, height / 2.0)] {
-            let (left, top) = editing_at(x, y, width, height)
+            let (left, top) = editing_at(x, y, within(.Editing, width, height))
             assert left >= 0.0 && top >= 0.0 && left + EDIT_W <= width && top + EDIT_H <= height
         }
     }

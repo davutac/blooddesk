@@ -1,0 +1,96 @@
+namespace bd.face
+
+/// A screen that leaves that much room around a window of the usual size.
+priv fn roomy(a: bd.app.App) -> ui.Rect { ui.Rect.new(-400.0, -300.0, a.width + 800.0, a.height + 900.0) }
+
+/// A menu with a window of its own, as it is once that is there.
+priv fn afloat(mut a: bd.app.App, menu: bd.app.Menu, room: ui.Rect) -> Option<bd.app.Float> {
+    let r = menu_at(a, menu, on_screen(room), a.width)?
+    let f = bd.app.Float { id: 1, over: .Main, menu, room, at: float_around(r), since_us: 1, shows: true }
+    a.floats = [f.clone()]
+    .Some(f)
+}
+
+/// Where something is in the window of a menu, seen from the one that it belongs to.
+priv fn rect_afloat(a: bd.app.App, f: bd.app.Float, id: ui.Id) -> Option<ui.Rect> {
+    let w = ui.Scene.open<bd.app.Msg>(2_048, f.at.w, f.at.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(.Float { id: 1 }, a, mut v) })
+    let r = w.rect_of(id)?
+    .Some(ui.Rect.new(r.x + f.at.x, r.y + f.at.y, r.w, r.h))
+}
+
+priv fn menu_panel(name: str) -> ui.Id { ui.key("window").child(name).child("place").child("panel") }
+
+priv fn is_inside(r: ui.Rect, all: ui.Rect) -> bool { r.x >= all.x && r.y >= all.y && r.x + r.w <= all.x + all.w && r.y + r.h <= all.y + all.h }
+
+test "a menu reaches past the edge of its window where the screen has room, in full and at its button" {
+    let past = false
+    for id in [1u32, 2, 3, 4] {
+        for sheet in [bd.app.Sheet.Actions, .All, .Displays] {
+            let a = joined(4, WIDTH, .Grid)
+            a.front = id
+            a.options = .Some(bd.app.Drawer { tab: id, sheet })
+            let .Some(f) = afloat(mut a, .Visit { tab: id }, roomy(a)) else { assert false; return }
+            let .Some(r) = rect_afloat(a, f, menu_panel(if sheet.menu() is .All { "options" } else { "actions" })) else { assert false; return }
+            let .Some(button) = key_spot(a, id, if sheet.menu() is .All { .Options } else { .Actions }) else { assert false; return }
+            assert r.h == panel_h(sheet, bd.viewer.Options {}) && r.y == button.y + button.h
+            assert r.x <= button.x && r.x + r.w >= button.x + button.w
+            // With its shadow, whatever it shows later on.
+            assert is_inside(ui.Rect.new(r.x - AROUND, r.y - AROUND, r.w + 2.0 * AROUND, r.h + 2.0 * AROUND), f.at)
+            past = past || r.y + r.h > a.height
+        }
+    }
+    assert past
+}
+
+test "near the edges of the screen a menu stays on it" {
+    for id in [1u32, 2, 3, 4] {
+        for sheet in [bd.app.Sheet.Actions, .All] {
+            for room in [ui.Rect.new(0.0, 0.0, WIDTH, HEIGHT), ui.Rect.new(-20.0, -600.0, WIDTH + 30.0, 620.0 + HEIGHT), ui.Rect.new(100.0, 0.0, WIDTH, HEIGHT + 50.0)] {
+                let a = joined(4, WIDTH, .Grid)
+                a.front = id
+                a.options = .Some(bd.app.Drawer { tab: id, sheet })
+                let .Some(f) = afloat(mut a, .Visit { tab: id }, room) else { assert false; return }
+                let .Some(r) = rect_afloat(a, f, menu_panel(if sheet is .All { "options" } else { "actions" })) else { assert false; return }
+                assert is_inside(r, room) && is_inside(r, f.at)
+            }
+        }
+    }
+}
+
+test "while a menu has a window, the one it belongs to draws nothing of it but still closes it" {
+    let a = joined(4, WIDTH, .Grid)
+    a.options = .Some(bd.app.Drawer { tab: 1 })
+    let panel = menu_panel("options")
+    assert w_has(a, panel)
+    let .Some(f) = afloat(mut a, .Visit { tab: 1 }, roomy(a)) else { assert false; return }
+    assert !w_has(a, panel) && w_has(a, ui.key("window").child("options").child("beside"))
+    // Also while it leaves, or there would be two of them.
+    a.left = a.options.take()
+    a.floats[0].left_us = 1
+    assert !w_has(a, panel) && a.float_of(.Main, .Visit { tab: 1 }).is_none()
+    // It comes in only once its window is in its place.
+    a.options = .Some(bd.app.Drawer { tab: 1 })
+    a.floats[0].left_us = 0
+    assert rect_afloat(a, f, panel).is_some()
+    a.floats[0].shows = false
+    assert rect_afloat(a, f, panel).is_none()
+}
+
+test "the smaller menus have windows that hold all of them" {
+    let a = joined(3, WIDTH, .Columns)
+    a.joining = true
+    assert open_menus(a) == [(bd.app.Win.Main, bd.app.Menu.Joining)]
+    let .Some(f) = afloat(mut a, .Joining, roomy(a)) else { assert false; return }
+    let .Some(r) = rect_afloat(a, f, menu_panel("joining")) else { assert false; return }
+    assert is_inside(ui.Rect.new(r.x - AROUND, r.y - AROUND, r.w + 2.0 * AROUND, r.h + 2.0 * AROUND), f.at)
+    let b = with_open_monitors()
+    b.toggle_monitors(.Some(7), .None, false)
+    b.toggle_monitors(.Some(7), .Some(ui.Rect.new(128.0, 520.0, 32.0, 32.0)), false)
+    assert open_menus(b) == [(bd.app.Win.Main, bd.app.Menu.Monitors)]
+    let .Some(f) = afloat(mut b, .Monitors, roomy(b)) else { assert false; return }
+    let .Some(r) = rect_afloat(b, f, menu_panel("monitors")) else { assert false; return }
+    assert is_inside(ui.Rect.new(r.x - AROUND, r.y - AROUND, r.w + 2.0 * AROUND, r.h + 2.0 * AROUND), f.at)
+}

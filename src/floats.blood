@@ -1,0 +1,144 @@
+/// The menus that open over a window: the options and actions of a visit, and the smaller ones. Each has a window of its own,
+/// so that it can reach past the edges of the one it belongs to, as the menus of the system do. Where there cannot be one, it
+/// stays inside.
+namespace bd.face
+
+/// The room around a menu in its window, for the shadow.
+const AROUND: f32 = 40.0
+/// The most that the question before an update needs.
+const PRICE_H: f32 = 190.0
+
+/// Where a menu may be, seen from the top left corner of the window it belongs to.
+@derive(Copy, Eq, Show)
+pub struct Bounds { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
+
+/// Inside a window of that size. Most of them leave the band alone.
+pub fn within(menu: bd.app.Menu, width: f32, height: f32, full: bool = false) -> Bounds {
+    let band = if full { 0.0 } else { BAND }
+    match menu {
+        .Editing => Bounds { left: NEAR, top: NEAR, right: width - NEAR, bottom: height - NEAR }
+        .Monitors => Bounds { left: MARGIN, top: BAND + PANEL_AIR, right: width - MARGIN, bottom: height - MARGIN }
+        _ => Bounds { left: PANEL_AIR, top: band + PANEL_AIR, right: width - PANEL_AIR, bottom: height - PANEL_AIR }
+    }
+}
+
+/// Anywhere on a screen that leaves windows this much room.
+pub fn on_screen(room: ui.Rect) -> Bounds {
+    Bounds { left: room.x + PANEL_AIR, top: room.y + PANEL_AIR, right: room.x + room.w - PANEL_AIR, bottom: room.y + room.h - PANEL_AIR }
+}
+
+/// What a window draws of a menu. One with a window of its own leaves only what catches the mouse beside it in the other
+/// one. `x` and `y` are where the window that draws starts, seen from the one that the menu belongs to.
+@derive(Copy)
+priv struct Stage { b: Bounds, x: f32 = 0.0, y: f32 = 0.0, panel: bool = true, up: bool = true }
+
+/// How the window `win`, of that size, draws a menu of its own. One that leaves does so in its own window too.
+priv fn stage_in(a: bd.app.App, win: bd.app.Win, menu: bd.app.Menu, width: f32, height: f32, full: bool) -> Stage {
+    if a.floats.find_index({ f => f.over == win && f.menu == menu }) is .Some(k) { return Stage { b: on_screen(a.floats[k].room), panel: false } }
+    Stage { b: within(menu, width, height, full) }
+}
+
+/// The menus that are open, and the windows they belong to.
+pub fn open_menus(a: bd.app.App) -> Vec<(bd.app.Win, bd.app.Menu)> {
+    let out: Vec<(bd.app.Win, bd.app.Menu)> = []
+    if a.options is .Some(d) { out.push((a.home_win(d.tab), .Visit { tab: d.tab })) }
+    if a.joining { out.push((.Main, .Joining)) }
+    if asks_price(a) { out.push((.Main, .Offer)) }
+    if a.picking.is_some() && a.front == 0 { out.push((.Main, .Monitors)) }
+    if a.editing is .Some(e) { out.push((a.home_win(e.line.tab()), .Editing)) }
+    out
+}
+
+priv fn asks_price(a: bd.app.App) -> bool { a.offer && offers(a) is .Button && !a.update.is_busy() && a.update.news is .Newer { .. } }
+
+/// Where a menu that is open is or may come to be while it stays open, whatever list it shows then.
+pub fn menu_at(a: bd.app.App, menu: bd.app.Menu, b: Bounds, width: f32) -> Option<ui.Rect> {
+    match menu {
+        .Visit { tab } => {
+            let d = a.options?
+            if d.tab != tab { return .None }
+            let all: Option<ui.Rect> = .None
+            // Both menus, as one can take the place of the other.
+            for sheet in [bd.app.Sheet.All, .Displays, .Sizes, .Actions, .Restart] {
+                let at = place_options(a, tab, sheet, d.now, b, width)
+                let r = ui.Rect.new(at.right - PANEL_W, at.top, PANEL_W, at.h + if at.named { WHOSE_H } else { 0.0 })
+                all = .Some(if all is .Some(o) { around_both(o, r) } else { r })
+            }
+            all
+        }
+        .Joining => {
+            let (x, y) = joining_at(a, b)
+            .Some(ui.Rect.new(x, y, JOIN_PANEL_W, joining_h(a)))
+        }
+        .Offer => {
+            let (x, y) = price_at(a, b)
+            .Some(ui.Rect.new(x, y, SIDE_W, PRICE_H))
+        }
+        .Monitors => {
+            let p = a.picking?
+            // Nobody knows where its button is.
+            if p.at.is_none() { return .None }
+            let (line_h, plan) = monitors_fit(a.screens.len(), b.bottom - b.top)
+            let h = std.num.min(monitors_h(a.screens.len(), line_h, plan), b.bottom - b.top)
+            let (x, y, _) = monitors_at(p.at, p.who.is_some(), b, h)
+            .Some(ui.Rect.new(x, y, PANEL_W, h))
+        }
+        .Editing => {
+            let e = a.editing?
+            let (x, y) = editing_at(e.x, e.y, b)
+            .Some(ui.Rect.new(x, y, EDIT_W, EDIT_H))
+        }
+    }
+}
+
+priv fn around_both(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    ui.Rect.new(x, y, std.num.max(a.x + a.w, b.x + b.w) - x, std.num.max(a.y + a.h, b.y + b.h) - y)
+}
+
+/// Where the window for a menu at `r` goes, which is a little larger.
+pub fn float_around(r: ui.Rect) -> ui.Rect {
+    let (x, y) = (std.f32.floor(r.x - AROUND), std.f32.floor(r.y - AROUND))
+    ui.Rect.new(x, y, std.f32.ceil(r.x + r.w + AROUND) - x, std.f32.ceil(r.y + r.h + AROUND) - y)
+}
+
+/// The window of a menu. Nothing but the menu is there to see. It asks how far that has come from the start, and has it
+/// come in only once the window is in its place.
+priv fn draw_float(a: bd.app.App, f: bd.app.Float, mut v: ui.View<bd.app.Msg>) {
+    let s = Stage { b: on_screen(f.room), x: f.at.x, y: f.at.y, up: f.shows && f.left_us == 0 }
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        match f.menu {
+            .Visit { tab } => draw_drawers(a, tab, s, if f.over is .Visit { .. } && a.index_of(tab) is .Some(i) && a.tabs[i].own is .Some(own) { own.width } else { a.width }, mut v)
+            .Joining => draw_small(a, .Joining, s, mut v)
+            .Offer => draw_small(a, .Offer, s, mut v)
+            .Monitors => draw_small(a, .Monitors, s, mut v)
+            .Editing => { if s.up && a.editing is .Some(e) { draw_editing(a, e, s, mut v) } }
+        }
+    }
+}
+
+/// One of the menus of the window with the tabs, if it is open or still leaving.
+priv fn draw_small(a: bd.app.App, menu: bd.app.Menu, s: Stage, mut v: ui.View<bd.app.Msg>) {
+    match menu {
+        .Joining => {
+            let joining = way("joining", a.joining && s.up, mut v)
+            if joining.shows() { draw_joining(a, s, joining, mut v) }
+        }
+        .Offer => {
+            let offer = way("offer", asks_price(a) && s.up, mut v)
+            if offer.shows() && a.update.news is .Newer { release } { draw_price(a, release.version, s, offer, mut v) }
+        }
+        .Monitors => {
+            let monitors = way("monitors", a.picking.is_some() && a.front == 0 && s.up, mut v)
+            if monitors.shows() && a.front == 0 && (if a.picking.is_some() { a.picking } else { a.picked }) is .Some(p) { draw_monitors(a, p, s, monitors, mut v) }
+        }
+        _ => {}
+    }
+}
+
+/// Puts a menu of that width at a place seen from the window it belongs to.
+priv fn at_place(s: Stage, x: f32, y: f32, w: f32, h: ui.Sizing, mut v: ui.View<bd.app.Msg>, inside: |mut ui.View<bd.app.Msg>| -> ()) {
+    let (left, top) = (std.num.max(x - s.x, 0.0), std.num.max(y - s.y, 0.0))
+    let high: ui.Sizing = if h is .Fixed { pt: tall } { pt(top + tall) } else { h }
+    v.col("place", ui.Box { w: pt(left + w), h: high, pad: inset(left, top, 0.0, 0.0) }) { mut v => inside(mut v) }
+}

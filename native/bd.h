@@ -331,6 +331,13 @@ void bd_view_pick(uint32_t view, uint32_t what, uint32_t value); // a choice fro
 // The band at the top, and the part of it that moves the window. 1: the window fills the screen.
 int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to);
 uint32_t bd_rooms(BdPlace *out, size_t max);          // what each screen leaves for windows, the main one first
+// A menu has a small window of its own, so that it can reach past the edges of the one it belongs to. The toolkit opens it,
+// clear and without a border, and these do the rest. Places are seen from the top left corner of the inside of `window`, in
+// points. What the screen with that place on it leaves for a menu. 0: there is no such window.
+uint32_t bd_float_room(uint32_t window, int32_t x, int32_t y, BdPlace *out);
+// Puts the window of menu `id` there. It goes along with the other one, which keeps the keyboard and hands its keys on, except
+// for shortcuts. With `open` 0 the menu is leaving, and the mouse goes through it. 0: that window has not opened yet.
+uint32_t bd_float(uint32_t id, uint32_t window, const BdPlace *at, uint32_t open);
 void bd_window_put(const BdPlace *at, uint32_t zoomed); // where the window with the tabs goes when it opens. No width: anywhere
 void bd_window_new(uint32_t window, uint32_t at_mouse); // the next window to open is this one. It goes under the mouse, or next to the tabs
 // While its owner holds a window over its home, a picture of the tab shows which place it would get.

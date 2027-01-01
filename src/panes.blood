@@ -358,27 +358,6 @@ priv fn key_spot(a: bd.app.App, tab: u32, k: Key) -> Option<ui.Rect> {
     .Some(ui.Rect.new(left, (if a.full { 0.0 } else { BAND }) + c.y + CARD_LINE, KEY, CAPTION_H))
 }
 
-/// As `place_options` for a visit next to others: under its caption, or over it, where a high one can scroll. Without room for
-/// that on either side it covers the caption, and says itself whose it is.
-priv fn place_on_caption(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32) -> Spot {
-    let (mine, other): (Key, Key) = if d.sheet.menu() is .All { (.Options, .Actions) } else { (.Actions, .Options) }
-    let first = (if a.full { 0.0 } else { BAND }) + PANEL_AIR
-    // It can have lost its button when the view got narrower.
-    let key = key_spot(a, d.tab, mine) ?? ui.Rect.new(width - KEY, first, 0.0, 0.0)
-    let right = std.f32.floor(std.f32.clamp(key.x + key.w, PANEL_W + PANEL_AIR, std.num.max(width - PANEL_AIR, PANEL_W + PANEL_AIR)))
-    let at = key_spot(a, d.tab, other)
-    let h = panel_h(d)
-    let (under, over) = (height - PANEL_AIR - key.y - key.h, key.y - PANEL_AIR - first)
-    let least = std.num.min(h, SCROLLS_LEAST)
-    if under >= least { return Spot { right, top: std.f32.floor(key.y + key.h), h: std.num.min(h, under), other: at } }
-    if over >= least {
-        let fits = std.num.min(h, over)
-        return Spot { right, top: std.f32.floor(key.y - PANEL_AIR - fits), h: fits, other: at }
-    }
-    let fits = std.num.min(h, height - first - PANEL_AIR - WHOSE_H)
-    Spot { right, top: std.f32.floor(std.num.max(height - PANEL_AIR - WHOSE_H - fits, first)), h: fits, named: true, other: at }
-}
-
 priv fn draw_whose(t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
     v.row("whose", ui.Box { w: .Fill, h: pt(WHOSE_H), align: .End, gap: NEAR, pad: inset(2.0 * PANEL_PAD, 0.0, 2.0 * PANEL_PAD, 6.0) }) { mut v =>
         icon("icon", .Screen, SOFT, mut v)
@@ -445,8 +424,17 @@ priv fn draw_join_button(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 
 priv fn split_icon(s: bd.app.Split) -> Icon { match s { .Grid => .Grid, .Rows => .Rows, .Columns => .Columns } }
 
-priv fn draw_joining(a: bd.app.App, way: Way, mut v: ui.View<bd.app.Msg>) {
-    let left = band_left(a) + HOME_W
+/// Where that menu goes, and how high it is.
+priv fn joining_at(a: bd.app.App, b: Bounds) -> (f32, f32) {
+    (std.f32.clamp(band_left(a) + HOME_W, b.left, std.num.max(b.right - JOIN_PANEL_W, b.left)), std.num.max(std.num.min(BAND + PANEL_AIR, b.bottom - joining_h(a)), b.top))
+}
+priv fn joining_h(a: bd.app.App) -> f32 {
+    let more = if a.view_of(a.front).is_some() { 2.0 * PANEL_ROW + PANEL_PAD + 1.0 } else { 0.0 }
+    2.0 * PANEL_PAD + 4.0 * PANEL_ROW - 6.0 + more
+}
+
+priv fn draw_joining(a: bd.app.App, s: Stage, way: Way, mut v: ui.View<bd.app.Msg>) {
+    let (left, top) = joining_at(a, s.b)
     let view = a.view_of(a.front)
     let now: Option<bd.app.Split> = if view is .Some(k) { a.joined[k].split } else { .None }
     v.stack("joining", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
@@ -454,7 +442,8 @@ priv fn draw_joining(a: bd.app.App, way: Way, mut v: ui.View<bd.app.Msg>) {
             v.key(.Escape, ui.Mods {}, .Joining)
             beside(.Joining, mut v)
         } else { let_go(mut v) }
-        v.col("place", ui.Box { w: pt(left + JOIN_PANEL_W), h: .Hug, pad: inset(left, BAND + PANEL_AIR - 6.0 * (1.0 - way.at), 0.0, 0.0) }) { mut v =>
+        if !s.panel { return }
+        at_place(s, left, top - way.above(), JOIN_PANEL_W, .Hug, mut v) { mut v =>
             v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(JOIN_PANEL_W), pad: ui.Insets.all(PANEL_PAD) }) { mut v =>
                 join_row("grid", .Grid, "Combine", "All in one view", now == .Some(.Grid), .Join { split: .Some(.Grid) }, mut v)
                 join_row("rows", .Rows, "Split horizontally", "One above the other", now == .Some(.Rows), .Join { split: .Some(.Rows) }, mut v)
