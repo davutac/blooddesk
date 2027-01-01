@@ -332,7 +332,7 @@ test "a processor that makes the video keeps to the bitrate" {
 priv const CARDS: str = """
 #include "bd_card.h"
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
-static int hit(const BdCardPlan *p, int i) { return bd_card_hit(p, p->buttons[i].x + p->buttons[i].w / 2, p->buttons[i].y + p->buttons[i].h / 2); }
+static int hit(uint32_t what, const BdCardPlan *p, int i) { return bd_card_hit(what, p, p->buttons[i].x + p->buttons[i].w / 2, p->buttons[i].y + p->buttons[i].h / 2); }
 static uint32_t bits[2 * 500 * 2 * 200];
 #line 1
 int main(void) {
@@ -341,22 +341,37 @@ int main(void) {
         BdCardPlan p = bd_card_plan(BD_CARD_ASKS, (double[]){wide, wide, wide}, 3);
         CHECK(p.count == 3 && p.w >= BD_CARD_W && p.h <= BD_CARD_HIGH);
         for (int i = 0; i < 3; i++) {
-            CHECK(hit(&p, i) == i && p.buttons[i].x >= BD_CARD_PAD - 8 && p.buttons[i].x + p.buttons[i].w <= p.w - BD_CARD_PAD);
+            CHECK(hit(BD_CARD_ASKS, &p, i) == i && p.buttons[i].x >= BD_CARD_PAD - 8 && p.buttons[i].x + p.buttons[i].w <= p.w - BD_CARD_PAD);
             CHECK(p.buttons[i].y >= p.line.y + p.line.h && p.buttons[i].y + p.buttons[i].h < p.h);
             CHECK(!i || p.buttons[i].x > p.buttons[i - 1].x + p.buttons[i - 1].w);
         }
-        CHECK(bd_card_hit(&p, 5, 5) == -1);
+        CHECK(bd_card_hit(BD_CARD_ASKS, &p, 5, 5) == -1);
     }
     CHECK(bd_card_means(BD_CARD_ASKS, 0) == BD_PARCEL_DECLINED && !bd_card_means(BD_CARD_ASKS, 1) && bd_card_means(BD_CARD_ASKS, 2) == BD_PARCEL_ACCEPTED);
+    // Whoever wants to come in is let in by the button on the right, and by nothing else.
+    BdCardPlan knock = bd_card_plan(BD_CARD_KNOCKS, (double[]){44, 32}, 2);
+    CHECK(knock.count == 2 && knock.h == bd_card_plan(BD_CARD_ARRIVES, 0, 1).h && knock.buttons[1].x > knock.buttons[0].x + knock.buttons[0].w);
+    CHECK(knock.title.x + knock.title.w < knock.percent.x && knock.percent.w > 0 && knock.percent.x + knock.percent.w < knock.buttons[0].x && knock.buttons[1].x + knock.buttons[1].w == knock.w - BD_CARD_PAD);
+    CHECK(hit(BD_CARD_KNOCKS, &knock, 0) == 0 && hit(BD_CARD_KNOCKS, &knock, 1) == 1 && bd_card_hit(BD_CARD_KNOCKS, &knock, 60, 30) == -1);
+    CHECK(bd_card_means(BD_CARD_KNOCKS, 0) == BD_PARCEL_DECLINED && bd_card_means(BD_CARD_KNOCKS, 1) == BD_PARCEL_ACCEPTED && bd_card_means(BD_CARD_KNOCKS, -1) == BD_PARCEL_DECLINED);
+    // The buttons are round, and so is where they can be clicked.
+    for (int i = 0; i < 2; i++) {
+        BdCardBox b = knock.buttons[i];
+        for (double y = b.y - 4; y <= b.y + b.h + 4; y += 0.5)
+            for (double x = b.x - 3.75; x <= b.x + b.w + 3.75; x += 0.5) {
+                double from = hypot(x - b.x - b.w / 2, y - b.y - b.h / 2);
+                if (fabs(from - b.w / 2) > 0.01) CHECK(bd_card_hit(BD_CARD_KNOCKS, &knock, x, y) == (from < b.w / 2 ? i : -1));
+            }
+    }
     // Whatever arrives can be stopped, also while it waits, and nothing is written over the cross or the percentage.
     for (uint32_t what = BD_CARD_ARRIVES; what <= BD_CARD_PAUSED; what++) {
         if (what == BD_CARD_DONE || what == BD_CARD_FAILED) continue;
         BdCardPlan p = bd_card_plan(what, 0, 1);
-        CHECK(hit(&p, 0) == 0 && bd_card_means(what, 0) == BD_PARCEL_CANCELLED && bd_card_hit(&p, 60, 30) == -1);
+        CHECK(hit(what, &p, 0) == 0 && bd_card_means(what, 0) == BD_PARCEL_CANCELLED && bd_card_hit(what, &p, 60, 30) == -1);
         CHECK(p.title.x + p.title.w <= p.percent.x && p.percent.x + p.percent.w <= p.buttons[0].x);
     }
     BdCardPlan done = bd_card_plan(BD_CARD_DONE, 0, 0);
-    CHECK(bd_card_hit(&done, 60, 30) == 0 && bd_card_hit(&done, -1, 30) == -1);
+    CHECK(bd_card_hit(BD_CARD_DONE, &done, 60, 30) == 0 && bd_card_hit(BD_CARD_DONE, &done, -1, 30) == -1);
 
     char text[8];
     bd_card_percent(text, 0.999), ({ if (strcmp(text, "99 %")) return 101; });
@@ -386,6 +401,16 @@ int main(void) {
     // Three seconds of it, not as often as the screen could.
     CHECK(was > 0.59 && blood > 60 && blood < 100);
 
+    // The time to answer runs out, and the blood with it. It flows until then.
+    BdCardTime rest = bd_card_begin(&knock, 10, 0, 1);
+    double q_ = 10, left = 1;
+    for (int i = 0; i < 1200; i++) {
+        BdCardGoal g = {.share = fmax(0, 1 - i / 600.0), .over = -1};
+        CHECK(bd_card_step(&rest, BD_CARD_KNOCKS, &knock, &g, q_ += 1 / 120.0, &stale) == 2);
+        CHECK(rest.share.at <= left && rest.share.at >= 0);
+        left = rest.share.at;
+    }
+    CHECK(left < 0.001 && rest.flow > 9);
     // While it waits for someone nothing moves, so nothing is drawn at all.
     t.turned = now;
     BdCardGoal g = {.share = 0.6, .over = -1};
@@ -395,8 +420,8 @@ int main(void) {
     // Everything it is made of stays on the card, but for its shadow.
     int k = 2, w = (int)(bd_card_wide(p.w) * k), h = (int)(bd_card_high() * k);
     BdCardWords words = {bits, 0, 0};
-    for (uint32_t what = BD_CARD_ASKS; what <= BD_CARD_PAUSED; what++) {
-        BdCardPlan q = bd_card_plan(what, (double[]){40, 40, 40}, what == BD_CARD_ASKS ? 3 : 1);
+    for (uint32_t what = BD_CARD_ASKS; what <= BD_CARD_KNOCKS; what++) {
+        BdCardPlan q = bd_card_plan(what, (double[]){40, 40, 40}, what == BD_CARD_ASKS ? 3 : what == BD_CARD_KNOCKS ? 2 : 1);
         for (double share = 0; share <= 1; share += 0.25) {
             BdCardTime at = bd_card_begin(&q, 10, 0, share);
             at.now = 13, at.flow = share * 5;
@@ -414,6 +439,12 @@ int main(void) {
     // Several are a stack: the newest is in front, but not of a question, and each looks out above the one in front of it. Under the
     // mouse none is over another, and the one in front stays where it is.
     BdCardPlan ask = bd_card_plan(BD_CARD_ASKS, (double[]){90, 90, 90}, 3), one = bd_card_plan(BD_CARD_ARRIVES, 0, 1);
+    for (uint32_t asks = BD_CARD_ASKS; asks <= BD_CARD_KNOCKS; asks += BD_CARD_KNOCKS - BD_CARD_ASKS) {
+        BdCardGoal at[2] = {0};
+        int who[2];
+        bd_card_stack((uint32_t[]){asks, BD_CARD_ARRIVES}, (const BdCardPlan *[]){&ask, &one}, 2, 0, at, who);
+        CHECK(who[0] == 0 && at[0].deep == 0 && at[1].deep == 1);
+    }
     const BdCardPlan *plans[5] = {&one, &ask, &one, &one, &one};
     uint32_t what[5] = {BD_CARD_ARRIVES, BD_CARD_ASKS, BD_CARD_ARRIVES, BD_CARD_DONE, BD_CARD_ARRIVES};
     BdCardGoal to[5] = {0};

@@ -19,6 +19,8 @@ pub const FETCH: u32 = 11
 /// visitors have the next one, so that `FILES` can tell those apart.
 pub const FETCHED: u32 = 0x8000_0000
 pub const LEAVING: u32 = 0x4000_0000
+/// And the card of someone who wants to come in has the one after that. There are no files behind it.
+pub const KNOCKING: u32 = 0x2000_0000
 
 // Events the host side raises.
 pub const VIDEO: u32 = 1
@@ -55,6 +57,9 @@ pub const CARD_DONE: u32 = 3
 pub const CARD_FAILED: u32 = 4
 /// The visitor lost the connection, and may be back in a moment.
 pub const CARD_PAUSED: u32 = 5
+/// Someone wants to come in, and its `share` is how much time is left to answer, which a last line also
+/// says in words. Its two buttons come as `PARCEL_DECLINED` and `PARCEL_ACCEPTED`.
+pub const CARD_KNOCKS: u32 = 6
 /// Where the cards are on the screen, row by row.
 pub const CARDS_TOP_LEFT: u32 = 0
 pub const CARDS_TOP: u32 = 1

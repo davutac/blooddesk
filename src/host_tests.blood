@@ -126,6 +126,11 @@ test "without a monitor for all of them, nobody loses theirs to somebody else’
 
 priv fn named(names: [str]) -> Vec<bd.wire.Visitor> { [bd.wire.Visitor { session: 0, name: n.clone(), allow: 0 } for n in names] }
 
+test "the time that is left counts down to nothing" {
+    assert countdown(400, 100) == "5:00" && countdown(400, 128) == "4:32" && countdown(400, 395) == "0:05"
+    assert countdown(400, 400) == "0:00" && countdown(400, 500) == "0:00"
+}
+
 test "who is connected, in words" {
     assert who([]) == "Nobody is connected"
     assert who(named(["Attic"])) == "Attic is connected"
@@ -343,6 +348,7 @@ test "what a visitor does not want stays off, also the next time" {
 test "the people here read what a visitor did, and to which kind of computer" {
     assert news(true, bd.wire.OS_WINDOWS) == "connected to your PC"
     assert news(true, bd.wire.OS_MAC) == "connected to your Mac"
+    assert wish(bd.wire.OS_WINDOWS) == "Wants to connect to your PC" && wish(bd.wire.OS_MAC) == "Wants to connect to your Mac"
     assert news(false, bd.wire.OS_WINDOWS) == "disconnected"
 }
 

@@ -190,6 +190,8 @@ pub struct Desk {
     tray: std.sync.Mutex<bd.clerk.Tray>
     /// Who may do either, also of those who lost the connection and may come back.
     ways: std.sync.Mutex<Vec<bd.porter.Way>>
+    /// What people here clicked on the card of someone who wants to come in: its number, and whether they may.
+    answers: std.sync.Mutex<Vec<(u32, bool)>>
     /// `Msg.Away` as it was last told.
     away: Atomic<u32>
     capture_lost: Atomic<bool>
@@ -228,6 +230,7 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Opti
         dock: std.sync.Mutex.new(bd.porter.Dock {})
         tray: std.sync.Mutex.new(bd.clerk.Tray {})
         ways: std.sync.Mutex.new([])
+        answers: std.sync.Mutex.new([])
         away: Atomic.new(0)
         capture_lost: Atomic.new(false)
         displays_changed: Atomic.new(false)
@@ -240,7 +243,7 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Opti
 priv fn Desk.is_over(d: Desk) -> bool { d.stop.load(.Acquire) || d.over.load(.Acquire) }
 
 pub fn Desk.close(move d: Desk) {
-    let Desk { config, status, orders, askers, own, mail, lookup, links, history, shells, dock, tray, ways, made, .. } = move d
+    let Desk { config, status, orders, askers, own, mail, lookup, links, history, shells, dock, tray, ways, answers, made, .. } = move d
     let _ = std.sync.Mutex.into_inner(move made)
     let _ = std.sync.Mutex.into_inner(move config)
     let _ = std.sync.Mutex.into_inner(move orders)
@@ -255,6 +258,7 @@ pub fn Desk.close(move d: Desk) {
     let _ = std.sync.Mutex.into_inner(move dock)
     let _ = std.sync.Mutex.into_inner(move tray)
     let _ = std.sync.Mutex.into_inner(move ways)
+    let _ = std.sync.Mutex.into_inner(move answers)
 }
 
 /// Takes in what the settings in `home` say by now.
@@ -575,6 +579,17 @@ priv struct Keeper {
     told_bans: Option<Vec<bd.wire.Ban>> = .None
 }
 
+/// The card that asks the people here whether whoever used the code may come in.
+priv struct Question {
+    id: u32
+    text: str
+    /// How long they had to answer when it came, and how much of that it showed last, of 1000 and in words.
+    all_us: u64
+    share: u16
+    clock: str
+    told_us: u64
+}
+
 priv struct Server {
     me: bd.crypt.Identity
     name: str
@@ -590,6 +605,7 @@ priv struct Server {
     /// Which of those has a relay.
     turns: Vec<Turn> = []
     invitation: bd.p2p.Host = bd.p2p.Host {}
+    question: Option<Question> = .None
     /// The server of that invitation, whatever the owner changes in the meantime.
     exchange: str = ""
     /// As `HostConfig.server_key` was then. Always empty without a server of the owner's.
@@ -721,6 +737,7 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
     desk.dock.with { mut d => d = bd.porter.Dock {} }
     desk.tray.with { mut t => t = bd.clerk.Tray {} }
     desk.ways.with { mut w => w.clear() }
+    desk.answers.with { mut a => a.clear() }
     scope {
         let media = fork { pump(desk, sock) }
         defer media.join_ok()
@@ -1729,6 +1746,9 @@ pub fn news(came: bool, os: u8) -> str {
     if !came { "disconnected" } else if os == bd.wire.OS_MAC { "connected to your Mac" } else { "connected to your PC" }
 }
 
+/// What someone with a code wants, below their name. Once they are in, `news` says it the same way.
+pub fn wish(os: u8) -> str { if os == bd.wire.OS_MAC { "Wants to connect to your Mac" } else { "Wants to connect to your PC" } }
+
 /// What to call a visitor, who may not have said.
 pub fn name_of(name: str) -> str { if name.is_empty() { "Visitor" } else { name.clone() } }
 
@@ -2468,8 +2488,70 @@ priv fn Server.follow_clip(mut s: Server) needs { bd.native.Native } {
     bd.native.Native.clipboard_watch(bd.native.HOST, flag(on))
 }
 
+/// Between changes of that card.
+priv const QUESTION_US: u64 = 100_000
+
+/// Asks the people here whether `name` may come in, whatever program is in front and whether there is a window or not.
+priv fn Server.ask_here(mut s: Server, name: str) needs { std.sys.Random, std.sys.Clock, bd.native.Drags } {
+    s.stop_asking()
+    let id = (bd.crypt.random_u32() ?? 1) & (bd.native.KNOCKING - 1) | bd.native.KNOCKING
+    let now = bd.link.now_us()
+    // Nobody sees what is on the buttons: that is for whoever has the screen read to them.
+    let q = Question {
+        id, text: "${name_of(name)}\n${wish(os_code())}\nDecline\nAllow"
+        all_us: std.num.max(s.invitation.left(now, bd.p2p.now_s()), 1), share: 1_000, clock: s.clock(), told_us: now
+    }
+    q.show()
+    s.question = .Some(move q)
+}
+
+/// Has the card show how much time is left, or takes it away once there is nothing to answer.
+priv fn Server.keep_asking(mut s: Server, now: u64) needs { std.sys.Clock, bd.native.Drags } {
+    // Answered in the window, too late, or the visitor is gone.
+    if !(s.invitation.status is .Asking { .. }) { s.stop_asking(); return }
+    let left = s.invitation.left(now, bd.p2p.now_s())
+    let .Some(q) = s.question.take() else { return }
+    let share = std.num.min(left * 1_000 / q.all_us, 1_000).to_u16()
+    let clock = s.clock()
+    // A second is over when it is over.
+    if clock != q.clock || share != q.share && now >= q.told_us + QUESTION_US {
+        q = Question { share, clock, told_us: now, ..q }
+        q.show()
+    }
+    s.question = .Some(move q)
+}
+
+priv fn Question.show(q: Question) needs { bd.native.Drags } { bd.native.Drags.card(q.id, bd.native.CARD_KNOCKS, q.share, "${q.text}\n${q.clock}") }
+
+/// How much time is left to answer, in the words that the owner's window has for it.
+priv fn Server.clock(s: Server) -> str needs { std.sys.Clock } {
+    if s.invitation.status is .Asking { expires, .. } { countdown(expires, bd.p2p.now_s()) } else { "" }
+}
+
+/// As in 4:32.
+pub fn countdown(until: u64, now: u64) -> str {
+    let n = std.num.max(until, now) - now
+    let seconds = n % 60
+    let zero = if seconds < 10 { "0" } else { "" }
+    "${n / 60}:$zero$seconds"
+}
+
+priv fn Server.stop_asking(mut s: Server) needs { bd.native.Drags } {
+    if s.question.take() is .Some(q) { bd.native.Drags.card(q.id, bd.native.CARD_GONE, 0, "") }
+}
+
+/// Does what people here clicked on that card. A click on an earlier one says nothing about whoever asks now.
+priv fn Server.follow_answers(mut s: Server, desk: Desk) needs { bd.native.System } {
+    for (id, yes) in desk.answers.with({ mut a => std.mem.take(mut a) }) {
+        if !(if s.question is .Some(q) { q.id == id } else { false }) { continue }
+        s.stop_asking()
+        if yes { s.invitation.allow(bd.link.now_us(), bd.p2p.now_s()) } else { s.cancel_invite() }
+    }
+}
+
 /// Does what the owner wants of the viewers.
 priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
+    s.follow_answers(desk)
     for m in desk.take_orders() {
         if m is .Invite(request) {
             match request {
@@ -2714,6 +2796,7 @@ priv fn Server.tick_invite(mut s: Server, desk: Desk, sock: bd.link.Sockets, mut
         s.invitation.joined = s.relay.joined
     } else { s.relay.stop() }
     s.sort_mail(desk, now)
+    s.keep_asking(now)
     if s.internet.is_some() && !s.invitation.active() {
         // A late hello from someone who is in, or was, is no reason to stay open.
         let visits = [g.visit for g in s.guests]
@@ -2742,9 +2825,7 @@ priv fn Server.sort_mail(mut s: Server, desk: Desk, now: u64) needs { bd.native.
     if !code.is_empty() { s.invitation.show(code, s.exchange, now, bd.p2p.now_s()) }
     let .Some(r) = reply else { return }
     // The owner may have closed the window by now.
-    if s.invitation.ask(name_of(r.name), r.reply) && !s.synthetic {
-        bd.native.Native.notice(bd.crypt.random_u32() ?? 1, flag(true), name_of(r.name), "wants to connect. Open BloodDesk to allow it.")
-    }
+    if s.invitation.ask(name_of(r.name), r.reply) { s.ask_here(r.name) }
 }
 
 /// Makes a new rotating password if it is time for one.
@@ -2772,6 +2853,8 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
     s.tell_bans(desk)
     s.tell_keepers(desk, sock)
     if !desk.config.with({ c => c.sharing }) {
+        // It may be on again before anyone looks after the invitation, and nobody would be asked any more.
+        if s.invitation.active() { s.cancel_invite() }
         s.end_all(desk, sock)
         s.absent.clear()
     }
@@ -2846,6 +2929,7 @@ priv fn Server.end_all(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs {
     for c in mut s.callers {
         if c.knock.take().is_some() { c.done = true }
     }
+    s.stop_asking()
     s.put_out()
 }
 
@@ -2984,6 +3068,11 @@ priv fn carry(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
         // That is a card about files that go to a visitor.
         if fate is .Some(f) && f.what != bd.native.PARCEL_LANDED && f.parcel & bd.native.LEAVING != 0 {
             desk.tray.with { mut t => t.click(f.parcel) }
+            continue
+        }
+        // And that is the one of someone who wants to come in.
+        if fate is .Some(f) && f.what != bd.native.PARCEL_LANDED && f.parcel & bd.native.KNOCKING != 0 {
+            desk.answers.with { mut a => a.push((f.parcel, f.what == bd.native.PARCEL_ACCEPTED)) }
             continue
         }
         let news = desk.dock.with { mut d => d.take() }

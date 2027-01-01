@@ -587,7 +587,7 @@ pub enum Msg {
     OpenTailnet { account: i64, whole: bool }
     ToggleExtra { which: Extra }
     ToggleLooks
-    /// Has the cards about files be there on this screen, as `bd.native.CARDS_*`.
+    /// Has the cards about files and visitors be there on this screen, as `bd.native.CARDS_*`.
     PlaceCards { at: u32 }
     Look
     /// Shows what an update would end, or hides that.

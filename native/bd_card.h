@@ -1,7 +1,8 @@
-// The cards that say how files are on their way, or ask whether they may come: where on the screen they are, where
+// The cards that say how files are on their way, or ask whether they or a visitor may come: where on the screen they are, where
 // everything in them is, how they look and how they move. They belong to the pills of bd_notice.h, which make room for
 // them where both are in the middle at the bottom. While files arrive the whole card is the progress: blood runs into it from the left, behind the words. A heart
-// beats in it, cells drift along, and its front sways, but nothing leaves the card. Several of them are a stack, the newest
+// beats in it, cells drift along, and its front sways, but nothing leaves the card. While a visitor waits to be let in, it is
+// the time that is left, and runs out again. Several of them are a stack, the newest
 // in front, that opens under the mouse. It grows away from the edge of the screen that it is at. All sizes are in points, times in seconds, and y grows downwards.
 #pragma once
 #include "bd.h"
@@ -19,6 +20,9 @@
 #define BD_CARD_BUTTON_H 28.0
 #define BD_CARD_BUTTON_PAD 13.0
 #define BD_CARD_CROSS 24.0
+#define BD_CARD_KNOCKS_W 408.0 // there is more on that one
+#define BD_CARD_CLOCK 40.0     // how much room its time has
+#define BD_CARD_ROUND_BUTTON 34.0 // the cross and the check mark of someone who wants to come in
 #define BD_CARD_PERCENT 48.0  // how much room it has, and how large it is
 #define BD_CARD_PERCENT_SIZE 15.0
 #define BD_CARD_HIGH 108.0    // the highest one
@@ -43,7 +47,7 @@
 
 #define BD_CARD_OUT 0.22
 #define BD_CARD_BUTTONS 3
-#define BD_CARD_LINES 5       // of the text: what it is, how it goes, and the buttons
+#define BD_CARD_LINES 5       // of the text: what it is, how it goes, and the buttons. For KNOCKS the last one is the time that is left
 
 typedef struct {
     double x, y, w, h; // from the top left corner of the card
@@ -52,9 +56,15 @@ typedef struct {
 // Where everything is once the card has come to rest.
 typedef struct {
     double w, h;
-    BdCardBox title, line, percent, buttons[BD_CARD_BUTTONS]; // the percentage ends at the right edge of its box
+    BdCardBox title, line, percent, buttons[BD_CARD_BUTTONS]; // the percentage, or the time that is left, ends at the right edge of its box
     int count; // of the buttons. The only one of a card that shows how it goes is a cross, and its words are for those who cannot see it
 } BdCardPlan;
+
+// Someone waits for an answer: about files, or whether they may come in.
+static inline int bd_card_is_question(uint32_t what) { return what == BD_CARD_ASKS || what == BD_CARD_KNOCKS; }
+
+// Blood flows in it all the time.
+static inline int bd_card_is_alive(uint32_t what) { return what == BD_CARD_ARRIVES || what == BD_CARD_KNOCKS; }
 
 // `wide`: how much room the words of each button take.
 static inline BdCardPlan bd_card_plan(uint32_t what, const double *wide, int count) {
@@ -74,6 +84,12 @@ static inline BdCardPlan bd_card_plan(uint32_t what, const double *wide, int cou
             x -= w + 8;
         }
     }
+    if (what == BD_CARD_KNOCKS) {
+        p.w = BD_CARD_KNOCKS_W, p.count = 2;
+        for (int i = 0; i < 2; i++) p.buttons[i] = (BdCardBox){p.w - BD_CARD_PAD - (2 - i) * BD_CARD_ROUND_BUTTON - (1 - i) * 8, (p.h - BD_CARD_ROUND_BUTTON) / 2, BD_CARD_ROUND_BUTTON, BD_CARD_ROUND_BUTTON};
+        p.percent = (BdCardBox){p.buttons[0].x - 12 - BD_CARD_CLOCK, BD_CARD_TOP, BD_CARD_CLOCK, BD_CARD_TITLE_H + BD_CARD_LINE_H};
+        right = p.w - p.percent.x + 8;
+    }
     if (what == BD_CARD_ARRIVES || what == BD_CARD_PAUSED) {
         p.count = 1;
         p.buttons[0] = (BdCardBox){p.w - BD_CARD_PAD - BD_CARD_CROSS, BD_CARD_TOP + (BD_CARD_TITLE_H + BD_CARD_LINE_H - BD_CARD_CROSS) / 2, BD_CARD_CROSS, BD_CARD_CROSS};
@@ -86,12 +102,14 @@ static inline BdCardPlan bd_card_plan(uint32_t what, const double *wide, int cou
 }
 
 // Which button is at that place of the card, or -1. One that only says how it ended goes away wherever one clicks on it.
-static inline int bd_card_hit(const BdCardPlan *p, double x, double y) {
+static inline int bd_card_hit(uint32_t what, const BdCardPlan *p, double x, double y) {
     if (x < 0 || y < 0 || x >= p->w || y >= p->h) return -1;
     if (!p->count) return 0;
     double more = p->count == 1 ? 8 : 0; // the cross is small
     for (int i = 0; i < p->count; i++) {
         const BdCardBox *b = &p->buttons[i];
+        // Nobody comes in because of a click next to the check mark.
+        if (what == BD_CARD_KNOCKS && hypot(x - b->x - b->w / 2, y - b->y - b->h / 2) > b->w / 2) continue;
         if (x >= b->x - more && y >= b->y - more && x < b->x + b->w + more && y < b->y + b->h + more) return i;
     }
     return -1;
@@ -159,11 +177,11 @@ static inline int bd_card_step(BdCardTime *t, uint32_t what, const BdCardPlan *p
         still &= bd_card_pull(&t->over[i], to, 40, passed, 0.02);
     }
     still &= !jumps && now >= t->turned + 0.5 && now >= t->came + 1 && !t->left;
-    // It never goes back: what is there is there.
-    int full = bd_card_pull(&t->share, fmax(g->share, t->share.at), 9, passed, 0.0005), there = bd_card_pull(&t->up, g->up, 17, passed, 0.1) & bd_card_pull(&t->reach, reach, 22, passed, 0.1);
+    // What is there is there, so that never goes back. Time does nothing else.
+    int full = bd_card_pull(&t->share, what == BD_CARD_KNOCKS ? g->share : fmax(g->share, t->share.at), 9, passed, 0.0005), there = bd_card_pull(&t->up, g->up, 17, passed, 0.1) & bd_card_pull(&t->reach, reach, 22, passed, 0.1);
     there &= bd_card_pull(&t->slide[0], 0, 13, passed, 0.1) & bd_card_pull(&t->slide[1], 0, 13, passed, 0.1);
     t->now = now;
-    int flows = what == BD_CARD_ARRIVES && !g->calm;
+    int flows = bd_card_is_alive(what) && !g->calm;
     if (flows) t->flow += passed;
     *stale = !still ? BD_CARD_ALL : t->share.at != was.at || (flows && t->share.at > 0) ? BD_CARD_BLOOD : BD_CARD_SAME;
     if (*stale == BD_CARD_BLOOD && now < t->painted + BD_CARD_FRAME) *stale = BD_CARD_SAME;
@@ -263,7 +281,7 @@ static inline double bd_card_stack(const uint32_t *what, const BdCardPlan *const
     int n = 0;
     for (int asks = 1; asks >= 0; asks--)
         for (int i = count - 1; i >= 0; i--)
-            if ((what[i] == BD_CARD_ASKS) == asks) order[n++] = i;
+            if (bd_card_is_question(what[i]) == asks) order[n++] = i;
     for (int i = 0; i < count; i++) {
         const BdCardPlan *p = plans[order[i]], *front = plans[order[0]];
         BdCardGoal *g = &to[order[i]];
@@ -338,7 +356,7 @@ static inline BdCardCell bd_card_cell(int i, double w, double h, double flow) {
 
 // Draws all of it but how visible it is, or only where the blood is. `k`: pixels in a point.
 static inline void bd_card_paint(uint32_t *bits, int w, int h, double k, uint32_t what, const BdCardPlan *p, const BdCardWords *words, const BdCardTime *t, BdCardLook l, int stale) {
-    static const double TICK[][2] = {{21.6, 38.2}, {24.1, 40.7}, {28.6, 35.4}}, CROSS_A[][2] = {{22.4, 35.6}, {27.6, 40.8}}, CROSS_B[][2] = {{27.6, 35.6}, {22.4, 40.8}};
+    static const double TICK[][2] = {{21.6, 38.2}, {24.1, 40.7}, {28.6, 35.4}}, CROSS_A[][2] = {{22.4, 35.6}, {27.6, 40.8}}, CROSS_B[][2] = {{27.6, 35.6}, {22.4, 40.8}}, YES[][2] = {{-5.6, 0.6}, {-1.7, 4.5}, {5.8, -4.3}};
     uint32_t tone[4096]; // the colour of the blood in each column
     if (w > (int)(sizeof tone / sizeof *tone)) return;
     BdCardBox at = bd_card_place(t, w / k);
@@ -347,10 +365,11 @@ static inline void bd_card_paint(uint32_t *bits, int w, int h, double k, uint32_
     if (stale == BD_CARD_BLOOD) {
         from = left - 1, to = (int)ceil((middle_x + (share - 0.5) * at.w * l.size + BD_CARD_WAVE + 2) * k) + 1;
         if (from < 0) from = 0;
-        if (to > w) to = w;
+        // Where it runs out, there was more of it a moment ago.
+        if (to > w || what == BD_CARD_KNOCKS) to = w;
     }
     double long_ = fmax(at.w * share, 1);
-    int beats = what == BD_CARD_ARRIVES && t->flow > 0;
+    int beats = bd_card_is_alive(what) && t->flow > 0;
     for (int i = from; i < to; i++) {
         double cx = ((i + 0.5) / k - middle_x) / l.size + at.w / 2, along = clamp(cx / long_);
         tone[i] = mix(BD_CARD_FULL, BD_CARD_FRONT, along * along * 0.55 + along * 0.45);
@@ -361,7 +380,7 @@ static inline void bd_card_paint(uint32_t *bits, int w, int h, double k, uint32_
         double front = bd_card_front(cy, at.w, share, t->flow, 0), ahead = bd_card_front(cy, at.w, share, t->flow, 1);
         BdCardCell cells[BD_CARD_CELLS];
         int swims = 0;
-        for (int c = 0; what == BD_CARD_ARRIVES && c < BD_CARD_CELLS; c++) {
+        for (int c = 0; bd_card_is_alive(what) && c < BD_CARD_CELLS; c++) {
             BdCardCell one_ = bd_card_cell(c, at.w, at.h, t->flow);
             if (fabs(one_.y - cy) < one_.r + 1) cells[swims++] = one_;
         }
@@ -413,6 +432,16 @@ static inline void bd_card_paint(uint32_t *bits, int w, int h, double k, uint32_
                 double bx = cx - box->x - box->w / 2, by = cy - box->y - box->h / 2;
                 if (fabs(bx) > box->w / 2 + 1 || fabs(by) > box->h / 2 + 1) continue;
                 double edge = from_box(bx, by, box->w, box->h, box->h / 2) * l.size, on = in * l.words * clamp(0.5 - edge * k), over = clamp(t->over[b].at);
+                if (what == BD_CARD_KNOCKS && b == 1) {
+                    lay(rgba, mix(0xFFFFFF, 0xFFC9CB, over), on);
+                    lay(rgba, BD_NOTICE_DEEP, on * clamp(0.5 - (bd_card_stroke(bx, by, YES, 3, 1) - 0.35) * one));
+                    continue;
+                }
+                if (what == BD_CARD_KNOCKS) {
+                    lay(rgba, 0xFFFFFF, on * (0.16 + 0.18 * over));
+                    lay(rgba, 0xFFFFFF, on * clamp(0.5 - fmin(from_drop(bx, by, -4.4, -4.4, 1.1, 4.4, 4.4, 1.1), from_drop(bx, by, 4.4, -4.4, 1.1, -4.4, 4.4, 1.1)) * one));
+                    continue;
+                }
                 if (what == BD_CARD_ASKS && b == p->count - 1) lay(rgba, mix(BD_NOTICE_RED, BD_NOTICE_DEEP, over * 0.7), on);
                 else if (what == BD_CARD_ASKS) lay(rgba, mix(BD_NOTICE_EDGE, mix(BD_NOTICE_BACK, BD_NOTICE_EDGE, over), clamp(0.5 - (edge + 1) * k)), on);
                 else lay(rgba, 0xFFFFFF, on * (0.14 + 0.16 * over)), lay(rgba, 0xFFFFFF, on * clamp(0.5 - fmin(from_drop(bx, by, -3.6, -3.6, 0.7, 3.6, 3.6, 0.7), from_drop(bx, by, 3.6, -3.6, 0.7, -3.6, 3.6, 0.7)) * one));
@@ -448,7 +477,7 @@ static inline BdCardNews bd_card_news(uint32_t parcel, uint32_t what, uint32_t s
     return n;
 }
 
-// `text` has room for 8.
+// What is in the box of the percentage. `text` has room for 8.
 static inline void bd_card_percent(char *text, double share) {
     int n = (int)(clamp(share) * 100), i = 0;
     if (n >= 100) text[i++] = '1';
@@ -458,6 +487,7 @@ static inline void bd_card_percent(char *text, double share) {
 
 // What a click on a button means, as BD_PARCEL_*. 0: someone wants to choose a folder.
 static inline uint32_t bd_card_means(uint32_t what, int button) {
+    if (what == BD_CARD_KNOCKS) return button == 1 ? BD_PARCEL_ACCEPTED : BD_PARCEL_DECLINED;
     if (what != BD_CARD_ASKS) return BD_PARCEL_CANCELLED;
     return button == 0 ? BD_PARCEL_DECLINED : button == 1 ? 0 : BD_PARCEL_ACCEPTED;
 }

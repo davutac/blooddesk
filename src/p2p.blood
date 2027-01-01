@@ -313,6 +313,13 @@ pub fn Host.fresh(h: Host, now: u64, wall: u64) -> bool {
     now < h.until_us && wall < h.expires && (!(h.status is .Connecting) || now < h.give_up_us)
 }
 
+/// How long it is still good for, in microseconds. As `fresh`, by whichever clock is further.
+pub fn Host.left(h: Host, now: u64, wall: u64) -> u64 {
+    // Wall time has whole seconds, and would have it go up and down by less than one.
+    let by_wall = (std.num.max(h.expires, wall) - wall + 1) * 1_000_000
+    if h.fresh(now, wall) { std.num.min(h.until_us - now, by_wall) } else { 0 }
+}
+
 /// Someone answers the invite. Whether they had the code was checked before. Answers whether the owner
 /// has something to decide now.
 pub fn Host.ask(mut h: Host, name: str, reply: [u8]) -> bool needs { bd.native.Native } {

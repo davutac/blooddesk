@@ -1134,12 +1134,7 @@ priv fn part_label(which: Icon, title: str, hint: str, mut v: ui.View<bd.app.Msg
     }
 }
 
-priv fn remaining(expires: u64, now: u64) -> str {
-    let n = std.num.max(expires, now) - now
-    let seconds = n % 60
-    let zero = if seconds < 10 { "0" } else { "" }
-    "${n / 60}:$zero$seconds left"
-}
+priv fn remaining(expires: u64, now: u64) -> str { "${bd.host.countdown(expires, now)} left" }
 
 /// The way in from another network: a code for the visitor, who types it into Connect, and then the
 /// question whether to let them in. The code looks like the password, and copies at the same place.
@@ -3044,7 +3039,7 @@ priv fn draw_switch(key: str, symbol: Icon, title: str, note: str, on: bool, mov
     v.describe_switch(on)
 }
 
-/// Where the cards about files can be, in the order of `bd.native.CARDS_*`.
+/// Where the cards about files and visitors can be, in the order of `bd.native.CARDS_*`.
 const PLACES: [str; 6] = ["Top left", "Top middle", "Top right", "Bottom left", "Bottom middle", "Bottom right"]
 /// Six small screens next to each other are as wide as the settings, which are always `LIST_W`.
 const SPOT_W: f32 = (LIST_W - 2.0 * INSIDE - 5.0 * NEAR) / 6.0
@@ -3065,13 +3060,13 @@ priv fn slip_at(i: u64, mac: bool) -> (f32, f32) {
     (x, if i < 3 { above + SLIP_EDGE } else { DESK_H - below - SLIP_EDGE - SLIP_H })
 }
 
-/// Where on this screen the cards about files are: a small screen for each place, with the card on it.
+/// Where on this screen the cards about files and visitors are: a small screen for each place, with the card on it.
 priv fn draw_place(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let chosen = std.num.min(a.choices.cards_at.to_u64(), PLACES.len() - 1)
     v.col("place", ui.Box { pad: inset(0.0, 14.0, 0.0, 16.0) }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             icon("icon", .Files, QUIET, mut v)
-            draw_words("Transfer pop-ups", "Where this screen shows files that are on their way.", mut v)
+            draw_words("Transfer pop-ups", "Where this screen shows files on their way, and asks whether a visitor may come in.", mut v)
         }
         v.spacer("air", pt(1.0), pt(14.0))
         v.row("places", ui.Box { gap: NEAR }) { mut v =>

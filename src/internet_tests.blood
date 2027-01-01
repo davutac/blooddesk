@@ -297,6 +297,41 @@ priv layer Later(move state: std.sync.Shared<std.sync.Mutex<Routers>>): std.sys.
     ..
 }
 
+/// The cards that ask whether a visitor may come in, and what someone clicked on them.
+priv struct Doorbell {
+    shown: Vec<(u32, str)> = []
+    /// How much time the last one said is left.
+    share: u16 = 0
+    clicks: Vec<bd.native.Fate> = []
+}
+
+/// Shows none of them on the screen of whoever runs the tests.
+priv layer Doorstep(move bell: std.sync.Shared<std.sync.Mutex<Doorbell>>): bd.native.Drags needs { bd.native.Drags } {
+    fn next(side: u32, ms: u32) -> Option<bd.native.Fate> {
+        if side == bd.native.FILES {
+            let click = std.sync.Shared.with_mutex<Doorbell, Option<bd.native.Fate>>(bell, |mut b: Doorbell| -> Option<bd.native.Fate> { b.clicks.try_remove(0) })
+            if click.is_some() { return click }
+        }
+        bd.native.Drags.next(side, std.num.min(ms, 20))
+    }
+    fn card(id: u32, what: u32, share: u16, text: str) {
+        std.sync.Shared.with_mutex<Doorbell, ()>(bell, |mut b: Doorbell| {
+            b.share = share
+            b.shown.retain { x => x.0 != id }
+            if what == bd.native.CARD_KNOCKS { b.shown.push((id, text.clone())) }
+        })
+    }
+    ..
+}
+
+priv fn questions(bell: std.sync.Shared<std.sync.Mutex<Doorbell>>) -> Vec<(u32, str)> {
+    std.sync.Shared.with_mutex<Doorbell, Vec<(u32, str)>>(bell, |mut b: Doorbell| -> Vec<(u32, str)> { b.shown.clone() })
+}
+
+priv fn reply_to(bell: std.sync.Shared<std.sync.Mutex<Doorbell>>, card: u32, what: u32) {
+    std.sync.Shared.with_mutex<Doorbell, ()>(bell, |mut b: Doorbell| { b.clicks.push(bd.native.Fate { parcel: card, what }) })
+}
+
 /// The status of the code, once it is one that `wanted` takes.
 priv fn soon(desk: bd.host.Desk, wanted: bd.p2p.Status -> bool) -> bool needs { std.tasks.Tasks } {
     within(5_000) { desk.status.with { st => wanted(st.invitation) } }
@@ -333,8 +368,11 @@ test "another code works while someone is here, also after this computer got ano
         let routers = std.sync.Shared.new_mutex<Routers>(Routers { broken: if on == .Six { .Some(.Four) } else { .None } })
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
+        let bell = std.sync.Shared.new_mutex<Doorbell>(Doorbell {})
+        defer std.sync.Shared.release_mutex<Doorbell>(move bell)
+        let step = bell.share()
         provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, Moving(move moving), bd.code.Memory(move door) } {
-            provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com") } {
+            provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com"), Doorstep(move step) } {
                 let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }, "Attic")
                 defer desk.close()
                 let book = Book.new("Ann", .None, bd.config.ViewerConfig {}, .None)
@@ -356,8 +394,10 @@ test "another code works while someone is here, also after this computer got ano
                     defer visited.join_ok()
                     defer seat.leave()
                     assert soon(desk, { st => st is .Asking { .. } })
-                    desk.invite(.Allow)
+                    assert within(3_000) { questions(bell).len() == 1 }
+                    reply_to(bell, questions(bell)[0].0, bd.native.PARCEL_ACCEPTED)
                     assert within(8_000) { frames(seat) > 5 }
+                    assert questions(bell).is_empty()
                     assert soon(desk, { st => st is .Idle })
                     let former = std.sync.Shared.with_mutex<Routers, Vec<u16>>(routers, |mut st: Routers| -> Vec<u16> {
                         st.home = WIFI.ipv4 + 1
@@ -409,7 +449,10 @@ test "a code leads through two routers to a background host, whose owner only ha
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
-        provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com") } {
+        let bell = std.sync.Shared.new_mutex<Doorbell>(Doorbell {})
+        defer std.sync.Shared.release_mutex<Doorbell>(move bell)
+        let step = bell.share()
+        provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com"), Doorstep(move step) } {
             let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
             let back = bd.host.Desk.new(config.clone(), "Attic")
             defer back.close()
@@ -487,7 +530,10 @@ test "either side can end it before the visit, and hears when the other one does
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
-        provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com") } {
+        let bell = std.sync.Shared.new_mutex<Doorbell>(Doorbell {})
+        defer std.sync.Shared.release_mutex<Doorbell>(move bell)
+        let step = bell.share()
+        provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com"), Doorstep(move step) } {
             let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
             let desk = bd.host.Desk.new(move config, "Attic")
             defer desk.close()
@@ -503,7 +549,7 @@ test "either side can end it before the visit, and hears when the other one does
                 defer { let _ = served.join_ok() }
                 defer desk.stop.store(true, .Release)
                 assert within(5_000) { desk.status.with { st => st.port != 0 } }
-                for action in ["decline", "leave", "off"] {
+                for action in ["decline", "click", "leave", "off"] {
                     seat.begin(Order { code: code_of(desk), hidden: true })
                     scope {
                         let visited = fork { seat.serve(book) }
@@ -511,7 +557,21 @@ test "either side can end it before the visit, and hears when the other one does
                         defer seat.leave()
                         assert soon(desk, { st => st is .Asking { .. } })
                         assert within(3_000) { seat.look().stage is .Waiting { .. } }
+                        assert within(3_000) { questions(bell).len() == 1 }
                         if action == "decline" { desk.invite(.Cancel) }
+                        if action == "click" {
+                            let (card, text) = questions(bell)[0].clone()
+                            assert text.starts_with("Ann\nWants to connect to your ") && text.contains("\nDecline\nAllow\n4:5")
+                            // A click on a card that was there before is not about this visitor.
+                            reply_to(bell, card ^ 1, bd.native.PARCEL_ACCEPTED)
+                            reply_to(bell, card ^ 1, bd.native.PARCEL_DECLINED)
+                            assert !within(500) { !desk.status.with { st => st.invitation is .Asking { .. } } }
+                            // Meanwhile it shows how the time runs out, of which there is a lot.
+                            let share = std.sync.Shared.with_mutex<Doorbell, u16>(bell, |mut b: Doorbell| -> u16 { b.share })
+                            assert share < 1_000 && share > 900
+                            assert within(1_500) { questions(bell)[0] != (card, text.clone()) } && questions(bell)[0].0 == card
+                            reply_to(bell, card, bd.native.PARCEL_DECLINED)
+                        }
                         if action == "leave" { seat.leave() }
                         if action == "off" { desk.config.with { mut c => c.sharing = false } }
                         assert within(6_000) { !seat.taken() }
@@ -522,6 +582,8 @@ test "either side can end it before the visit, and hears when the other one does
                             assert seat.look().stage is .Ended { title: "The visit didn’t start", .. }
                         }
                         assert names(desk).is_empty()
+                        // However it was answered, nobody is asked any more.
+                        assert within(3_000) { questions(bell).is_empty() }
                     }
                 }
                 desk.invite(.Start(bd.p2p.VERSION))
@@ -575,7 +637,10 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone(), key: if server.is_empty() { "" } else { KEY.clone() } })
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { BehindRouters(move handle), Names(known, if server.is_empty() { "stun.cloudflare.com" } else { bd.code.host_of(server) }), bd.code.Memory(move door) } {
+    let bell = std.sync.Shared.new_mutex<Doorbell>(Doorbell {})
+    defer std.sync.Shared.release_mutex<Doorbell>(move bell)
+    let step = bell.share()
+    provide { Doorstep(move step), BehindRouters(move handle), Names(known, if server.is_empty() { "stun.cloudflare.com" } else { bd.code.host_of(server) }), bd.code.Memory(move door) } {
         let config = bd.config.HostConfig { seed: std.enc.hex_str(seed), allow: 0, server: server.clone(), server_key: host_key.clone() }
         let desk = bd.host.Desk.new(move config, ATTIC)
         defer desk.close()
@@ -856,7 +921,10 @@ priv fn try_return(host: bd.native.Network, visitor: bd.native.Network, move wor
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone(), key: if server.is_empty() { "" } else { KEY.clone() } })
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { Later(move clock), BehindRouters(move handle), Names(true, if server.is_empty() { "stun.cloudflare.com" } else { bd.code.host_of(server) }), bd.code.Memory(move door) } {
+    let bell = std.sync.Shared.new_mutex<Doorbell>(Doorbell {})
+    defer std.sync.Shared.release_mutex<Doorbell>(move bell)
+    let step = bell.share()
+    provide { Doorstep(move step), Later(move clock), BehindRouters(move handle), Names(true, if server.is_empty() { "stun.cloudflare.com" } else { bd.code.host_of(server) }), bd.code.Memory(move door) } {
         let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0, server: server.clone(), server_key: KEY.clone() }, ATTIC)
         defer desk.close()
         let book = Book.new("Guest", .None, bd.config.ViewerConfig {}, .None)
@@ -1063,7 +1131,10 @@ priv fn try_second(relayed: bool, deaf: bool = false) needs { bd.native.System }
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms { server: server.clone(), key: KEY.clone() })
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { Later(move clock), BehindRouters(move handle), Names(true, server), bd.code.Memory(move door) } {
+    let bell = std.sync.Shared.new_mutex<Doorbell>(Doorbell {})
+    defer std.sync.Shared.release_mutex<Doorbell>(move bell)
+    let step = bell.share()
+    provide { Doorstep(move step), Later(move clock), BehindRouters(move handle), Names(true, server), bd.code.Memory(move door) } {
         let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0, server: server.clone(), server_key: KEY.clone() }, ATTIC)
         defer desk.close()
         let book = Book.new("Guest", .None, bd.config.ViewerConfig {}, .None)
