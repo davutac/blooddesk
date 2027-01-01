@@ -56,6 +56,8 @@ Visits that share a view have one tab with their names, and there can be several
   the others fold up. They stay connected. Double-click again or click "Shrink" to put everything back where it was.
 - Drag the bar over a picture to move it to another place in the view. Let go of it over the tabs to give it its own tab
   again, or outside the window to give it a window of its own.
+- Terminal, Actions and Options are on the bar over each picture while several share the view, and not at the top right. Using one
+  of them picks that computer, too. The bar of a small picture has fewer buttons: enlarge it to have all of them.
 - The arrow on that bar that points up puts the visit back into its own tab, and the cross ends it.
 - The button next to Home, which is there with two or more computers connected, does it all at once. "Combine" puts all of
   them into a grid, also those in windows of their own. "Split horizontally" puts those in view one above the other, and

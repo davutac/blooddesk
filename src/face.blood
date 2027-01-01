@@ -641,6 +641,7 @@ priv fn right_w(a: bd.app.App) -> f32 {
     // At home the settings are here.
     let .Some(i) = a.front_tab() else { return edge + OPTIONS_W + (if offers(a) is .Button { UPDATE_W } else { 0.0 }) }
     if !(a.tabs[i].face.stage is .Live) { return edge + 12.0 + files_w(a, i) }
+    if !a.panes().is_empty() { return edge + 12.0 + files_w(a, i) + limits_w(shown_limits(a, i)) }
     edge + ACTIONS_W + OPTIONS_W - BAND_BUTTON_W + options_w(a, i) + terminal_w(a, i) + files_w(a, i) + limits_w(shown_limits(a, i))
 }
 
@@ -829,7 +830,8 @@ priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             draw_files(a, i, mut v)
             if a.tabs[i].face.stage is .Live {
                 draw_limits(shown_limits(a, i), mut v)
-                draw_menus(a, a.front, mut v)
+                // Those that share the view have them on their captions.
+                if a.panes().is_empty() { draw_menus(a, a.front, mut v) }
             }
         } else {
             let open = a.page is .Settings
@@ -2154,29 +2156,44 @@ priv fn draw_drawers(a: bd.app.App, tab: u32, width: f32, height: f32, mut v: ui
     }
 }
 
-/// One of the menus of a visit, under the button that opened it, in a window of that size. A click beside it closes
-/// it, and one on the button of the other menu opens that instead.
-priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, way: Way, mut v: ui.View<bd.app.Msg>) {
+/// Where a menu of a visit goes: where it ends at the right, where it starts, and how high it is, without the line that says
+/// whose it is, if it has one. And where the button of the other one is, if there is one.
+@derive(Copy)
+priv struct Spot { right: f32, top: f32, h: f32, named: bool = false, other: Option<ui.Rect> = .None }
+
+priv fn place_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32) -> Spot {
+    let menu = d.sheet.menu()
+    if a.panes().contains(d.tab) { return place_on_caption(a, d, width, height) }
     let edge: f32 = if a.own_buttons { 3.0 * BUTTON_W + TAB_GAP } else { 12.0 }
     let h = std.num.min(panel_h(d), height - BAND - 2.0 * PANEL_AIR)
-    let menu = d.sheet.menu()
     // Where the two buttons are, as `draw_menus` has them.
     let wide = if a.index_of(d.tab) is .Some(i) { options_w(a, i) } else { BAND_BUTTON_W }
     let options = width - edge - wide
     let acts = options - TAB_GAP - TAB_H
-    let (other, from, to) = if menu is .All { (bd.app.Sheet.Actions, acts, acts + TAB_H) } else { (bd.app.Sheet.All, options, options + wide) }
-    let right = if menu is .All { width - edge } else { std.num.max(acts + TAB_H, PANEL_W + PANEL_AIR) }
+    let top = BAND + PANEL_AIR
+    if menu is .All { return Spot { right: width - edge, top, h, other: .Some(ui.Rect.new(acts, 0.0, TAB_H, BAND - 1.0)) } }
+    Spot { right: std.num.max(acts + TAB_H, PANEL_W + PANEL_AIR), top, h, other: .Some(ui.Rect.new(options, 0.0, wide, BAND - 1.0)) }
+}
+
+/// One of the menus of a visit, under the button that opened it, in a window of that size. A click beside it closes
+/// it, and one on the button of the other menu opens that instead.
+priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, way: Way, mut v: ui.View<bd.app.Msg>) {
+    let menu = d.sheet.menu()
+    let other: bd.app.Sheet = if menu is .All { .Actions } else { .All }
+    let at = place_options(a, d, width, height)
+    let (right, h, head): (f32, f32, f32) = (at.right, at.h, if at.named { WHOSE_H } else { 0.0 })
     v.stack(if menu is .All { "options" } else { "actions" }, ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
         if way.open {
             v.key(.Escape, ui.Mods {}, .Options { tab: d.tab, sheet: menu })
             beside(.Options { tab: d.tab, sheet: menu }, mut v)
-            v.row("other", ui.Box { w: pt(to), h: pt(BAND - 1.0), pad: inset(from, 0.0, 0.0, 0.0) }) { mut v => beside(.Options { tab: d.tab, sheet: other }, mut v) }
+            if at.other is .Some(r) { v.row("other", ui.Box { w: pt(r.x + r.w), h: pt(r.y + r.h), pad: inset(r.x, r.y, 0.0, 0.0) }) { mut v => beside(.Options { tab: d.tab, sheet: other }, mut v) } }
         } else { let_go(mut v) }
         // It grows and shrinks to what it shows. That has its own height from the start, so there is nothing to scroll.
-        let now = v.spring("high", h, even(0.2))
-        let top = BAND + PANEL_AIR - way.above()
+        let now = v.spring("high", h + head, even(0.2))
+        let top = v.spring("top${d.tab}", at.top, even(0.2)) - way.above()
         v.col("place", ui.Box { w: pt(right), h: pt(top + now), pad: inset(right - PANEL_W, top, 0.0, 0.0) }) { mut v =>
             v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(PANEL_W), h: pt(now) }) { mut v =>
+                if at.named && a.index_of(d.tab) is .Some(i) { draw_whose(a.tabs[i], mut v) }
                 v.scroll("all", ui.Box { h: pt(h) }) { mut v =>
                     // Each of them fades in where another one was.
                     let list: str = match d.sheet { .All | .Actions => "list", .Displays => "displays", .Sizes => "sizes", .Restart => "restart" }

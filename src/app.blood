@@ -1854,7 +1854,8 @@ pub fn App.index_of(a: App, tab: u32) -> Option<u64> { a.tabs.find_index { t => 
 /// Whether the band shows the button for the options of this visit.
 priv fn App.may_choose(a: App, tab: u32) -> bool {
     let .Some(i) = a.index_of(tab) else { return false }
-    let seen = if a.tabs[i].own is .Some(own) { !own.full } else { a.front == tab && !a.full }
+    // Full screen has no band, but those that share a view have buttons of their own there too.
+    let seen = if a.tabs[i].own is .Some(own) { !own.full } else { a.front == tab && (!a.full || a.panes().contains(tab)) }
     seen && a.tabs[i].face.stage is .Live
 }
 
@@ -2039,6 +2040,15 @@ pub fn App.leave_band(mut a: App, tab: u32) {
     if panes.len() > 1 && panes.find_index({ id => id == tab }) is .Some(k) { a.front = next_front(panes, k); return }
     let ids = a.band_tabs()
     if ids.find_index({ id => id == tab }) is .Some(k) { a.front = a.held(next_front(ids, k)) }
+}
+
+/// Someone uses a button of a visit that is next to others, so it gets the mouse and the keyboard. Answers whether it did not
+/// have them.
+pub fn App.take_up(mut a: App, tab: u32) -> bool {
+    if a.front == tab || !a.panes().contains(tab) { return false }
+    a.shut_options()
+    a.bring(tab)
+    true
 }
 
 /// Opens a menu of a visit in place of the other one, or closes it.
@@ -2455,12 +2465,16 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.enlarge(tab)
         }
         .Quit => cmds.quit()
-        .Options { tab, sheet } => a.toggle_options(around, tab, sheet)
+        .Options { tab, sheet } => {
+            let _ = a.take_up(tab)
+            a.toggle_options(around, tab, sheet)
+        }
         .Unfold { sheet } => { if a.options.take() is .Some(d) { a.options = .Some(Drawer { tab: d.tab, sheet, now: d.now.clone() }) } }
         .Pick { what, value } => a.pick(around, what, value)
         .Act { what } => a.act(around, what)
         .TypeThere => a.type_there(around)
-        .Terminal { tab } => a.toggle_terminal(around, tab)
+        // Those of one that was not in front come up with it.
+        .Terminal { tab } => { if !(a.take_up(tab) && a.shown_shelf(tab).is_some()) { a.toggle_terminal(around, tab) } }
         .NewTerminal { tab } => {
             a.new_terminal(around, tab)
             a.back_to_terminal(tab)

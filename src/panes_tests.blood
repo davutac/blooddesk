@@ -1,5 +1,7 @@
 namespace bd.face
 
+/// Which of three visits, and how high the window is.
+priv const CORNERS: [(u32, f32); 6] = [(1, 900.0), (2, 900.0), (3, 900.0), (1, 640.0), (2, 640.0), (3, 640.0)]
 priv const SPLITS: [bd.app.Split; 3] = [.Grid, .Rows, .Columns]
 
 priv fn cells(n: u64, split: bd.app.Split, w: f32, h: f32) -> Vec<ui.Rect> {
@@ -185,10 +187,88 @@ test "a button on the caption enlarges a visit, and another one that is always t
     let caption = root_id().child("panes").child("at2").child("pane").child("place").child("card").child("caption")
     assert hears(a, caption.child("end").child("Enlarge Mac 2")) == "enlarge 2"
     a.enlarge(2)
-    assert hears(a, caption.child("shrink")) == "enlarge 2"
+    assert hears(a, caption.child("end").child("shrink")) == "enlarge 2"
     assert [p.0 for p in pane_spots(a)] == [2] && !w_has(a, root_id().child("panes").child("at1"))
     a.joining = true
     assert hears(a, ui.key("window").child("joining").child("place").child("panel").child("large")) == "enlarge 2"
+}
+
+priv fn on_caption(id: u32) -> ui.Id { root_id().child("panes").child("at$id").child("pane").child("place").child("card").child("caption") }
+
+test "each visit in view has the buttons that the end of the band has for one alone" {
+    let a = joined(3, 1_500.0, .Columns)
+    for id in [1u32, 2, 3] {
+        let end = on_caption(id).child("end")
+        assert hears(a, end.child("Terminal")) == "terminal $id" && hears(a, end.child("Actions")) == "Sheet.Actions $id" && hears(a, end.child("Options")) == "Sheet.All $id"
+    }
+    let band = root_id().child("band")
+    for name in ["Terminal", "Actions", "Options"] { assert !w_has(a, band.child(name)) }
+    // Nothing is over there to do while the connection is lost.
+    a.tabs[1].face.stage = .Reconnecting
+    assert !w_has(a, on_caption(2).child("end").child("Options")) && w_has(a, on_caption(2).child("end").child("Close Mac 2"))
+    a.unjoin()
+    for name in ["Terminal", "Actions", "Options"] { assert w_has(a, band.child(name)) }
+}
+
+test "a narrow caption keeps what there is no other way to, and always leaves room for a name" {
+    let a = joined(2, WIDTH, .Columns)
+    let most: u64 = 0
+    for w in 180..600u64 {
+        for large in [false, true] {
+            let keys = caption_keys(a, a.tabs[0], large, w.to_f32())
+            assert w < 400 || keys == [.Terminal, .Actions, .Options, .Part, .Enlarge, .Close]
+            if large { continue }
+            assert keys.any({ k => k is .Enlarge }) && keys.any({ k => k is .Options }) && keys.any({ k => k is .Close })
+            assert keys.len() >= most && keys_w(keys, false, w >= 300) <= w.to_f32() - NAMED_LEAST
+            most = keys.len()
+        }
+    }
+}
+
+test "what ends a visit is the last button on its caption, and what enlarges it also shrinks it back" {
+    let a = joined(2, 1_500.0, .Columns)
+    let end = on_caption(2).child("end")
+    let (close, grow) = (rect_in(a, end.child("Close Mac 2")), rect_in(a, end.child("Enlarge Mac 2")))
+    a.enlarge(2)
+    let (shut, fold) = (rect_in(a, end.child("Close Mac 2")), rect_in(a, end.child("shrink")))
+    assert close.x == shut.x && grow.x + grow.w == fold.x + fold.w && fold.x + fold.w < shut.x
+}
+
+test "a menu opens at the button of its visit, inside the window, and a click on the other button changes to that one" {
+    for full in [false, true] {
+        for split in SPLITS {
+            for (id, height) in CORNERS {
+                let a = joined(3, 1_500.0, split)
+                a.height = height
+                a.full = full
+                a.front = id
+                for sheet in [bd.app.Sheet.Actions, .All] {
+                    a.options = .None
+                    let name = if sheet is .All { "Options" } else { "Actions" }
+                    let button = rect_in(a, on_caption(id).child("end").child(name))
+                    let .Some(spot) = key_spot(a, id, if sheet is .All { .Options } else { .Actions }) else { assert false; return }
+                    assert spot.x == button.x && spot.w == button.w && button.y >= spot.y && button.y + button.h <= spot.y + spot.h
+                    a.options = .Some(bd.app.Drawer { tab: id, sheet })
+                    let r = rect_in(a, ui.key("window").child(if sheet is .All { "options" } else { "actions" }).child("place").child("panel"))
+                    assert r.w == PANEL_W && r.x >= 0.0 && r.x + r.w <= a.width && r.y >= 0.0 && r.y + r.h <= a.height
+                    assert r.x <= button.x && r.x + r.w >= button.x + button.w
+                    // It says whose it is, unless the caption does.
+                    let covers = r.y < spot.y + spot.h && r.y + r.h > spot.y
+                    assert covers == w_has(a, ui.key("window").child(if sheet is .All { "options" } else { "actions" }).child("place").child("panel").child("whose"))
+                    if sheet is .Actions && !covers { assert hears(a, on_caption(id).child("end").child("Options")) == "Sheet.All $id" }
+                }
+            }
+        }
+    }
+}
+
+test "a button of a visit that is not in front brings it there" {
+    let a = joined(3, WIDTH, .Columns)
+    a.options = .Some(bd.app.Drawer { tab: 1 })
+    assert a.take_up(3) && a.front == 3 && a.options.is_none()
+    assert !a.take_up(3)
+    a.unjoin()
+    assert !a.take_up(1) && a.front == 3
 }
 
 /// What a click on the middle of something says.
@@ -211,6 +291,8 @@ priv fn hears(a: bd.app.App, id: ui.Id) -> str {
                 // Already the press brings a tab to the front, as it may be the start of a pull.
                 .Pull { tab, ev, .. } => if ev.kind is .Start { s.push("press $tab") }
                 .Close { tab } => s.push("close $tab")
+                .Terminal { tab } => s.push("terminal $tab")
+                .Options { tab, sheet } => s.push("$sheet $tab")
                 .OnSeam { at, on } => if on { s.push("on $at") }
                 .PullSeam { at, ev } => if ev.kind is .Start { s.push("pull $at") }
                 _ => s.push("else")
