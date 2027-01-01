@@ -1505,14 +1505,22 @@ static BOOL hand_on(const Win *o, UINT msg, WPARAM wp, LPARAM lp) {
     return TRUE;
 }
 
+// The window that one right above `over` goes behind, so that what lies over that one lies over the menu too.
+static HWND right_above(HWND over, HWND f) {
+    HWND w = over;
+    do w = GetWindow(w, GW_HWNDPREV);
+    while (w && (w == f || GetWindow(w, GW_OWNER) == over));
+    return w && !(GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) ? w : HWND_TOP;
+}
+
 static void put_float(int i, BOOL raise) {
-    HWND over = floats[i].over->window;
+    HWND over = floats[i].over->window, after = raise ? right_above(over, floats[i].window) : NULL;
     // Twice, because it may arrive on a screen with another scale, and that changes its place.
     for (int n = 0; n < 2; n++) {
         POINT to = {0, 0};
         double k = unit(floats[i].over);
         ClientToScreen(over, &to);
-        SetWindowPos(floats[i].window, HWND_TOP, to.x + (LONG)lround(floats[i].at.x * k), to.y + (LONG)lround(floats[i].at.y * k), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | (raise ? 0 : SWP_NOZORDER));
+        SetWindowPos(floats[i].window, after, to.x + (LONG)lround(floats[i].at.x * k), to.y + (LONG)lround(floats[i].at.y * k), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | (raise ? 0 : SWP_NOZORDER));
     }
 }
 
@@ -1548,8 +1556,8 @@ uint32_t bd_float(uint32_t id, uint32_t window, const BdPlace *at, uint32_t open
     HWND f = floats[i].window;
     BOOL fresh = floats[i].over != o, moves = memcmp(&floats[i].at, at, sizeof *at) != 0;
     floats[i].over = o, floats[i].at = *at;
-    // The toolkit has the mouse go through a window with this.
-    LONG_PTR was = GetWindowLongPtrW(f, GWL_EXSTYLE), now = open ? was & ~(LONG_PTR)WS_EX_TRANSPARENT : was | WS_EX_TRANSPARENT;
+    // The mouse goes through a window with both of these, also to those of other programs.
+    LONG_PTR through = WS_EX_LAYERED | WS_EX_TRANSPARENT, was = GetWindowLongPtrW(f, GWL_EXSTYLE), now = open ? was & ~through : was | through;
     if (was != now) SetWindowLongPtrW(f, GWL_EXSTYLE, now);
     floats[i].open = open != 0;
     // Above that one, and not above other programs.
