@@ -140,15 +140,16 @@ Use the same version on both computers. Restart an older background host after u
 
 1. **Host** — Click **Get a code** on Home, and tell the visitor the code, such as `K7QF-2MPA`.
 2. **Visitor** — Type it into the Connect field and press Enter.
-3. **Host** — BloodDesk shows the visitor’s user name and computer. Click **Allow**.
+3. **Host** — A card at the bottom of the screen shows the visitor’s user name and computer. Click the check mark there, or **Allow** on Home.
 
 There’s no password to type, because the host has just let the visitor in. This also goes for a host
 that normally asks for one. Click Allow only if you’re expecting that person: they choose the names
 their computer shows, so on their own these prove nothing.
 
-A code lasts five minutes and works for one visitor. **Cancel** ends it early, and **Decline** turns the
-visitor away. Nothing of the screen is sent before you click Allow. When BloodDesk shares in the
-background, a notification asks you to open it. Every visit needs a new code and someone to
+A code lasts five minutes and works for one visitor. **Cancel** ends it early, and **Decline**, or the cross on the card, turns the
+visitor away. Nothing of the screen is sent before you click Allow. The card comes whatever program is in front, also
+when BloodDesk shares in the background without a window, and stays until someone answers or the code runs
+out. The blood in it is the time that is left. While the computer is locked, it waits until someone unlocks it. Every visit needs a new code and someone to
 allow it, so for unattended access use [Tailscale](#tailscale) or a direct address through another VPN.
 
 Capital letters, spaces and the dash don’t matter when typing a code. If a computer on your network has
@@ -503,7 +504,7 @@ about files.
   are a stack with the newest in front, or whichever asks something. Move the mouse over it, and it opens into a list.
 - **Where the cards are.** Each computer has its own place for them, under Transfer pop-ups in its Settings: a corner of the
   screen, or the middle of its upper or lower edge, which is where they are until you choose. Cards that are there already slide
-  to the new place.
+  to the new place. The card that asks whether [a visitor with a code](#over-the-internet) may come in is there, too.
 - **What is pasted** is what was copied last, on either computer. If someone copies something over there after you copied your
   files, that is pasted, as always. On your own computer your files stay until you clicked or pressed a key in the picture after you
   copied them, so nobody over there can put others in their place before that. Each computer learns that files were copied on the other one, but not which, until they are

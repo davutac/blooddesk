@@ -238,7 +238,9 @@ void bd_parcel_done(uint32_t parcel, uint32_t item, uint32_t ok); // on macOS: a
 // The card at an edge of the screen that says how it goes. `text` has a line for what it is, one for how it goes, and
 // one for each button. `share` is of 1000.
 // PAUSED: the visitor lost the connection, and may be back in a moment.
-enum { BD_CARD_GONE = 0, BD_CARD_ASKS = 1, BD_CARD_ARRIVES = 2, BD_CARD_DONE = 3, BD_CARD_FAILED = 4, BD_CARD_PAUSED = 5 };
+// KNOCKS is about no files: someone wants to come in, `share` is how much time is left to answer, and its two buttons say no
+// and yes. They come as DECLINED and as ACCEPTED without a folder, on FILES, with the number of the card in place of a parcel.
+enum { BD_CARD_GONE = 0, BD_CARD_ASKS = 1, BD_CARD_ARRIVES = 2, BD_CARD_DONE = 3, BD_CARD_FAILED = 4, BD_CARD_PAUSED = 5, BD_CARD_KNOCKS = 6 };
 void bd_parcel_card(uint32_t parcel, uint32_t what, uint32_t share, const uint8_t *text, size_t len);
 // Where on the screen those cards are, also the ones that are there already. Anything else counts as BOTTOM.
 enum { BD_CARDS_TOP_LEFT = 0, BD_CARDS_TOP = 1, BD_CARDS_TOP_RIGHT = 2, BD_CARDS_BOTTOM_LEFT = 3, BD_CARDS_BOTTOM = 4, BD_CARDS_BOTTOM_RIGHT = 5 };

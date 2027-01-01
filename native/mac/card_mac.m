@@ -1,4 +1,4 @@
-// macOS: the cards that say how files are on their way, or ask whether they may come.
+// macOS: the cards that say how files are on their way, or ask whether they or a visitor may come.
 // bd_card.h says how they look.
 //
 // Each has a window of its own, which takes clicks, but never the keyboard. Only the main thread touches what is in here.
@@ -98,7 +98,7 @@ static NSAttributedString *styled(const char *text, double size, NSFontWeight we
     panel.hidesOnDeactivate = NO;
     panel.animationBehavior = NSWindowAnimationBehaviorNone;
     panel.excludedFromWindowsMenu = YES;
-    panel.title = @"Files";
+    panel.title = n->what == BD_CARD_KNOCKS ? @"Visitor" : @"Files";
     view = [BdCardView new];
     view.card = self;
     view.layer = [CALayer layer];
@@ -218,7 +218,7 @@ static NSAttributedString *styled(const char *text, double size, NSFontWeight we
 - (void)click:(int)button {
     if (time.left || button < 0) return;
     uint32_t what = bd_card_means(news.what, button);
-    if (what == BD_PARCEL_ACCEPTED) {
+    if (what == BD_PARCEL_ACCEPTED && news.what == BD_CARD_ASKS) {
         uint8_t path[4096];
         size_t len = bd_downloads(path, sizeof path);
         bd_push(&bd_queues[bd_files_side(news.parcel)], (BdEvent){.kind = BD_PARCEL, .a = news.parcel, .b = what}, path, len);
@@ -256,7 +256,7 @@ static NSAttributedString *styled(const char *text, double size, NSFontWeight we
 - (void)mouse:(NSPoint)p down:(int)down {
     BdCardBox at = bd_card_place(&time, across);
     // Nobody can see what is on one that is behind others.
-    int hit = goal.deep > 0 ? -1 : bd_card_hit(&plan, p.x - NSMinX(panel.frame) - at.x, NSMaxY(panel.frame) - p.y - at.y), was = over;
+    int hit = goal.deep > 0 ? -1 : bd_card_hit(news.what, &plan, p.x - NSMinX(panel.frame) - at.x, NSMaxY(panel.frame) - p.y - at.y), was = over;
     // The second click of two would hit the cross, which is where the button was that the first one hit.
     if (down == 1) pressed = CACurrentMediaTime() < fmax(time.turned, moved) + TOO_SOON ? -1 : hit;
     over = hit;
@@ -435,6 +435,8 @@ void bd_parcel_card(uint32_t parcel, uint32_t what, uint32_t share, const uint8_
     if (what) bd_be_app(); // only an app has windows
     dispatch_async(dispatch_get_main_queue(), ^{
         BdFileCard *c = card_of(parcel);
+        // Whoever wants to come in waits until someone can see it. How much time is left is said again and again, so it comes then.
+        if (!c && what == BD_CARD_KNOCKS && !bd_desktop_shows()) return;
         NSScreen *on = c || !what ? nil : screen_now();
         if (c && what) [c hear:&n];
         else if (c) [c leave];

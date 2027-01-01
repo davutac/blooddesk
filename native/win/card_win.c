@@ -1,4 +1,4 @@
-// Windows: the cards that say how files are on their way, or ask whether they may come.
+// Windows: the cards that say how files are on their way, or ask whether they or a visitor may come.
 // bd_card.h says how they look and how they move.
 //
 // One thread shows them. Each has two windows. Its picture lets every click through, because the shadow reaches far over
@@ -11,7 +11,7 @@
 #include <shellscalingapi.h>
 #include <shlobj.h>
 
-#define MANY 16        // cards at once. More of them wait, but no question does
+#define MANY 16        // cards at once. More of them wait, questions only for other questions, and whoever wants to come in for nothing
 #define TOO_SOON 0.45  // nobody can have read it by then, so a click was meant for what was there before
 
 typedef struct {
@@ -160,7 +160,7 @@ static void click(const Card *c, int button) {
     char path[4 * MAX_PATH] = {0};
     if (!means) start_choosing(c->news.parcel);
     // Whoever has no such folder still gets to choose one.
-    else if (means == BD_PARCEL_ACCEPTED && !bd_downloads((uint8_t *)path, sizeof path)) start_choosing(c->news.parcel);
+    else if (means == BD_PARCEL_ACCEPTED && c->news.what == BD_CARD_ASKS && !bd_downloads((uint8_t *)path, sizeof path)) start_choosing(c->news.parcel);
     else say(c->news.parcel, c->news.what, means, *path ? path : NULL);
 }
 
@@ -254,7 +254,7 @@ static LRESULT CALLBACK on_hand(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE; // the keyboard stays where it is
     Card *c = card_with(w);
     if (!c) return DefWindowProcW(w, msg, wp, lp);
-    int at = bd_card_hit(&c->plan, (short)LOWORD(lp) / c->k, (short)HIWORD(lp) / c->k);
+    int at = bd_card_hit(c->news.what, &c->plan, (short)LOWORD(lp) / c->k, (short)HIWORD(lp) / c->k);
     switch (msg) {
         case WM_MOUSEMOVE:
             TrackMouseEvent(&(TRACKMOUSEEVENT){.cbSize = sizeof(TRACKMOUSEEVENT), .dwFlags = TME_LEAVE, .hwndTrack = w});
@@ -413,10 +413,13 @@ static BOOL is_awaited(void) {
     return any;
 }
 
-// The oldest one that asks nothing, or -1. Someone waits for the answer to the others.
-static int least(void) {
+// The one that makes room for a question of that kind, or -1: the oldest that asks nothing, as someone waits for the answer to
+// the others. Whoever wants to come in does not wait for files, though. There is only one of those at a time.
+static int least(uint32_t what) {
     for (int i = 0; i < count; i++)
-        if (all[i].news.what != BD_CARD_ASKS) return i;
+        if (!bd_card_is_question(all[i].news.what)) return i;
+    for (int i = 0; what == BD_CARD_KNOCKS && i < count; i++)
+        if (all[i].news.what == BD_CARD_ASKS) return i;
     return -1;
 }
 
@@ -425,7 +428,7 @@ static BOOL next_news(BdCardNews *out, BOOL may_come) {
     AcquireSRWLockExclusive(&lock);
     for (News **at = &told; *at && !any;) {
         News *n = *at;
-        if (!n->fresh || (n->news.what != BD_CARD_GONE && !card_of(n->news.parcel) && (!may_come || (count == MANY && (n->news.what != BD_CARD_ASKS || least() < 0))))) {
+        if (!n->fresh || (n->news.what != BD_CARD_GONE && !card_of(n->news.parcel) && (!may_come || (count == MANY && (!bd_card_is_question(n->news.what) || least(n->news.what) < 0))))) {
             at = &n->next;
             continue;
         }
@@ -455,7 +458,7 @@ static BOOL hear_news(double t) {
         if (c && n.what == BD_CARD_GONE) c->time.left = t;
         else if (c) turn(c, &n, t);
         else if (n.what != BD_CARD_GONE) {
-            if (count == MANY) put_off(least());
+            if (count == MANY) put_off(least(n.what));
             add(&n, t);
         }
     }

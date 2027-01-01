@@ -102,7 +102,8 @@ pub struct HostConfig {
     pub server: str = ""
     /// What that server wants to know before it does anything. Empty for the one of BloodDesk.
     pub server_key: str = ""
-    /// Where on this screen the cards about files are, as `bd.native.CARDS_*`. Also those about files from elsewhere.
+    /// Where on this screen the cards about files are, as `bd.native.CARDS_*`. Also those about files from elsewhere, and the one that
+    /// asks whether a visitor may come in.
     pub cards_at: u32 = bd.native.CARDS_BOTTOM
 }
 

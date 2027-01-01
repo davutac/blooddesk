@@ -130,8 +130,7 @@ static void open_panel(void) {
     panel.contentView = v;
 }
 
-// Whether the desktop is on the screen, and not the lock screen or that of another user.
-static BOOL is_seen(void) {
+int bd_desktop_shows(void) {
     NSDictionary *now = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     return [now[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] && ![now[@"CGSSessionScreenIsLocked"] boolValue];
 }
@@ -164,7 +163,7 @@ static void add_next(double now) {
     double now = CACurrentMediaTime(), next = INFINITY;
     BOOL moves = NO, hidden = NO;
     if (line.count && bd_notice_may_come((int)pills.count, pills.count ? pills.lastObject->time.came : 0, now)) {
-        hidden = !is_seen();
+        hidden = !bd_desktop_shows();
         if (!hidden) add_next(now);
     }
     BOOL crowded = line.count && pills.count == BD_NOTICE_MAX;

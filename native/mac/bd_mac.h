@@ -41,6 +41,9 @@ int bd_shared_place(uint32_t x, uint32_t y, CGPoint *at, CGRect *screen);
 // In host_mac.m: this computer's screen is being shared, and not a test picture.
 int bd_is_shared(void);
 
+// In notice_mac.m: whether the desktop is on the screen, and not the lock screen or that of another user.
+int bd_desktop_shows(void);
+
 // In notice_mac.m, only for the main thread: the pills leave so much room under them.
 void bd_notice_room(double points);
 
