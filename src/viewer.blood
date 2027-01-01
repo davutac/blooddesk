@@ -1370,6 +1370,11 @@ pub fn greet(stop: Atomic<bool>, sock: bd.link.Sockets, mut ears: bd.link.Ears, 
             for _i in 0..64u64 {
                 let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
                 if from != to { continue }
+                // Many want in there at the moment. It answers once it knows that this address is ours.
+                if offer.take_cookie(packet) {
+                    until = 0
+                    break
+                }
                 let met = bd.crypt.finish(offer, packet) catch { _ => continue }
                 return .Some(move met)
             }

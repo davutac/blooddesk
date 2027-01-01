@@ -12,6 +12,11 @@ const REPLY_FIXED: u64 = 95
 const REPLY_OPEN: u64 = 41
 const NAME_MAX: u64 = 64
 const SIG_LEN: u64 = 64
+/// Where a hello has its cookie: in the padding, which older versions leave empty.
+const COOKIE_LEN: u64 = 16
+const COOKIE_END: u64 = HELLO_LEN + COOKIE_LEN
+/// A cookie is good for at least this long, and for less than twice as long.
+const COOKIE_S: u64 = 10
 
 /// Argon2id cost. One guess at a stolen proof takes this much work.
 pub const KDF_MEM_KIB: u32 = 65_536
@@ -190,6 +195,42 @@ pub fn hello_client(packet: [u8]) -> u32 fails { HandshakeError } {
     if packet[1..5] != MAGIC { fail .Malformed }
     if packet[5] != bd.wire.VERSION { fail .WrongVersion }
     std.bytes.load_u32_le(packet, 6)
+}
+
+/// What only someone who gets the packets that go to `from` can know. Whoever sends their hello again with it did not make
+/// up that address. Nothing has to be remembered for that.
+priv fn Identity.cookie(me: Identity, from: std.sys.SocketAddr, hello: [u8], turn: u64) -> [u8; 32] needs { bd.native.Native } {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_u64_le(turn)
+    b.push_bytes(hello[0..HELLO_LEN])
+    b.push_str(from.text())
+    bd.awslc.hmac(expand(bd.awslc.hmac("blooddesk cookie", me.seed), "hellos"), b)
+}
+
+/// Answers a well-formed hello with a cookie. That is much shorter than the hello, and takes no signature.
+pub fn Identity.ask_again(me: Identity, from: std.sys.SocketAddr, hello: [u8], now_s: u64) -> std.bytes.Bytes needs { bd.native.Native } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte(bd.wire.P_COOKIE)
+    out.push_bytes(hello[6..10])
+    out.push_bytes(me.cookie(from, hello, now_s / COOKIE_S)[0..COOKIE_LEN])
+    out
+}
+
+/// Whether a well-formed hello has the cookie that went to `from`.
+pub fn Identity.knows(me: Identity, from: std.sys.SocketAddr, hello: [u8], now_s: u64) -> bool needs { bd.native.Native } {
+    let turn = now_s / COOKIE_S
+    let shown = hello[HELLO_LEN..COOKIE_END]
+    bd.awslc.same(me.cookie(from, hello, turn)[0..COOKIE_LEN], shown) ||
+        turn > 0 && bd.awslc.same(me.cookie(from, hello, turn - 1)[0..COOKIE_LEN], shown)
+}
+
+/// Puts the cookie from `packet` into the hello. Answers whether there is a new one, so that it is worth sending again.
+pub fn Offer.take_cookie(mut o: Offer, packet: [u8]) -> bool {
+    if packet.len() != 5 + COOKIE_LEN || packet[0] != bd.wire.P_COOKIE || std.bytes.load_u32_le(packet, 1) != o.client { return false }
+    if o.packet.view_range(HELLO_LEN, COOKIE_END) == packet[5..] { return false }
+    let into = o.packet.slice_mut(HELLO_LEN, COOKIE_END)
+    let _ = std.slice.copy_bytes(mut into, packet[5..])
+    true
 }
 
 /// Hides who the host is from everyone between the two, such as a relay. The host's fresh key is part of
