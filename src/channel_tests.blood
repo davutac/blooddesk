@@ -88,3 +88,104 @@ test "made up acknowledgements and segments change nothing" {
     rx.on_segment([0, 0, 0, 9, 1, 7], mut got)
     assert got.is_empty()
 }
+
+/// Sends `count` chunks over a link of `per_ms` packets a millisecond, half of `trip_us` away in each direction, that
+/// has room for `room` more to wait. Every 50 ms a round trip is measured, as `bd.viewer` does. Answers whether all
+/// arrived, when, and the longest anything had to wait.
+priv fn haul(count: u64, per_ms: u64, trip_us: u64, room: u64, loss_pct: u64) -> (bool, u64, u64) {
+    let tx = Outbox.bulk()
+    let rx = Inbox.bulk()
+    let flow = Flow {}
+    let t = std.tape.fresh(5)
+    let scratch = std.bytes.Bytes.new()
+    let pushed: u64 = 0
+    let got: Vec<Vec<u8>> = []
+    // Packets on their way, with when they arrive, and the acknowledgements on theirs.
+    let there: Vec<(u64, Vec<u8>)> = []
+    let back: Vec<(u64, Vec<u8>)> = []
+    // And the answers to the pings: when they are here, and how long they took.
+    let pongs: Vec<(u64, u64)> = []
+    let pulse = bd.rate.Pulse {}
+    let (now, free, worst): (u64, u64, u64) = (1_000, 0, 0)
+    let wait: u64 = 0
+    while (pushed < count || !tx.is_idle()) && now < 120_000_000 {
+        while pushed < count && tx.waiting() < 2 * BULK_WINDOW {
+            tx.push(std.rand.stream_bytes(pushed, 11_900))
+            pushed += 1
+        }
+        tx.window = flow.window
+        tx.flush(now, trip_us + wait, mut scratch) { p =>
+            let start = std.num.max(free, now)
+            // A queue that is full drops what comes.
+            if (start - now) * per_ms / 1_000 < room && t.pick(100) >= loss_pct {
+                free = start + 1_000 / per_ms
+                there.push((free + trip_us / 2, p.to_vec()))
+            }
+        }
+        wait = std.num.max(free, now) - now
+        worst = std.num.max(worst, wait)
+        now += 1_000
+        for (at, p) in there { if at <= now { rx.on_segment(p.view_of()[1..], mut got) } }
+        there.retain { x => x.0 > now }
+        if rx.owes_ack {
+            rx.write_ack(mut scratch)
+            back.push((now + trip_us / 2, scratch.view_of().to_vec()))
+        }
+        for (at, p) in back { if at <= now { tx.on_bits(std.bytes.load_u32_le(p, 1), p.view_of()[5..], now, trip_us + wait) } }
+        back.retain { x => x.0 > now }
+        if now % 50_000 == 0 { pongs.push((now + trip_us + wait, trip_us + wait)) }
+        for (at, took) in pongs {
+            if at > now { continue }
+            pulse.on_pong(took.to_u32(), now)
+            flow.look(tx, pulse.queue_us(), now, pulse.rtt_us.to_u64())
+        }
+        pongs.retain { x => x.0 > now }
+    }
+    let whole = got.len() == count
+    for i in 0..got.len() { whole = whole && got[i] == std.rand.stream_bytes(i, 11_900) }
+    (whole, now, worst)
+}
+
+test "files fill the connection, but nothing else waits long behind them" {
+    // 10 packets a millisecond are about 95 Mbit/s, and 3000 chunks 30000 packets.
+    let (whole, took, _wait) = haul(3_000, 10, 20_000, 4_000, 0)
+    assert whole && took < 6_000_000
+    // A narrow uplink with a lot of room in its router: 1.2 MB/s.
+    let (all, _took, wait) = haul(600, 1, 40_000, 4_000, 0)
+    assert all && wait < 400_000
+}
+
+test "files get through a bad connection" {
+    assert haul(100, 5, 30_000, 100, 10).0
+}
+
+test "one measurement changes what may be on its way once, however often someone looks" {
+    let (tx, f) = (Outbox.bulk(), Flow {})
+    for _i in 0..10_000u64 { tx.push([1]) }
+    for _i in 0..50u64 { f.look(tx, 0, 1_000_000, 20_000) }
+    assert f.window == 2 * SLOW
+    // Not before the three round trips that the pulse goes by know of that.
+    f.look(tx, 0, 1_000_000 + 20_000 + SENSE_US - 1, 20_000)
+    assert f.window == 2 * SLOW
+    f.look(tx, 0, 1_000_000 + 20_000 + SENSE_US, 20_000)
+    assert f.window == 4 * SLOW
+    // The same where it shrinks.
+    f.window = 1_000
+    for _i in 0..50u64 { f.look(tx, 2 * QUEUE_US, 9_000_000, 20_000) }
+    assert f.window == 800
+}
+
+test "nobody can say that they have what was not sent" {
+    let tx = Outbox.bulk()
+    for _i in 0..100u64 { tx.push([1]) }
+    let scratch = std.bytes.Bytes.new()
+    let out: u64 = 0
+    tx.flush(1_000, 1_000, mut scratch) { _ => out += 1 }
+    assert out == SLOW && tx.waiting() == 100
+    let all: Vec<u8> = Vec.filled(300, 255)
+    tx.on_bits(0, all, 2_000, 1_000)
+    let none: Vec<u8> = []
+    tx.on_bits(SLOW.to_u32(), none, 2_000, 1_000)
+    tx.flush(3_000, 1_000, mut scratch) { _ => out += 1 }
+    assert out == 2 * SLOW
+}

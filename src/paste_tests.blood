@@ -1,0 +1,268 @@
+namespace bd.paste
+
+priv const CONTROL: u16 = 0xE0
+priv const SHIFT: u16 = 0xE1
+priv const COMMAND: u16 = 0xE3
+
+/// Presses or lets go of a key, on a computer where files are copied.
+priv fn Paster.type(mut p: Paster, hid: u16, down: bool, mac: bool = false) -> Press {
+    let files = p.is_paste(Key { hid, down }, mac)
+    p.press(0, Key { hid, down }, files)
+}
+
+test "the keys for pasting are those of the other computer, and nothing else may be held" {
+    for (held, mac, pastes) in [([CONTROL], false, true), ([CONTROL], true, false), ([COMMAND], true, true), ([COMMAND], false, false), ([0xE4], false, true), ([0xE7], true, true)] {
+        let p = Paster {}
+        for k in held { assert p.type(k, true, mac) == .Passes }
+        assert (p.type(V, true, mac) is .Pastes) == pastes
+    }
+    for held in [CONTROL, COMMAND] {
+        let p = Paster {}
+        let _ = p.type(held, true)
+        let _ = p.type(SHIFT, true)
+        assert p.type(V, true) == .Passes && p.type(V, true, true) == .Passes && p.type(V, false) == .Passes
+        // Once that one is up they are.
+        let _ = p.type(SHIFT, false)
+        assert p.type(V, true, held == COMMAND) == .Pastes
+    }
+    let p = Paster {}
+    assert p.type(V, true) == .Passes && p.type(0x06, true) == .Passes
+}
+
+test "the other computer hears neither how long the key is held nor that it came up, and then all of the next one" {
+    let p = Paster {}
+    let _ = p.type(CONTROL, true)
+    assert p.type(V, true) == .Pastes && p.type(V, true) == .Stays && p.type(V, false) == .Stays
+    assert p.type(V, true) == .Pastes && p.type(V, false) == .Stays
+    // Something else than files is copied by now.
+    assert p.press(0, Key { hid: V, down: true }, false) == .Passes && p.press(0, Key { hid: V, down: false }, false) == .Passes
+    // A Mac does not say that V came up while Command was down.
+    assert p.type(V, true) == .Pastes && p.type(CONTROL, false) == .Passes && p.type(V, true) == .Passes
+    let _ = p.type(CONTROL, true)
+    let _ = p.type(V, true)
+    p.let_go()
+    assert p.type(V, true) == .Passes
+}
+
+/// The other computer wants what was copied last, for a new paste each time.
+priv fn Paster.asks(mut p: Paster, now: u64, paste: u32) -> bool { p.is_asked_for(now, paste, p.known.last) }
+
+test "nobody gets files when the person here did nothing, and each thing they do is good for one answer" {
+    let p = Paster {}
+    let _ = p.known.news(.Some(2))
+    assert !p.asks(0, 2)
+    // Holding a key that changes others is nothing yet, and neither is letting go of one.
+    let _ = p.press(5, Key { hid: CONTROL, down: true }, false)
+    let _ = p.press(5, Key { hid: 0x04, down: false }, false)
+    assert !p.asks(6, 2)
+    let _ = p.press(5, Key { hid: V, down: true }, true)
+    assert p.asks(6, 2) && !p.asks(6, 3) && p.state == .Resting
+    // A click may have been in a menu.
+    p.act(5)
+    assert p.asks(6, 4)
+    // Much later the person here has something else in mind.
+    let _ = p.press(5, Key { hid: V, down: true }, true)
+    assert !p.asks(6 + ANSWER_US, 5)
+    // Copying alone gives nothing away, and what they did before that was not a paste of it. It may still be one of the last.
+    p.act(7)
+    assert p.known.news(.Some(3)) == .Some(Word { number: 2, after: 0 }) && !p.asks(8, 5) && p.is_asked_for(8, 6, 1)
+}
+
+test "whoever pastes twice in a row gets both, and what they did long ago does not add up" {
+    let p = Paster {}
+    p.act(5)
+    p.act(6)
+    assert p.asks(7, 2) && p.asks(7, 3) && !p.asks(7, 4)
+    for _i in 0..40 { p.act(8) }
+    let got = 0u32
+    for n in 10u32..60 { if p.asks(9, n) { got += 1 } }
+    assert got == ACTS_MAX
+    p.act(10)
+    p.act(11 + ANSWER_US)
+    assert p.asks(12 + ANSWER_US, 70) && !p.asks(12 + ANSWER_US, 71)
+    // Nor does what they did before they copied something else.
+    p.act(5)
+    p.act(5)
+    let _ = p.known.news(.Some(3))
+    p.act(6)
+    assert p.asks(7, 72) && !p.asks(7, 73)
+    // It is not known where these go, so nothing tells one such paste from the next.
+    p.act(5)
+    assert p.asks(6, bd.wire.PASTE_ASKS) && !p.asks(6, bd.wire.PASTE_ASKS)
+}
+
+test "what was pasted just before the connection was lost can still be asked for once it is back" {
+    let p = Paster {}
+    let _ = p.known.news(.Some(3))
+    p.act(5)
+    p.act(6)
+    // Nobody notices at once.
+    p.lose(7)
+    assert p.state == .Kept { of: 1, count: 2 }
+    // It may ask before anything else happens here.
+    assert p.asks(90 * ANSWER_US, 2) && p.state == .Kept { of: 1, count: 1 } && !p.is_asked_for(90 * ANSWER_US, 3, 2)
+    p.back(100 * ANSWER_US)
+    assert p.state == .Acted { of: 1, since_us: 100 * ANSWER_US, count: 1 } && p.asks(101 * ANSWER_US, 3) && !p.asks(101 * ANSWER_US, 4)
+    // The answer to that got lost, too. For the same paste it gets the same files, and no others.
+    p.lose(101 * ANSWER_US)
+    p.back(102 * ANSWER_US)
+    assert p.asks(102 * ANSWER_US, 3) && !p.is_asked_for(102 * ANSWER_US, 3, 2)
+    // That was long before.
+    p.act(5)
+    p.lose(6 + ANSWER_US)
+    assert p.state == .Resting
+    p.back(7 + ANSWER_US)
+    assert p.state == .Resting && !p.asks(7 + ANSWER_US, 5)
+}
+
+test "the other computer hears of every new clipboard with files once, and when there are none any more" {
+    let p = Paster {}
+    assert p.known.news(.None).is_none() && p.known.news(.Some(3)) == .Some(Word { number: 1, after: 0 }) && p.known.news(.Some(3)).is_none()
+    assert p.known.news(.Some(4)) == .Some(Word { number: 2, after: 0 }) && p.known.has(2, 4) && !p.known.has(1, 4) && !p.known.has(2, 3) && !p.known.has(0, 4)
+    assert p.known.news(.None) == .Some(Word { number: 0, after: 0 }) && p.known.news(.None).is_none() && !p.known.has(2, 4) && !p.known.has(0, 4)
+    // They could not be pasted there for a while, and are still the same.
+    assert p.known.news(.Some(4)) == .Some(Word { number: 2, after: 0 })
+    // It does not know that any more after the connection was lost, and nobody has to hear that there are none.
+    p.lose(0)
+    assert !p.known.has(2, 4) && p.known.news(.Some(4)) == .Some(Word { number: 2, after: 0 })
+    p.lose(0)
+    assert p.known.news(.None).is_none()
+}
+
+test "a visitor hears of what is copied from then on, and all of it again after the connection was lost" {
+    let k = Known.since(3)
+    assert k.news(.Some(3)).is_none() && !k.has(1, 3) && k.news(.Some(4)) == .Some(Word { number: 1, after: 0 }) && k.has(1, 4)
+    let again = k.again()
+    assert !again.has(1, 4) && again.news(.Some(4)) == .Some(Word { number: 1, after: 0 }) && again.news(.Some(4)).is_none()
+    // Also that there are none.
+    let none = k.again()
+    assert none.news(.None) == .Some(Word { number: 0, after: 0 }) && none.news(.None).is_none()
+    let old = Known.since(3).again()
+    assert old.news(.Some(3)) == .Some(Word { number: 0, after: 0 })
+}
+
+priv const NONE: Word = Word { number: 0, after: 0 }
+/// Files are copied, and that is the clipboard then. Answers what is said about it.
+priv fn Known.copies(mut k: Known, clipboard: u64) -> Word { k.news(.Some(clipboard)) ?? NONE }
+
+test "of what was copied on both sides the last one counts, and both think so" {
+    let (host, viewer) = (Known.since(1), Known {})
+    // One after the other.
+    let first = viewer.copies(10)
+    assert host.hear(first, true) == .Newest
+    let second = host.copies(20)
+    assert second == Word { number: 1, after: 1 } && viewer.hear(second, false) == .Newest
+    // What stands in for them took the place of the files there, and the host hears of that.
+    assert host.hear(viewer.news(.None) ?? NONE, true) == .Older
+    let third = viewer.copies(12)
+    assert third == Word { number: 2, after: 1 } && host.hear(third, true) == .Newest
+    // Both at once, before either hears of the other.
+    let _ = host.news(.None)
+    let (a, b) = (host.copies(22), viewer.copies(14))
+    assert a == Word { number: 2, after: 2 } && b == Word { number: 3, after: 1 }
+    assert host.hear(b, true) == .Newest && viewer.hear(a, false) == .Older
+    // From then on it goes by what was copied last again.
+    let _ = host.news(.None)
+    assert viewer.hear(host.copies(24), false) == .Newest
+}
+
+test "what is said again after the connection was lost is no newer than it was" {
+    let (host, viewer) = (Known.since(1), Paster {})
+    let said = viewer.known.copies(10)
+    assert host.hear(said, true) == .Newest
+    viewer.lose(0)
+    host = host.again()
+    let _ = host.news(.None)
+    assert viewer.known.news(.Some(10)) == .Some(said) && host.hear(said, true) == .Again
+    // Files were copied at the host while it was lost.
+    viewer.lose(0)
+    host = host.again()
+    let theirs = host.copies(30)
+    let mine = viewer.known.copies(10)
+    assert host.hear(mine, true) == .Older && viewer.known.hear(theirs, false) == .Newest
+}
+
+/// Does what a cue means, on a computer with this clipboard. Whatever is done to it makes it the next one.
+priv fn Stand.play(mut s: Stand, cue: Cue, mut clipboard: u64) -> Deed {
+    let (next, deed) = s.hear(cue, clipboard)
+    if !(deed is .Nothing) { clipboard += 1 }
+    s = next.after(deed, clipboard)
+    deed
+}
+
+test "what was copied over there can be pasted here until something else is copied, on either side" {
+    let (s, clipboard) = (Stand.Empty, 5u64)
+    assert s.play(.Copied(0), mut clipboard) == .Nothing && s.play(.Barred, mut clipboard) == .Nothing && s == .Empty
+    assert s.play(.Copied(1), mut clipboard) == .Offer(1) && s == .Stands { on: 6, number: 1 }
+    assert s.play(.Copied(1), mut clipboard) == .Nothing && s == .Stands { on: 6, number: 1 }
+    // For other files there it has to be something else here.
+    assert s.play(.Copied(2), mut clipboard) == .Offer(2) && s == .Stands { on: 7, number: 2 }
+    // What someone copied here stays, until there are newer files there.
+    clipboard = 9
+    assert s.play(.Copied(3), mut clipboard) == .Offer(3) && s == .Stands { on: 10, number: 3 }
+    clipboard = 12
+    assert s.play(.Copied(0), mut clipboard) == .Nothing && s == .Empty
+    // It did not work.
+    assert Stand.Empty.after(.Offer(1), 0) == .Empty
+}
+
+test "while they may not be pasted here they are not on the clipboard, and after that they are again" {
+    let (s, clipboard) = (Stand.Empty, 5u64)
+    assert s.play(.Freed, mut clipboard) == .Nothing && s == .Empty
+    let _ = s.play(.Copied(1), mut clipboard)
+    assert s.play(.Freed, mut clipboard) == .Nothing && s == .Stands { on: 6, number: 1 }
+    assert s.play(.Barred, mut clipboard) == .Withdraw && s == .Withheld { on: 7, number: 1 } && s.play(.Barred, mut clipboard) == .Nothing
+    assert s.play(.Freed, mut clipboard) == .Offer(1) && s == .Stands { on: 8, number: 1 }
+    // Something else was copied here in the meantime.
+    let _ = s.play(.Barred, mut clipboard)
+    clipboard += 1
+    assert s.play(.Freed, mut clipboard) == .Nothing && s == .Empty
+    // The host has none any more, or others.
+    let _ = s.play(.Copied(2), mut clipboard)
+    let _ = s.play(.Barred, mut clipboard)
+    assert s.play(.Copied(0), mut clipboard) == .Nothing && s == .Empty
+    let _ = s.play(.Copied(3), mut clipboard)
+    let _ = s.play(.Barred, mut clipboard)
+    assert s.play(.Copied(4), mut clipboard) == .Offer(4)
+    // The connection is lost while that is so. Only the host knows what it has after that.
+    let _ = s.play(.Barred, mut clipboard)
+    let on = clipboard
+    assert s.play(.Lost, mut clipboard) == .Nothing && s == .Waits { on } && s.play(.Freed, mut clipboard) == .Nothing && s == .Waits { on }
+    assert s.play(.Copied(4), mut clipboard) == .Offer(4)
+}
+
+test "after the connection was lost they can be pasted again, but not in place of what was copied here since" {
+    let (s, clipboard) = (Stand.Empty, 5u64)
+    let _ = s.play(.Copied(1), mut clipboard)
+    assert s.play(.Lost, mut clipboard) == .Withdraw && s == .Waits { on: 7 } && s.play(.Lost, mut clipboard) == .Nothing
+    assert s.play(.Copied(1), mut clipboard) == .Offer(1) && s == .Stands { on: 8, number: 1 }
+    let _ = s.play(.Lost, mut clipboard)
+    clipboard += 1
+    assert s.play(.Copied(1), mut clipboard) == .Nothing && s == .Empty
+    // From then on it is like before.
+    assert s.play(.Copied(2), mut clipboard) == .Offer(2)
+    // Something else was copied here before the connection was lost.
+    clipboard += 1
+    assert s.play(.Lost, mut clipboard) == .Nothing && s.play(.Copied(2), mut clipboard) == .Nothing
+    // And none are there any more once it is back.
+    let _ = s.play(.Copied(3), mut clipboard)
+    let _ = s.play(.Lost, mut clipboard)
+    clipboard += 1
+    assert s.play(.Copied(0), mut clipboard) == .Nothing && s.play(.Copied(4), mut clipboard) == .Offer(4)
+}
+
+test "a visited computer cannot put its files in place of those that were copied here before someone did something there" {
+    let p = Paster {}
+    let _ = p.known.copies(5)
+    // Nothing was copied over there. It only says so, and that it knew of these.
+    assert p.hear(Word { number: 1, after: 1 }) is .Older && p.hear(Word { number: 2, after: std.u32.MAX }) is .Older
+    // They may have copied something there now.
+    p.act(5)
+    assert p.hear(Word { number: 3, after: 1 }) is .Newest
+    // Each copy here counts anew.
+    let _ = p.known.copies(9)
+    assert p.hear(Word { number: 4, after: 2 }) is .Older
+    // Nothing of theirs is on the clipboard, so nothing gets lost.
+    let _ = p.known.news(.None)
+    assert p.hear(Word { number: 5, after: 2 }) is .Newest
+}

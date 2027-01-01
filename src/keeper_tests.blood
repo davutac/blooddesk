@@ -15,7 +15,7 @@ priv fn soon(is_so: () -> bool) -> bool needs { std.tasks.Tasks } {
 
 @tag("video")
 test "the owner's window sees the one in the background, and tells it what to do" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)
         let back = desk_with(seed)
         defer back.close()
@@ -57,7 +57,7 @@ test "whoever asks the one in the background over the tailnet is known to the wi
     let state = std.sync.Shared.new_mutex<bd.tailnet.Pretense>(bd.tailnet.Pretense {})
     defer std.sync.Shared.release_mutex<bd.tailnet.Pretense>(move state)
     let joined = state.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)
         let back = desk_with(seed)
         defer back.close()
@@ -88,7 +88,7 @@ test "whoever asks the one in the background over the tailnet is known to the wi
 
 @tag("video")
 test "what the owner decides right before closing the window still counts" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)
         let back = desk_with(seed)
         defer back.close()
@@ -117,7 +117,7 @@ test "what the owner decides right before closing the window still counts" {
 
 @tag("video")
 test "someone with another seed learns nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let back = desk_with(std.enc.hex_str(bd.crypt.random32()?))
         defer back.close()
         let front = desk_with(std.enc.hex_str(bd.crypt.random32()?))
@@ -138,7 +138,7 @@ test "someone with another seed learns nothing" {
 
 @tag("video")
 test "the owner's window decides about visitors of the one in the background" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)
         let back = desk_with(seed)
         defer back.close()
@@ -195,7 +195,7 @@ test "the owner's window decides about visitors of the one in the background" {
 
 @tag("video")
 test "a new version waits for visitors of the one in the background, but not for one that is gone" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let seed = std.enc.hex_str(bd.crypt.random32()?)
         let back = desk_with(seed)
         defer back.close()

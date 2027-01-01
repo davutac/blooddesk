@@ -1,0 +1,600 @@
+/// Files that a visitor pulls over the picture and lets go there, or that are copied on one of the two computers and pasted
+/// on the other: what happens to them, on both sides, step by step. All that is in one hand at a time, or pasted at once, is
+/// a parcel.
+///
+/// Nothing here does anything. `next` and `follow` answer where a parcel is after something happened, and `next` also
+/// what is to be done about it. `bd.porter` does that where it goes, and `bd.courier` where it comes from. That is the
+/// host and the visitor, or for files that were copied at the host the other way round: then they were always pasted.
+namespace bd.parcel
+
+/// How long the system may take to start pulling something, and whatever is where it was let go to take it.
+priv const LIFT_US: u64 = 2_000_000
+priv const LAND_US: u64 = 10_000_000
+/// How long the people at the host are asked.
+priv const ASK_US: u64 = 120_000_000
+
+/// Folders within folders. No system takes a path that is much longer than this gets.
+priv const DEPTH_MAX: u32 = 64
+/// A petabyte. No sum of what is allowed gets too large to count.
+priv const SIZE_MAX: u64 = 1_000_000_000_000_000
+/// Longer paths than this do not hang from the mouse on Windows, in halves of UTF-16.
+priv const PULL_MAX: u64 = 259
+/// Longer names than this are cut, in bytes. Both systems take a little more, which leaves room for a number.
+priv const NAME_MAX: u64 = 240
+/// What a visitor may call something at all.
+priv const TOLD_MAX: u64 = 1_024
+
+/// Where a parcel is, at the host.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// The visitor has it over the picture, and nothing moves here: they have no mouse here, or this computer does not
+    /// pull anything right now.
+    Held
+    /// The system was asked to pull it over the desktop, as if someone had picked it up here.
+    Lifting
+    /// They let go of it before the system did that.
+    Early
+    /// It is being pulled over the desktop, along with their pointer.
+    Carried
+    /// It was let go there. Whatever is in that place may take it or not.
+    Landing
+    /// The people here are asked whether they want it, and where.
+    Asking
+    /// It is on its way.
+    Arriving
+    /// The visitor lost the connection while it was, and may be back in a moment. What came of it stays.
+    Paused
+    /// All of it is here. Whoever takes it is still busy with that.
+    Settling
+    Over(bd.wire.ParcelEnd)
+}
+
+/// What can happen to it there.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    // The visitor let go of it over the picture. Whoever sends it took it away again, cannot read it any more, or may not
+    // send it any more.
+    Dropped
+    Withdrawn
+    Spoiled
+    Revoked
+    // They lost the connection, are back and still have it, or are gone for good.
+    Lost
+    Back
+    Gone
+    // The system pulls it, or does not. Something there takes it, or does not: not at all, or it could not keep what it
+    // took. It has all that it wanted.
+    Lifted
+    Stuck
+    Taken
+    Spurned
+    Fetched
+    // It has all that it wanted, too, but that was not all of it, or nothing: it never asked for the rest, or was asked to
+    // leave out what is there already.
+    Picked
+    Unwanted
+    // The people here.
+    Accepted
+    Declined
+    Cancelled
+    // All that was asked for is here, or cannot be written.
+    Arrived
+    Failed
+    // The visitor may not use the mouse any more, or may again. They may not send files any more.
+    Barred
+    Freed
+    Denied
+    /// The state lasted for longer than its `patience`.
+    Late
+}
+
+/// What there is to do about it, in this order.
+@derive(Copy, Eq, Show)
+pub enum Deed {
+    /// Have the system pull it from where the visitor's pointer is.
+    Lift
+    /// Let go of it there.
+    LetGo
+    /// Have the system forget it, whatever it is doing with it.
+    PutAway
+    /// Ask the people here, and tell the visitor that they are asked.
+    Ask
+    /// Ask the visitor for what was taken.
+    Fetch
+    /// Tell the visitor how much of it is here, and ask for the rest.
+    Resume
+    /// Remove what is here of it.
+    Undo
+    /// Tell the visitor how it ended.
+    Tell
+}
+
+pub struct Step {
+    pub to: State
+    pub deeds: Vec<Deed>
+}
+
+/// Where a parcel starts when it appears over the picture.
+pub fn start(has_mouse: bool) -> Step { if has_mouse { to(.Lifting, [.Lift]) } else { to(.Held, []) } }
+
+/// Where it starts when it was pasted: on its way to the folder where that happened, or, if nobody knows of one, with a
+/// question to the people here.
+pub fn start_pasted(knows_where: bool) -> Step { if knows_where { to(.Arriving, [.Fetch]) } else { to(.Asking, [.Ask]) } }
+
+priv fn to(state: State, move deeds: Vec<Deed>) -> Step { Step { to: state, deeds } }
+
+/// What an event leads to, or none if it means nothing in this state: much of this comes from several sides at once,
+/// and some of it late.
+pub fn next(s: State, e: Event) -> Option<Step> {
+    if s is .Over(_) { return .None }
+    // These end it, wherever it is.
+    match e {
+        .Withdrawn => return .Some(over(s, .Withdrawn))
+        .Spoiled => return .Some(over(s, .Unread))
+        .Revoked => return .Some(ended(s, .Denied, false))
+        .Cancelled => return .Some(over(s, .Stopped))
+        .Denied => return .Some(over(s, .Denied))
+        // Nothing more is needed from them once all of it is here.
+        .Gone => return if s is .Settling { .None } else { .Some(over(s, .Lost)) }
+        _ => {}
+    }
+    match (s, e) {
+        (.Held, .Dropped) => .Some(to(.Asking, [.Ask]))
+        (.Held, .Freed) => .Some(to(.Lifting, [.Lift]))
+
+        (.Lifting, .Lifted) => .Some(to(.Carried, []))
+        (.Lifting, .Dropped) => .Some(to(.Early, []))
+        (.Lifting, .Stuck | .Late | .Barred) => .Some(to(.Held, [.PutAway]))
+
+        (.Early, .Lifted) => .Some(to(.Landing, [.LetGo]))
+        (.Early, .Stuck | .Late | .Barred) => .Some(to(.Asking, [.PutAway, .Ask]))
+
+        (.Carried, .Dropped) => .Some(to(.Landing, [.LetGo]))
+        (.Carried, .Barred) => .Some(to(.Held, [.PutAway]))
+        // Someone here let go of it, or pressed Escape. The visitor did not, so nothing of theirs goes anywhere.
+        (.Carried, .Taken | .Spurned | .Stuck) => .Some(over(s, .Stopped))
+
+        (.Landing, .Taken) => .Some(to(.Arriving, [.Fetch]))
+        (.Landing, .Spurned | .Stuck | .Late) => .Some(over(s, .Refused))
+
+        (.Asking, .Accepted) => .Some(to(.Arriving, [.Fetch]))
+        (.Asking, .Declined) => .Some(over(s, .Declined))
+        (.Asking, .Late) => .Some(over(s, .Unanswered))
+
+        // Of several files, each can be taken on its own.
+        (.Arriving | .Settling, .Taken) => .Some(to(.Arriving, [.Fetch]))
+        (.Paused, .Taken) => .Some(to(.Paused, [.Fetch]))
+        // The last of it may have come just before the connection was lost.
+        (.Arriving | .Paused, .Arrived) => .Some(to(.Settling, []))
+        (.Arriving | .Paused | .Settling, .Fetched) => .Some(over(s, .Done))
+        (.Arriving | .Paused | .Settling, .Picked) => .Some(over(s, .Partly))
+        (.Arriving | .Paused | .Settling, .Unwanted) => .Some(over(s, .Declined))
+        (.Arriving | .Paused | .Settling, .Failed | .Spurned) => .Some(over(s, .Unwritten))
+
+        // What was in their hand fell out of it, wherever that was. Everything else goes on without them for now.
+        (.Held | .Lifting | .Carried, .Lost | .Back) => .Some(over(s, .Lost))
+        (.Arriving, .Lost) => .Some(to(.Paused, []))
+        (.Arriving | .Paused, .Back) => .Some(to(.Arriving, [.Resume]))
+        // They may have missed the last thing that was said about it.
+        (.Early | .Landing | .Settling, .Back) => .Some(to(s, [.Resume]))
+        (.Asking, .Back) => .Some(to(.Asking, [.Ask]))
+        _ => .None
+    }
+}
+
+/// Ends it, and has whoever sends it hear of that, unless they ended it.
+priv fn over(s: State, why: bd.wire.ParcelEnd) -> Step { ended(s, why, !(why is .Withdrawn | .Unread | .Lost)) }
+
+/// What the system still does with it ends with it, and nothing is left of what did not arrive as a whole.
+priv fn ended(s: State, why: bd.wire.ParcelEnd, tells: bool) -> Step {
+    let deeds: Vec<Deed> = []
+    match s {
+        .Lifting | .Early | .Carried | .Landing => deeds.push(.PutAway)
+        .Arriving | .Paused | .Settling => {
+            if !(why is .Done | .Partly) { deeds.push(.Undo) }
+            deeds.push(.PutAway)
+        }
+        _ => {}
+    }
+    if tells { deeds.push(.Tell) }
+    to(.Over(why), move deeds)
+}
+
+/// How long a parcel stays in a state before that counts as `Event.Late`.
+pub fn State.patience_us(s: State) -> Option<u64> {
+    match s {
+        .Lifting | .Early => .Some(LIFT_US)
+        .Landing => .Some(LAND_US)
+        .Asking => .Some(ASK_US)
+        _ => .None
+    }
+}
+
+pub fn State.is_over(s: State) -> bool { s is .Over(_) }
+
+/// The visitor still has it in their hand.
+pub fn State.is_held(s: State) -> bool { s is .Held | .Lifting | .Carried }
+
+/// Where a parcel is, for whoever sends it.
+@derive(Copy, Eq, Show)
+pub enum Trip {
+    /// Over the picture, in their hand.
+    Hovering
+    /// They let go of it, and the other computer has not said anything about it.
+    Waiting
+    /// The people there are asked whether they want it.
+    Asked
+    Sending
+    /// All that the other computer asked for is on its way.
+    Sent
+    /// The connection is lost, or was, and the other computer has not said yet how much of it is there.
+    Paused
+    Over(bd.wire.ParcelEnd)
+}
+
+/// What can happen to it on the way.
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    // It was let go, or whoever sends it does not want it to go on.
+    Dropped
+    Withdrawn
+    // The owner does not allow it any more.
+    Barred
+    // It cannot be read. All that was asked for is on its way.
+    Unread
+    Passed
+    // The other computer asks its people, wants some of it, or says how it ended.
+    Asks
+    Wants
+    Ended(bd.wire.ParcelEnd)
+    // The connection is lost. It is there again, and the other computer said how much of it arrived.
+    Lost
+    Resumed
+}
+
+/// Where a parcel is after that, for whoever sends it, or none if it means nothing. The other computer has to hear of an end
+/// that did not come from there: see `is_news`.
+pub fn follow(t: Trip, e: Turn) -> Option<Trip> {
+    if t is .Over(_) { return .None }
+    match (t, e) {
+        (_, .Withdrawn) => .Some(.Over(.Withdrawn))
+        (_, .Barred) => .Some(.Over(.Denied))
+        (_, .Unread) => .Some(.Over(.Unread))
+        (_, .Ended(why)) => .Some(.Over(why))
+        (.Hovering, .Lost) => .Some(.Over(.Lost))
+        (_, .Lost) => .Some(.Paused)
+        (.Hovering, .Dropped) => .Some(.Waiting)
+        (.Waiting | .Paused, .Asks) => .Some(.Asked)
+        (.Paused, .Resumed) => .Some(.Sending)
+        (.Waiting | .Asked | .Sending | .Sent, .Wants) => .Some(.Sending)
+        (.Sending, .Passed) => .Some(.Sent)
+        _ => .None
+    }
+}
+
+/// Whether the other computer does not know yet what this led to.
+pub fn Turn.is_news(e: Turn) -> bool { e is .Withdrawn | .Barred | .Unread }
+
+pub fn Trip.is_over(t: Trip) -> bool { t is .Over(_) }
+
+/// Whether this is a list that something can be done with. Whoever sends it may have made it up.
+pub fn is_sound(items: [bd.wire.Item]) -> bool {
+    if items.is_empty() || items.len() > bd.wire.PARCEL_MAX { return false }
+    let depths: Vec<u32> = []
+    let total: u64 = 0
+    // The last one that was picked up itself. What is in it comes right after it.
+    let top: u64 = 0
+    for i in 0..items.len() {
+        let x: view bd.wire.Item = items[i]
+        if x.name.is_empty() || x.name.len() > TOLD_MAX || x.size > SIZE_MAX { return false }
+        if x.kind is .Folder && x.size > 0 { return false }
+        total += x.size
+        if total > SIZE_MAX { return false }
+        if x.up == 0 {
+            top = i
+            depths.push(0)
+            continue
+        }
+        let up = x.up.to_u64() - 1
+        if up < top || up >= i || !(items[up].kind is .Folder) { return false }
+        let depth = depths[up] + 1
+        if depth > DEPTH_MAX { return false }
+        depths.push(depth)
+    }
+    // The first one is in nothing, so there is always one that was picked up.
+    true
+}
+
+pub fn size_of(items: [bd.wire.Item]) -> u64 {
+    let total: u64 = 0
+    for x in items { total += x.size }
+    total
+}
+
+/// How many belong to one that was picked up: itself, and all that is in it.
+pub fn count_from(items: [bd.wire.Item], first: u64) -> u64 {
+    let end = first + 1
+    while end < items.len() && items[end].up > 0 { end += 1 }
+    end - first
+}
+
+/// The names that they get here. Each is one that this system takes, and no two in the same place are the same, also
+/// where it does not tell capitals from small letters.
+pub fn names_for(items: [bd.wire.Item], windows: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    // With how often each was wanted: whoever sends the same name ten thousand times does not have all of them tried.
+    let used: Map<str, u64> = Map.new()
+    for x in items {
+        let plain = clean(x.name, windows)
+        let name = plain.clone()
+        let place = place_of(x.up, name)
+        while used.lookup(place) is .Some(n) {
+            used.insert(place_of(x.up, plain), n + 1)
+            name = numbered(plain, n + 1, x.kind is .Folder)
+            place = place_of(x.up, name)
+            if !used.contains(place) { break }
+            place = place_of(x.up, plain)
+        }
+        used.insert(place, 1)
+        out.push(name)
+    }
+    out
+}
+
+/// Whether Windows can pull all of them over the desktop, with these names. It takes only so long a path for each.
+pub fn hangs_on_windows(items: [bd.wire.Item], names: [str]) -> bool {
+    let long: Vec<u64> = []
+    for i in 0..items.len() {
+        let n: u64 = if items[i].up == 0 { 0 } else { long[items[i].up.to_u64() - 1] + 1 }
+        for c in names[i].chars() { n += if c > 0xFFFF { 2 } else { 1 } }
+        if n > PULL_MAX { return false }
+        long.push(n)
+    }
+    true
+}
+
+priv fn place_of(up: u32, name: str) -> str { "$up/${std.text.lower(name)}" }
+
+/// "report 2.pdf" for the second "report.pdf".
+pub fn numbered(name: str, n: u64, is_folder: bool) -> str {
+    let dot = if is_folder { 0 } else { ending_at(name) }
+    if dot == 0 { "$name $n" } else { "${name[..dot]} $n${name[dot..]}" }
+}
+
+/// Where the ending of a file's name starts, with its dot. 0 if it has none: a dot at the start hides a file.
+priv fn ending_at(name: str) -> u64 {
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == '.' { return i }
+        // Nobody calls that an ending.
+        if name.len() - i > 16 { return 0 }
+    }
+    0
+}
+
+/// What no name has on Windows, besides what it has nowhere.
+priv fn is_bad_on_windows(c: u32) -> bool { c == '\\' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' }
+
+/// A name without anything that would put the file elsewhere, or make it look like something else than it is.
+pub fn clean(name: str, windows: bool) -> str {
+    let out = ""
+    for c in name.chars() {
+        if hides(c) { continue }
+        let bad = c < 32 || c == '/' || c == 127 || c == ':' || windows && is_bad_on_windows(c)
+        if bad { out.push("_") } else { out.push_char(c) }
+    }
+    // Windows never shows such an ending, but goes by it: "bill.txt.{…}" can be a program.
+    if windows { out = out.replace(".{", "_{") }
+    if out.len() > NAME_MAX {
+        let dot = ending_at(out)
+        let ending = if dot == 0 { "" } else { out[dot..].clone() }
+        let rest = out.floor_char_boundary(NAME_MAX - ending.len())
+        out = "${out[..rest]}$ending"
+    }
+    if windows {
+        // Windows leaves these out without a word, and the file would have another name than one thinks.
+        let end = out.len()
+        while end > 0 && (out.byte(end - 1) == '.' || out.byte(end - 1) == ' ') { end -= 1 }
+        out = out[..end].clone()
+        if is_device(out) { out = "_$out" }
+    }
+    if out.trim().is_empty() || out == "." || out == ".." { return "_" }
+    out
+}
+
+/// Characters that nobody sees, and that can turn around the text after them: a program can look like "annexe.txt" with
+/// one. Some others that nobody sees are part of how words, names and pictures are written, and stay.
+priv fn hides(c: u32) -> bool { c >= 0x80 && bd.wire.is_unseen(c) && c != 0x200C && c != 0x200D && !(c >= 0xE0100 && c <= 0xE01EF) }
+
+/// A Mac takes "ü" apart into a "u" and its dots when it names a file, and nothing else finds the file by its name then.
+/// These it leaves alone, and so does whoever puts the others together again: they would become something else.
+pub fn stays_whole(c: u32) -> bool { c >= 0x2000 && c <= 0x2FFF || c >= 0xF900 && c <= 0xFAFF || c >= 0x2F800 && c <= 0x2FAFF }
+
+/// What is after the last separator. Nothing for a whole disk.
+pub fn last_name(path: str, windows: bool) -> str {
+    let end = path.len()
+    while end > 0 && is_separator(path.byte(end - 1), windows) { end -= 1 }
+    let from = end
+    while from > 0 && !is_separator(path.byte(from - 1), windows) { from -= 1 }
+    path[from..end].clone()
+}
+
+priv fn is_separator(c: u8, windows: bool) -> bool { c == '/' || windows && c == '\\' }
+
+/// Windows takes these for a device, whatever comes after a dot.
+priv fn is_device(name: str) -> bool {
+    let dot = name.find(".") ?? name.len()
+    let stem = std.text.ascii_lower_str(name[..dot].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$" { return true }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") { return false }
+    let port = stem[3..].clone()
+    port == "¹" || port == "²" || port == "³" || port.len() == 1 && port.byte(0) >= '0' && port.byte(0) <= '9'
+}
+
+/// What was asked for and what came of it, where the files go.
+pub struct Order {
+    /// From which one to before which, in the order in which they come. The first one is being sent.
+    ranges: Vec<(u64, u64)> = []
+    /// How much of that one came.
+    part: u64 = 0
+    pub came: u64 = 0
+    /// How much all of them have.
+    pub total: u64 = 0
+}
+
+/// What is still to come, from the one on, of which `part` is here already. Each as in `Order.want`.
+pub fn Order.rest(o: Order) -> (u64, Vec<(u64, u64)>) { (o.part, o.ranges.map { x => (x.0, x.1 - x.0) }) }
+
+pub fn Order.want(mut o: Order, items: [bd.wire.Item], first: u64, count: u64) {
+    o.ranges.push((first, first + count))
+    o.total += size_of(items[first..first + count])
+}
+
+/// Everything is here.
+pub fn Order.is_filled(o: Order) -> bool { o.ranges.is_empty() }
+
+/// Takes note of what came of an item. Answers false if that is not what comes next, or not as much as was said.
+pub fn Order.take(mut o: Order, items: [bd.wire.Item], item: u64, len: u64, last: bool) -> bool {
+    let (at, end) = if o.ranges.is_empty() { return false } else { o.ranges[0] }
+    if item != at || len > items[at].size - o.part { return false }
+    o.part += len
+    o.came += len
+    if !last { return len > 0 }
+    if o.part != items[at].size { return false }
+    o.part = 0
+    if at + 1 < end { o.ranges[0] = (at + 1, end) } else { let _ = o.ranges.try_remove(0) }
+    true
+}
+
+/// The time over which the speed is taken, and how often it is looked at.
+priv const PACE_US: u64 = 6_000_000
+priv const LOOK_US: u64 = 250_000
+/// Nothing is said about the time before this.
+priv const SURE_US: u64 = 1_000_000
+
+/// How fast something arrives, and so how long it still takes.
+pub struct Pace {
+    /// How much was there at which time, for the last few seconds.
+    looks: Vec<(u64, u64)> = []
+}
+
+pub fn Pace.look(mut p: Pace, now_us: u64, bytes: u64) {
+    if !p.looks.is_empty() && now_us < p.looks[p.looks.len() - 1].0 + LOOK_US { return }
+    p.looks.push((now_us, bytes))
+    while p.looks.len() > 2 && p.looks[1].0 + PACE_US <= now_us { let _ = p.looks.try_remove(0) }
+}
+
+/// How many seconds the rest takes, once that can be said.
+pub fn Pace.left_s(p: Pace, total: u64) -> Option<u64> {
+    if p.looks.len() < 2 { return .None }
+    let (from_us, from) = p.looks[0]
+    let (to_us, to) = p.looks[p.looks.len() - 1]
+    if to_us < from_us + SURE_US || to <= from { return .None }
+    let rest = if total > to { total - to } else { 0 }
+    let left = rest.to_f64() * (to_us - from_us).to_f64() / (to - from).to_f64() / 1_000_000.0
+    .Some(left.ceil().to_u64())
+}
+
+/// "14 s left". Only as exact as it stays true for a moment.
+pub fn left_text(s: u64) -> str {
+    if s <= 10 { return "${std.num.max(s, 1)} s left" }
+    if s < 60 { return "${(s + 4) / 5 * 5} s left" }
+    let min = (s + 59) / 60
+    if min < 60 { return "$min min left" }
+    let (h, m) = (min / 60, min % 60)
+    if h >= 24 { "more than a day left" } else if m == 0 { "$h h left" } else { "$h h $m min left" }
+}
+
+/// Of how large something is, the unit and how many bytes that is.
+priv fn unit_of(bytes: u64) -> (str, u64) {
+    if bytes >= 1_000_000_000_000 { return ("TB", 1_000_000_000_000) }
+    if bytes >= 1_000_000_000 { return ("GB", 1_000_000_000) }
+    if bytes >= 1_000_000 { return ("MB", 1_000_000) }
+    if bytes >= 1_000 { ("KB", 1_000) } else { ("bytes", 1) }
+}
+
+/// With one more digit where there would be only one: "1.4", "14".
+priv fn count_text(bytes: u64, unit: u64) -> str {
+    if unit == 1 { return "$bytes" }
+    let tenths = bytes / (unit / 10)
+    if tenths >= 100 || tenths % 10 == 0 { return "${tenths / 10}" }
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn size_text(bytes: u64) -> str {
+    let (name, unit) = unit_of(bytes)
+    "${count_text(bytes, unit)} $name"
+}
+
+/// "12 of 80 MB".
+pub fn share_text(bytes: u64, total: u64) -> str {
+    let (name, unit) = unit_of(total)
+    "${count_text(bytes, unit)} of ${count_text(total, unit)} $name"
+}
+
+/// How much of it is there, of a thousand. All only when it is all.
+pub fn permille(bytes: u64, total: u64) -> u16 {
+    if bytes >= total { return 1_000 }
+    // `SIZE_MAX` leaves room for this.
+    (bytes * 1_000 / total).to_u16()
+}
+
+/// What to call all of it: by its name, or by how many it is.
+pub fn title(items: [bd.wire.Item]) -> str {
+    let (picked, folders): (u64, u64) = (0, 0)
+    for x in items {
+        if x.up == 0 { picked += 1 }
+        if x.up == 0 && x.kind is .Folder { folders += 1 }
+    }
+    if picked == 1 { return clean(items[0].name, false) }
+    if folders > 0 { "$picked items" } else { "$picked files" }
+}
+
+/// What comes after the title when several are sent and some of them will not be seen where they end up: " · 1 hidden". One that
+/// is sent alone has its name there.
+pub fn hidden_text(items: [bd.wire.Item], names: [str], windows: bool) -> str {
+    let (picked, hidden): (u64, u64) = (0, 0)
+    for i in 0..items.len() {
+        if items[i].up > 0 { continue }
+        picked += 1
+        if !windows && names[i].starts_with(".") { hidden += 1 }
+    }
+    if picked > 1 && hidden > 0 { " · $hidden hidden" } else { "" }
+}
+
+/// What comes after it when some of them are programs here, wherever they are in it: " · 2 programs". One that is a folder is one
+/// program, whatever is in it.
+pub fn programs_text(items: [bd.wire.Item], names: [str], windows: bool) -> str {
+    let n: u64 = 0
+    // Whether each is one, or belongs to one.
+    let all: Vec<bool> = []
+    for i in 0..items.len() {
+        let inside = items[i].up > 0 && all[items[i].up.to_u64() - 1]
+        let is = !inside && runs(names[i], items[i].kind, windows)
+        if is { n += 1 }
+        all.push(inside || is)
+    }
+    if n == 0 { return "" }
+    if all[0] && count_from(items, 0) == items.len() { " · program" } else if n == 1 { " · 1 program" } else { " · $n programs" }
+}
+
+/// Whether something with this name does what it likes once someone here opens it. A Mac also goes by a mark that programs have. On many
+/// drives every file has that one, so it counts only where the name does not say what else it is.
+priv fn runs(name: str, kind: bd.wire.ItemKind, windows: bool) -> bool {
+    let dot = ending_at(name)
+    let ending = if dot == 0 { "" } else { std.text.lower(name[dot + 1..]) }
+    if windows {
+        if kind is .Folder { return false }
+        return match ending {
+            "exe" | "com" | "bat" | "cmd" | "scr" | "pif" | "cpl" | "msi" | "msp" | "msix" | "appx" | "msc" | "ps1" | "vbs" | "vbe" | "js" | "jse" => true
+            "wsf" | "wsh" | "hta" | "chm" | "lnk" | "reg" | "jar" => true
+            _ => false
+        }
+    }
+    match ending {
+        "app" | "command" | "tool" | "pkg" | "mpkg" | "terminal" | "workflow" | "action" | "scpt" | "prefpane" | "mobileconfig" | "jar" => true
+        "" => kind is .Program
+        _ => false
+    }
+}

@@ -14,8 +14,15 @@ enum {
     BD_DISPLAYS = 5,    // displays came, went or changed
     BD_CAPTURE_LOST = 6, // capture stopped by itself
     BD_AWAY = 7,        // a: what only the helper could reach, and there is none. 1: the screen, 2: the program in front, 0: nothing
-    BD_PICTURE = 8      // payload: PNG. Something copied is raised as this or as BD_CLIPBOARD, never as both
+    BD_PICTURE = 8,     // payload: PNG. Something copied is raised as this or as BD_CLIPBOARD, never as both
+    BD_PARCEL = 9       // a: a parcel, b: BD_PARCEL_*, c: item, payload: a path. On the queue of bd_files_side
 };
+// What becomes of a parcel, which is what a visitor drops here at one time. The system pulls it now, or cannot. Something
+// takes it: on macOS one item after the other, each for its own path, and on Windows all of it, which bd_parcel_put gives
+// it. Nothing takes it. Whatever took it has all that it wanted: c is how many files it left out, not counting empty ones.
+// The next three are clicks on its card: ACCEPTED has the folder. With LANDED there is no parcel yet, and a and c are
+// what bd_clipboard_offer was told: what stands in for those files was pasted into the folder that comes with it.
+enum { BD_PARCEL_LIFTED = 1, BD_PARCEL_STUCK = 2, BD_PARCEL_TAKEN = 3, BD_PARCEL_SPURNED = 4, BD_PARCEL_FETCHED = 5, BD_PARCEL_ACCEPTED = 6, BD_PARCEL_DECLINED = 7, BD_PARCEL_CANCELLED = 8, BD_PARCEL_LANDED = 9 };
 // Events the viewer side raises. BD_CLIPBOARD and BD_PICTURE are shared.
 enum {
     BD_KEY = 20,        // a: HID usage, b: down
@@ -28,11 +35,19 @@ enum {
     BD_SHOWN = 27,      // while something is measured. ts: capture time, a: decoded at, b: presented at
     BD_POKE = 28        // nothing happened: whoever waits should look around
 };
+// Files from this computer over the picture. a: BD_DROP_*, c: x, d: y. HOVERS comes when they appear there, with their
+// paths, each of which ends with a zero. After that they come as BD_MOVE.
+enum { BD_DROP = 30 };
+enum { BD_DROP_HOVERS = 1, BD_DROP_FALLS = 2, BD_DROP_LEAVES = 3 };
 enum { BD_TYPED = 29 }; // only for bd_input. a: a character, whatever keys there are for it
 enum { BD_MENU_PROFILE = 1, BD_MENU_SCALE = 2, BD_MENU_USES = 3, BD_MENU_DISPLAY = 4, BD_MENU_SWAP = 5, BD_MENU_STATS = 6, BD_MENU_SIZE = 7, BD_MENU_HDR = 8, BD_MENU_ACT = 9, BD_MENU_REFRESH = 10, BD_MENU_VOLUME = 11, BD_MENU_POINT = 12 };
 // Events belong to a side: the host, or one of the views, which are 1 to BD_VIEWS. What the host hears has
 // its own, so that it never waits for a picture to go out.
-enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_SIDES = 10 };
+// FILES hears of files that visitors send here or take from here, FETCH of those from computers that someone here visits.
+enum { BD_HOST = 0, BD_VIEWS = 8, BD_SOUND = 9, BD_FILES = 10, BD_FETCH = 11, BD_SIDES = 12 };
+// No two parcels of this program have the same number, and the highest bit of it says who hears of it.
+#define BD_FETCHED 0x80000000u
+static inline uint32_t bd_files_side(uint32_t parcel) { return parcel & BD_FETCHED ? BD_FETCH : BD_FILES; }
 // Window 0 has the tabs. A visit outside of it has the one with the number of its view, and a terminal one of those
 // after them. The toolkit has no more than these.
 enum { BD_WINDOWS = 16 };
@@ -163,6 +178,16 @@ void bd_clipboard_watch(uint32_t side, uint32_t on);  // a view hears of changes
 void bd_clipboard_set(uint32_t side, const uint8_t *text, size_t len);
 void bd_clipboard_picture(uint32_t side, const uint8_t *png, size_t len, const uint8_t *rgba, size_t size, uint32_t w, uint32_t h); // Windows needs the pixels too, macOS gets none
 uint32_t bd_clipboard_text(uint8_t *out, size_t room); // what is on it now, private or not. How long that is. More than there is room for: nothing is written
+uint32_t bd_clipboard_has_files(void);                 // files are what was copied last, or cut, and nothing that stands in for some
+uint32_t bd_clipboard_files(uint8_t *out, size_t room); // the paths of those, each with a zero after it. Answers like bd_clipboard_text. Only for a paste: macOS may say that this program looks
+// Files that were copied on the computer of a visitor, or on one that someone here visits, for this one's own menus and keys.
+// It has none of them yet, so an empty file stands in for them on the clipboard. Whatever pastes files puts that one where it
+// is told to, and this hears where that is: it says so on `side`, BD_FILES or BD_FETCH, with BD_PARCEL_LANDED and removes it
+// there. `whose` they are and `which` only come back with that. Answers which clipboard that is, or 0 if it is not there. There
+// is one at a time, whoever asks, but what was pasted just before the next one came is still heard of.
+uint64_t bd_clipboard_offer(uint32_t side, uint32_t whose, uint32_t which);
+void bd_clipboard_withdraw(void);                     // that one is still there: nothing is copied any more
+uint32_t bd_files_in_front(void);                     // the program in front is Finder or Explorer, or it is the desktop
 uint64_t bd_clipboard_revision(void);
 uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len);
 
@@ -182,6 +207,28 @@ void bd_point(uint32_t who, uint32_t what, uint32_t x, uint32_t y, uint32_t colo
 // Says at the bottom of the screen that the visitor `who` came or left: their name, and then what they did. Several
 // of them stack up. They wait until the desktop is there to see, but this never does. Texts are UTF-8.
 void bd_notice(uint32_t who, uint32_t came, const uint8_t *name, size_t name_len, const uint8_t *words, size_t words_len);
+// Files that a visitor drops here. What becomes of a parcel comes as BD_PARCEL. None of these waits for the system, and
+// any thread may use them.
+// Pulls it over the desktop from where the pointer is, as if someone had picked it up here. BD_MOVE takes it along.
+// `list` has a line for each item, in the order of their numbers: what it is, F, D or P for a program, its size, and its
+// name. Those inside of a folder come after it, and have its name and a / before theirs. macOS asks for none of those.
+void bd_parcel_lift(uint32_t parcel, const uint8_t *list, size_t len);
+void bd_parcel_drop(uint32_t parcel, uint32_t x, uint32_t y); // lets go of it there, in 65535ths of the shared display, wherever the pointer went in the meantime
+void bd_parcel_abort(uint32_t parcel);                // forgets it, wherever it is. Nobody gets it, or the rest of it. Raises nothing
+// On Windows: the next piece of an item, for whatever took the parcel. 0: there is no room right now. 1: it has it, or does not want it.
+int32_t bd_parcel_put(uint32_t parcel, uint32_t item, const uint8_t *data, size_t len, uint32_t last);
+void bd_parcel_done(uint32_t parcel, uint32_t item, uint32_t ok); // on macOS: an item is where it was taken to, or never will be
+// The card at an edge of the screen that says how it goes. `text` has a line for what it is, one for how it goes, and
+// one for each button. `share` is of 1000.
+// PAUSED: the visitor lost the connection, and may be back in a moment.
+enum { BD_CARD_GONE = 0, BD_CARD_ASKS = 1, BD_CARD_ARRIVES = 2, BD_CARD_DONE = 3, BD_CARD_FAILED = 4, BD_CARD_PAUSED = 5 };
+void bd_parcel_card(uint32_t parcel, uint32_t what, uint32_t share, const uint8_t *text, size_t len);
+// Where on the screen those cards are, also the ones that are there already. Anything else counts as BOTTOM.
+enum { BD_CARDS_TOP_LEFT = 0, BD_CARDS_TOP = 1, BD_CARDS_TOP_RIGHT = 2, BD_CARDS_BOTTOM_LEFT = 3, BD_CARDS_BOTTOM = 4, BD_CARDS_BOTTOM_RIGHT = 5 };
+void bd_cards_at(uint32_t where);
+uint32_t bd_downloads(uint8_t *buf, size_t len);      // the folder where people look for what came from elsewhere, in UTF-8. 0: the system does not say
+uint32_t bd_compose(const uint8_t *text, size_t len, uint8_t *out, size_t room); // the same text with every letter and its accents in one, as Windows has it in names, and how long that is. 0: there is no need, or no room
+void bd_mark_foreign(const uint8_t *path, size_t len); // this file came from another computer, so the system takes care before it runs it
 // The sizes a display can take, the largest first. 0: this system does not let one choose.
 uint32_t bd_sizes(uint32_t display, BdDisplay *out, size_t max);
 // Gives a display one of its sizes for as long as this program runs, or with a width of 0 the size it had
@@ -230,7 +277,7 @@ int64_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint32_t
 int32_t bd_view_open(uint32_t view, const BdView *v);
 void bd_view_close(uint32_t view);
 void bd_view_scale(uint32_t view, uint32_t scale);
-void bd_view_allow(uint32_t view, uint32_t bits);     // 1: the mouse is that of the remote computer. 32: a click points at something
+void bd_view_allow(uint32_t view, uint32_t bits);     // 1: the mouse is that of the remote computer. 32: a click points at something. 64: it takes files
 void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t codec, uint32_t key, uint32_t ts);
 void bd_view_clear(uint32_t view); // takes the last picture away and shows black until another one comes, which has to be a whole one
 void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *pcm, size_t len); // after `lost` blocks that never came. Nothing: silence follows

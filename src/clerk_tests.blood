@@ -1,0 +1,244 @@
+namespace bd.clerk
+
+/// A desktop that only has cards: what was shown last on each, by their number.
+priv layer Cards(move all: std.sync.Shared<std.sync.Mutex<Vec<(u32, str)>>>): bd.native.Drags {
+    fn next(_side: u32, _ms: u32) -> Option<bd.native.Fate> { .None }
+    fn wake(_side: u32) {}
+    fn lift(_parcel: u32, _list: str) {}
+    fn let_go(_parcel: u32, _x: u16, _y: u16) {}
+    fn abort(_parcel: u32) {}
+    fn put(_parcel: u32, _item: u32, _data: [u8], _last: bool) -> bool { true }
+    fn done(_parcel: u32, _item: u32, _ok: bool) {}
+    fn card(parcel: u32, what: u32, _share: u16, text: str) {
+        std.sync.Shared.with_mutex<Vec<(u32, str)>, ()>(all, |mut a: Vec<(u32, str)>| {
+            a.retain { x => x.0 != parcel }
+            if what != bd.native.CARD_GONE { a.push((parcel, "$what $text")) }
+        })
+    }
+    fn downloads() -> str { "/downloads" }
+    fn mark(_path: str) {}
+    fn compose(text: str) -> str { text.clone() }
+    fn clipboard() -> u64 { 0 }
+    fn has_copied() -> bool { false }
+    fn copied() -> Vec<str> { [] }
+    fn offer(_side: u32, _whose: u32, _which: u32) -> u64 { 0 }
+    fn withdraw() {}
+    fn in_front() -> bool { false }
+}
+
+priv fn cards(all: std.sync.Shared<std.sync.Mutex<Vec<(u32, str)>>>) -> Vec<(u32, str)> {
+    std.sync.Shared.with_mutex<Vec<(u32, str)>, Vec<(u32, str)>>(all, |mut a: Vec<(u32, str)>| -> Vec<(u32, str)> { a.clone() })
+}
+/// What they say, without their numbers.
+priv fn texts(all: std.sync.Shared<std.sync.Mutex<Vec<(u32, str)>>>) -> Vec<str> { cards(all).map { x => x.1.clone() } }
+
+/// Visits 3 and 4, on connections 7 and 8.
+priv const ANN: (u32, u32) = (3, 7)
+priv const BOB: (u32, u32) = (4, 8)
+
+priv struct Play {
+    clerk: Clerk = Clerk {}
+    now: u64 = 1_000_000
+    ways: Vec<bd.porter.Way>
+}
+
+priv fn both() -> Play { Play { ways: [way(ANN), way(BOB)] } }
+priv fn way(who: (u32, u32)) -> bd.porter.Way { bd.porter.Way { visit: who.0, session: .Some(who.1), gets: GETS } }
+
+priv fn Play.go(mut p: Play, move tray: Tray) -> Vec<(u32, bd.wire.Msg)> needs { bd.native.Drags, std.sys.Fs } {
+    p.now += CARD_US
+    p.clerk.step(p.now, move tray, p.ways)
+}
+priv fn Play.wait(mut p: Play) -> Vec<(u32, bd.wire.Msg)> needs { bd.native.Drags, std.sys.Fs } { p.go(Tray {}) }
+priv fn Play.say(mut p: Play, who: (u32, u32), move news: bd.courier.News) -> Vec<(u32, bd.wire.Msg)> needs { bd.native.Drags, std.sys.Fs } {
+    let t = Tray {}
+    t.leave(Slip { visit: who.0, session: who.1, name: if who.0 == 3 { "Ann" } else { "Bob" }, news })
+    p.go(move t)
+}
+priv fn Play.click(mut p: Play, card: u32) -> Vec<(u32, bd.wire.Msg)> needs { bd.native.Drags, std.sys.Fs } {
+    let t = Tray {}
+    t.click(card)
+    p.go(move t)
+}
+/// Pasted `a.txt`, and wants it.
+priv fn Play.pastes(mut p: Play, who: (u32, u32), number: u32 = 1) needs { bd.native.Drags, std.sys.Fs } {
+    let _ = p.say(who, .Pastes { paths: ["/home/a.txt"], paste: 2 })
+    let _ = p.say(who, .Wants { number, first: 0, count: 1 })
+}
+
+priv fn prepare() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home")?
+    std.sys.write_text("/home/a.txt", "hello")?
+}
+priv fn are<T: Eq>(all: Vec<T>, these: Vec<T>) -> bool { all == these }
+priv fn hello(number: u32) -> Option<bd.wire.Msg> { .Some(.ParcelBytes { number, item: 0, data: std.bytes.of_str("hello"), last: true }) }
+
+test "whoever pasted files here gets them, and the people here see who that is" {
+    let all = std.sync.Shared.new_mutex<Vec<(u32, str)>>([])
+    defer std.sync.Shared.release_mutex<Vec<(u32, str)>>(move all)
+    let handle = all.share()
+    provide { Cards(move handle), std.sys.MemFs } {
+        prepare()?
+        let p = both()
+        let items: Vec<bd.wire.Item> = [bd.wire.Item { name: "a.txt", size: 5 }]
+        assert are(p.say(ANN, .Pastes { paths: ["/home/a.txt"], paste: 2 }), [(7, .Parcel { number: 1, items, paste: 2 })])
+        assert are(p.clerk.sessions(), [7]) && p.clerk.pour(p.now, 7).is_none()
+        assert p.say(ANN, .Wants { number: 1, first: 0, count: 1 }).is_empty()
+        assert are(texts(all), ["${bd.native.CARD_ARRIVES} a.txt\nTo Ann · 0 %\nCancel"])
+        // It goes to nobody else.
+        assert p.clerk.pour(p.now, 8).is_none() && p.clerk.pour(p.now, 7) == hello(1) && p.clerk.pour(p.now, 7).is_none()
+        let _ = p.say(ANN, .Seen { number: 1, bytes: 5 })
+        let _ = p.say(ANN, .Ends { number: 1, why: .Done })
+        assert are(texts(all), ["${bd.native.CARD_DONE} a.txt\nTo Ann · Sent"]) && p.clerk.sessions().is_empty()
+        p.now += 10_000_000
+        let _ = p.wait()
+        assert cards(all).is_empty()
+    }
+}
+
+test "two visitors get theirs next to each other, each with a card of their own" {
+    let all = std.sync.Shared.new_mutex<Vec<(u32, str)>>([])
+    defer std.sync.Shared.release_mutex<Vec<(u32, str)>>(move all)
+    let handle = all.share()
+    provide { Cards(move handle), std.sys.MemFs } {
+        prepare()?
+        let p = both()
+        p.pastes(ANN)
+        p.pastes(BOB)
+        let shown = cards(all)
+        assert shown.len() == 2 && shown[0].0 != shown[1].0 && shown.all({ x => x.0 & bd.native.LEAVING != 0 && x.0 & bd.native.FETCHED == 0 })
+        let .Some(bobs) = shown.find_index({ x => x.1.contains("To Bob") }) else { assert false; return }
+        // The cross on Bob's says nothing about Ann's.
+        assert are(p.click(shown[bobs].0), [(8, .ParcelGone { number: 1, why: .Withdrawn })])
+        assert texts(all).len() == 1 && texts(all)[0].contains("To Ann") && are(p.clerk.sessions(), [7])
+        assert p.clerk.pour(p.now, 8).is_none() && p.clerk.pour(p.now, 7) == hello(1)
+    }
+}
+
+test "a card that says how it ended goes when someone has read it, and the next one is another card" {
+    let all = std.sync.Shared.new_mutex<Vec<(u32, str)>>([])
+    defer std.sync.Shared.release_mutex<Vec<(u32, str)>>(move all)
+    let handle = all.share()
+    provide { Cards(move handle), std.sys.MemFs } {
+        prepare()?
+        let p = both()
+        p.pastes(ANN)
+        let before = cards(all)[0].0
+        let _ = p.say(ANN, .Ends { number: 1, why: .Unwritten })
+        assert are(texts(all), ["${bd.native.CARD_FAILED} a.txt\nTo Ann · Could not be saved there"])
+        assert p.click(before).is_empty() && cards(all).is_empty()
+        p.pastes(ANN, 2)
+        assert cards(all).len() == 1 && cards(all)[0].0 != before
+        // A click that comes late is about a card that is not there any more.
+        assert p.click(before).is_empty() && cards(all).len() == 1 && are(p.clerk.sessions(), [7])
+        p.clerk.close()
+        assert cards(all).is_empty()
+    }
+}
+
+test "files wait for a visitor who lost the connection, and go on where they were" {
+    let all = std.sync.Shared.new_mutex<Vec<(u32, str)>>([])
+    defer std.sync.Shared.release_mutex<Vec<(u32, str)>>(move all)
+    let handle = all.share()
+    provide { Cards(move handle), std.sys.MemFs } {
+        prepare()?
+        let p = both()
+        p.pastes(ANN)
+        assert p.clerk.pour(p.now, 7) == hello(1)
+        p.ways[0].session = .None
+        assert p.wait().is_empty() && are(texts(all), ["${bd.native.CARD_PAUSED} a.txt\nTo Ann · Paused\nCancel"]) && p.clerk.pour(p.now, 7).is_none()
+        // What she said on the old connection arrives late.
+        p.ways[0].session = .Some(9)
+        assert are(p.say(ANN, .Ends { number: 1, why: .Done }), [(9, .ParcelsBack([1]))])
+        assert texts(all)[0].starts_with("${bd.native.CARD_PAUSED} ")
+        let _ = p.say((3, 9), .GoesOn { number: 1, bytes: 0, part: 0, seen: 0 })
+        let _ = p.say((3, 9), .Wants { number: 1, first: 0, count: 1 })
+        assert texts(all)[0].starts_with("${bd.native.CARD_ARRIVES} ") && p.clerk.pour(p.now, 9) == hello(1)
+    }
+}
+
+test "someone here can stop it while the connection is lost, and she hears of it once she is back" {
+    let all = std.sync.Shared.new_mutex<Vec<(u32, str)>>([])
+    defer std.sync.Shared.release_mutex<Vec<(u32, str)>>(move all)
+    let handle = all.share()
+    provide { Cards(move handle), std.sys.MemFs } {
+        prepare()?
+        let p = both()
+        p.pastes(ANN)
+        p.ways[0].session = .None
+        let _ = p.wait()
+        assert p.click(cards(all)[0].0).is_empty() && cards(all).is_empty()
+        // None of hers is left.
+        p.ways[0].session = .Some(9)
+        assert are(p.wait(), [(9, .ParcelsBack([]))])
+    }
+}
+
+test "nothing goes to those who may not have it any more, or are gone" {
+    let all = std.sync.Shared.new_mutex<Vec<(u32, str)>>([])
+    defer std.sync.Shared.release_mutex<Vec<(u32, str)>>(move all)
+    let handle = all.share()
+    provide { Cards(move handle), std.sys.MemFs } {
+        prepare()?
+        let p = both()
+        p.pastes(ANN)
+        p.pastes(BOB)
+        // Without the clipboard what is on its way goes on, and nothing new comes.
+        p.ways[0].gets = bd.wire.ALLOW_FILES
+        assert are(p.say(ANN, .Pastes { paths: ["/home/a.txt"], paste: 3 }), [(7, .PasteOver { paste: 3, why: .Denied })])
+        assert p.clerk.pour(p.now, 7) == hello(1)
+        p.ways[0].gets = bd.wire.ALLOW_CLIPBOARD
+        assert are(p.wait(), [(7, .ParcelGone { number: 1, why: .Denied })]) && are(p.clerk.sessions(), [8])
+        // The owner took that away, and knows. Bob left.
+        assert texts(all).len() == 1 && texts(all)[0].contains("To Bob")
+        let _ = p.ways.pop()?
+        assert p.wait().is_empty() && are(texts(all), ["${bd.native.CARD_FAILED} a.txt\nTo Bob · Connection lost"]) && p.clerk.sessions().is_empty()
+        p.now += 10_000_000
+        let _ = p.wait()
+        let _ = p.wait()
+        assert cards(all).is_empty() && p.clerk.counters.len() == 1
+    }
+}
+
+test "whoever pasted nothing has nothing to say, and files that are gone are no secret to whoever pasted them" {
+    let all = std.sync.Shared.new_mutex<Vec<(u32, str)>>([])
+    defer std.sync.Shared.release_mutex<Vec<(u32, str)>>(move all)
+    let handle = all.share()
+    provide { Cards(move handle), std.sys.MemFs } {
+        prepare()?
+        let p = both()
+        assert p.say(ANN, .Wants { number: 1, first: 0, count: 1 }).is_empty() && p.clerk.counters.is_empty()
+        assert are(p.say(ANN, .Pastes { paths: ["/home/gone.txt"], paste: 2 }), [(7, .PasteOver { paste: 2, why: .Unread })])
+        // Nothing left this computer.
+        assert cards(all).is_empty()
+        // Someone who is not here, on a connection that is not there.
+        assert p.say((5, 7), .Pastes { paths: ["/home/a.txt"], paste: 2 }).is_empty()
+        assert p.say((3, 6), .Pastes { paths: ["/home/a.txt"], paste: 2 }).is_empty()
+    }
+}
+
+test "each of several that go to the same visitor has its own card, and a late click stops no other one" {
+    let all = std.sync.Shared.new_mutex<Vec<(u32, str)>>([])
+    defer std.sync.Shared.release_mutex<Vec<(u32, str)>>(move all)
+    let handle = all.share()
+    provide { Cards(move handle), std.sys.MemFs } {
+        prepare()?
+        std.sys.write_text("/home/b.txt", "hello")?
+        let p = both()
+        p.pastes(ANN)
+        let _ = p.say(ANN, .Pastes { paths: ["/home/b.txt"], paste: 3 })
+        let _ = p.say(ANN, .Wants { number: 2, first: 0, count: 1 })
+        let shown = cards(all)
+        assert shown.len() == 2 && shown[0].0 != shown[1].0 && shown[0].1.contains("a.txt") && shown[1].1.contains("b.txt")
+        // The first one is over, and its card says so while someone moves the mouse there.
+        let _ = p.say(ANN, .Ends { number: 1, why: .Done })
+        assert cards(all).len() == 2 && p.click(shown[0].0).is_empty()
+        assert are(texts(all), ["${bd.native.CARD_ARRIVES} b.txt\nTo Ann · 0 %\nCancel"]) && p.clerk.pour(p.now, 7) == hello(2)
+        // It does not come back, and the cross on the other one is still there for that.
+        let _ = p.wait()
+        assert cards(all).len() == 1 && are(p.click(shown[1].0), [(7, .ParcelGone { number: 2, why: .Withdrawn })]) && cards(all).is_empty()
+        p.now += 10_000_000
+        let _ = p.wait()
+        assert p.clerk.counters[0].bills.is_empty()
+    }
+}

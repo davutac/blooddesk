@@ -3,7 +3,7 @@
 ///
 /// `serve` receives, decides and keeps time; `pump` waits for the encoder and the other local events and
 /// sends them. `hand_out` waits for the exchange, and `look_up` for the name of a server. `run_shells` has
-/// a task for each terminal. They meet in `Desk`.
+/// a task for each terminal, `carry` takes in files, and `hand_over` sends some. They meet in `Desk`.
 namespace bd.host
 
 /// A viewer that has not been heard for this long is gone.
@@ -179,6 +179,12 @@ pub struct Desk {
     /// What a terminal starts here. Without it nobody gets one, whatever they are allowed.
     program: Option<bd.shell.Program>
     shells: std.sync.Mutex<bd.shell.Board>
+    /// What visitors say about files that they drop here.
+    dock: std.sync.Mutex<bd.porter.Dock>
+    /// And about files that were copied here and that they paste on their computer.
+    tray: std.sync.Mutex<bd.clerk.Tray>
+    /// Who may do either, also of those who lost the connection and may come back.
+    ways: std.sync.Mutex<Vec<bd.porter.Way>>
     /// `Msg.Away` as it was last told.
     away: Atomic<u32>
     capture_lost: Atomic<bool>
@@ -214,6 +220,9 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Opti
         history: std.sync.Mutex.new(bd.video.History {})
         program: move program
         shells: std.sync.Mutex.new(bd.shell.Board {})
+        dock: std.sync.Mutex.new(bd.porter.Dock {})
+        tray: std.sync.Mutex.new(bd.clerk.Tray {})
+        ways: std.sync.Mutex.new([])
         away: Atomic.new(0)
         capture_lost: Atomic.new(false)
         displays_changed: Atomic.new(false)
@@ -226,7 +235,7 @@ pub fn Desk.new(move config: bd.config.HostConfig, name: str, move program: Opti
 priv fn Desk.is_over(d: Desk) -> bool { d.stop.load(.Acquire) || d.over.load(.Acquire) }
 
 pub fn Desk.close(move d: Desk) {
-    let Desk { config, status, orders, askers, own, mail, lookup, links, history, shells, made, .. } = move d
+    let Desk { config, status, orders, askers, own, mail, lookup, links, history, shells, dock, tray, ways, made, .. } = move d
     let _ = std.sync.Mutex.into_inner(move made)
     let _ = std.sync.Mutex.into_inner(move config)
     let _ = std.sync.Mutex.into_inner(move orders)
@@ -238,6 +247,9 @@ pub fn Desk.close(move d: Desk) {
     let _ = std.sync.Mutex.into_inner(move links)
     let _ = std.sync.Mutex.into_inner(move history)
     let _ = std.sync.Mutex.into_inner(move shells)
+    let _ = std.sync.Mutex.into_inner(move dock)
+    let _ = std.sync.Mutex.into_inner(move tray)
+    let _ = std.sync.Mutex.into_inner(move ways)
 }
 
 /// Takes in what the settings in `home` say by now.
@@ -246,6 +258,9 @@ pub fn Desk.read_again(desk: Desk, home: str) needs { std.sys.Fs } {
     // In the moment of a change there may be nothing to read.
     if bd.config.bytes32(now.seed).is_some() { desk.config.with { mut c => c = now.clone() } }
 }
+
+/// Has the cards about files be where the settings say.
+pub fn Desk.place_cards(desk: Desk) needs { bd.native.Native } { bd.native.Native.cards_at(desk.config.with { c => c.cards_at }) }
 
 /// Turns sharing on or off for the owner's window, which may be closed.
 pub fn Desk.flip_sharing(desk: Desk, home: str) needs { std.sys.Fs } {
@@ -406,6 +421,8 @@ priv struct Guest {
     /// What they were last told they may do, as `granted` says, and what they do of it.
     may: Option<u8> = .None
     gets: u8 = 0
+    /// They were last told that files may go to this computer and from it.
+    gives: bool = false
     /// Which monitors the owner lets them see. They know nothing of the others: not that there are any, and
     /// neither what `Msg.Welcome` counts nor the numbers of `Msg.Looking` and `Want.display` include them.
     screens: bd.config.Screens
@@ -422,6 +439,8 @@ priv struct Guest {
     may_return: bool = true
     opener: bd.crypt.Opener
     inbox: bd.channel.Inbox
+    /// For their files.
+    bulk: bd.channel.Inbox = bd.channel.Inbox.bulk()
     governor: bd.rate.Governor
     decodes: u32
     came_us: u64
@@ -437,6 +456,14 @@ priv struct Guest {
     color: u32
     /// What has arrived of a picture they copied.
     copying: bd.picture.Parts = bd.picture.Parts {}
+    /// Which of their copies has files that can be pasted here, as in `bd.wire.Msg.Copied`, or 0.
+    theirs: u32 = 0
+    /// Which clipboard was here right after they last copied files on their computer. While it still is, theirs are newer.
+    copied: Option<u64> = .None
+    /// That clipboard has something on it that stands in for them.
+    offers: bool = false
+    /// What they know of files that were copied here.
+    known: bd.paste.Known
     /// What they were last told that this computer would do for them, as `bd.wire.ACT_*`.
     can: u8 = 0
     /// The characters still to be typed for them, the next one last, and when that is due.
@@ -453,6 +480,8 @@ priv struct Absent {
     id: str
     allow: u8
     screens: bd.config.Screens
+    known: bd.paste.Known = bd.paste.Known {}
+    copied: Option<u64> = .None
     until_us: u64 = 0
     /// Only of someone who came with a code: where they were last, and how they get back.
     at: Option<std.sys.SocketAddr> = .None
@@ -482,7 +511,7 @@ priv fn Absent.fits(a: Absent, c: Caller, proof: [u8]) -> bool needs { bd.native
 
 priv fn Guest.absent(g: Guest) -> Absent {
     Absent {
-        visit: g.visit, lock: g.lock, again: g.again, key: g.key, id: g.id.clone(), allow: g.allow, screens: g.screens.clone()
+        visit: g.visit, lock: g.lock, again: g.again, key: g.key, id: g.id.clone(), allow: g.allow, screens: g.screens.clone(), known: g.known, copied: g.copied
         at: g.invited_from, passage: g.passage.clone()
     }
 }
@@ -536,6 +565,8 @@ priv struct Server {
     synthetic: bool
     /// As `Options.home`.
     home: Option<str> = .None
+    /// There is a person here to take files. What runs with the rights of the system puts none anywhere.
+    takes_files: bool = false
     rotating: Secret
     /// It is time for a new one, which `renew` makes. Unlike `Desk.rotate` this shuts out nobody who may come back.
     turn: bool = false
@@ -576,6 +607,8 @@ priv struct Server {
     /// What this computer would do for a visitor, as `bd.wire.ACT_*`, and when that is worth another look.
     acts: u8 = 0
     acts_us: u64 = 0
+    /// When this last looked for files on the clipboard here.
+    copied_us: u64 = 0
     /// The guest who last blocked the input of the people here, and the one who last wanted a restart.
     blocker: Option<u32> = .None
     restarter: Option<u32> = .None
@@ -666,6 +699,9 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
     // The frames are counted from the start again.
     desk.history.with { mut h => h = bd.video.History {} }
     desk.shells.with { mut b => b = bd.shell.Board {} }
+    desk.dock.with { mut d => d = bd.porter.Dock {} }
+    desk.tray.with { mut t => t = bd.clerk.Tray {} }
+    desk.ways.with { mut w => w.clear() }
     scope {
         let media = fork { pump(desk, sock) }
         defer media.join_ok()
@@ -692,6 +728,10 @@ pub fn run(desk: Desk, o: Options) needs { bd.native.System, std.sys.Dns } fails
         defer post.join_ok()
         let shells = fork { run_shells(desk, sock) }
         defer shells.join_ok()
+        let files = fork { carry(desk, sock) }
+        defer files.join_ok()
+        let others = fork { hand_over(desk, sock) }
+        defer others.join_ok()
         let tailnet = fork { know_own(desk) }
         defer tailnet.join_ok()
         serve(desk, sock, me, port, o)?
@@ -844,6 +884,7 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
     let s = Server {
         me, synthetic: o.synthetic, dawn_us: o.dawn_us, patience_us: o.patience_us, home: o.home.clone()
         name: desk.name.clone()
+        takes_files: bd.native.Native.is_person() != 0
         rotating: new_password(desk)?
     }
     // An error must not leave the people here without their mouse, or someone watching.
@@ -1559,6 +1600,10 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
         session, visit, name: bd.wire.printable(knock.name), home: home.clone(), lock, invited_from, passage, blind: closed
         again: was.again, key: was.key, id: was.id.clone(), allow: was.allow
         screens: was.screens.clone(), count, at: want.display
+        // Like text, files that were copied before someone came are not for them.
+        known: if back { was.known.again() } else { bd.paste.Known.since(bd.native.Drags.clipboard()) }
+        // What they copied is not here again before they say so.
+        copied: if back { was.copied } else { .None }
         opener: move opener
         inbox: move inbox
         governor: bd.rate.Governor.new(want, s.codec_for(decodes, want.profile), d.w, d.h, d.hz)
@@ -1569,6 +1614,9 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
     let stayed = false
     // Who comes back says which visit it was. Of anyone else only the address is known.
     while s.guests.find_index({ g => g.session != session && (if back { g.visit == visit } else { g.home == home && now > g.heard_us + HICCUP_US }) }) is .Some(old) {
+        // Taking away what stands in for theirs changes the clipboard, and nobody copied anything.
+        s.withhold(old)
+        if back && s.guest_of(session) is .Some(k) { s.guests[k].copied = s.guests[old].copied }
         s.end(desk, sock, old, .Some(.Replaced))
         stayed = true
     }
@@ -1576,6 +1624,8 @@ priv fn Server.admit(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, k
     if !stayed && s.guest_of(session) is .Some(k) { s.announce(visit, s.guests[k].name, true) }
     // Also for the others, if they look at something that is not for this one.
     let _ = s.restage(desk, sock, all, .None)
+    // Before they say anything about their files, and not before it is known what they may do.
+    s.show_ways(desk)
     if !first {
         // The others have the picture already. This one has to hear what it is, and see all of it. Someone who can see it
         // only now has just heard that.
@@ -1634,8 +1684,8 @@ pub fn granted(allow: u8, idle_ms: u32) -> u8 {
 }
 
 /// What the owner lets a viewer do right now. Nobody works on, or listens to, what they may not see. A terminal is on
-/// no monitor.
-priv fn rights(g: Guest) -> u8 { if g.blind { g.allow & (bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_TERMINAL) } else { g.allow } }
+/// no monitor, and files that are on their way have left it.
+priv fn rights(g: Guest) -> u8 { if g.blind { g.allow & (bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_TERMINAL | bd.wire.ALLOW_FILES) } else { g.allow } }
 
 /// What a visitor gets of `acts`, which is what this computer would do. The owner decides about that along with the
 /// mouse and the keyboard, with which most of it could be done by hand. `returns`: what let them in still does later.
@@ -1800,6 +1850,17 @@ priv fn Server.on_guest(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64
         }
     } else if kind == bd.wire.F_ACK {
         desk.on_link(session) { mut l => l.on_ack(sock, body) }
+    } else if kind == bd.wire.F_BULK_ACK {
+        desk.on_link(session) { mut l => l.on_bulk_ack(sock, body) }
+    } else if kind == bd.wire.F_BULK {
+        let ready: Vec<Vec<u8>> = []
+        s.guests[i].bulk.on_segment(body, mut ready)
+        for raw in ready {
+            let m = bd.wire.decode(raw) catch { _ => continue }
+            // Someone who may send nothing any more still hears that it arrived. Else it would come again and again.
+            if s.guests[i].gets & bd.wire.ALLOW_FILES == 0 { continue }
+            if move m is .ParcelBytes { number, item, data, last } { desk.leave(s.guests[i], number, .Bytes { item, data, last }) }
+        }
     } else if kind == bd.wire.F_NACK {
         if body.len() < 4 { return }
         let wanted: Vec<u16> = []
@@ -1813,7 +1874,7 @@ priv fn Server.on_guest(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64
         let r = std.bytes.Reader.new(body)
         let .Some(report) = bd.wire.Report.read(mut r) else { return }
         desk.on_link(session) { mut l =>
-            l.rtt_us = std.num.clamp(report.rtt_us, 200, 1_000_000).to_u64()
+            l.on_trip(std.num.clamp(report.rtt_us, 200, 1_000_000), report.queue_us)
             if report.loss != 0 { l.lossy_until_us = now + LOSSY_US }
         }
         // Nothing reaches them, which says nothing about the connection.
@@ -1972,6 +2033,86 @@ priv fn Server.stop_typing(mut s: Server) {
 /// Whether Control and Alt are among the keys someone holds down, whichever of the two of each.
 priv fn has_both(keys: [u16]) -> bool { keys.any({ k => k == 0xE0 || k == 0xE4 }) && keys.any({ k => k == 0xE2 || k == 0xE6 }) }
 
+/// What a visitor needs for files that they copied to be on the clipboard here. Control is both, but the mouse is gone
+/// for a moment whenever someone here uses theirs.
+priv const OFFERS: u8 = bd.wire.ALLOW_FILES | bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_KEYBOARD
+
+/// Whether the files that viewer `i` copied on their computer are what was copied last: nobody copied anything here since.
+priv fn Server.has_newest(s: Server, i: u64) -> bool needs { bd.native.Drags } { s.guests[i].copied == .Some(bd.native.Drags.clipboard()) }
+
+/// Between those looks.
+priv const COPIED_US: u64 = 250_000
+
+/// Tells the viewers of files that were copied here, or that there are none any more. They do not hear which. Whoever may not
+/// have any knows that, and hears later what is still true then.
+priv fn Server.tell_copied(mut s: Server, desk: Desk, sock: bd.link.Sockets, now: u64) needs { bd.native.System } {
+    if now < s.copied_us + COPIED_US { return }
+    s.copied_us = now
+    for i in 0..s.guests.len() { s.say_copied(desk, sock, i) }
+}
+
+/// The same for viewer `i`, right now.
+priv fn Server.say_copied(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64) needs { bd.native.System } {
+    if s.guests[i].gets & bd.clerk.GETS != bd.clerk.GETS { return }
+    let on: Option<u64> = if bd.native.Drags.has_copied() { .Some(bd.native.Drags.clipboard()) } else { .None }
+    if s.guests[i].known.news(on) is .Some(w) { desk.on_link(s.guests[i].session) { mut l => l.tell(sock, w.said()) } }
+}
+
+/// Viewer `i` pasted files on their computer: those of the copy here with this number. If these are still what is on the clipboard,
+/// they get them, and nothing else.
+priv fn Server.give(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, paste: u32, copied: u32) needs { bd.native.System } {
+    // They come back from a lost connection with that.
+    s.say_copied(desk, sock, i)
+    let g: view Guest = s.guests[i]
+    let may = g.gets & bd.clerk.GETS == bd.clerk.GETS
+    let on = bd.native.Drags.clipboard()
+    let paths = if may && g.known.has(copied, on) { bd.native.Drags.copied() } else { [] }
+    if paths.is_empty() || bd.native.Drags.clipboard() != on {
+        let why: bd.wire.ParcelEnd = if may { .Withdrawn } else { .Denied }
+        desk.on_link(g.session) { mut l => l.tell(sock, .PasteOver { paste, why }) }
+        return
+    }
+    desk.note(g, .Pastes { paths, paste })
+}
+
+/// Viewer `i` says what files there are on the clipboard of their computer. Those count here if they were copied last.
+priv fn Server.hear_copied(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, w: bd.paste.Word) needs { bd.native.System } {
+    // Both have to go by the same.
+    s.say_copied(desk, sock, i)
+    let counts = match s.guests[i].known.hear(w, true) {
+        .Newest => true
+        .Again => s.has_newest(i)
+        .Older => false
+    }
+    if counts {
+        s.guests[i].theirs = w.number
+        s.offer(i)
+    } else {
+        s.withhold(i)
+        s.guests[i].theirs = 0
+    }
+}
+
+/// The files that viewer `i` copied on their computer can be pasted here like any others if they share the clipboard and can
+/// use this computer at all.
+priv fn Server.offer(mut s: Server, i: u64) needs { bd.native.Drags } {
+    let gets = s.guests[i].gets
+    if gets & bd.wire.ALLOW_FILES == 0 { return }
+    let which = if gets & OFFERS == OFFERS { bd.native.Drags.offer(bd.native.FILES, s.guests[i].visit, s.guests[i].theirs) } else { 0 }
+    s.guests[i].offers = which != 0
+    s.guests[i].copied = .Some(if which != 0 { which } else { bd.native.Drags.clipboard() })
+}
+
+/// Nobody can paste them here right now. They are offered again after that unless something else was copied here: if it is short,
+/// the viewer may not even notice.
+priv fn Server.withhold(mut s: Server, i: u64) needs { bd.native.Drags } {
+    if s.guests[i].offers && s.has_newest(i) {
+        bd.native.Drags.withdraw()
+        s.guests[i].copied = .Some(bd.native.Drags.clipboard())
+    }
+    s.guests[i].offers = false
+}
+
 /// Whether viewer `i` may change what everyone looks at.
 priv fn Server.may_arrange(s: Server, i: u64) -> bool { s.guests[i].allow & bd.wire.ALLOW_MOUSE != 0 }
 
@@ -2105,6 +2246,45 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
             desk.shells.with { mut b => b.close(s.guests[i].visit, number) }
             desk.on_link(session) { mut l => l.tell(sock, .TerminalOver { number, why: .Closed }) }
         }
+        .Copied { number, after } => s.hear_copied(desk, sock, i, bd.paste.Word { number, after })
+        .Paste => {
+            // Other programs than the one with the folders would do nothing with it, or something that nobody wants.
+            let lands = s.guests[i].offers && s.guests[i].gets & bd.wire.ALLOW_KEYBOARD != 0 && bd.native.Drags.in_front()
+            let copied = s.guests[i].theirs
+            if s.guests[i].gets & bd.wire.ALLOW_FILES != 0 && copied != 0 && s.has_newest(i) && !lands {
+                desk.on_link(session) { mut l => l.tell(sock, .PasteFiles { paste: bd.wire.PASTE_ASKS, copied }) }
+                return
+            }
+            // The other keys for that are down already, and their computer keeps to itself that this one comes up.
+            s.obey(desk, sock, i, .Key { hid: 0x19, down: true })
+            s.obey(desk, sock, i, .Key { hid: 0x19, down: false })
+        }
+        .Parcel { number, items, paste } => {
+            // They only have it in their hand, and hear at once that nobody wants it.
+            if s.guests[i].gets & bd.wire.ALLOW_FILES == 0 || !bd.parcel.is_sound(items) {
+                let why: bd.wire.ParcelEnd = if s.guests[i].gets & bd.wire.ALLOW_FILES == 0 { .Denied } else { .Refused }
+                desk.on_link(session) { mut l => l.tell(sock, .ParcelOver { number, why }) }
+                return
+            }
+            desk.leave(s.guests[i], number, .Offer { items: items.clone(), name: name_of(person_of(s.guests[i].name)), paste })
+        }
+        .ParcelDrop { number, x, y, seq } => {
+            if bd.wire.after(seq, s.guests[i].move_seq) { s.guests[i].move_seq = seq }
+            // It lands where they let go of it, whatever became of the last moves, and whatever moves come before it does.
+            let may = s.may_point(i)
+            if may { bd.native.Hands.input(bd.native.MOVE, 0, 0, x.to_i32(), y.to_i32()) }
+            desk.leave(s.guests[i], number, .Drop(if may { .Some((x, y)) } else { .None }))
+        }
+        .ParcelGone { number, why } => desk.leave(s.guests[i], number, .Over(why))
+        .PasteOver { paste, why } => desk.leave(s.guests[i], paste, .Nothing { why, name: "" })
+        // Also someone who may send nothing any more wants to know what became of those. Nobody has that many.
+        .ParcelsBack(numbers) => if numbers.len() <= 64 { desk.leave(s.guests[i], 0, .Back(numbers.clone())) }
+        // From here on it is about files that go to them.
+        .PasteFiles { paste, copied } => s.give(desk, sock, i, paste, copied)
+        .ParcelGoOn { number, bytes, part, seen } => desk.note(s.guests[i], .GoesOn { number, bytes, part, seen })
+        .ParcelWants { number, first, count } => desk.note(s.guests[i], .Wants { number, first, count })
+        .ParcelSeen { number, bytes } => desk.note(s.guests[i], .Seen { number, bytes })
+        .ParcelOver { number, why } => desk.note(s.guests[i], .Ends { number, why })
         _ => {}
     }
 }
@@ -2159,16 +2339,23 @@ priv fn Server.review(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64) 
     let g: view Guest = s.guests[i]
     let may = granted(rights(g), s.idle())
     if desk.program.is_none() { may &= ~bd.wire.ALLOW_TERMINAL }
-    let gets = may & (g.uses | bd.wire.ALLOW_TERMINAL)
+    if !s.takes_files { may &= ~bd.wire.ALLOW_FILES }
+    let gets = may & (g.uses | bd.wire.ALLOW_TERMINAL | bd.wire.ALLOW_FILES)
     let (session, news, lost) = (g.session, g.may != .Some(may), g.gets & ~gets)
     if !news && gets == g.gets { return false }
+    let gives = may & bd.wire.ALLOW_FILES != 0
+    let turned = gives != g.gives
     s.guests[i].may = .Some(may)
     s.guests[i].gets = gets
+    s.guests[i].gives = gives
+    if gets & OFFERS != OFFERS { s.withhold(i) } else if !s.guests[i].offers && s.guests[i].theirs != 0 && s.has_newest(i) { s.offer(i) }
     // A key or button held at that moment would otherwise stay down.
     s.let_go(i, lost)
     desk.on_link(session) { mut l =>
         l.gets = gets
-        if news { l.tell(sock, .Allowed(may | bd.wire.CAN_POINT | bd.wire.CAN_RETURN)) }
+        if gets & bd.clerk.GETS != bd.clerk.GETS { l.bulk.blank() }
+        if news { l.tell(sock, .Allowed((may & ~bd.wire.ALLOW_FILES) | bd.wire.CAN_POINT | bd.wire.CAN_RETURN)) }
+        if turned { l.tell(sock, .TakesFiles(gives)) }
     }
     true
 }
@@ -2510,10 +2697,12 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
         s.end_all(desk, sock)
         s.absent.clear()
     }
-    while s.guests.find_index({ g => g.inbox.broken || now > g.heard_us + SILENCE_US }) is .Some(i) {
-        s.end(desk, sock, i, .Some(if s.guests[i].inbox.broken { .HostEnded } else { .Lost }))
+    while s.guests.find_index({ g => g.inbox.broken || g.bulk.broken || now > g.heard_us + SILENCE_US }) is .Some(i) {
+        s.end(desk, sock, i, .Some(if s.guests[i].inbox.broken || s.guests[i].bulk.broken { .HostEnded } else { .Lost }))
     }
     s.settle(desk, sock)
+    s.show_ways(desk)
+    s.tell_copied(desk, sock, now)
     end_shells(desk, sock) { visit => s.has_shells(visit) }
     s.attend(desk, sock, now)
     desk.expects.store(s.dawn.is_some(), .Release)
@@ -2559,10 +2748,16 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
         let _ = s.restage(desk, sock, s.displays(), .None)
     }
     for g in mut s.guests {
-        if !g.inbox.owes_ack { continue }
-        g.inbox.write_ack(mut s.plain)
-        let ack: [u8] = s.plain
-        desk.on_link(g.session) { mut l => l.send(sock, ack) }
+        if g.inbox.owes_ack {
+            g.inbox.write_ack(mut s.plain)
+            let ack: [u8] = s.plain
+            desk.on_link(g.session) { mut l => l.send(sock, ack) }
+        }
+        if g.bulk.owes_ack {
+            g.bulk.write_ack(mut s.plain)
+            let ack: [u8] = s.plain
+            desk.on_link(g.session) { mut l => l.send(sock, ack) }
+        }
     }
     desk.on_links(.None) { mut l => l.flush(sock) }
 }
@@ -2581,6 +2776,7 @@ priv fn Server.end(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, why
     s.let_go(i, bd.wire.ALLOW_ALL)
     s.take_back(i)
     s.point(i, bd.native.POINT_GONE)
+    s.withhold(i)
     let .Some(g) = s.guests.try_remove(i) else { return }
     let absent = g.absent()
     let may_return = g.may_return
@@ -2681,6 +2877,78 @@ priv fn pass_on(desk: Desk, sock: bd.link.Sockets, visit: u32, number: u32) need
     }
 }
 
+/// Leaves it to `carry` what a visitor says about their files.
+priv fn Desk.leave(desk: Desk, g: Guest, number: u32, move news: bd.porter.News) needs { bd.native.Drags } {
+    let slip = bd.porter.Slip { visit: g.visit, session: g.session, number, news }
+    if desk.dock.with({ mut d => d.leave(move slip) }) { bd.native.Drags.wake(bd.native.FILES) }
+}
+
+/// Leaves it to `hand_over` what a visitor says about files that go to them.
+priv fn Desk.note(desk: Desk, g: Guest, move news: bd.courier.News) {
+    let slip = bd.clerk.Slip { visit: g.visit, session: g.session, name: name_of(person_of(g.name)), news }
+    desk.tray.with { mut t => t.leave(move slip) }
+}
+
+/// Tells `carry` who is here, who may be back in a moment, and what they may do. All at once: whoever were in neither
+/// list for a moment would lose what they are sending.
+priv fn Server.show_ways(s: Server, desk: Desk) {
+    let ways = [bd.porter.Way { visit: g.visit, session: .Some(g.session), gets: g.gets } for g in s.guests]
+    for a in s.absent { ways.push(bd.porter.Way { visit: a.visit, session: .None, gets: a.allow }) }
+    desk.ways.with { mut w => w = move ways }
+}
+
+/// Takes in the files that visitors drop here. The permission counts here, whatever anyone else thinks: `Porter` ends
+/// what nobody may send any more.
+priv fn carry(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
+    let porter = bd.porter.Porter {}
+    while !desk.is_over() {
+        let fate = bd.native.Drags.next(bd.native.FILES, porter.pause())
+        // That is a card about files that go to a visitor.
+        if fate is .Some(f) && f.what != bd.native.PARCEL_LANDED && f.parcel & bd.native.LEAVING != 0 {
+            desk.tray.with { mut t => t.click(f.parcel) }
+            continue
+        }
+        let news = desk.dock.with { mut d => d.take() }
+        // Only after that: see `Porter.step`.
+        let ways = desk.ways.with { w => w.clone() }
+        for (session, m) in porter.step(bd.link.now_us(), fate, move news, ways) {
+            desk.on_link(session) { mut l => l.tell(sock, m) }
+        }
+    }
+    porter.close()
+}
+
+/// Between looks at files that go to visitors, and at whether there are any.
+priv const FILES_US: u64 = 2_000
+priv const NO_FILES_US: u64 = 30_000
+
+/// Sends files that were copied here to visitors who pasted them on their computer. `Clerk` ends what nobody may have any more.
+priv fn hand_over(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
+    let clerk = bd.clerk.Clerk {}
+    while !desk.is_over() {
+        let now = bd.link.now_us()
+        let tray = desk.tray.with { mut t => std.mem.replace(mut t, bd.clerk.Tray {}) }
+        // Only after that: see `Clerk.step`.
+        let ways = desk.ways.with { w => w.clone() }
+        for (session, m) in clerk.step(now, move tray, ways) {
+            desk.on_link(session) { mut l => l.tell(sock, m) }
+        }
+        let busy = clerk.sessions()
+        for session in busy {
+            while desk.links.with({ l => l.any { x => x.session == session && x.wants_bulk() } }) {
+                let .Some(m) = clerk.pour(now, session) else { break }
+                let raw = bd.wire.encode(m)
+                // They may have lost the permission since `ways` was read.
+                desk.on_link(session) { mut l => if l.gets & bd.clerk.GETS == bd.clerk.GETS { l.bulk.push(raw) } }
+            }
+        }
+        desk.on_links(.None) { mut l => l.flush_bulk(sock) }
+        let rests = busy.is_empty() && desk.links.with({ l => l.all({ x => x.bulk.is_idle() }) })
+        std.tasks.sleep(std.time.nanos((if rests { NO_FILES_US } else { FILES_US }) * 1_000)) catch { _ => break }
+    }
+    clerk.close()
+}
+
 /// Sends what this computer plays. A big picture takes a while to go out, and sound does not wait for it.
 priv fn pass_sound(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
     let ev = bd.native.Event {}
@@ -2726,8 +2994,10 @@ priv fn pump(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
             send_chunks(desk, sock, .None, frame, [], mut batch)
         } else if ev.kind == bd.native.CLIPBOARD || ev.kind == bd.native.PICTURE {
             let all = bd.picture.messages(ev.kind, data)
+            // A Mac has the names of copied files there, too. Whoever can have the files hears of those instead.
+            let files = bd.native.Drags.has_copied()
             desk.on_links(.None) { mut l =>
-                if l.gets & bd.wire.ALLOW_CLIPBOARD != 0 {
+                if l.gets & bd.wire.ALLOW_CLIPBOARD != 0 && !(files && l.gets & bd.wire.ALLOW_FILES != 0) {
                     for m in all { l.tell(sock, m) }
                 }
             }

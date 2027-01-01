@@ -1,0 +1,272 @@
+namespace bd.courier
+
+priv fn paths() -> Vec<str> { ["/home/a.txt", "/home/b.txt"] }
+priv fn are<T: Eq>(all: Vec<T>, these: Vec<T>) -> bool { all == these }
+priv fn text(c: Courier, now: u64) -> str { if c.chip(now) is .Some(x) { if x.name.is_empty() { x.text.clone() } else { "${x.name} · ${x.text}" } } else { "" } }
+
+priv fn prepare() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home")?
+    std.sys.write_text("/home/a.txt", "hello")?
+    std.sys.write_text("/home/b.txt", "one")?
+}
+
+/// Two files that were let go over the picture.
+priv fn dropped(mut c: Courier) needs { std.sys.Fs } {
+    let _ = c.step(0, [.Hovers(paths())], true)
+    let _ = c.step(0, [.Falls { x: 1, y: 2, seq: 3 }], true)
+}
+
+test "files are listed, let go and sent as the other computer asks for them" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        let said = c.step(0, [.Hovers(paths())], true)
+        assert are(said, [.Parcel { number: 1, items: [bd.wire.Item { name: "a.txt", size: 5 }, bd.wire.Item { name: "b.txt", size: 3 }], paste: 0 }])
+        assert text(c, 0) == "" && c.is_busy()
+        // Not a byte before they are let go, whatever the other computer asks for.
+        assert c.step(0, [.Wants { number: 1, first: 0, count: 2 }], true).is_empty() && c.pour(0).is_none()
+        assert are(c.step(0, [.Falls { x: 1, y: 2, seq: 3 }], true), [.ParcelDrop { number: 1, x: 1, y: 2, seq: 3 }])
+        assert text(c, 0) == "2 files · Sending" && c.pour(0).is_none()
+        assert c.step(0, [.Wants { number: 1, first: 0, count: 2 }], true).is_empty()
+        assert c.pour(0) == .Some(.ParcelBytes { number: 1, item: 0, data: std.bytes.of_str("hello"), last: true })
+        assert c.pour(0) == .Some(.ParcelBytes { number: 1, item: 1, data: std.bytes.of_str("one"), last: true }) && c.pour(0).is_none()
+        let _ = c.step(0, [.Seen { number: 1, bytes: 4 }], true)
+        assert c.chip(0) == .Some(Chip { number: 1, name: "2 files", text: "50 %", short: "50 %", share: 500, goes: true })
+        assert c.step(0, [.Ends { number: 1, why: .Done }], true).is_empty()
+        assert text(c, 0) == "2 files · Sent"
+        let _ = c.step(DONE_US, [], true)
+        assert text(c, DONE_US) == "" && !c.is_busy()
+    }
+}
+
+test "pasted files are on their way at once, and nobody holds them" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        assert are(c.step(0, [.Pastes { paths: paths(), paste: 4 }], false), [.PasteOver { paste: 4, why: .Denied }]) && !c.is_busy()
+        let said = c.step(0, [.Pastes { paths: paths(), paste: 4 }], true)
+        assert are(said, [.Parcel { number: 1, items: [bd.wire.Item { name: "a.txt", size: 5 }, bd.wire.Item { name: "b.txt", size: 3 }], paste: 4 }])
+        assert text(c, 0) == "2 files · Sending"
+        // What leaves the picture is something else.
+        assert c.step(0, [.Leaves, .Falls { x: 1, y: 2, seq: 3 }], true).is_empty() && c.is_busy()
+        assert c.step(0, [.Asks(1)], true).is_empty() && text(c, 0) == "2 files · Waiting for an answer"
+        assert c.step(0, [.Wants { number: 1, first: 0, count: 2 }], true).is_empty() && c.pour(0).is_some()
+        // The next ones do not end these, and the connection may be lost.
+        assert c.step(0, [.Pastes { paths: ["/home/a.txt"], paste: 5 }], true).len() == 1
+        c.pause(0)
+        c.back()
+        assert are(c.step(0, [], true), [.ParcelsBack([1, 2])])
+        assert are(c.step(0, [.Stop(2), .Stop(1)], true), [.ParcelGone { number: 2, why: .Withdrawn }, .ParcelGone { number: 1, why: .Withdrawn }])
+    }
+}
+
+test "whoever pulls them away again sends nothing" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        let _ = c.step(0, [.Hovers(paths())], true)
+        assert are(c.step(0, [.Leaves], true), [.ParcelGone { number: 1, why: .Withdrawn }]) && !c.is_busy() && text(c, 0) == ""
+        // Also when they come back at once, and nothing said that they had left.
+        let _ = c.step(0, [.Hovers(paths())], true)
+        let said = c.step(0, [.Hovers(paths())], true)
+        assert said.len() == 2 && said[0] == .ParcelGone { number: 2, why: .Withdrawn }
+        // A computer that takes none does not hear of them.
+        assert c.step(0, [.Leaves, .Hovers(paths())], false).len() == 1 && !c.is_busy()
+    }
+}
+
+test "the person here can stop it, and so can the other side" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        dropped(mut c)
+        assert c.step(0, [.Asks(1)], true).is_empty() && text(c, 0) == "2 files · Waiting for an answer"
+        let _ = c.step(0, [.Wants { number: 1, first: 0, count: 2 }], true)
+        assert are(c.step(0, [.Stop(1)], true), [.ParcelGone { number: 1, why: .Withdrawn }]) && c.pour(0).is_none() && text(c, 0) == ""
+        dropped(mut c)
+        assert c.step(0, [.Ends { number: 2, why: .Declined }], true).is_empty()
+        assert text(c, 0) == "2 files · Declined"
+        // One that is in the hand stays there while another one is stopped.
+        let _ = c.step(0, [.Hovers(paths()), .Stop(2)], true)
+        assert c.is_busy()
+        assert c.step(0, [.Stop(3)], true).is_empty() && c.is_busy()
+    }
+}
+
+test "only the files that the cross belongs to are stopped" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        dropped(mut c)
+        dropped(mut c)
+        let _ = c.step(0, [.Wants { number: 1, first: 0, count: 2 }, .Wants { number: 2, first: 0, count: 2 }], true)
+        let .Some(shown) = c.chip(0) else { assert false; return }
+        assert shown.number == 2 && are(c.step(0, [.Stop(shown.number)], true), [.ParcelGone { number: 2, why: .Withdrawn }])
+        // Then the other one shows, and still goes on.
+        assert c.chip(0) is .Some(x) && x.number == 1 && x.goes
+        assert c.pour(0) == .Some(.ParcelBytes { number: 1, item: 0, data: std.bytes.of_str("hello"), last: true })
+    }
+}
+
+test "in a word, some of it is not all of it" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let words: Vec<(bd.wire.ParcelEnd, str)> = [(.Done, "Sent"), (.Partly, "In part"), (.Unwritten, NOT_SENT)]
+        for (why, short) in words {
+            let c = Courier {}
+            dropped(mut c)
+            let _ = c.step(0, [.Wants { number: 1, first: 0, count: 2 }, .Ends { number: 1, why }], true)
+            assert c.chip(0) is .Some(x) && x.short == short && !x.goes
+        }
+    }
+}
+
+test "what cannot be sent is said, and does not go halfway" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        assert c.step(0, [.Hovers(["/home/gone"])], true).is_empty() && text(c, 0) == "These files can’t be read"
+        assert c.step(0, [.Leaves], true).is_empty() && text(c, 0) == ""
+        // Whoever pasted them waits for something. Whoever is asked where they should go does not.
+        assert are(c.step(0, [.Pastes { paths: ["/home/gone"], paste: 5 }], true), [.PasteOver { paste: 5, why: .Unread }])
+        assert c.step(0, [.Pastes { paths: ["/home/gone"], paste: bd.wire.PASTE_ASKS }], true).is_empty()
+        dropped(mut c)
+        std.sys.write_text("/home/a.txt", "h")?
+        let _ = c.step(0, [.Wants { number: 1, first: 0, count: 2 }], true)
+        assert c.pour(0).is_none()
+        assert are(c.step(0, [], true), [.ParcelGone { number: 1, why: .Unread }]) && text(c, 0) == "2 files · Changed on the way"
+    }
+}
+
+test "what was let go waits for the next connection, and goes on where the other computer says" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        // Nobody has to hear of nothing.
+        c.back()
+        assert c.step(0, [], true).is_empty()
+        dropped(mut c)
+        let _ = c.step(0, [.Wants { number: 1, first: 0, count: 2 }], true)
+        assert c.pour(0).is_some() && c.pour(0).is_some()
+        let _ = c.step(0, [.Seen { number: 1, bytes: 4 }, .Hovers(paths())], true)
+        c.pause(0)
+        assert c.step(9_000_000, [], false).is_empty() && c.pour(0).is_none()
+        assert c.chip(9_000_000) == .Some(Chip { number: 1, name: "2 files", text: "50 % · Paused", short: "Paused", share: 500, goes: true, waits: true })
+        // The other one was still in the hand.
+        c.back()
+        assert are(c.step(0, [], true), [.ParcelsBack([1])]) && c.pour(0).is_none()
+        // Less arrived than was sent.
+        let _ = c.step(0, [.GoesOn { number: 1, bytes: 2, part: 2, seen: 2 }, .Wants { number: 1, first: 0, count: 2 }], true)
+        assert text(c, 0) == "2 files · 25 %"
+        assert c.pour(0) == .Some(.ParcelBytes { number: 1, item: 0, data: std.bytes.of_str("llo"), last: true })
+        assert c.pour(0) == .Some(.ParcelBytes { number: 1, item: 1, data: std.bytes.of_str("one"), last: true }) && c.pour(0).is_none()
+        let _ = c.step(0, [.Seen { number: 1, bytes: 8 }], true)
+        assert text(c, 0) == "2 files · 100 %"
+        // It was all there, and only that is what she did not hear.
+        c.pause(0)
+        c.back()
+        let _ = c.step(0, [.Ends { number: 1, why: .Done }], true)
+        assert text(c, 0) == "2 files · Sent"
+    }
+}
+
+test "without a connection it can still be stopped, and the other computer hears that it is gone" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        dropped(mut c)
+        c.pause(0)
+        assert text(c, 0) == "2 files · Paused"
+        let _ = c.step(0, [.Stop(1)], false)
+        assert text(c, 0) == "" && !c.is_busy()
+        c.back()
+        assert are(c.step(0, [], true), [.ParcelsBack([])])
+        // A computer that knows nothing of it any more.
+        dropped(mut c)
+        c.pause(0)
+        c.back()
+        let _ = c.step(0, [.Ends { number: 2, why: .Lost }], true)
+        assert text(c, 0) == "2 files · Connection lost"
+    }
+}
+
+test "what the owner takes back ends all that is on its way, and so does the end of the visit" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        let _ = c.step(0, [.Pastes { paths: paths(), paste: 4 }, .Pastes { paths: ["/home/a.txt"], paste: 5 }, .Wants { number: 1, first: 0, count: 2 }], true)
+        assert are(c.step(0, [.Barred], false), [.ParcelGone { number: 1, why: .Denied }, .ParcelGone { number: 2, why: .Denied }])
+        // Nobody has to tell the owner.
+        assert !c.is_busy() && c.pour(0).is_none() && text(c, 0) == "" && c.step(0, [.Barred], false).is_empty()
+        let _ = c.step(0, [.Pastes { paths: paths(), paste: 6 }], true)
+        c.pause(0)
+        c.give_up(0)
+        assert !c.is_busy() && text(c, 0) == "2 files · Connection lost" && c.step(0, [], true).is_empty()
+    }
+}
+
+test "files that are pasted leave alone what is in the hand, and of each paste they go once" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        let _ = c.step(0, [.Hovers(paths())], true)
+        assert c.step(0, [.Pastes { paths: ["/home/a.txt"], paste: 4 }], true).len() == 1
+        assert are(c.step(0, [.Falls { x: 1, y: 2, seq: 3 }], true), [.ParcelDrop { number: 1, x: 1, y: 2, seq: 3 }])
+        // The same paste once more, and another one of the same files.
+        assert c.step(0, [.Pastes { paths: ["/home/a.txt"], paste: 4 }], true).is_empty()
+        assert c.step(0, [.Pastes { paths: ["/home/a.txt"], paste: 5 }], true).len() == 1
+        assert are(c.chips().map { x => x.number }, [1, 2, 3])
+    }
+}
+
+test "what was pasted and got lost with the connection goes again when it is asked for again" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        let _ = c.step(0, [.Pastes { paths: ["/home/a.txt"], paste: 4 }], true)
+        for order in [true, false] {
+            c.pause(0)
+            c.back()
+            let number = c.last
+            // The other computer never heard of that parcel, and says so, before or after it asks again.
+            let lost = News.Ends { number, why: .Lost }
+            let asks = News.Pastes { paths: ["/home/a.txt"], paste: 4 }
+            let said = if order { c.step(0, [move lost, move asks], true) } else { c.step(0, [move asks, move lost], true) }
+            assert are(said, [.ParcelsBack([number]), .Parcel { number: number + 1, items: [bd.wire.Item { name: "a.txt", size: 5 }], paste: 4 }])
+            assert c.chips().len() == 1 && text(c, 0) == "a.txt · Sending"
+        }
+    }
+}
+
+test "nobody gets other files than those they pasted, or more of them at once than makes sense" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        assert are(c.step(0, [.Pastes { paths: [], paste: 4 }], true), [.PasteOver { paste: 4, why: .Withdrawn }]) && text(c, 0) == "Something else was copied since then"
+        for n in 0..ERRANDS_MAX { assert c.step(0, [.Pastes { paths: ["/home/a.txt"], paste: 10 + n.to_u32() }], true).len() == 1 }
+        assert are(c.step(0, [.Pastes { paths: ["/home/a.txt"], paste: 99 }], true), [.PasteOver { paste: 99, why: .Refused }])
+        // Also if each ends at once.
+        let sent: u64 = 0
+        for n in 0u32..200 {
+            for x in 0..=c.last { let _ = c.step(0, [.Ends { number: x, why: .Refused }], true) }
+            sent += c.step(0, [.Pastes { paths: ["/home/a.txt"], paste: 100 + n }], true).filter({ m => m is .Parcel { .. } }).len()
+        }
+        assert sent == KEPT_MAX - ERRANDS_MAX && c.errands.len() == KEPT_MAX
+        let _ = c.step(FAILED_US, [], true)
+        assert c.errands.is_empty()
+    }
+}
+
+test "of files that are taken one after the other it says how much of all of them is there" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let c = Courier {}
+        dropped(mut c)
+        let _ = c.step(0, [.Wants { number: 1, first: 0, count: 1 }], true)
+        assert c.pour(0).is_some()
+        let _ = c.step(0, [.Seen { number: 1, bytes: 5 }], true)
+        assert text(c, 0) == "2 files · 62 %"
+        let _ = c.step(0, [.Wants { number: 1, first: 1, count: 1 }], true)
+        assert text(c, 0) == "2 files · 62 %"
+    }
+}

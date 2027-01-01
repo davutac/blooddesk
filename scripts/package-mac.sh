@@ -72,8 +72,13 @@ cat >"$app/Contents/Info.plist" <<EOF
         </dict>
     </dict>
     <key>NSAppleEventsUsageDescription</key><string>A visitor who may control this Mac asked to restart it.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>Files that someone copies from one computer to the other are saved there or come from there.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>Files that someone copies from one computer to the other are saved there or come from there.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Files that someone copies from one computer to the other are saved there or come from there.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>BloodDesk finds the computers on your network and connects to them.</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>Files that someone copies from one computer to the other are saved there or come from there.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>Files that someone copies from one computer to the other are saved there or come from there.</string>
 </dict>
 </plist>
 EOF

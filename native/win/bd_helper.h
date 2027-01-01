@@ -14,6 +14,7 @@ enum {
     HELP_WAKE = 101,    // the screen may be asleep
     HELP_LOOK = 102,    // a: copy the other desktop, by a number of its own for each time this is asked, or 0 to stop. b: display, c: draw the pointer, d: key of the display
     HELP_DO = 103,      // a: BD_ACT_*, b: do it, or stop
+    HELP_CARRY = 104,   // a: press the left button at c, d, or let go of it: there (b), or where the pointer is. HELP_RELEASE leaves this one alone
     // From the helper, along with BD_CURSOR.
     HELP_CANVAS = 110,  // a: a shared texture, as a handle of the one who asked. b: how it is turned. c, d: as below
     HELP_PICTURE = 111, // there is a new picture in it. ts: when it was made, c: key of the display it shows, d: `a` of the HELP_LOOK it answers
@@ -46,6 +47,7 @@ void bd_act(const BdEvent *e);             // does to this computer what a visit
 void bd_look(const BdEvent *e);            // HELP_LOOK
 int bd_is_shared(void);                    // this computer's screen is being shared, and not a test picture
 int bd_shared_place(int32_t x, int32_t y, POINT *at, RECT *screen); // where 65535ths of the shared display are, and that display. 0: it is only a test picture
+int bd_carry(int on, const POINT *at);     // presses the left button there, so that files hang from it, or lets go of it, there or where the pointer is (NULL). In between no visitor does. 0: it cannot, or nothing hung there
 
 // In act_win.c.
 void bd_blocked(int on);                   // the helper said so, or is gone
@@ -82,5 +84,6 @@ BOOL bd_service_origin(WCHAR path[MAX_PATH]); // the program that set it up, whi
 void bd_service_note(void);                // makes this program that, if none is known and its owner asks
 
 // In sys_win.c.
+char *bd_file_paths(HGLOBAL drop, size_t *len); // what CF_HDROP has: every path in UTF-8, each with a zero after it. The caller frees it. NULL: there is none
 int bd_is_admin(void);
 uint32_t bd_as_admin(const WCHAR *words);  // runs this program with `words` as administrator, and waits. 0, or the error

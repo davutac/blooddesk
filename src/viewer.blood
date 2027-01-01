@@ -97,6 +97,8 @@ pub struct Face {
     pub displays: u8 = 1
     /// The numbers over the picture, as `bd.stats` tells them. Empty when nobody wants them.
     pub stats: str = ""
+    /// How it goes with the files that were dropped on the picture or pasted.
+    pub files: Option<bd.courier.Chip> = .None
 }
 
 /// The sizes the display over there can take, and the one chosen from here.
@@ -118,15 +120,60 @@ pub struct Book {
     pub prefs: std.sync.Mutex<bd.config.ViewerConfig>
     /// The folder for settings and who answered where. Without one nothing is remembered.
     pub home: Option<str>
+    /// What visits and `fetch` tell each other about files that were copied over there and pasted here.
+    hall: std.sync.Mutex<Hall>
+    /// No visit begins any more, so `fetch` can go.
+    over: Atomic<bool>
+}
+
+/// Where they meet.
+priv struct Hall {
+    /// What the other computers say about these files.
+    dock: bd.porter.Dock = bd.porter.Dock {}
+    /// All visits, by numbers of their own, also those that lost the connection and try to go on.
+    ways: Vec<bd.porter.Way> = []
+    last: u32 = 0
+    /// What to tell the other computers, by the sessions of the visits there.
+    out: Vec<(u32, bd.wire.Msg)> = []
+}
+
+/// Takes note of the connection that a visit has, or of none. `visit` is 0 for one that has just begun. Answers its number.
+priv fn Hall.enter(mut h: Hall, visit: u32, session: Option<u32>) -> u32 {
+    if visit == 0 { h.last += 1 }
+    let number = if visit == 0 { h.last } else { visit }
+    h.leave(number)
+    // Who may have files, and which, is up to the other computer.
+    h.ways.push(bd.porter.Way { visit: number, session, gets: bd.wire.ALLOW_FILES })
+    number
+}
+
+/// It is over. Nobody hears any more what was to be said on its last connection.
+priv fn Hall.leave(mut h: Hall, visit: u32) {
+    if bd.porter.way_of(h.ways, visit) is .Some(w) && w.session is .Some(session) { h.out.retain { x => x.0 != session } }
+    h.ways.retain { w => w.visit != visit }
+}
+
+/// What to tell the other computer on this connection.
+priv fn Hall.take(mut h: Hall, session: u32) -> Vec<bd.wire.Msg> {
+    let mine = h.out.filter({ x => x.0 == session }).map { x => x.1.clone() }
+    h.out.retain { x => x.0 != session }
+    mine
 }
 
 pub fn Book.new(name: str, me: Option<bd.crypt.Identity>, move prefs: bd.config.ViewerConfig, home: Option<str>) -> Book {
-    Book { name: name.clone(), me, prefs: std.sync.Mutex.new(move prefs), home: home.clone() }
+    Book { name: name.clone(), me, prefs: std.sync.Mutex.new(move prefs), home: home.clone(), hall: std.sync.Mutex.new(Hall {}), over: Atomic.new(false) }
 }
 
 pub fn Book.close(move b: Book) {
-    let Book { prefs, .. } = move b
+    let Book { prefs, hall, .. } = move b
     let _ = std.sync.Mutex.into_inner(move prefs)
+    let _ = std.sync.Mutex.into_inner(move hall)
+}
+
+/// Has `fetch` stop. Whatever it has not finished is gone.
+pub fn Book.end(b: Book) needs { bd.native.Drags } {
+    b.over.store(true, .Release)
+    bd.native.Drags.wake(bd.native.FETCH)
 }
 
 /// What the person wants now, and what the host was last asked for.
@@ -192,6 +239,17 @@ pub struct Seat {
     typing: std.sync.Mutex<Vec<str>>
     /// Their terminals there.
     pipes: std.sync.Mutex<bd.shell.Pipes>
+    /// The files that they send there, and what happened to those since `send_files` last looked.
+    courier: std.sync.Mutex<bd.courier.Courier>
+    errands: std.sync.Mutex<Vec<bd.courier.News>>
+    /// Files that they copied here and paste there.
+    paster: std.sync.Mutex<bd.paste.Paster>
+    /// The number of this visit in `Hall`, or 0 before anyone let them in.
+    visit: Atomic<u32>
+    /// What the host last said about files that were copied there, if `send_files` has yet to hear of it, and what there is of
+    /// those on the clipboard here.
+    copied: std.sync.Mutex<Option<bd.paste.Word>>
+    stand: std.sync.Mutex<bd.paste.Stand>
 }
 
 pub fn Seat.new(side: u32) -> Seat {
@@ -228,11 +286,22 @@ pub fn Seat.new(side: u32) -> Seat {
         restart_us: Atomic.new(0)
         typing: std.sync.Mutex.new([])
         pipes: std.sync.Mutex.new(bd.shell.Pipes {})
+        courier: std.sync.Mutex.new(bd.courier.Courier {})
+        errands: std.sync.Mutex.new([])
+        paster: std.sync.Mutex.new(bd.paste.Paster {})
+        visit: Atomic.new(0)
+        copied: std.sync.Mutex.new(.None)
+        stand: std.sync.Mutex.new(.Empty)
     }
 }
 
 pub fn Seat.close(move s: Seat) {
-    let Seat { shown, fresh, way, order, face, answer, link, whom, want, sizes, typing, pipes, .. } = move s
+    let Seat { shown, fresh, way, order, face, answer, link, whom, want, sizes, typing, pipes, courier, errands, paster, copied, stand, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move copied)
+    let _ = std.sync.Mutex.into_inner(move stand)
+    let _ = std.sync.Mutex.into_inner(move courier)
+    let _ = std.sync.Mutex.into_inner(move errands)
+    let _ = std.sync.Mutex.into_inner(move paster)
     let _ = std.sync.Mutex.into_inner(move pipes)
     let _ = std.sync.Mutex.into_inner(move typing)
     let _ = std.sync.Mutex.into_inner(move whom)
@@ -258,6 +327,11 @@ pub fn Seat.begin(seat: Seat, order: Order) {
     seat.restart_us.store(0, .Release)
     seat.typing.with { mut t => t.clear() }
     seat.pipes.with { mut p => p.reset() }
+    seat.courier.with { mut c => c = bd.courier.Courier {} }
+    seat.paster.with { mut p => p = bd.paste.Paster {} }
+    seat.visit.store(0, .Release)
+    seat.copied.with { mut c => c = .None }
+    seat.stand.with { mut s => s = .Empty }
     seat.shown.with { mut v => v.clear() }
     seat.answer.with { mut a => a.clear() }
     seat.order.with { mut o => o = order.clone() }
@@ -400,6 +474,21 @@ pub fn Seat.hear_terminal(seat: Seat, number: u32) -> (Vec<u8>, Option<bd.wire.T
     (said, over)
 }
 
+/// Stops files that are on their way there: the `number` is that of the chip. Without a connection the other computer
+/// hears of it on the next one.
+pub fn Seat.stop_files(seat: Seat, number: u32) needs { std.sys.Clock, std.sys.Fs } {
+    seat.note(.Stop(number))
+    if seat.look().stage is .Live { return }
+    let chip = seat.courier.with { mut c =>
+        let _ = c.step(bd.link.now_us(), [.Stop(number)], false)
+        c.chip(bd.link.now_us())
+    }
+    seat.face.with { mut f => f.files = chip.clone() }
+}
+
+/// Leaves it to `send_files` what happened to them.
+fn Seat.note(seat: Seat, move n: bd.courier.News) { seat.errands.with { mut e => e.push(move n) } }
+
 /// Whether the host may be gone because the person here had it restart.
 priv fn Seat.restarts(seat: Seat) -> bool needs { std.sys.Clock } {
     let since = seat.restart_us.load(.Acquire)
@@ -428,7 +517,8 @@ priv fn Seat.settle(seat: Seat) needs { bd.native.Native } {
     seat.face.with { mut f =>
         f.uses = seat.uses.load(.Acquire).to_u8()
         f.point = seat.point.load(.Acquire)
-        let now = f.allow & f.uses
+        // Whoever wants to send no files drops none.
+        let now = f.allow & (f.uses | bd.wire.ALLOW_FILES)
         bd.native.Native.view_allow(seat.side, (if points(f) { now | bd.wire.CAN_POINT } else { now }).to_u32())
         bd.native.Native.clipboard_watch(seat.side, clip_watch(f))
     }
@@ -451,7 +541,7 @@ pub fn Face.enter(mut f: Face, move stage: Stage, now: u64) {
     f.stage = move stage
 }
 
-priv fn Seat.on_link(seat: Seat, f: |mut bd.link.Link| -> ()) {
+fn Seat.on_link(seat: Seat, f: |mut bd.link.Link| -> ()) {
     seat.link.with { mut l =>
         if !l.is_empty() { f(mut l[0]) }
     }
@@ -494,6 +584,8 @@ priv struct Session {
     tailnet: bool = false
     opener: bd.crypt.Opener
     inbox: bd.channel.Inbox = bd.channel.Inbox {}
+    /// For files.
+    bulk: bd.channel.Inbox = bd.channel.Inbox.bulk()
     frames: bd.video.Assembler = bd.video.Assembler {}
     pulse: bd.rate.Pulse = bd.rate.Pulse {}
     loss: bd.rate.Loss = bd.rate.Loss {}
@@ -588,6 +680,7 @@ pub fn Seat.serve(seat: Seat, book: Book) needs { bd.native.System, std.sys.Dns 
     bd.native.Native.view_close(seat.side)
     seat.link.with { mut l => l.clear() }
     seat.answer.with { mut a => a.clear() }
+    seat.forget_visit(book)
     let p = why ?? Parting { title: "Disconnected" }
     seat.at(.Ended { title: p.title.clone(), text: p.text.clone() })
     seat.busy.store(false, .Release)
@@ -1023,6 +1116,8 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         let invited_from: Option<std.sys.SocketAddr> = if meeting.is_some() { .Some(to) } else { .None }
         let relayed = if meeting is .Some(m) { m.path.routes.relay == .Some(to) } else { false }
         let s = Session { session: answer.session, relayed, tailnet: bd.tailnet.has(to), invited_from, opener: move opener, host: host.clone(), heard_us: bd.link.now_us(), recall, takes_back: kept, soft: decodes & bd.wire.CODEC_SOFT != 0 }
+        // It is another visit to them if it does not go on where it was, and then nothing comes of files that were on their way.
+        if !kept { seat.forget_visit(book) }
         let end_us = until ?? std.u64.MAX
         while s.phase is .Waiting && !seat.stop.load(.Acquire) && bd.link.now_us() < end_us && s.step(seat, book, sock, mut ears) {}
         match s.phase {
@@ -1092,12 +1187,15 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
                 if tailnet { watch_way(seat, to) }
             }
             defer guide.join_ok()
+            let files = fork { send_files(seat, book, sock) }
+            defer files.join_ok()
             while s.phase is .In && !seat.stop.load(.Acquire) && s.step(seat, book, sock, mut ears) {
                 gateway.tick(bd.link.now_us())
             }
             seat.over.store(true, .Release)
             bd.native.Native.poke(seat.side)
         }
+        seat.paster.with { mut p => p.lose(s.heard_us) }
         bd.native.Native.clipboard_watch(seat.side, 0)
         let restarts = seat.restarts()
         // Some say goodbye before they restart.
@@ -1249,7 +1347,7 @@ priv fn Session.step(mut s: Session, seat: Seat, book: Book, sock: bd.link.Socke
     }
     let now = bd.link.now_us()
     s.catch_up(seat, sock, now)
-    now < s.heard_us + SILENCE_US && !s.inbox.broken
+    now < s.heard_us + SILENCE_US && !s.inbox.broken && !s.bulk.broken
 }
 
 /// One decrypted packet, in `s.plain`.
@@ -1283,14 +1381,23 @@ priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: bd.link.S
         }
     } else if kind == bd.wire.F_ACK {
         seat.on_link { mut l => l.on_ack(sock, body) }
+    } else if kind == bd.wire.F_BULK {
+        let ready: Vec<Vec<u8>> = []
+        s.bulk.on_segment(body, mut ready)
+        for raw in ready {
+            let m = bd.wire.decode(raw) catch { _ => continue }
+            if move m is .ParcelBytes { number, item, data, last } { s.hand_in(seat, book, number, .Bytes { item, data, last }) }
+        }
+    } else if kind == bd.wire.F_BULK_ACK {
+        seat.on_link { mut l => l.on_bulk_ack(sock, body) }
     } else if kind == bd.wire.F_PONG && body.len() == 4 {
         let sent = std.bytes.load_u32_le(body, 0)
         let trip_us = clock32(s.heard_us).wrapping_sub(sent)
         s.pulse.on_pong(trip_us, s.heard_us)
         if s.counting { s.meter.echo(trip_us) }
         seat.rtt_us.store(s.pulse.rtt_us, .Relaxed)
-        let rtt = s.pulse.rtt_us.to_u64()
-        seat.on_link { mut l => l.rtt_us = rtt }
+        let (rtt, queue) = (s.pulse.rtt_us, s.pulse.queue_us())
+        seat.on_link { mut l => l.on_trip(rtt, queue) }
     } else if kind == bd.wire.F_CLOCK && body.len() == 8 {
         s.meter.compare(std.bytes.load_u32_le(body, 0), std.bytes.load_u32_le(body, 4), bd.native.Native.clock_us(), s.heard_us)
     } else if kind == bd.wire.F_MADE && s.counting {
@@ -1345,6 +1452,8 @@ pub fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.
         .Welcome { os, displays, .. } => {
             s.phase = .In
             s.os = os
+            // Before anything is said about files on this connection.
+            seat.visit.store(book.hall.with({ mut h => h.enter(seat.visit.load(.Acquire), .Some(s.session)) }), .Release)
             let mine = if std.os.target() is .Windows { bd.wire.OS_WINDOWS } else { bd.wire.OS_MAC }
             let chosen: Option<bool> = book.prefs.with { p => p.swap }
             seat.swap.store(chosen ?? (os != mine), .Release)
@@ -1357,11 +1466,32 @@ pub fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.
             s.allow = bits
             s.takes_back = bits & bd.wire.CAN_RETURN != 0
             seat.face.with { mut f =>
-                f.allow = bits & ~(bd.wire.CAN_POINT | bd.wire.CAN_RETURN)
+                // Whether it takes files comes on its own.
+                f.allow = bits & ~(bd.wire.CAN_POINT | bd.wire.CAN_RETURN) | f.allow & bd.wire.ALLOW_FILES
                 f.can_point = bits & bd.wire.CAN_POINT != 0
             }
             seat.settle()
         }
+        .TakesFiles(on) => {
+            seat.face.with { mut f => f.allow = if on { f.allow | bd.wire.ALLOW_FILES } else { f.allow & ~bd.wire.ALLOW_FILES } }
+            seat.settle()
+        }
+        .PasteFiles { paste, copied } => seat.hand_over(sock, paste, copied)
+        .ParcelAsks(number) => seat.note(.Asks(number))
+        .ParcelGoOn { number, bytes, part, seen } => seat.note(.GoesOn { number, bytes, part, seen })
+        .ParcelWants { number, first, count } => seat.note(.Wants { number, first, count })
+        .ParcelSeen { number, bytes } => seat.note(.Seen { number, bytes })
+        .ParcelOver { number, why } => seat.note(.Ends { number, why })
+        // From here on it is about files that come from there.
+        .Copied { number, after } => seat.copied.with { mut c => c = .Some(bd.paste.Word { number, after }) }
+        .Parcel { number, items, paste } => if bd.parcel.is_sound(items) {
+            s.hand_in(seat, book, number, .Offer { items: items.clone(), name: s.host.clone(), paste })
+        } else {
+            seat.on_link { mut l => l.tell(sock, .ParcelOver { number, why: .Refused }) }
+        }
+        .ParcelGone { number, why } => s.hand_in(seat, book, number, .Over(why))
+        .PasteOver { paste, why } => s.hand_in(seat, book, paste, .Nothing { why, name: s.host.clone() })
+        .ParcelsBack(numbers) => if numbers.len() <= 64 { s.hand_in(seat, book, 0, .Back(numbers.clone())) }
         .Can(bits) => {
             // Its owner refused the restart. With nothing left at all it may be on its way.
             if bits != 0 && bits & bd.wire.ACT_RESTART == 0 { seat.restart_us.store(0, .Release) }
@@ -1429,6 +1559,12 @@ pub fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.
     }
 }
 
+/// Leaves it to `fetch` what the other computer says about files that were pasted here.
+priv fn Session.hand_in(s: Session, seat: Seat, book: Book, number: u32, move news: bd.porter.News) needs { bd.native.Drags } {
+    let slip = bd.porter.Slip { visit: seat.visit.load(.Acquire), session: s.session, number, news }
+    if book.hall.with({ mut h => h.dock.leave(move slip) }) { bd.native.Drags.wake(bd.native.FETCH) }
+}
+
 /// Asks for what is missing, acknowledges what came, and reports how the network does.
 priv fn Session.catch_up(mut s: Session, seat: Seat, sock: bd.link.Sockets, now: u64) needs { bd.native.System } {
     let due: Vec<Vec<u8>> = []
@@ -1442,6 +1578,11 @@ priv fn Session.catch_up(mut s: Session, seat: Seat, sock: bd.link.Sockets, now:
     if s.inbox.owes_ack {
         let b = std.bytes.Bytes.new()
         s.inbox.write_ack(mut b)
+        due.push(b.view_of().to_vec())
+    }
+    if s.bulk.owes_ack {
+        let b = std.bytes.Bytes.new()
+        s.bulk.write_ack(mut b)
         due.push(b.view_of().to_vec())
     }
     if s.phase is .In && now > s.reported_us + REPORT_US {
@@ -1554,7 +1695,7 @@ pub fn Session.report(mut s: Session, seat: Seat, now: u64) -> Vec<u8> {
 /// Whether a visit that has stopped only lost its connection, so that the host may well take it back.
 priv fn Session.is_lost(s: Session) -> bool {
     match s.phase {
-        .In => !s.inbox.broken
+        .In => !s.inbox.broken && !s.bulk.broken
         .Over(.Lost) => true
         _ => false
     }
@@ -1596,6 +1737,8 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
     let body = std.bytes.Bytes.new()
     // They hold the button down to show something.
     let pointing = false
+    seat.paster.with { mut p => p.back(bd.link.now_us()) }
+    let looked_us: u64 = 0
     let again = true
     while !seat.over.load(.Acquire) {
         if seat.wish() is .Some(w) { seat.on_link { mut l => l.tell(sock, .Want(w)) } }
@@ -1617,9 +1760,20 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
         let news = seat.pipes.with { mut p => p.news(again) }
         again = false
         for m in news { seat.on_link { mut l => l.tell(sock, m) } }
+        // Whoever copies something over there later wants that, so that computer hears of files here when they are copied.
+        // Then it can also offer them in its menus.
+        if bd.link.now_us() >= looked_us + COPIED_US {
+            looked_us = bd.link.now_us()
+            seat.say_copied(sock)
+        }
         if bd.native.Native.wait(seat.side, mut ev, 250) == 0 { continue }
         let shows = seat.face.with { f => points(f) }
-        if ev.kind == bd.native.BLUR { pointing = false }
+        if ev.kind == bd.native.BLUR {
+            pointing = false
+            seat.paster.with { mut p => p.let_go() }
+        }
+        // Also for someone who may not press keys there: they are asked about files all the same.
+        if ev.kind == bd.native.KEY && seat.keeps_key(sock, swapped(ev.a, seat.swap.load(.Acquire)).to_u16(), ev.b != 0) { continue }
         if ev.kind == bd.native.MOVE {
             if !pointing && (shows || !seat.wants(bd.wire.ALLOW_MOUSE)) { continue }
             seq = seq.wrapping_add(1)
@@ -1652,6 +1806,16 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
             } else {
                 seat.on_menu(book, ev.a, ev.b)
             }
+        } else if ev.kind == bd.native.DROP {
+            if ev.a == bd.native.DROP_HOVERS {
+                let all = std.text.from_utf8_lossy(bd.native.payload(seat.side, ev))
+                seat.note(.Hovers(all.split("\0").filter { p => !p.is_empty() }))
+            } else if ev.a == bd.native.DROP_FALLS {
+                seq = seq.wrapping_add(1)
+                seat.note(.Falls { x: ev.c.to_u16(), y: ev.d.to_u16(), seq })
+            } else {
+                seat.note(.Leaves)
+            }
         } else if ev.kind == bd.native.SHOWN {
             let one = bd.stats.Shown { ts: ev.ts, decoded_us: ev.a, shown_us: ev.b }
             if measured { seat.shown.with { mut v => v.push(one) } }
@@ -1659,23 +1823,185 @@ priv fn control(seat: Seat, book: Book, sock: bd.link.Sockets, told: u32, decode
         } else if ev.kind == bd.native.DECODE_FAILED {
             seat.bad_picture.store(true, .Release)
         } else if ev.kind == bd.native.CLIPBOARD || ev.kind == bd.native.PICTURE {
-            if !seat.wants(bd.wire.ALLOW_CLIPBOARD) { continue }
-            // All at once: a key pressed after copying has to arrive after what was copied.
-            let copied = bd.picture.messages(ev.kind, bd.native.payload(seat.side, ev))
-            seat.on_link { mut l =>
-                for m in copied { l.tell(sock, m) }
+            // A Mac has the names of copied files there, too. Sent along they would take the place of the files over there.
+            if seat.wants(bd.wire.ALLOW_CLIPBOARD) && !(seat.may_paste() && bd.native.Drags.has_copied()) {
+                // All at once: a key pressed after copying has to arrive after what was copied.
+                let copied = bd.picture.messages(ev.kind, bd.native.payload(seat.side, ev))
+                seat.on_link { mut l =>
+                    for m in copied { l.tell(sock, m) }
+                }
             }
         } else if ev.kind == bd.native.KEY && !seat.wants(bd.wire.ALLOW_KEYBOARD) {
             continue
         } else if (ev.kind == bd.native.BUTTON || ev.kind == bd.native.WHEEL) && !seat.wants(bd.wire.ALLOW_MOUSE) {
             continue
         } else {
-            if ev.kind == bd.native.BUTTON { seq = seq.wrapping_add(1) }
-            if input_message(ev, seq, seat.swap.load(.Acquire)) is .Some(m) {
-                seat.on_link { mut l => l.tell(sock, m) }
+            if ev.kind == bd.native.BUTTON {
+                seq = seq.wrapping_add(1)
+                if ev.b != 0 {
+                    seat.say_copied(sock)
+                    seat.clicked()
+                }
             }
+            seat.passes_on(sock, ev, seq)
         }
     }
+}
+
+/// Between looks at whether files were copied here.
+priv const COPIED_US: u64 = 250_000
+
+/// Whether files that are copied here can be pasted there. Whoever keeps their clipboard to themselves does not mean to.
+priv fn Seat.may_paste(seat: Seat) -> bool { seat.wants(bd.wire.ALLOW_CLIPBOARD) && seat.face.with { f => f.allow & bd.wire.ALLOW_FILES != 0 } }
+
+/// Whether files that were copied there can be pasted here.
+priv fn Seat.may_fetch(seat: Seat) -> bool { seat.wants(bd.wire.ALLOW_CLIPBOARD) && seat.face.with { f => f.allow & bd.clerk.GETS == bd.clerk.GETS } }
+
+/// Whether there are files on the clipboard here, or not any more, if the other computer does not know. It does not hear which.
+fn Seat.news_copied(seat: Seat) -> Option<bd.paste.Word> needs { bd.native.Drags } {
+    let now: Option<u64> = if seat.may_paste() && bd.native.Drags.has_copied() { .Some(bd.native.Drags.clipboard()) } else { .None }
+    seat.paster.with { mut p => p.known.news(now) }
+}
+
+/// Tells it so.
+priv fn Seat.say_copied(seat: Seat, sock: bd.link.Sockets) needs { bd.native.System } {
+    if seat.news_copied() is .Some(w) { seat.on_link { mut l => l.tell(sock, w.said()) } }
+}
+
+/// The other computer wants the files of the copy here with this number. It gets them only if the person here can have pasted
+/// them, and still has them on a clipboard that they share. Whatever else they copied by now it does not get.
+priv fn Seat.hand_over(seat: Seat, sock: bd.link.Sockets, paste: u32, copied: u32) needs { bd.native.System } {
+    // Right after a lost connection that computer does not know yet, though it may ask.
+    seat.say_copied(sock)
+    if !seat.may_paste() || !seat.paster.with({ mut p => p.is_asked_for(bd.link.now_us(), paste, copied) }) { return }
+    let on = bd.native.Drags.clipboard()
+    let paths = if seat.paster.with({ p => p.known.has(copied, on) }) { bd.native.Drags.copied() } else { [] }
+    seat.note(.Pastes { paths: if bd.native.Drags.clipboard() == on { paths } else { [] }, paste })
+}
+
+/// A button went down over the picture. It may be on a menu over there that has a command for pasting.
+fn Seat.clicked(seat: Seat) needs { std.sys.Clock } { seat.paster.with { mut p => p.act(bd.link.now_us()) } }
+
+/// Looks at a key, as the other computer would see it. If it is about files that are pasted, it is not to be pressed there,
+/// and this is what to say instead.
+fn Seat.pastes(seat: Seat, key: bd.paste.Key) -> Option<Vec<bd.wire.Msg>> needs { bd.native.Drags, std.sys.Clock } {
+    let mac = seat.face.with { f => f.os == bd.wire.OS_MAC }
+    let files = seat.paster.with({ p => p.is_paste(key, mac) }) && seat.may_paste() && bd.native.Drags.has_copied()
+    // They may have been copied a moment ago, and it is those that are pasted.
+    let news: Option<bd.paste.Word> = if files { seat.news_copied() } else { .None }
+    match seat.paster.with({ mut p => p.press(bd.link.now_us(), key, files) }) {
+        .Passes => .None
+        .Stays => .Some([])
+        .Pastes => .Some(if news is .Some(w) { [w.said(), .Paste] } else { [.Paste] })
+    }
+}
+
+/// Says that instead of the key, and whether there was anything about it to keep from the other computer.
+priv fn Seat.keeps_key(seat: Seat, sock: bd.link.Sockets, hid: u16, down: bool) -> bool needs { bd.native.System } {
+    let .Some(instead) = seat.pastes(bd.paste.Key { hid, down }) else { return false }
+    seat.on_link { mut l =>
+        for m in instead { l.tell(sock, m) }
+    }
+    true
+}
+
+/// What the person here did over the picture is done there, too.
+priv fn Seat.passes_on(seat: Seat, sock: bd.link.Sockets, ev: bd.native.Event, seq: u32) needs { bd.native.System } {
+    let .Some(m) = input_message(ev, seq, seat.swap.load(.Acquire)) else { return }
+    seat.on_link { mut l => l.tell(sock, m) }
+}
+
+/// Between looks at the files that are on their way, and at whether there are any.
+priv const FILES_US: u64 = 2_000
+priv const NO_FILES_US: u64 = 30_000
+
+/// Sends the files that the person here drops on the picture or pastes. They have a lane of their own, so that no click waits
+/// until one of them has been read. What is not over when the connection is lost goes on with the next one of this visit.
+///
+/// It also says what `fetch` has to say about files that come from there, and has the clipboard here offer those.
+priv fn send_files(seat: Seat, book: Book, sock: bd.link.Sockets) needs { bd.native.System } {
+    let session = seat.link.with { l => if l.is_empty() { 0 } else { l[0].session } }
+    seat.courier.with { mut c => c.back() }
+    while !seat.over.load(.Acquire) {
+        let now = bd.link.now_us()
+        let news = seat.errands.with { mut e => std.mem.take(mut e) }
+        let takes = seat.face.with { f => f.allow & bd.wire.ALLOW_FILES != 0 }
+        // Nobody but this task takes the courier while there is a visit, and the files are read without the link.
+        let (said, chip, busy) = seat.courier.with { mut c =>
+            let said = c.step(now, move news, takes)
+            (move said, c.chip(now), c.is_busy())
+        }
+        for m in said { seat.on_link { mut l => l.tell(sock, m) } }
+        for m in book.hall.with({ mut h => h.take(session) }) { seat.on_link { mut l => l.tell(sock, m) } }
+        if !seat.may_fetch() {
+            seat.offer(.Barred)
+        } else if seat.copied.with({ mut c => c.take() }) is .Some(w) {
+            // Both have to go by the same.
+            seat.say_copied(sock)
+            let age = seat.paster.with { mut p => p.hear(w) }
+            seat.offer(.Copied(if age is .Older { 0 } else { w.number }))
+        } else { seat.offer(.Freed) }
+        while busy && seat.link.with({ l => l.any({ x => x.wants_bulk() }) }) {
+            let .Some(m) = seat.courier.with({ mut c => c.pour(now) }) else { break }
+            let raw = bd.wire.encode(m)
+            seat.on_link { mut l => l.bulk.push(raw) }
+        }
+        seat.on_link { mut l => l.flush_bulk(sock) }
+        seat.face.with { mut f => if f.files != chip { f.files = chip.clone() } }
+        let rests = !busy && seat.link.with({ l => l.all({ x => x.bulk.is_idle() }) })
+        std.tasks.sleep(std.time.nanos((if rests { NO_FILES_US } else { FILES_US }) * 1_000)) catch { _ => break }
+    }
+    seat.offer(.Lost)
+    seat.copied.with { mut c => c = .None }
+    // The rest came by way of this connection.
+    seat.errands.with { mut e => e.retain { n => n is .Stop(_) } }
+    let _ = book.hall.with { mut h => h.enter(seat.visit.load(.Acquire), .None) }
+    // Nobody looks after what this says until there is a connection again, so it says nothing that is true for a moment only.
+    let chip = seat.courier.with { mut c =>
+        c.pause(bd.link.now_us())
+        c.chip(bd.link.now_us())
+    }
+    seat.face.with { mut f => f.files = if chip is .Some(c) && c.goes { chip.clone() } else { .None } }
+}
+
+/// Does what a cue means for the clipboard here.
+priv fn Seat.offer(seat: Seat, cue: bd.paste.Cue) needs { bd.native.Drags } {
+    // There is nothing to look at then, and that is so most of the time.
+    if cue is .Barred | .Freed && seat.stand.with({ s => if cue is .Barred { !(s is .Stands { .. }) } else { !(s is .Withheld { .. }) } }) { return }
+    let (next, deed) = seat.stand.with { s => s.hear(cue, bd.native.Drags.clipboard()) }
+    let which: u64 = match deed {
+        .Nothing => 0
+        .Offer(number) => bd.native.Drags.offer(bd.native.FETCH, seat.visit.load(.Acquire), number)
+        .Withdraw => {
+            bd.native.Drags.withdraw()
+            bd.native.Drags.clipboard()
+        }
+    }
+    seat.stand.with { mut s => s = next.after(deed, which) }
+}
+
+/// The visit is over, and with it all that comes from there. The next one counts from the start.
+priv fn Seat.forget_visit(seat: Seat, book: Book) {
+    seat.paster.with { mut p => p = bd.paste.Paster {} }
+    let visit = seat.visit.swap(0, .AcqRel)
+    if visit != 0 { book.hall.with { mut h => h.leave(visit) } }
+}
+
+/// Takes in files that were copied on computers that someone here visits, and pasted here, until `Book.end`. One task for all
+/// visits: whatever is still to be said about such files outlives theirs.
+pub fn fetch(book: Book) needs { bd.native.Drags, std.sys.Fs, std.sys.Clock } {
+    let porter = bd.porter.Porter.fetching()
+    while !book.over.load(.Acquire) {
+        let fate = bd.native.Drags.next(bd.native.FETCH, porter.pause())
+        // Those who are here now are who they were after the last of these was left.
+        let (news, ways) = book.hall.with { mut h => (h.dock.take(), h.ways.clone()) }
+        let said = porter.step(bd.link.now_us(), fate, move news, ways)
+        // A connection that was lost in the meantime takes this with it, and the next one starts with what is still true.
+        book.hall.with { mut h =>
+            for (session, m) in said { if h.ways.any({ w => w.session == .Some(session) }) { h.out.push((session, m.clone())) } }
+        }
+    }
+    porter.close()
 }
 
 /// What a local key, click or turn of the wheel is called on the wire.

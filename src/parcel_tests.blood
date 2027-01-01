@@ -1,0 +1,418 @@
+namespace bd.parcel
+
+priv const EVENTS: [Event; 23] = [
+    .Dropped, .Withdrawn, .Spoiled, .Lost, .Back, .Gone, .Lifted, .Stuck, .Taken, .Spurned, .Fetched, .Picked, .Unwanted, .Accepted, .Declined, .Cancelled,
+    .Arrived, .Failed, .Barred, .Freed, .Denied, .Revoked, .Late,
+]
+
+/// Goes through all that and answers where it ends, with everything that was to be done.
+priv fn play(has_mouse: bool, events: [Event]) -> (State, Vec<Deed>) { play_from(start(has_mouse), events) }
+priv fn play_pasted(knows_where: bool, events: [Event]) -> (State, Vec<Deed>) { play_from(start_pasted(knows_where), events) }
+
+priv fn play_from(move first: Step, events: [Event]) -> (State, Vec<Deed>) {
+    let s = first.to
+    let deeds = move first.deeds
+    for e in events {
+        if next(s, e) is .Some(step) {
+            s = step.to
+            for d in step.deeds { deeds.push(d) }
+        }
+    }
+    (s, deeds)
+}
+
+test "with the mouse, files are pulled over the desktop and taken where they are let go" {
+    let (s, deeds) = play(true, [.Lifted, .Dropped, .Taken, .Arrived, .Fetched])
+    assert s == .Over(.Done) && deeds == [.Lift, .LetGo, .Fetch, .PutAway, .Tell]
+}
+
+test "without the mouse, the people here are asked" {
+    let (s, deeds) = play(false, [.Dropped, .Accepted, .Arrived, .Fetched])
+    assert s == .Over(.Done) && deeds == [.Ask, .Fetch, .PutAway, .Tell]
+    assert play(false, [.Dropped, .Declined]) == (.Over(.Declined), [.Ask, .Tell])
+    assert play(false, [.Dropped, .Late]) == (.Over(.Unanswered), [.Ask, .Tell])
+}
+
+test "pasted files go to the folder where that happened, and nobody has to let go of them" {
+    let (s, deeds) = play_pasted(true, [.Arrived, .Fetched])
+    assert s == .Over(.Done) && deeds == [.Fetch, .PutAway, .Tell]
+    // It also goes on for someone who is away for a moment, or loses the mouse, and not for someone who gave up.
+    assert play_pasted(true, [.Barred, .Lost, .Back]) == (.Arriving, [.Fetch, .Resume])
+    assert play_pasted(true, [.Withdrawn]) == (.Over(.Withdrawn), [.Fetch, .Undo, .PutAway])
+    // Where nobody knows of a folder, the people here are asked.
+    assert play_pasted(false, [.Accepted]) == (.Arriving, [.Ask, .Fetch]) && play_pasted(false, [.Declined]) == (.Over(.Declined), [.Ask, .Tell])
+}
+
+test "whoever is quicker than the system still gets there" {
+    assert play(true, [.Dropped, .Lifted, .Taken]) == (.Arriving, [.Lift, .LetGo, .Fetch])
+    // And where the system does not pull anything, the people here are asked after all.
+    for e in [Event.Stuck, .Late, .Barred] {
+        assert play(true, [.Dropped, e]) == (.Asking, [.Lift, .PutAway, .Ask])
+        assert play(true, [e, .Dropped]) == (.Asking, [.Lift, .PutAway, .Ask])
+    }
+}
+
+test "the mouse can be taken away and given back while files are in the hand" {
+    let (s, deeds) = play(true, [.Lifted, .Barred, .Freed, .Lifted, .Dropped])
+    assert s == .Landing && deeds == [.Lift, .PutAway, .Lift, .LetGo]
+    // Once they are let go, that is nothing to them.
+    assert play(true, [.Lifted, .Dropped, .Barred, .Taken, .Barred]).0 == .Arriving
+}
+
+test "files that nobody takes go nowhere" {
+    assert play(true, [.Lifted, .Dropped, .Spurned]) == (.Over(.Refused), [.Lift, .LetGo, .PutAway, .Tell])
+    assert play(true, [.Lifted, .Dropped, .Late]).0 == .Over(.Refused)
+    // Someone here pressed Escape, or let go of the mouse while the visitor did not.
+    assert play(true, [.Lifted, .Spurned]).0 == .Over(.Stopped)
+    assert play(true, [.Lifted, .Taken]) == (.Over(.Stopped), [.Lift, .PutAway, .Tell])
+    // What took them found that it cannot keep them.
+    assert play(true, [.Lifted, .Dropped, .Taken, .Arrived, .Spurned]) == (.Over(.Unwritten), [.Lift, .LetGo, .Fetch, .Undo, .PutAway, .Tell])
+    // What takes them asked someone, who wants to keep what is there. What it took before that stays.
+    assert play(true, [.Lifted, .Dropped, .Taken, .Unwanted]).0 == .Over(.Declined)
+    assert play(true, [.Lifted, .Dropped, .Taken, .Picked]) == (.Over(.Partly), [.Lift, .LetGo, .Fetch, .PutAway, .Tell])
+}
+
+test "what does not arrive as a whole is removed" {
+    for (e, why) in [
+        (Event.Cancelled, bd.wire.ParcelEnd.Stopped), (.Withdrawn, .Withdrawn), (.Gone, .Lost), (.Failed, .Unwritten),
+        (.Spoiled, .Unread), (.Denied, .Denied), (.Revoked, .Denied),
+    ] {
+        let (s, deeds) = play(false, [.Dropped, .Accepted, e])
+        assert s == .Over(why) && deeds.contains(.Undo)
+    }
+    assert !play(false, [.Dropped, .Accepted, .Fetched]).1.contains(.Undo)
+    // Whoever takes the permission away on the other computer knows of it.
+    assert play_pasted(true, [.Denied]).1.contains(.Tell) && !play_pasted(true, [.Revoked]).1.contains(.Tell)
+}
+
+test "a connection that is lost at the very end takes nothing away" {
+    assert play(false, [.Dropped, .Accepted, .Arrived, .Gone]).0 == .Settling
+    assert play(false, [.Dropped, .Accepted, .Arrived, .Gone, .Fetched]).0 == .Over(.Done)
+}
+
+test "a transfer waits for whoever lost the connection, and goes on where it was" {
+    assert play(false, [.Dropped, .Accepted, .Lost]) == (.Paused, [.Ask, .Fetch])
+    assert play(false, [.Dropped, .Accepted, .Lost, .Back, .Lost, .Back, .Arrived, .Fetched]) == (.Over(.Done), [.Ask, .Fetch, .Resume, .Resume, .PutAway, .Tell])
+    // They were back before anyone noticed.
+    assert play(false, [.Dropped, .Accepted, .Back]) == (.Arriving, [.Ask, .Fetch, .Resume])
+    // The last of it came just before, or whatever takes it does not wait.
+    assert play(false, [.Dropped, .Accepted, .Lost, .Arrived]).0 == .Settling
+    assert play(true, [.Lifted, .Dropped, .Taken, .Lost, .Taken]) == (.Paused, [.Lift, .LetGo, .Fetch, .Fetch])
+    // Nobody has to wait for them.
+    for (e, why) in [(Event.Cancelled, bd.wire.ParcelEnd.Stopped), (.Gone, .Lost), (.Denied, .Denied), (.Withdrawn, .Withdrawn)] {
+        let (s, deeds) = play(false, [.Dropped, .Accepted, .Lost, e])
+        assert s == .Over(why) && deeds.contains(.Undo)
+    }
+}
+
+test "what was let go lands without a connection, and what was in the hand is lost" {
+    assert play(true, [.Lifted, .Dropped, .Lost]).0 == .Landing && play(true, [.Dropped, .Lost, .Lifted]).0 == .Landing
+    assert play(false, [.Dropped, .Lost]).0 == .Asking && play(false, [.Dropped, .Lost, .Back]) == (.Asking, [.Ask, .Ask])
+    assert play(true, [.Lost]) == (.Over(.Lost), [.Lift, .PutAway]) && play(true, [.Lifted, .Lost]) == (.Over(.Lost), [.Lift, .PutAway])
+    assert play(false, [.Lost]).0 == .Over(.Lost)
+}
+
+test "several files can be taken one after the other" {
+    let (s, deeds) = play(true, [.Lifted, .Dropped, .Taken, .Arrived, .Taken, .Taken, .Arrived])
+    assert s == .Settling && deeds == [.Lift, .LetGo, .Fetch, .Fetch, .Fetch]
+}
+
+/// What is true of a parcel, whatever happened to it.
+@derive(Copy, Eq)
+priv struct Past {
+    state: State
+    /// The system pulls it or was asked to, and was not told to forget it.
+    lifted: bool = false
+    /// It was let go, or the people here said yes: without that, nothing may come.
+    agreed: bool = false
+    fetched: bool = false
+}
+
+test "whatever happens in whichever order, nothing is left behind and nothing comes unasked" {
+    let firsts: Vec<Step> = [start(true), start(false), start_pasted(true), start_pasted(false)]
+    for first in firsts {
+        // Pasting it into a folder says enough.
+        let all: Vec<Past> = [Past { state: first.to, lifted: first.deeds.contains(.Lift), agreed: first.to is .Arriving, fetched: first.deeds.contains(.Fetch) }]
+        let i: u64 = 0
+        while i < all.len() {
+            let was = all[i]
+            i += 1
+            for e in EVENTS {
+                let .Some(step) = next(was.state, e) else { continue }
+                let now = was
+                now.state = step.to
+                now.agreed = was.agreed || e == .Taken || e == .Accepted
+                for d in step.deeds {
+                    match d {
+                        .Lift => {
+                            assert !now.lifted
+                            now.lifted = true
+                        }
+                        .LetGo => assert now.lifted
+                        .PutAway => now.lifted = false
+                        .Fetch => {
+                            assert now.agreed
+                            now.fetched = true
+                        }
+                        // Nothing that was asked for before is still on its way then.
+                        .Resume => assert e == .Back && step.to == if was.state is .Paused { .Arriving } else { was.state }
+                        .Undo => assert now.fetched
+                        // Nobody is asked about something that is still being pulled.
+                        .Ask => assert !now.lifted && step.to == .Asking
+                        .Tell => assert step.to.is_over()
+                    }
+                }
+                if step.to is .Over(why) {
+                    assert !now.lifted
+                    assert (why is .Done | .Partly || !was.fetched) || step.deeds.contains(.Undo)
+                    assert step.deeds.contains(.Tell) != (why is .Withdrawn | .Unread | .Lost || e == .Revoked)
+                }
+                if step.to is .Arriving | .Paused | .Settling | .Over(.Done | .Partly) { assert now.agreed }
+                if !all.contains(now) { all.push(now) }
+            }
+        }
+        // It is over at some point, and then stays so.
+        for p in all {
+            if p.state.is_over() {
+                for e in EVENTS { assert next(p.state, e).is_none() }
+            } else {
+                assert next(p.state, .Cancelled).is_some() && next(p.state, .Withdrawn).is_some()
+                // Whoever says that they are back learns something, unless that was in vain.
+                let back = next(p.state, .Back)
+                assert back is .Some(x) && (x.to.is_over() || x.deeds.contains(.Resume) || x.deeds.contains(.Ask))
+            }
+        }
+        let pulled = all.any { p => p.state == .Held }
+        for s in [State.Held, .Lifting, .Early, .Carried, .Landing, .Asking, .Arriving, .Paused, .Settling] {
+            // What was pasted is never in anyone's hand.
+            let reached = s is .Arriving | .Paused | .Settling || s is .Asking && !(first.to is .Arriving)
+            assert all.any({ p => p.state == s }) == (pulled || reached)
+        }
+    }
+}
+
+test "every state in which the system or people are waited for ends by itself" {
+    for s in [State.Lifting, .Early, .Landing, .Asking] {
+        assert s.patience_us().is_some() && next(s, .Late).is_some()
+    }
+    // The host says how long it waits for someone who may be back: that is `Event.Gone`.
+    for s in [State.Held, .Carried, .Arriving, .Paused, .Settling, .Over(.Done)] {
+        assert s.patience_us().is_none() && next(s, .Late).is_none()
+    }
+}
+
+priv fn travel(turns: [Turn]) -> Trip {
+    let t = Trip.Hovering
+    for e in turns { t = follow(t, e) ?? t }
+    t
+}
+
+test "the visitor follows it to the end" {
+    assert travel([.Dropped]) == .Waiting && travel([.Dropped, .Asks]) == .Asked
+    assert travel([.Dropped, .Asks, .Wants]) == .Sending && travel([.Dropped, .Wants, .Passed]) == .Sent
+    assert travel([.Dropped, .Wants, .Passed, .Wants]) == .Sending
+    assert travel([.Dropped, .Wants, .Passed, .Ended(.Done)]) == .Over(.Done)
+    // Nobody asks for what is still in the hand, and nothing brings back what is over.
+    assert travel([.Wants]) == .Hovering && travel([.Asks]) == .Hovering
+    assert travel([.Withdrawn, .Dropped, .Wants]) == .Over(.Withdrawn)
+    // The owner of these files does not let them go any more.
+    let before: Vec<Vec<Turn>> = [[.Dropped], [.Dropped, .Wants], [.Dropped, .Lost]]
+    for turns in mut before {
+        turns.push(.Barred)
+        assert travel(turns) == .Over(.Denied)
+    }
+    assert Turn.Barred.is_news() && Turn.Withdrawn.is_news() && Turn.Unread.is_news() && !Turn.Ended(.Done).is_news() && !Turn.Lost.is_news()
+}
+
+test "for the visitor, too, everything but what is in the hand waits for the next connection" {
+    assert travel([.Lost]) == .Over(.Lost)
+    let before: Vec<Vec<Turn>> = [[.Dropped], [.Dropped, .Asks], [.Dropped, .Wants], [.Dropped, .Wants, .Passed], [.Dropped, .Wants, .Lost]]
+    for turns in mut before {
+        turns.push(.Lost)
+        assert travel(turns) == .Paused
+        // Not before the other computer has said how much is there.
+        turns.push(.Wants)
+        turns.push(.Passed)
+        assert travel(turns) == .Paused
+        turns.push(.Resumed)
+        assert travel(turns) == .Sending
+    }
+    assert travel([.Dropped, .Lost, .Asks]) == .Asked && travel([.Dropped, .Lost, .Withdrawn]) == .Over(.Withdrawn)
+    assert travel([.Dropped, .Lost, .Ended(.Lost)]) == .Over(.Lost) && travel([.Dropped, .Resumed]) == .Waiting
+}
+
+priv fn file(name: str, size: u64) -> bd.wire.Item { bd.wire.Item { name: name.clone(), size } }
+priv fn folder(name: str) -> bd.wire.Item { bd.wire.Item { name: name.clone(), kind: .Folder } }
+priv fn inside(up: u32, x: bd.wire.Item) -> bd.wire.Item { bd.wire.Item { name: x.name.clone(), up, kind: x.kind, size: x.size } }
+
+priv fn some() -> Vec<bd.wire.Item> {
+    [file("a.txt", 10), folder("Photos"), inside(2, file("1.jpg", 5)), inside(2, folder("Old")), inside(4, file("2.jpg", 0)), file("b", 7)]
+}
+
+test "only a list that makes sense is taken" {
+    assert is_sound(some()) && size_of(some()) == 22
+    assert count_from(some(), 0) == 1 && count_from(some(), 1) == 4 && count_from(some(), 5) == 1
+    let none: Vec<bd.wire.Item> = []
+    assert !is_sound(none)
+    assert !is_sound([file("", 1)]) && !is_sound([file("a", std.u64.MAX)])
+    assert !is_sound([bd.wire.Item { name: "f", kind: .Folder, size: 1 }])
+    // In itself, in one that comes later, in a file, or in a folder that was already left.
+    assert !is_sound([inside(1, folder("a"))]) && !is_sound([inside(2, file("a", 1)), folder("b")])
+    assert !is_sound([file("a", 1), inside(1, file("b", 1))])
+    assert !is_sound([folder("a"), file("b", 1), inside(1, file("c", 1))])
+    let deep: Vec<bd.wire.Item> = [folder("0")]
+    for i in 1..=DEPTH_MAX { deep.push(inside(i, folder("x"))) }
+    assert is_sound(deep)
+    deep.push(inside(DEPTH_MAX + 1, folder("x")))
+    assert !is_sound(deep)
+    let many: Vec<bd.wire.Item> = [file("a", 0) for _ in 0..bd.wire.PARCEL_MAX + 1]
+    assert !is_sound(many)
+}
+
+test "no name leads anywhere else, or looks like another one" {
+    for (name, mac, windows) in [
+        ("report.pdf", "report.pdf", "report.pdf"), ("Fotos für Åsa 🎉.zip", "Fotos für Åsa 🎉.zip", "Fotos für Åsa 🎉.zip"),
+        ("../../etc/passwd", ".._.._etc_passwd", ".._.._etc_passwd"), ("..\\x", "..\\x", ".._x"), ("..", "_", "_"), (".", "_", "_"),
+        ("", "_", "_"), ("  ", "_", "_"), ("a\nb\0c", "a_b_c", "a_b_c"), ("C:\\x", "C_\\x", "C__x"), ("what?.txt", "what?.txt", "what_.txt"),
+        ("a.txt:stream", "a.txt_stream", "a.txt_stream"), ("bill\u{202E}fdp.exe", "billfdp.exe", "billfdp.exe"), ("a. . ", "a. . ", "a"),
+        ("NUL", "NUL", "_NUL"), ("com1.txt", "com1.txt", "_com1.txt"), ("com.txt", "com.txt", "com.txt"), (".profile", ".profile", ".profile"),
+        ("COM²", "COM²", "_COM²"), ("lpt¹.log", "lpt¹.log", "_lpt¹.log"), ("com10", "com10", "com10"), ("nul .txt", "nul .txt", "_nul .txt"),
+        ("bill.txt.{3050f4d8-98b5-11cf-bb82-00aa00bdce0b}", "bill.txt.{3050f4d8-98b5-11cf-bb82-00aa00bdce0b}", "bill.txt_{3050f4d8-98b5-11cf-bb82-00aa00bdce0b}"),
+        // What nobody sees goes, but not what words, names and pictures are written with.
+        ("a\u{AD}b\u{61C}c\u{3164}.txt", "abc.txt", "abc.txt"), ("می\u{200C}خواهم", "می\u{200C}خواهم", "می\u{200C}خواهم"),
+        ("👩\u{200D}🚀", "👩\u{200D}🚀", "👩\u{200D}🚀"), ("葛\u{E0100}城", "葛\u{E0100}城", "葛\u{E0100}城"), ("\u{202E}\u{200B}", "_", "_"),
+    ] {
+        assert clean(name, false) == mac
+        assert clean(name, true) == windows
+    }
+    let long = clean("${"ü".repeat(300)}.jpeg", true)
+    assert long.len() <= NAME_MAX && long.ends_with("ü.jpeg")
+}
+
+test "whatever a name is made of, this computer can have a file of that name" {
+    // Every character that means something to one of the systems, and some that do not, in all orders that matter.
+    let parts: Vec<str> = ["", ".", "..", "/", "\\", ":", " ", "~", "con", "aux", "{", "}", "a", "ü", "\0", "\n", "\u{202E}", "*", "|", "COM", "1", "¹", "🎉"]
+    for windows in [false, true] {
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    let name = clean("$a$b$c", windows)
+                    assert !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\0") && !name.contains("\n")
+                    // It is one name, and stays that.
+                    assert last_name("/there/$name", windows) == name && clean(name, windows) == name
+                    if !windows { continue }
+                    assert !name.ends_with(".") && !name.ends_with(" ") && !name.contains(":") && !name.contains("\\") && !name.contains(".{")
+                    assert !is_device(name) && !is_device(numbered(name, 2, false))
+                }
+            }
+        }
+    }
+}
+
+test "the last part of a path is what comes after the last separator that this system has" {
+    assert last_name("/a/b", false) == "b" && last_name("/a/b/", false) == "b" && last_name("/", false) == "" && last_name("b", false) == "b"
+    assert last_name("/a/b\\c", false) == "b\\c" && last_name("C:\\a/b\\c", true) == "c" && last_name("D:\\", true) == "D:"
+}
+
+test "Windows pulls only what has a path that is short enough, and that is said before it tries" {
+    let half = "x".repeat(129)
+    let items = [folder(half), inside(1, file(half, 0))]
+    assert hangs_on_windows(items, names_for(items, true))
+    let longer = [folder(half), inside(1, file("${half}x", 0))]
+    assert !hangs_on_windows(longer, names_for(longer, true))
+    // Windows counts one like this as two.
+    let party = [file("🎉".repeat(60), 0), folder("🎉".repeat(60)), inside(2, file("🎉".repeat(60), 0)), inside(2, folder("🎉".repeat(59))), inside(4, file("ü".repeat(18), 0))]
+    assert hangs_on_windows([party[0].clone(), party[1].clone(), party[2].clone()], names_for(party, true)) && !hangs_on_windows(party, names_for(party, true))
+}
+
+test "no two in the same place have the same name" {
+    let items = [file("a.txt", 0), file("A.txt", 0), folder("a.txt"), inside(3, file("a.txt", 0)), file("a 2.txt", 0), file(".a", 0), file(".a", 0)]
+    assert names_for(items, false) == ["a.txt", "A 2.txt", "a.txt 3", "a.txt", "a 2 2.txt", ".a", ".a 2"]
+    let same: Vec<bd.wire.Item> = [file("x", 0) for _ in 0..bd.wire.PARCEL_MAX]
+    let names = names_for(same, true)
+    assert names[0] == "x" && names[9_999] == "x 10000"
+}
+
+test "only what was asked for comes, and exactly as much as was said" {
+    let items = some()
+    let o = Order {}
+    assert o.is_filled() && !o.take(items, 0, 1, false)
+    o.want(items, 5, 1)
+    o.want(items, 1, 4)
+    assert o.total == 12 && !o.is_filled()
+    assert !o.take(items, 0, 1, false) && !o.take(items, 5, 8, true)
+    assert o.take(items, 5, 3, false) && !o.take(items, 5, 3, true) && o.take(items, 5, 1, true)
+    assert o.take(items, 1, 0, true) && o.take(items, 2, 5, true) && o.take(items, 3, 0, true)
+    // Whoever sends nothing, over and over, keeps nobody busy.
+    assert !o.take(items, 4, 0, false) && o.take(items, 4, 0, true)
+    assert o.is_filled() && o.came == o.total
+}
+
+test "what is still to come is known at any time" {
+    let items = some()
+    let o = Order {}
+    let nothing: Vec<(u64, u64)> = []
+    assert o.rest() == (0, nothing)
+    o.want(items, 1, 4)
+    o.want(items, 5, 1)
+    assert o.rest() == (0, [(1, 4), (5, 1)])
+    assert o.take(items, 1, 0, true) && o.take(items, 2, 3, false)
+    assert o.rest() == (3, [(2, 3), (5, 1)])
+}
+
+test "the time that is left is known after a moment, and follows the speed" {
+    let p = Pace {}
+    let total: u64 = 100_000_000
+    p.look(0, 0)
+    p.look(500_000, 1_000_000)
+    assert p.left_s(total).is_none()
+    for i in 2..=20u64 { p.look(i * 500_000, i * 1_000_000) }
+    assert p.left_s(total) == .Some(40)
+    // Twice as fast from now on.
+    for i in 21..=40u64 { p.look(i * 500_000, 20_000_000 + (i - 20) * 2_000_000) }
+    assert p.left_s(total) == .Some(10)
+    // And then not at all.
+    for i in 41..=60u64 { p.look(i * 500_000, 60_000_000) }
+    assert p.left_s(total).is_none()
+}
+
+test "times and sizes read well" {
+    for (s, text) in [
+        (0u64, "1 s left"), (7, "7 s left"), (11, "15 s left"), (55, "55 s left"), (59, "60 s left"), (60, "1 min left"), (61, "2 min left"),
+        (3_600, "1 h left"), (5_400, "1 h 30 min left"), (200_000, "more than a day left"),
+    ] { assert left_text(s) == text }
+    for (bytes, text) in [
+        (0u64, "0 bytes"), (999, "999 bytes"), (1_000, "1 KB"), (1_449, "1.4 KB"), (14_900, "14 KB"), (80_000_000, "80 MB"),
+        (1_250_000_000, "1.2 GB"), (3_000_000_000_000, "3 TB"),
+    ] { assert size_text(bytes) == text }
+    assert share_text(12_345_678, 80_000_000) == "12 of 80 MB" && share_text(100, 1_400_000_000) == "0 of 1.4 GB"
+    assert permille(0, 0) == 1_000 && permille(0, 10) == 0 && permille(999_999, 1_000_000) == 999 && permille(7, 7) == 1_000
+}
+
+test "one goes by its name and several by their number" {
+    assert title([file("a.txt", 1)]) == "a.txt" && title([folder("Photos"), inside(1, file("a", 1))]) == "Photos"
+    assert title([file("a", 1), file("b", 1)]) == "2 files" && title(some()) == "3 items"
+}
+
+priv fn named(items: [bd.wire.Item]) -> Vec<str> { [x.name.clone() for x in items] }
+
+test "what hides here and what runs here is counted, and a program that is a folder is one" {
+    let two = [file("a.jpg", 1), file(".zshenv", 1), file("b", 1)]
+    assert hidden_text(two, named(two), false) == " · 1 hidden" && hidden_text(two, named(two), true) == ""
+    // Its name is the title.
+    let one = [file(".zshenv", 1)]
+    assert hidden_text(one, named(one), false) == ""
+    // What is in a folder shows once someone looks into it, as always.
+    let within = [folder("Code"), inside(1, file(".gitignore", 1)), file("b", 1)]
+    assert hidden_text(within, named(within), false) == ""
+
+    let setup = [folder("Setup.app"), inside(1, folder("Contents")), inside(2, bd.wire.Item { name: "Setup", kind: .Program, size: 1 })]
+    assert programs_text(setup, named(setup), false) == " · program"
+    let deep = [folder("Photos"), inside(1, file("1.jpg", 1)), inside(1, folder("Old")), inside(3, file("2.jpg.COMMAND", 1)), inside(3, bd.wire.Item { name: "run", kind: .Program })]
+    assert programs_text(deep, named(deep), false) == " · 2 programs" && programs_text(deep, named(deep), true) == ""
+    let mixed = [file("a.jpg", 1), file("Setup.Exe", 1)]
+    assert programs_text(mixed, named(mixed), true) == " · 1 program" && programs_text(mixed, named(mixed), false) == ""
+    // On a network drive all of them may have that mark.
+    let marked = [bd.wire.Item { name: "1.jpg", kind: .Program, size: 1 }]
+    assert programs_text(marked, named(marked), false) == "" && programs_text(some(), named(some()), false) == ""
+}

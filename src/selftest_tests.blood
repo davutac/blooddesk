@@ -8,7 +8,7 @@ test "delays are summed up in milliseconds" {
 
 @tag("video")
 test "every codec that this computer has carries a picture" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere, ui.WindowHost } {
         let both = bd.native.Native.encoders() & bd.native.Native.decoders()
         for codec in [bd.wire.CODEC_AV1, bd.wire.CODEC_HEVC, bd.wire.CODEC_H264, bd.wire.CODEC_H264_LARGE] {
             if both & codec == 0 { continue }
@@ -21,7 +21,7 @@ test "every codec that this computer has carries a picture" {
 
 @tag("video")
 test "without a graphics chip for it the processor carries a picture" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere, ui.WindowHost } {
         // Encoding, decoding, and both.
         for what in 1..4u32 {
             // Not on a Mac.

@@ -284,6 +284,7 @@ static DWORD WINAPI obey(void *unused) {
     (void)unused;
     HDESK desk = NULL;
     BdEvent e;
+    BOOL carries = FALSE;
     for (;;) {
         int got = pass(master, &e, sizeof e, FALSE, bd_help_wait());
         if (got < 0 || (got && e.len)) break;
@@ -293,10 +294,12 @@ static DWORD WINAPI obey(void *unused) {
             continue;
         }
         bd_follow(&desk);
+        if (e.kind == HELP_CARRY) carries = e.a != 0;
         if (e.kind == HELP_DO) bd_help_do(&e);
         else bd_act(&e);
     }
     bd_act(&(BdEvent){.kind = HELP_RELEASE, .a = 3});
+    if (carries) bd_act(&(BdEvent){.kind = HELP_CARRY});
     return 0;
 }
 

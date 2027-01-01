@@ -6,6 +6,10 @@
 // In view_win.c: one of BD_WINDOWS, if it is there.
 HWND bd_window_at(uint32_t window);
 
+// In notice_win.c.
+BOOL bd_desktop_shows(void);        // and not the lock screen, the sign-in screen or a prompt for an administrator
+void bd_notice_room(double points); // how high the cards under the pills are. Any thread
+
 typedef struct {
     HDC dc;
     HBITMAP bitmap;

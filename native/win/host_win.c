@@ -1835,6 +1835,8 @@ static RECT target; // the shared display
 static BYTE keys_down[256];
 static uint32_t buttons_down;
 static int wheel_x, wheel_y; // what is left over, in tenths of a point
+static enum { FREE, HERE, THERE } carries; // files hang from the left button, which was pressed from here, or by the helper
+static ULONGLONG rests_until; // the pointer stays where they were let go
 
 static void aim(RECT at) {
     AcquireSRWLockExclusive(&input_lock);
@@ -1891,13 +1893,31 @@ int bd_shared_place(int32_t x, int32_t y, POINT *at, RECT *screen) {
     return ok;
 }
 
-static void move_to(int px, int py) {
+static BOOL way_to(int px, int py, INPUT *in) {
     int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (w < 2 || h < 2) return;
+    if (w < 2 || h < 2) return FALSE;
     // The middle of the pixel, so that rounding cannot end up next to it.
-    INPUT in = {.type = INPUT_MOUSE, .mi = {.dx = (LONG)(((int64_t)(px - left) * 2 + 1) * 32768 / w), .dy = (LONG)(((int64_t)(py - top) * 2 + 1) * 32768 / h), .dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK}};
-    SendInput(1, &in, sizeof in);
+    *in = (INPUT){.type = INPUT_MOUSE, .mi = {.dx = (LONG)(((int64_t)(px - left) * 2 + 1) * 32768 / w), .dy = (LONG)(((int64_t)(py - top) * 2 + 1) * 32768 / h), .dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK}};
+    return TRUE;
+}
+
+static void move_to(int px, int py) {
+    INPUT in;
+    if (way_to(px, py, &in)) SendInput(1, &in, sizeof in);
+}
+
+// Presses the left button there, or lets go of it, `there` or where the pointer is. `buttons_down` knows nothing of this,
+// so nothing else lets go of it.
+static void hang(BOOL on, BOOL there, int px, int py) {
+    static BOOL swapped;
+    INPUT in[2] = {0};
+    if (on) swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    // Both in one go, or the pointer could move on in between, and hit something else.
+    int moves = there && way_to(px, py, &in[0]);
+    if (on && !moves) return;
+    in[moves].type = INPUT_MOUSE, in[moves].mi.dwFlags = swapped ? (on ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP) : on ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    SendInput((UINT)moves + 1, in, sizeof in[0]);
 }
 
 static void let_go(uint32_t what) {
@@ -1914,6 +1934,7 @@ static void act(const BdEvent *e) {
     if (e->kind == BD_MOVE || e->kind == BD_BUTTON) move_to((int)e->c, (int)e->d);
     if (e->kind == BD_BUTTON) press_button(e->a, e->b != 0);
     if (e->kind == HELP_RELEASE) let_go(e->a);
+    if (e->kind == HELP_CARRY) hang(e->a != 0, e->b != 0, (int)e->c, (int)e->d);
     if (e->kind == HELP_WAKE) wake_screen();
     if (e->kind == BD_WHEEL) {
         // A notch is 120 here and 48 points on the way.
@@ -1935,16 +1956,18 @@ void bd_act(const BdEvent *e) {
 
 void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
     if (synthetic) return;
-    BdEvent e = {.kind = kind, .a = (uint32_t)a, .b = (uint32_t)b};
     AcquireSRWLockExclusive(&input_lock);
-    BOOL ok = TRUE;
+    // While files hang from that button, only bd_carry lets go of it. The pointer still goes where the visitor means.
+    if (carries && kind == BD_BUTTON && !a) kind = BD_MOVE;
+    BdEvent e = {.kind = kind, .a = (uint32_t)a, .b = (uint32_t)b};
+    BOOL ok = kind != BD_MOVE || GetTickCount64() >= rests_until;
     if (kind == BD_MOVE || kind == BD_BUTTON) {
         POINT p = place_of(c, d);
         e.c = (uint32_t)p.x, e.d = (uint32_t)p.y;
-        ok = target.right > target.left;
+        ok = ok && target.right > target.left;
     }
     // The helper reaches every window. A button that was pressed from here is let go from here, though.
-    if (ok && (buttons_down || !bd_helper_ask(e))) act(&e);
+    if (ok && (buttons_down || carries == HERE || !bd_helper_ask(e))) act(&e);
     ReleaseSRWLockExclusive(&input_lock);
 }
 
@@ -1953,6 +1976,33 @@ void bd_input_release(uint32_t what) {
     bd_helper_ask((BdEvent){.kind = HELP_RELEASE, .a = what});
     let_go(what);
     ReleaseSRWLockExclusive(&input_lock);
+}
+
+static void put_down(void) { bd_carry(0, NULL); }
+
+int bd_carry(int on, const POINT *at) {
+    static BOOL promised;
+    AcquireSRWLockExclusive(&input_lock);
+    BOOL ok = on ? at && !carries && !synthetic : carries != FREE;
+    if (ok && on) {
+        // Whoever sits here could not even click any more if this program ended before it let go.
+        if (!promised) promised = !atexit(put_down);
+        // What the visitor holds would be let go later on, and the files with it.
+        bd_helper_ask((BdEvent){.kind = HELP_RELEASE, .a = 1});
+        let_go(1);
+    }
+    if (ok) {
+        // This goes the same way as the moves before it. On another one it could overtake them, and the files would end
+        // up where the pointer was a moment ago.
+        BdEvent e = {.kind = HELP_CARRY, .a = on != 0, .b = at != NULL, .c = at ? (uint32_t)at->x : 0, .d = at ? (uint32_t)at->y : 0};
+        BOOL there = carries != HERE && bd_helper_ask(e);
+        if (!there) act(&e);
+        carries = !on ? FREE : there ? THERE : HERE;
+        // Windows looks where the pointer is only after it has heard of the button.
+        if (!on) rests_until = GetTickCount64() + 120;
+    }
+    ReleaseSRWLockExclusive(&input_lock);
+    return ok;
 }
 
 // ---------------------------------------------------------------- the helper's eyes

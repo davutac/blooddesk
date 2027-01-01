@@ -23,7 +23,7 @@ BLOODDESK_HOME, when set, is where settings are kept.
 """
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Online, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Online, ui.WindowHost } {
         let args = std.os.args()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
         if verb == "" {
@@ -98,6 +98,7 @@ priv fn window(move start: bd.app.Start) -> u8 needs { bd.native.System, std.sys
     let config = open_host_config(home) catch { _ => return say("cannot write to $home") }
     let desk = bd.host.Desk.new(move config, bd.host.computer_name(), bd.shell.Program.here())
     defer desk.close()
+    desk.place_cards()
     start.home = .Some(home)
     start.person = bd.host.user_name()
     start.host.gives_way = true
@@ -115,6 +116,7 @@ priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std
     if bd.config.bytes32(config.seed).is_none() { return 1 }
     let desk = bd.host.Desk.new(move config, bd.host.computer_name(), bd.shell.Program.here())
     defer desk.close()
+    desk.place_cards()
     let round: u64 = 0
     scope {
         let served = fork {
@@ -130,7 +132,10 @@ priv fn background(args: [str]) -> u8 needs { bd.native.System, std.sys.Dns, std
         loop {
             bd.native.Native.stay_hidden(200)
             round += 1
-            if desk.saved.swap(false, .AcqRel) { desk.read_again(home) }
+            if desk.saved.swap(false, .AcqRel) {
+                desk.read_again(home)
+                desk.place_cards()
+            }
             let sign = desk.status.with { st => bd.tray.sign(st, desk.config.with { c => c.sharing }) }
             let picked = bd.native.Native.tray(sign.state, sign.words, sign.visits, sign.names, home)
             if picked == bd.native.TRAY_FLIPPED { desk.flip_sharing(home) } else if picked > 0 { desk.dismiss(picked.to_u32()) }
@@ -194,6 +199,7 @@ priv fn host() -> u8 needs { bd.native.System, std.sys.Dns, std.sys.Env, std.sys
     let config = open_host_config(bd.config.folder()) catch { _ => return say("cannot write to ${bd.config.folder()}") }
     let desk = bd.host.Desk.new(move config, bd.host.computer_name(), bd.shell.Program.here())
     defer desk.close()
+    desk.place_cards()
     let failed = false
     scope {
         let served = fork {

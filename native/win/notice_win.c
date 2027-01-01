@@ -21,9 +21,10 @@ typedef struct {
 static Pill all[BD_NOTICE_MAX]; // the oldest first. Only the thread uses these
 static int count;
 
-static SRWLOCK lock = SRWLOCK_INIT; // guards the line
+static SRWLOCK lock = SRWLOCK_INIT; // guards the line, and the room
 static BdNewsLine line;
-static HANDLE wake; // something was added to it
+static double room; // for the cards below them
+static HANDLE wake; // something was added to the line, or the room is another one
 
 // ---------------------------------------------------------------- the picture
 
@@ -66,8 +67,8 @@ static BOOL draw_text(Pill *p, const BdNews *n) {
 }
 
 // Shows it as it is now. Answers what bd_notice_step does.
-static int move_on(Pill *p, double now, int newer, BOOL crowded) {
-    int calm = bd_is_calm(), how = bd_notice_step(&p->time, now, newer, crowded, calm);
+static int move_on(Pill *p, double now, int newer, double above, BOOL crowded) {
+    int calm = bd_is_calm(), how = bd_notice_step(&p->time, now, newer, above, crowded, calm);
     BOOL rests = bd_notice_rests(&p->time, now);
     BdNoticeLook l = bd_notice_now(&p->time, now, calm);
     if (!rests || !p->rests) bd_notice_paint(p->canvas.bits, p->canvas.w, p->canvas.h, p->k, &p->text, l);
@@ -78,9 +79,8 @@ static int move_on(Pill *p, double now, int newer, BOOL crowded) {
 
 // ---------------------------------------------------------------- the stack
 
-// Whether the desktop is on the screen. The lock screen, the sign-in screen and prompts for an administrator
-// cover it.
-static BOOL is_seen(void) {
+// The lock screen, the sign-in screen and prompts for an administrator cover the desktop.
+BOOL bd_desktop_shows(void) {
     WCHAR name[64] = {0};
     HDESK d = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
     if (!d) return FALSE;
@@ -121,6 +121,13 @@ static int waiting(void) {
     return n;
 }
 
+static double room_now(void) {
+    AcquireSRWLockShared(&lock);
+    double r = room;
+    ReleaseSRWLockShared(&lock);
+    return r;
+}
+
 static void drop(Pill *p) {
     if (p->window) DestroyWindow(p->window);
     drop_canvas(&p->canvas);
@@ -141,7 +148,7 @@ static void add_next(double now) {
     UINT x_dpi = 96, y_dpi = 96;
     if (!GetMonitorInfoW(on, &about)) return;
     GetDpiForMonitor(on, MDT_EFFECTIVE_DPI, &x_dpi, &y_dpi);
-    Pill p = {.k = x_dpi / 96.0, .time = {.came = now, .at = now}};
+    Pill p = {.k = x_dpi / 96.0, .time = {.came = now, .at = now, .up = room_now()}};
     if (draw_text(&p, &n) && open_canvas(&p.canvas, bd_notice_wide(&p.text), bd_notice_high(), p.k)) {
         p.left = (about.rcWork.left + about.rcWork.right - p.canvas.w) / 2;
         p.top = about.rcWork.bottom - (int)lround((BD_NOTICE_LOW - BD_NOTICE_BELOW) * p.k) - p.canvas.h;
@@ -161,17 +168,17 @@ static DWORD WINAPI run(void *unused) {
     WNDCLASSW c = {.lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"BloodDeskNotice"};
     RegisterClassW(&c);
     for (;;) {
-        double t = now(), next = INFINITY;
+        double t = now(), next = INFINITY, above = room_now();
         BOOL moves = FALSE, hidden = FALSE;
         if (waiting() && bd_notice_may_come(count, count ? all[count - 1].time.came : 0, t)) {
-            hidden = !is_seen();
+            hidden = !bd_desktop_shows();
             if (!hidden) add_next(t);
         }
         int more = waiting();
         BOOL crowded = more && count == BD_NOTICE_MAX;
         for (int i = 0; i < count;) {
             BOOL first = crowded && !i;
-            int how = move_on(&all[i], t, count - 1 - i, first);
+            int how = move_on(&all[i], t, count - 1 - i, above, first);
             if (!how) {
                 drop(&all[i]);
                 memmove(&all[i], &all[i + 1], (size_t)(--count - i) * sizeof *all);
@@ -201,8 +208,16 @@ void bd_notice(uint32_t who, uint32_t came, const uint8_t *name, size_t name_len
     BdNews n = bd_news_of(who, came, name, name_len, words, words_len);
     AcquireSRWLockExclusive(&lock);
     bd_news_add(&line, &n);
-    ReleaseSRWLockExclusive(&lock);
     if (!wake) wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ReleaseSRWLockExclusive(&lock);
     if (wake && !thread) thread = CreateThread(NULL, 0, run, NULL, 0, NULL);
     if (wake) SetEvent(wake);
+}
+
+void bd_notice_room(double points) {
+    AcquireSRWLockExclusive(&lock);
+    room = fmax(0, fmin(points, BD_NOTICE_ROOM));
+    // Without it there are no pills yet that could make room.
+    if (wake) SetEvent(wake);
+    ReleaseSRWLockExclusive(&lock);
 }

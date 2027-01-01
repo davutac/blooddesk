@@ -1,0 +1,125 @@
+/// What becomes of files that someone else touches while they arrive, or before they are taken back.
+namespace bd.unpack
+
+priv fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "?" } }
+
+priv fn things() -> Vec<bd.wire.Item> {
+    [bd.wire.Item { name: "a.txt", size: 5 }, bd.wire.Item { name: "Photos", kind: .Folder }, bd.wire.Item { name: "1.jpg", up: 2, size: 3 }]
+}
+
+/// All of them on their way to `/desk`.
+priv fn begin() -> Unpack needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/desk")?
+    let u = Unpack.new(things(), false)
+    u.place(0, "/desk/a.txt")
+    u.place(1, "/desk/Photos")
+    u
+}
+
+test "what someone changed after it arrived is not taken back with the rest" {
+    provide { std.sys.MemFs } {
+        let u = begin()?
+        let _ = u.put(things(), 0, std.bytes.of_str("hello"), true)?
+        let _ = u.put(things(), 1, [], true)?
+        let _ = u.put(things(), 2, std.bytes.of_str("one"), true)?
+        std.sys.write_text("/desk/a.txt", "hello, and my notes")?
+        u.undo()
+        assert text("/desk/a.txt") == "hello, and my notes" && !std.sys.Fs.exists("/desk/Photos")?
+    }
+}
+
+test "another file under the same name is not taken back either" {
+    provide { std.sys.MemFs } {
+        let u = begin()?
+        let _ = u.put(things(), 0, std.bytes.of_str("hello"), true)?
+        std.sys.write_text("/desk/new", "HELLO")?
+        std.sys.Fs.rename("/desk/new", "/desk/a.txt")?
+        u.undo()
+        assert text("/desk/a.txt") == "HELLO"
+    }
+}
+
+test "nothing goes into a file that someone changed halfway, and it stays as they left it" {
+    provide { std.sys.MemFs } {
+        let u = begin()?
+        let large = [bd.wire.Item { name: "a.txt", size: 2 * WRITE }]
+        let half: Vec<u8> = Vec.filled(WRITE, 'x')
+        let _ = u.put(large, 0, half, false)?
+        std.sys.write_text("/desk/a.txt", "mine")?
+        assert (try u.put(large, 0, half, true)).is_err()
+        u.undo()
+        assert text("/desk/a.txt") == "mine"
+    }
+}
+
+test "half of a file is taken back, and so is one that nothing came of" {
+    provide { std.sys.MemFs } {
+        let large = [bd.wire.Item { name: "a.txt", size: 2 * WRITE }]
+        for some in [0u64, 7, WRITE] {
+            let u = begin()?
+            let piece: Vec<u8> = Vec.filled(some, 'x')
+            let _ = u.put(large, 0, piece, false)?
+            assert std.sys.Fs.exists("/desk/a.txt")?
+            u.undo()
+            assert !std.sys.Fs.exists("/desk/a.txt")?
+        }
+    }
+}
+
+test "a link in place of a folder that was made leads nothing anywhere else" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("bd-unpack")?
+        defer { std.r#test.TempDir.close_quiet(move root) }
+        let at = root.path().clone()
+        // Windows lets only some make a link.
+        if std.os.target() is .Windows { return }
+        for f in ["$at/shared", "$at/private"] { std.sys.Fs.make_dir_all(f)? }
+        let u = Unpack.new(things(), false)
+        u.place(0, "$at/shared/a.txt")
+        u.place(1, "$at/shared/Photos")
+        let _ = u.put(things(), 1, [], true)?
+        // Someone else who may write there.
+        std.sys.Fs.rename("$at/shared/Photos", "$at/shared/gone")?
+        let c = std.sys.command("/bin/ln")
+        c.args = ["-s", "$at/private", "$at/shared/Photos"]
+        let _ = std.sys.Process.run_status(c)?
+        assert (try u.put(things(), 2, std.bytes.of_str("one"), true)).is_err()
+        assert std.sys.Fs.list("$at/private")?.is_empty()
+    }
+}
+
+/// What the system has noted about where a file is from. Nothing if that is from here.
+priv fn origin(path: str) -> str needs { std.sys.Process } {
+    let windows = std.os.target() is .Windows
+    // Blood opens nothing with a second colon in its name, which is where Windows keeps this.
+    let c = std.sys.command(if windows { "cmd.exe" } else { "/usr/bin/xattr" })
+    c.args = if windows { ["/d", "/c", "more", "<", "$path:Zone.Identifier"] } else { ["-p", "com.apple.quarantine", path.clone()] }
+    let done = std.sys.Process.run_status(c) catch { _ => return "" }
+    done.stdout
+}
+
+test "what the system notes about a file before there is anything in it stays, and nobody takes that for a change" {
+    provide { std.sys.Host, bd.native.Native } {
+        let root = std.r#test.TempDir.with_prefix("bd-unpack")?
+        defer { std.r#test.TempDir.close_quiet(move root) }
+        let at = root.path().clone()
+        let items = [bd.wire.Item { name: "Install", kind: .Program, size: WRITE + 2 }]
+        for all in [true, false] {
+            let u = Unpack.new(items, std.os.target() is .Windows)
+            u.place(0, std.path.join(at, "Install"))
+            let .Some(path) = u.begin(items, 0)? else { assert false; return }
+            assert origin(path) == "" && u.begin(items, 0)? == .None
+            bd.native.Native.mark_foreign(path)
+            let mark = origin(path)
+            assert !mark.is_empty()
+            let _ = u.put(items, 0, Vec.filled<u8>(WRITE, 35), false)?
+            assert origin(path) == mark && std.sys.Fs.stat(path)?.len == WRITE
+            if all {
+                assert u.put(items, 0, [35, 35], true)? == .Some(path.clone())
+                assert origin(path) == mark && std.sys.Fs.stat(path)?.len == WRITE + 2
+            }
+            u.undo()
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}

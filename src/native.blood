@@ -11,6 +11,14 @@ pub const WINDOWS: u32 = 16
 /// Enable clipboard sharing without offering whatever was there when the visit started.
 pub const CLIP_CHANGES_ONLY: u32 = 2
 pub const SOUND: u32 = 9
+/// The side that hears what becomes of the files that visitors drop here or take from here, and the one that hears that of
+/// files from computers that someone here visits. This program can be on both ends at once.
+pub const FILES: u32 = 10
+pub const FETCH: u32 = 11
+/// Every parcel in this program has another number, and its highest bit says which of the two hears of it. Files that go to
+/// visitors have the next one, so that `FILES` can tell those apart.
+pub const FETCHED: u32 = 0x8000_0000
+pub const LEAVING: u32 = 0x4000_0000
 
 // Events the host side raises.
 pub const VIDEO: u32 = 1
@@ -22,6 +30,38 @@ pub const CAPTURE_LOST: u32 = 6
 pub const AWAY: u32 = 7
 /// Like CLIPBOARD, from both sides.
 pub const PICTURE: u32 = 8
+/// Something happened to files that are on their way, as `PARCEL_*`. On the side `FILES` or `FETCH`.
+pub const PARCEL: u32 = 9
+/// The system pulls them now, or cannot. Something takes them: one after the other, each for its own path, or all of
+/// them, without a path. Nothing takes them. Whatever took them has all that it wanted, and `item` is how many it left
+/// out, of those that have something in them.
+pub const PARCEL_LIFTED: u32 = 1
+pub const PARCEL_STUCK: u32 = 2
+pub const PARCEL_TAKEN: u32 = 3
+pub const PARCEL_SPURNED: u32 = 4
+pub const PARCEL_FETCHED: u32 = 5
+/// What people here click on their card. The first one comes with a folder.
+pub const PARCEL_ACCEPTED: u32 = 6
+pub const PARCEL_DECLINED: u32 = 7
+pub const PARCEL_CANCELLED: u32 = 8
+/// No parcel yet: what stands in for files of the other computer was pasted into this folder. In place of the parcel comes
+/// whose they are.
+pub const PARCEL_LANDED: u32 = 9
+/// What the card is about.
+pub const CARD_GONE: u32 = 0
+pub const CARD_ASKS: u32 = 1
+pub const CARD_ARRIVES: u32 = 2
+pub const CARD_DONE: u32 = 3
+pub const CARD_FAILED: u32 = 4
+/// The visitor lost the connection, and may be back in a moment.
+pub const CARD_PAUSED: u32 = 5
+/// Where the cards are on the screen, row by row.
+pub const CARDS_TOP_LEFT: u32 = 0
+pub const CARDS_TOP: u32 = 1
+pub const CARDS_TOP_RIGHT: u32 = 2
+pub const CARDS_BOTTOM_LEFT: u32 = 3
+pub const CARDS_BOTTOM: u32 = 4
+pub const CARDS_BOTTOM_RIGHT: u32 = 5
 // Events the viewer side raises.
 pub const KEY: u32 = 20
 pub const BUTTON: u32 = 21
@@ -29,6 +69,11 @@ pub const MOVE: u32 = 22
 pub const WHEEL: u32 = 23
 /// A character to type, whatever keys the keyboard there has for it. Only for `Native.input`.
 pub const TYPED: u32 = 29
+/// Files from this computer appear over the picture, with their paths, are let go there, or leave it.
+pub const DROP: u32 = 30
+pub const DROP_HOVERS: u32 = 1
+pub const DROP_FALLS: u32 = 2
+pub const DROP_LEAVES: u32 = 3
 pub const BLUR: u32 = 24
 /// A choice from the options: one of `MENU_*`, and its value.
 pub const MENU: u32 = 25
@@ -289,6 +334,19 @@ pub shareable extern service Native {
     fn clipboard_text(mut out: [u8]) -> u32 = "bd_clipboard_text";
     fn clipboard_revision() -> u64 = "bd_clipboard_revision";
     fn clipboard_private(revision: u64, text: [u8]) -> u32 = "bd_clipboard_private";
+    /// Whether files are what was copied here last, and not something that stands in for some. Looks at none of them.
+    fn clipboard_has_files() -> u32 = "bd_clipboard_has_files";
+    /// Their paths, each with a zero after it. Answers how long that is. If that is more than there is room for, `out` stays
+    /// as it was. Only for someone who wants them pasted: macOS may tell them that this program looks.
+    fn clipboard_files(mut out: [u8]) -> u32 = "bd_clipboard_files";
+    /// Puts something on the clipboard that stands in for files that were copied on the computer of `whose`, so that they can
+    /// be pasted here like any others. Where that happens comes as LANDED on `side`, which is FILES or FETCH, with `whose` and
+    /// `which` of their copies it was. Answers which clipboard that is, or 0.
+    fn clipboard_offer(side: u32, whose: u32, which: u32) -> u64 = "bd_clipboard_offer";
+    /// Takes it away again, unless something else was copied since.
+    fn clipboard_withdraw() = "bd_clipboard_withdraw";
+    /// The program in front is the one that pastes files into folders.
+    fn files_in_front() -> u32 = "bd_files_in_front";
     fn capture_start(c: Capture) -> i32 = "bd_capture_start";
     fn capture_stop() = "bd_capture_stop";
     fn key_frame() = "bd_key_frame";
@@ -308,6 +366,29 @@ pub shareable extern service Native {
     /// Says at the bottom of the screen that the visitor `who` came, or left: their `name`, then `words`. Waits
     /// for nothing, but shows it only once the desktop is there to see.
     fn notice(who: u32, came: u32, name: [u8], words: [u8]) = "bd_notice";
+    /// Pulls files of a visitor over the desktop from where the pointer is, as if someone had picked them up here. What becomes of
+    /// them comes as `PARCEL`. `list` has a line for each, in the order of their numbers: F, D for a folder or P for a
+    /// program, the size, and the name. Those inside of a folder have its name and a / before theirs.
+    fn parcel_lift(parcel: u32, list: [u8]) = "bd_parcel_lift";
+    /// Lets go of them there, in 65535ths of the shared display, wherever the pointer went in the meantime.
+    fn parcel_drop(parcel: u32, x: u32, y: u32) = "bd_parcel_drop";
+    /// Forgets them, wherever they are. Nothing gets them, or the rest of them.
+    fn parcel_abort(parcel: u32) = "bd_parcel_abort";
+    /// On Windows: the next piece of one of them, for whatever took them. 0: there is no room for it right now.
+    fn parcel_put(parcel: u32, item: u32, data: [u8], last: u32) -> i32 = "bd_parcel_put";
+    /// On macOS: one of them is where it was taken to, or never will be.
+    fn parcel_done(parcel: u32, item: u32, ok: u32) = "bd_parcel_done";
+    /// The card at an edge of the screen that says how it goes, one of `CARD_*`. `text` has a line for what it is,
+    /// one for how it goes, and one for each button. `share` is of 1000.
+    fn parcel_card(parcel: u32, what: u32, share: u32, text: [u8]) = "bd_parcel_card";
+    /// Where those cards are, one of `CARDS_*`. Those that are there already slide to it.
+    fn cards_at(place: u32) = "bd_cards_at";
+    /// The folder where people look for what came from elsewhere. 0: the system does not say.
+    fn downloads(mut buf: [u8]) -> u32 = "bd_downloads";
+    /// The same text with every letter and its accents in one. 0: it has none that are apart, or that cannot be done.
+    fn compose(text: [u8], mut out: [u8]) -> u32 = "bd_compose";
+    /// The system should take care before it runs this file, which came from another computer.
+    fn mark_foreign(path: [u8]) = "bd_mark_foreign";
     fn sizes(display: u32, mut out: [Display]) -> u32 = "bd_sizes";
     fn resize(display: u32, w: u32, h: u32) -> i32 = "bd_resize";
     fn resize_undo() = "bd_resize_undo";
@@ -449,9 +530,89 @@ pub layer LocalHands: Hands needs { Native } {
     fn mouse_idle() -> u32 { Native.mouse_idle() }
 }
 
+/// The paths of all files that anyone copies at once are shorter than this together.
+priv const COPIED_MAX: u64 = 67_108_864
+
+/// What happened to files on their way, as `PARCEL_*`.
+@derive(Eq, Show)
+pub struct Fate {
+    pub parcel: u32
+    pub what: u32
+    pub item: u32 = 0
+    pub path: str = ""
+}
+
+/// What this computer does with such files. Tests can substitute one that pulls nothing over anyone's desktop. Much of it
+/// as in `Native`.
+pub shareable service Drags {
+    /// What happened next on `side`, if anything does before `ms` milliseconds are over or someone calls `wake`.
+    fn next(side: u32, ms: u32) -> Option<Fate>;
+    fn wake(side: u32);
+    fn lift(parcel: u32, list: str);
+    fn let_go(parcel: u32, x: u16, y: u16);
+    fn abort(parcel: u32);
+    fn put(parcel: u32, item: u32, data: [u8], last: bool) -> bool;
+    fn done(parcel: u32, item: u32, ok: bool);
+    fn card(parcel: u32, what: u32, share: u16, text: str);
+    fn downloads() -> str;
+    fn mark(path: str);
+    fn compose(text: str) -> str;
+    /// Which clipboard this is, for as long as nobody copies anything. The same as `clipboard_revision`.
+    fn clipboard() -> u64;
+    /// Whether files are on it, and which. Files on this computer, that is.
+    fn has_copied() -> bool;
+    fn copied() -> Vec<str>;
+    /// Puts what stands in for files of `whose` on it, and `which` of their copies that is. Both come back with `PARCEL_LANDED`, as
+    /// `Fate.parcel` and `Fate.item`. Answers which clipboard it is then, or 0 if that did not work.
+    fn offer(side: u32, whose: u32, which: u32) -> u64;
+    fn withdraw();
+    /// Whether pasting puts files into a folder now, and not into some other program.
+    fn in_front() -> bool;
+}
+
+pub layer LocalDrags: Drags needs { Native } {
+    fn next(side: u32, ms: u32) -> Option<Fate> {
+        let ev = Event {}
+        if Native.wait(side, mut ev, ms) == 0 || ev.kind != PARCEL { return .None }
+        .Some(Fate { parcel: ev.a, what: ev.b, item: ev.c, path: std.text.from_utf8_lossy(payload(side, ev)) })
+    }
+    fn wake(side: u32) { Native.poke(side) }
+    fn lift(parcel: u32, list: str) { Native.parcel_lift(parcel, list) }
+    fn let_go(parcel: u32, x: u16, y: u16) { Native.parcel_drop(parcel, x.to_u32(), y.to_u32()) }
+    fn abort(parcel: u32) { Native.parcel_abort(parcel) }
+    fn put(parcel: u32, item: u32, data: [u8], last: bool) -> bool { Native.parcel_put(parcel, item, data, if last { 1 } else { 0 }) != 0 }
+    fn done(parcel: u32, item: u32, ok: bool) { Native.parcel_done(parcel, item, if ok { 1 } else { 0 }) }
+    fn card(parcel: u32, what: u32, share: u16, text: str) { Native.parcel_card(parcel, what, share.to_u32(), text) }
+    fn downloads() -> str {
+        let buf: [u8; 4096] = [0; 4096]
+        let n = std.num.min(Native.downloads(mut buf), 4096).to_u64()
+        std.text.from_utf8_lossy(buf[0..n])
+    }
+    fn mark(path: str) { Native.mark_foreign(path) }
+    fn compose(text: str) -> str {
+        let buf: [u8; 4096] = [0; 4096]
+        let n = Native.compose(text, mut buf).to_u64()
+        if n == 0 || n > 4096 { text.clone() } else { std.text.from_utf8_lossy(buf[0..n]) }
+    }
+    fn clipboard() -> u64 { Native.clipboard_revision() }
+    fn has_copied() -> bool { Native.clipboard_has_files() != 0 }
+    fn offer(side: u32, whose: u32, which: u32) -> u64 { Native.clipboard_offer(side, whose, which) }
+    fn withdraw() { Native.clipboard_withdraw() }
+    fn in_front() -> bool { Native.files_in_front() != 0 }
+    fn copied() -> Vec<str> {
+        // Twice: how much there is, and then all of it, unless more came in between.
+        let none: [u8; 0] = []
+        let n = Native.clipboard_files(mut none).to_u64()
+        if n == 0 || n > COPIED_MAX { return [] }
+        let buf: Vec<u8> = Vec.filled(n, 0)
+        if Native.clipboard_files(mut buf).to_u64() != n { return [] }
+        std.text.from_utf8_lossy(buf).split("\0").filter { p => !p.is_empty() }
+    }
+}
+
 /// Everything a session needs from this computer.
 pub bundle System = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, Hands, bd.code.Exchange
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, Hands, Drags, bd.code.Exchange
     // For the shells of visitors.
     pty.PtySys, std.os.Libc
     // To ask Tailscale.

@@ -77,12 +77,12 @@ priv fn draw_guest_monitors(a: bd.app.App, g: bd.wire.Visitor, mut v: ui.View<bd
     if !can_choose(a, who) { return }
     let .Some(screens) = screens_of(a, who) else { return }
     let (open, none) = (is_open(a, who), shown_of(a.screens, screens) == 0)
-    v.stack("Monitors", ui.Box { w: pt(32.0), h: pt(32.0) }) { mut v =>
+    v.stack("Monitors", ui.Box { w: pt(GRANT), h: pt(32.0) }) { mut v =>
         let style = v.style(ui.Style {
             radius: 8.0, bg: .Some(if open { rgb(FRAME) } else if none { ui.Color.clear() } else { rgb(PICKED) })
             hover_bg: .Some(rgb(if open { FRAME } else { LIT })), pressed_bg: .Some(rgb(EDGE)), focus_for: v.scope_id().child("switch")
         })
-        v.stack("switch", ui.Box { style, w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.stack("switch", ui.Box { style, w: .Fill, h: .Fill, pad: ui.Insets.xy((GRANT - ICON) * 0.5, 8.0) }) { mut v =>
             icon("icon", .Screen, if none { DIM } else { TEXT }, mut v)
             if none { icon("bar", .Bar, DIM, mut v) }
         }
@@ -94,7 +94,7 @@ priv fn draw_guest_monitors(a: bd.app.App, g: bd.wire.Visitor, mut v: ui.View<bd
 priv fn draw_new_monitors(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     if !can_choose(a, .None) { return }
     let open = is_open(a, .None)
-    v.spacer("air3", pt(1.0), pt(8.0))
+    v.spacer("air5", pt(1.0), pt(8.0))
     let style = v.style(ui.Style {
         radius: 10.0, focus_for: v.scope_id().child("monitors"), bg: .Some(rgb(if open { LIT } else { PICKED })), hover_bg: .Some(rgb(LIT)), pressed_bg: .Some(rgb(EDGE))
     })

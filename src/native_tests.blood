@@ -161,3 +161,218 @@ int main(void) {
 test "a processor that makes the video keeps to the bitrate" {
     provide { std.sys.Host } { assert is_content(SPENDING)? }
 }
+
+/// Ends with the line that found something wrong.
+priv const CARDS: str = """
+#include "bd_card.h"
+#define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+static int hit(const BdCardPlan *p, int i) { return bd_card_hit(p, p->buttons[i].x + p->buttons[i].w / 2, p->buttons[i].y + p->buttons[i].h / 2); }
+static uint32_t bits[2 * 500 * 2 * 200];
+#line 1
+int main(void) {
+    // The question has room for long words, and each button is where one clicks.
+    for (double wide = 20; wide < 200; wide += 45) {
+        BdCardPlan p = bd_card_plan(BD_CARD_ASKS, (double[]){wide, wide, wide}, 3);
+        CHECK(p.count == 3 && p.w >= BD_CARD_W && p.h <= BD_CARD_HIGH);
+        for (int i = 0; i < 3; i++) {
+            CHECK(hit(&p, i) == i && p.buttons[i].x >= BD_CARD_PAD - 8 && p.buttons[i].x + p.buttons[i].w <= p.w - BD_CARD_PAD);
+            CHECK(p.buttons[i].y >= p.line.y + p.line.h && p.buttons[i].y + p.buttons[i].h < p.h);
+            CHECK(!i || p.buttons[i].x > p.buttons[i - 1].x + p.buttons[i - 1].w);
+        }
+        CHECK(bd_card_hit(&p, 5, 5) == -1);
+    }
+    CHECK(bd_card_means(BD_CARD_ASKS, 0) == BD_PARCEL_DECLINED && !bd_card_means(BD_CARD_ASKS, 1) && bd_card_means(BD_CARD_ASKS, 2) == BD_PARCEL_ACCEPTED);
+    // Whatever arrives can be stopped, also while it waits, and nothing is written over the cross or the percentage.
+    for (uint32_t what = BD_CARD_ARRIVES; what <= BD_CARD_PAUSED; what++) {
+        if (what == BD_CARD_DONE || what == BD_CARD_FAILED) continue;
+        BdCardPlan p = bd_card_plan(what, 0, 1);
+        CHECK(hit(&p, 0) == 0 && bd_card_means(what, 0) == BD_PARCEL_CANCELLED && bd_card_hit(&p, 60, 30) == -1);
+        CHECK(p.title.x + p.title.w <= p.percent.x && p.percent.x + p.percent.w <= p.buttons[0].x);
+    }
+    BdCardPlan done = bd_card_plan(BD_CARD_DONE, 0, 0);
+    CHECK(bd_card_hit(&done, 60, 30) == 0 && bd_card_hit(&done, -1, 30) == -1);
+
+    char text[8];
+    bd_card_percent(text, 0.999), ({ if (strcmp(text, "99 %")) return 101; });
+    bd_card_percent(text, 1), ({ if (strcmp(text, "100 %")) return 102; });
+    bd_card_percent(text, -1), ({ if (strcmp(text, "0 %")) return 103; });
+
+    // Its text comes from elsewhere, and may have any number of lines of any length.
+    static uint8_t long_[4000];
+    memset(long_, 'x', sizeof long_);
+    for (int i = 700; i < 4000; i += 300) long_[i] = '\\n';
+    BdCardNews n = bd_card_news(1, BD_CARD_ASKS, 5000, long_, sizeof long_);
+    CHECK(n.count == BD_CARD_LINES && n.share == 1 && strlen(n.lines[0]) < sizeof n.lines[0]);
+
+    // It fills up without ever going back, and while it does nothing but the blood is drawn anew.
+    BdCardPlan p = bd_card_plan(BD_CARD_ARRIVES, 0, 1);
+    BdCardTime t = bd_card_begin(&p, 10, 0, 0);
+    double now = 10, was = 0;
+    int stale, blood = 0;
+    for (int i = 0; i < 600; i++) {
+        BdCardGoal g = {.share = i < 300 ? 0.6 : 0.4, .over = -1};
+        CHECK(bd_card_step(&t, BD_CARD_ARRIVES, &p, &g, now += 1 / 120.0, &stale) == 2);
+        CHECK(t.share.at >= was && t.share.at < 0.61);
+        was = t.share.at;
+        CHECK(i < 240 || stale != BD_CARD_ALL);
+        if (i >= 240) blood += stale == BD_CARD_BLOOD;
+    }
+    // Three seconds of it, not as often as the screen could.
+    CHECK(was > 0.59 && blood > 60 && blood < 100);
+
+    // While it waits for someone nothing moves, so nothing is drawn at all.
+    t.turned = now;
+    BdCardGoal g = {.share = 0.6, .over = -1};
+    for (int i = 0; i < 240; i++) bd_card_step(&t, BD_CARD_PAUSED, &p, &g, now += 1 / 120.0, &stale);
+    CHECK(bd_card_step(&t, BD_CARD_PAUSED, &p, &g, now += 1 / 120.0, &stale) == 1 && stale == BD_CARD_SAME);
+
+    // Everything it is made of stays on the card, but for its shadow.
+    int k = 2, w = (int)(bd_card_wide(p.w) * k), h = (int)(bd_card_high() * k);
+    BdCardWords words = {bits, 0, 0};
+    for (uint32_t what = BD_CARD_ASKS; what <= BD_CARD_PAUSED; what++) {
+        BdCardPlan q = bd_card_plan(what, (double[]){40, 40, 40}, what == BD_CARD_ASKS ? 3 : 1);
+        for (double share = 0; share <= 1; share += 0.25) {
+            BdCardTime at = bd_card_begin(&q, 10, 0, share);
+            at.now = 13, at.flow = share * 5;
+            bd_card_paint(bits, w, h, k, what, &q, &words, &at, bd_card_look(&at, what, 0), BD_CARD_ALL);
+            BdCardBox box = bd_card_place(&at, (double)w / k);
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    double cx = (x + 0.5) / k, cy = (y + 0.5) / k;
+                    if (cx > box.x - 1 && cx < box.x + box.w + 1 && cy > box.y - 1 && cy < box.y + box.h + 1) continue;
+                    if (bits[y * w + x] & 0xFFFFFF) return 104;
+                }
+            }
+        }
+    }
+    // Several are a stack: the newest is in front, but not of a question, and each looks out above the one in front of it. Under the
+    // mouse none is over another, and the one in front stays where it is.
+    BdCardPlan ask = bd_card_plan(BD_CARD_ASKS, (double[]){90, 90, 90}, 3), one = bd_card_plan(BD_CARD_ARRIVES, 0, 1);
+    const BdCardPlan *plans[5] = {&one, &ask, &one, &one, &one};
+    uint32_t what[5] = {BD_CARD_ARRIVES, BD_CARD_ASKS, BD_CARD_ARRIVES, BD_CARD_DONE, BD_CARD_ARRIVES};
+    BdCardGoal to[5] = {0};
+    int order[5];
+    double closed = bd_card_stack(what, plans, 5, 0, to, order), top = 0;
+    CHECK(order[0] == 1 && order[1] == 4 && order[2] == 3 && order[3] == 2 && order[4] == 0 && to[1].up == 0 && to[1].deep == 0);
+    for (int i = 0; i < 5; i++) {
+        BdCardGoal *at = &to[order[i]];
+        double edge = at->up + at->h / 2 + at->h / 2 * (1 - BD_CARD_SHRINK * at->deep);
+        CHECK(at->h == ask.h && at->w <= ask.w && edge <= closed && (i ? i < BD_CARD_SEEN ? fabs(edge - top - BD_CARD_PEEK) < 1e-9 : edge <= top + 1e-9 : 1));
+        top = fmax(top, edge);
+        BdCardTime there = {.now = 20, .came = 10, .turned = 10, .deep = {at->deep, 0}};
+        BdCardLook l = bd_card_look(&there, what[order[i]], 0);
+        CHECK((l.seen > 0.99) == (i < BD_CARD_SEEN) && (l.seen < 0.01) == (i >= BD_CARD_SEEN) && (l.words > 0.99) == !i && (l.words < 0.01) == !!i);
+    }
+    double open = bd_card_stack(what, plans, 5, 1, to, order);
+    CHECK(open == 4 * one.h + ask.h + 5 * BD_CARD_GAP && to[1].up == 0);
+    for (int i = 0; i < 5; i++) CHECK(to[order[i]].deep == 0 && to[order[i]].h == plans[order[i]]->h && (!i || to[order[i]].up == to[order[i - 1]].up + plans[order[i - 1]]->h + BD_CARD_GAP));
+    CHECK(bd_card_stack(what, plans, 0, 0, to, order) == 0 && bd_card_stack(what, plans, 1, 0, to, order) == one.h + BD_CARD_GAP && to[0].up == 0);
+
+    // Each place is at its own edges of the screen, which leaves something at every side, and never starts at 0. Those behind look out
+    // towards its middle, and all of them share theirs with the one in front. The list keeps to the edge.
+    BdCardBox room = {-300, 40, 1600, 900};
+    for (uint32_t where = 0; where < 6; where++) {
+        BdCardSpot s = bd_card_spot(where);
+        double air = where == BD_CARDS_BOTTOM ? BD_NOTICE_LOW : BD_CARD_EDGE;
+        for (int list = 0; list < 2; list++) {
+            double high = bd_card_stack(what, plans, 5, list, to, order), wide = ask.w;
+            BdCardBox front = {0}, last = {0};
+            for (int i = 0; i < 5; i++) {
+                BdCardGoal *at = &to[order[i]];
+                BdCardBox b = bd_card_on_screen(s, &room, at->up, at->reach, at->w, at->h, at->deep);
+                double left = b.x - room.x, right = room.x + room.w - b.x - b.w, above = b.y - room.y, below = room.y + room.h - b.y - b.h;
+                if (!i) front = b;
+                if (!i || list) CHECK(fabs(where % 3 == 0 ? left - BD_CARD_EDGE : where % 3 == 2 ? right - BD_CARD_EDGE : left - right) < 1e-9);
+                if (!i) CHECK(fabs((where < 3 ? above : below) - air) < 1e-9);
+                CHECK(left > 0 && right > 0 && above > 0 && below > 0 && (where < 3 ? above < below : below < above));
+                if (!list) CHECK(fabs(b.x + b.w / 2 - front.x - front.w / 2) < 1e-9);
+                double out = where < 3 ? b.y + b.h - last.y - last.h : last.y - b.y;
+                if (i && (list || i < BD_CARD_SEEN)) CHECK(fabs(out - (list ? b.h + BD_CARD_GAP : BD_CARD_PEEK)) < 1e-9);
+                last = b;
+                CHECK(bd_card_near(s, &room, wide, high, b.x + b.w / 2, b.y + 1) && bd_card_near(s, &room, wide, high, b.x + b.w / 2, b.y + b.h - 1));
+            }
+            CHECK(!bd_card_near(s, &room, wide, high, front.x + 1, where < 3 ? room.y + room.h : room.y) && !bd_card_near(s, &room, wide, 0, front.x + 1, front.y + 1));
+        }
+        CHECK(bd_card_pushes(s, 70) == (where == BD_CARDS_BOTTOM ? 70 : 0));
+        // Its picture is where the card in it is right, whichever of its edges stays.
+        for (int pinned = 0; pinned < 2; pinned++) {
+            BdCardTime at = bd_card_begin(&one, 10, 25, 0);
+            at.pinned = pinned;
+            BdCardBox f = bd_card_frame(s, &room, &at, 500), in = bd_card_place(&at, 500), b = bd_card_on_screen(s, &room, 25, one.w, one.w, one.h, 0);
+            CHECK(fabs(f.x + in.x - b.x) < 1e-9 && fabs(f.y + in.y - b.y) < 1e-9 && in.y >= BD_CARD_AIR && in.y + in.h <= bd_card_high() - BD_CARD_BELOW);
+        }
+        // From any place to any other it slides: without a jump at its start, past nothing at its end, and there in less than a second.
+        for (uint32_t next = 0; next < 6; next++) {
+            BdCardSpot n = bd_card_spot(next);
+            BdCardTime at = bd_card_begin(&one, 10, 0, 1);
+            BdCardGoal rest = {.share = 1, .over = -1, .reach = one.w};
+            BdCardBox from = bd_card_frame(s, &room, &at, 500), end = bd_card_frame(n, &room, &at, 500), before = from;
+            for (double q = 10; q < 13;) bd_card_step(&at, BD_CARD_DONE, &one, &rest, q += 1 / 120.0, &stale);
+            bd_card_go(&at, s, n, &room);
+            BdCardBox b = bd_card_frame(n, &room, &at, 500);
+            CHECK(fabs(b.x - from.x) < 1e-9 && fabs(b.y - from.y) < 1e-9 && bd_card_slides(&at) == (next != where));
+            int frames = 0;
+            for (double q = at.now; bd_card_step(&at, BD_CARD_DONE, &one, &rest, q += 1 / 120.0, &stale) == 2; frames++) {
+                b = bd_card_frame(n, &room, &at, 500);
+                CHECK(stale == BD_CARD_SAME && hypot(end.x - b.x, end.y - b.y) <= hypot(end.x - before.x, end.y - before.y) + 1e-9);
+                before = b;
+                CHECK(frames < 120);
+            }
+            b = bd_card_frame(n, &room, &at, 500);
+            CHECK(b.x == end.x && b.y == end.y && !bd_card_slides(&at) && (next == where ? frames == 0 : frames > 30));
+            // Halfway there someone changes their mind. It turns around from where it is.
+            bd_card_go(&at, n, s, &room);
+            for (double q = at.now, i = 0; i < 12; i++) bd_card_step(&at, BD_CARD_DONE, &one, &rest, q += 1 / 120.0, &stale);
+            BdCardBox half = bd_card_frame(s, &room, &at, 500);
+            bd_card_go(&at, s, n, &room);
+            b = bd_card_frame(n, &room, &at, 500);
+            CHECK(fabs(b.x - half.x) < 1e-9 && fabs(b.y - half.y) < 1e-9);
+            // Without motion it is there at once.
+            rest.calm = 1;
+            bd_card_step(&at, BD_CARD_DONE, &one, &rest, at.now + 0.01, &stale);
+            CHECK(!bd_card_slides(&at));
+        }
+    }
+    // Its way starts when it is told to go, however long ago it was looked at, and also while blood flows in it.
+    for (int flows = 0; flows < 2; flows++) {
+        uint32_t as = flows ? BD_CARD_ARRIVES : BD_CARD_DONE;
+        BdCardTime at = bd_card_begin(&one, 10, 0, 1);
+        BdCardGoal rest = {.share = 1, .over = -1, .reach = one.w};
+        for (double q = 10; q < 13;) bd_card_step(&at, as, &one, &rest, q += 1 / 120.0, &stale);
+        bd_card_go(&at, bd_card_spot(BD_CARDS_TOP), bd_card_spot(BD_CARDS_BOTTOM), &room);
+        double way = at.slide[1].at, q = at.now + (flows ? 0.04 : 5);
+        CHECK(bd_card_step(&at, as, &one, &rest, q, &stale) == 2 && at.slide[1].at == way);
+        CHECK(bd_card_step(&at, as, &one, &rest, q + 1 / 120.0, &stale) == 2 && fabs(at.slide[1].at) < fabs(way) && fabs(at.slide[1].at) > 0.98 * fabs(way));
+    }
+
+    // Whoever wants less motion gets the same without any.
+    t = bd_card_begin(&p, 10, 0, 0), g.calm = 1;
+    bd_card_step(&t, BD_CARD_ARRIVES, &p, &g, 10.01, &stale);
+    CHECK(t.share.at == 0.6 && t.flow == 0);
+    // Also if that was switched on while something still moved. After that there is nothing left to draw.
+    t.up.speed = t.w.speed = t.h.speed = t.share.speed = t.deep.speed = t.over[0].speed = t.over[1].speed = 50;
+    bd_card_step(&t, BD_CARD_DONE, &p, &g, 10.02, &stale);
+    CHECK(bd_card_step(&t, BD_CARD_DONE, &p, &g, 20, &stale) == 1 && t.up.at == g.up && t.up.speed == 0 && t.over[0].speed == 0);
+    // One that comes to another place in the stack at once, or has the mouse over a button, is painted for that, but only once.
+    for (int i = 0; i < 2; i++) {
+        i ? (void)(g.over = 0) : (void)(g.deep = 1);
+        CHECK(bd_card_step(&t, BD_CARD_DONE, &p, &g, 21 + 2 * i, &stale) == 2 && stale == BD_CARD_ALL);
+        CHECK(bd_card_step(&t, BD_CARD_DONE, &p, &g, 22 + 2 * i, &stale) == 1 && stale == BD_CARD_SAME);
+    }
+    t.left = 11;
+    CHECK(bd_card_step(&t, BD_CARD_ARRIVES, &p, &g, 11.1, &stale) && !bd_card_step(&t, BD_CARD_ARRIVES, &p, &g, 12, &stale));
+    return 0;
+}
+"""
+
+test "the card about files has everything in its place, moves no more than it has to and leaves its place alone" {
+    provide { std.sys.Host } { assert is_content(CARDS)? }
+}
+
+test "the system puts letters and their accents together" {
+    provide { Native, LocalDrags } {
+        for (apart, whole) in [("Gru\u{308}ße.txt", "Grüße.txt"), ("Grüße", "Grüße"), ("plain.txt", "plain.txt"), ("e\u{301}e\u{301}", "éé"), ("か\u{3099}", "が"), ("", "")] {
+            assert Drags.compose(apart) == whole
+        }
+    }
+}

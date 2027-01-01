@@ -43,6 +43,7 @@ typedef struct {
     double mouse_x, mouse_y;  // in the layer's pixels
     BOOL held[256];
     uint32_t buttons;         // those the remote computer knows to be down
+    BOOL drops;               // files hang from the mouse over the picture, and their paths were told
 } Pane;
 
 static Pane panes[BD_VIEWS + 1] = {[0 ... BD_VIEWS] = {.lock = PTHREAD_MUTEX_INITIALIZER}};
@@ -811,6 +812,7 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
     self.accessibilityElement = YES;
     self.accessibilityRole = NSAccessibilityImageRole;
     self.accessibilityLabel = @"Remote screen";
+    [self registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
     return self;
 }
@@ -859,8 +861,8 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
     BdRect r = rect_in(pane, metal.drawableSize);
     [self addCursorRect:NSIntersectionRect(self.bounds, NSMakeRect(r.x / k, r.y / k, r.w / k, r.h / k)) cursor:[self pointer]];
 }
-- (BOOL)locate:(NSEvent *)e x:(uint32_t *)x y:(uint32_t *)y {
-    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+- (BOOL)locate:(NSPoint)at x:(uint32_t *)x y:(uint32_t *)y {
+    NSPoint p = [self convertPoint:at fromView:nil];
     double k = metal.contentsScale ?: 2;
     CGSize s = metal.drawableSize;
     pane->mouse_x = p.x * k, pane->mouse_y = p.y * k;
@@ -870,7 +872,7 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
 }
 - (void)moved:(NSEvent *)e {
     uint32_t x, y;
-    BOOL inside = [self locate:e x:&x y:&y];
+    BOOL inside = [self locate:e.locationInWindow x:&x y:&y];
     // The view underneath has a cursor for the whole window, and sometimes it wins.
     NSCursor *c = inside ? [self pointer] : NSCursor.arrowCursor;
     if (NSCursor.currentCursor != c) [c set];
@@ -894,7 +896,7 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
         if (!w->covered) [w->window makeFirstResponder:self];
     }
     uint32_t x, y, b = (uint32_t)e.buttonNumber;
-    BOOL inside = [self locate:e x:&x y:&y];
+    BOOL inside = [self locate:e.locationInWindow x:&x y:&y];
     if (b > 4 || !(down ? inside : pane->buttons >> b & 1)) return;
     if (down) pane->buttons |= 1u << b;
     else pane->buttons &= ~(1u << b);
@@ -915,6 +917,39 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
     double k = e.hasPreciseScrollingDeltas ? 10 : 160;
     int32_t dx = (int32_t)lround(e.scrollingDeltaX * k), dy = (int32_t)lround(e.scrollingDeltaY * k);
     if (dx || dy) tell(pane, BD_WHEEL, (uint32_t)dx, (uint32_t)dy, 0, 0);
+}
+// Files from this computer.
+- (void)dropLeaves {
+    if (!pane->drops) return;
+    pane->drops = NO;
+    tell(pane, BD_DROP, BD_DROP_LEAVES, 0, 0, 0);
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)d {
+    Win *w = win_with(pane);
+    uint32_t x, y;
+    // They are over there for as long as the mouse is over the picture, and that computer takes them.
+    if (!(pane->allowed & 64) || !w || w->covered || !(d.draggingSourceOperationMask & NSDragOperationCopy) || ![self locate:d.draggingLocation x:&x y:&y]) {
+        [self dropLeaves];
+        return NSDragOperationNone;
+    }
+    tell(pane, BD_MOVE, 0, 0, x, y);
+    if (!pane->drops) {
+        NSData *paths = bd_file_paths(d.draggingPasteboard);
+        if (!paths.length) return NSDragOperationNone;
+        pane->drops = YES;
+        bd_push(&bd_queues[side_of(pane)], (BdEvent){.kind = BD_DROP, .a = BD_DROP_HOVERS, .c = x, .d = y}, paths.bytes, paths.length);
+    }
+    return NSDragOperationCopy;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)d { return [self draggingUpdated:d]; }
+- (void)draggingExited:(id<NSDraggingInfo>)d { [self dropLeaves]; }
+- (void)draggingEnded:(id<NSDraggingInfo>)d { [self dropLeaves]; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)d {
+    uint32_t x, y;
+    if (!pane->drops || ![self locate:d.draggingLocation x:&x y:&y]) return NO;
+    pane->drops = NO;
+    tell(pane, BD_DROP, BD_DROP_FALLS, 0, x, y);
+    return YES;
 }
 @end
 
@@ -1389,7 +1424,7 @@ void bd_view_scale(uint32_t view, uint32_t scale) {
 }
 
 void bd_view_allow(uint32_t view, uint32_t bits) {
-    pane_of(view)->allowed = bits;
+    pane_of(view)->allowed = bits; // draggingUpdated comes several times a second, also when nothing moves
     refresh_cursor(pane_of(view));
 }
 

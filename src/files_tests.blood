@@ -1,0 +1,755 @@
+/// Files from one computer to the other, with the whole connection between them and a desktop that only pretends.
+namespace bd.viewer
+
+/// One of the two computers.
+priv struct Scene {
+    /// What happens there next, for which side, and what it was told.
+    fates: Vec<(u32, bd.native.Fate)> = []
+    done: Vec<str> = []
+    /// The first line of the last card, after its number and what it is, and the second one.
+    card: str = ""
+    line: str = ""
+    /// Which clipboard it has, and the files on it.
+    clipboard: u64 = 1
+    copied: Vec<str> = []
+    /// For whose files something stands in there, or 0, which of their copies that is, and which side takes them. And whether
+    /// folders are in front.
+    offers: u32 = 0
+    which: u32 = 0
+    side: u32 = 0
+    folders: bool = true
+}
+
+/// A desktop that lifts whatever it is told to, and takes it to `/desk` once it is let go there.
+priv layer Pulling(move scene: std.sync.Shared<std.sync.Mutex<Scene>>): bd.native.Drags needs { std.tasks.Tasks } {
+    fn next(side: u32, ms: u32) -> Option<bd.native.Fate> {
+        for _i in 0..ms / 2 + 1 {
+            let one = std.sync.Shared.with_mutex<Scene, Option<bd.native.Fate>>(scene, |mut s: Scene| -> Option<bd.native.Fate> {
+                let at = s.fates.find_index({ x => x.0 == side })?
+                let (_, fate) = s.fates.try_remove(at)?
+                .Some(fate)
+            })
+            if one.is_some() { return one }
+            std.tasks.sleep(std.time.millis(2)) catch { _ => return .None }
+        }
+        .None
+    }
+    fn wake(_side: u32) {}
+    fn lift(parcel: u32, list: str) {
+        std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| {
+            s.done.push("lift ${list.lines()[0]}")
+            s.fates.push((bd.native.FILES, bd.native.Fate { parcel, what: bd.native.PARCEL_LIFTED }))
+        })
+    }
+    fn let_go(parcel: u32, _x: u16, _y: u16) {
+        std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| {
+            s.done.push("let go")
+            s.fates.push((bd.native.FILES, bd.native.Fate { parcel, what: bd.native.PARCEL_TAKEN, item: 0, path: "/desk/taken" }))
+        })
+    }
+    fn abort(_parcel: u32) {}
+    fn put(_parcel: u32, _item: u32, _data: [u8], _last: bool) -> bool { true }
+    fn done(_parcel: u32, item: u32, ok: bool) { std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| { s.done.push("done $item $ok") }) }
+    fn card(parcel: u32, what: u32, _share: u16, text: str) {
+        std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| {
+            s.card = "${parcel & 0xFFFF} $what ${text.lines().get_cloned(0) ?? ""}"
+            s.line = text.lines().get_cloned(1) ?? ""
+        })
+    }
+    fn downloads() -> str { "/downloads" }
+    fn mark(_path: str) {}
+    fn compose(text: str) -> str { text.replace("u\u{308}", "ü") }
+    fn clipboard() -> u64 { std.sync.Shared.with_mutex<Scene, u64>(scene, |mut s: Scene| -> u64 { s.clipboard }) }
+    fn has_copied() -> bool { std.sync.Shared.with_mutex<Scene, bool>(scene, |mut s: Scene| -> bool { !s.copied.is_empty() }) }
+    fn copied() -> Vec<str> { std.sync.Shared.with_mutex<Scene, Vec<str>>(scene, |mut s: Scene| -> Vec<str> { s.copied.clone() }) }
+    fn offer(side: u32, whose: u32, which: u32) -> u64 {
+        std.sync.Shared.with_mutex<Scene, u64>(scene, |mut s: Scene| -> u64 {
+            s.put([])
+            s.offers = whose
+            s.which = which
+            s.side = side
+            s.clipboard
+        })
+    }
+    fn withdraw() { std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| { if s.offers != 0 { s.put([]) } }) }
+    fn in_front() -> bool { std.sync.Shared.with_mutex<Scene, bool>(scene, |mut s: Scene| -> bool { s.folders }) }
+}
+
+/// Whatever was on the clipboard before is gone.
+priv fn Scene.put(mut s: Scene, paths: [str]) {
+    s.clipboard += 1
+    s.offers = 0
+    s.copied = paths.to_vec()
+}
+
+/// Hands that press nothing, and say what they were to press.
+priv layer Typing(move scene: std.sync.Shared<std.sync.Mutex<Scene>>): bd.native.Hands {
+    fn acts() -> u32 { 0 }
+    fn act(_what: u32, _on: u32) {}
+    fn input(kind: u32, a: i32, b: i32, _c: i32, _d: i32) {
+        if kind != bd.native.KEY { return }
+        std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| { s.done.push("key $a $b") })
+    }
+    fn mouse_idle() -> u32 { std.u32.MAX }
+}
+
+/// Copies these on that computer.
+priv fn copy(scene: std.sync.Shared<std.sync.Mutex<Scene>>, paths: [str]) {
+    let all = paths.to_vec()
+    std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| { s.put(all) })
+}
+
+/// Presses a key over the picture. Answers whether that computer hears of something else instead.
+priv fn press(seat: Seat, hid: u16, down: bool) -> bool needs { bd.native.Drags, std.sys.Clock } {
+    let .Some(instead) = seat.pastes(bd.paste.Key { hid, down }) else { return false }
+    for m in instead { say(seat, m) }
+    true
+}
+priv fn say(seat: Seat, m: bd.wire.Msg) {
+    let raw = bd.wire.encode(m)
+    seat.on_link { mut l => l.outbox.push(raw) }
+}
+
+/// For whose files something stands in on the clipboard of that computer.
+priv fn offered(scene: std.sync.Shared<std.sync.Mutex<Scene>>) -> u32 { std.sync.Shared.with_mutex<Scene, u32>(scene, |mut s: Scene| -> u32 { s.offers }) }
+/// Which copy of theirs that is.
+priv fn offered_which(scene: std.sync.Shared<std.sync.Mutex<Scene>>) -> u32 { std.sync.Shared.with_mutex<Scene, u32>(scene, |mut s: Scene| -> u32 { if s.offers == 0 { 0 } else { s.which } }) }
+/// Someone pasted it into a folder there a moment ago, when it stood in for that copy.
+priv fn land_late(scene: std.sync.Shared<std.sync.Mutex<Scene>>, whose: u32, which: u32, folder: str) {
+    std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| { s.fates.push((s.side, bd.native.Fate { parcel: whose, what: bd.native.PARCEL_LANDED, item: which, path: folder.clone() })) })
+}
+/// What was copied on that computer itself and is still on its clipboard.
+priv fn copied(scene: std.sync.Shared<std.sync.Mutex<Scene>>) -> Vec<str> { std.sync.Shared.with_mutex<Scene, Vec<str>>(scene, |mut s: Scene| -> Vec<str> { s.copied.clone() }) }
+/// Someone pastes that into a folder there.
+priv fn land(scene: std.sync.Shared<std.sync.Mutex<Scene>>, folder: str) {
+    std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| { s.fates.push((s.side, bd.native.Fate { parcel: s.offers, what: bd.native.PARCEL_LANDED, item: s.which, path: folder.clone() })) })
+}
+
+priv fn told(scene: std.sync.Shared<std.sync.Mutex<Scene>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Scene, Vec<str>>(scene, |mut s: Scene| -> Vec<str> { s.done.clone() })
+}
+priv fn card(scene: std.sync.Shared<std.sync.Mutex<Scene>>) -> str { std.sync.Shared.with_mutex<Scene, str>(scene, |mut s: Scene| -> str { s.card.clone() }) }
+priv fn line(scene: std.sync.Shared<std.sync.Mutex<Scene>>) -> str { std.sync.Shared.with_mutex<Scene, str>(scene, |mut s: Scene| -> str { s.line.clone() }) }
+priv fn answer(scene: std.sync.Shared<std.sync.Mutex<Scene>>, move f: bd.native.Fate) {
+    let side = if f.parcel & bd.native.FETCHED != 0 { bd.native.FETCH } else { bd.native.FILES }
+    std.sync.Shared.with_mutex<Scene, ()>(scene, |mut s: Scene| { s.fates.push((side, f.clone())) })
+}
+/// Someone clicks the cross on card `n` of those about files that `whose` says: `bd.native.FETCHED` or `LEAVING`.
+priv fn cancel(scene: std.sync.Shared<std.sync.Mutex<Scene>>, whose: u32, n: u32) { answer(scene, bd.native.Fate { parcel: whose + n, what: bd.native.PARCEL_CANCELLED }) }
+
+/// As `visiting`, but `there` is the desktop of the computer that Ann visits. Hers is the one that is given here.
+priv fn apart(move config: bd.config.HostConfig, there: std.sync.Shared<std.sync.Mutex<Scene>>, go: (bd.host.Desk, Seat) -> str) needs { bd.native.System, std.sys.Dns } {
+    let desk = bd.host.Desk.new(move config, "Attic", .None)
+    defer desk.close()
+    let ann = bd.crypt.Identity.from_seed([7; 32])
+    let book = Book.new("Ann", .Some(ann), bd.config.ViewerConfig {}, .Some("home"))
+    defer book.close()
+    let seat = Seat.new(1)
+    defer seat.close()
+    scope {
+        let served = fork {
+            let theirs = there.share()
+            provide { Pulling(move theirs) } {
+                let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+        }
+        defer { let _ = served.join_ok() }
+        defer desk.stop.store(true, .Release)
+        assert within(8_000) { desk.status.with { st => st.port != 0 } }
+        let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+        let fetched = fork { fetch(book) }
+        defer fetched.join_ok()
+        defer book.end()
+        seat.begin(Order { to: "127.0.0.1:$port", password: .Some(password.clone()), hidden: true, measure: true })
+        let visit = fork { seat.serve(book) }
+        defer visit.join_ok()
+        defer seat.leave()
+        assert within(8_000) { seat.look().stage is .Live && frames(seat) > 5 }
+        assert go(desk, seat) == ""
+    }
+}
+
+priv fn number_on(card: str) -> u32 { (std.num.parse_u64(card.split(" ")[0]) catch { _ => 0 }).to_u32() }
+
+/// All it takes for files to go either way.
+priv const BOTH_WAYS: u8 = bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_FILES
+priv fn may_all(seat: Seat) -> bool needs { std.tasks.Tasks } { within(3_000) { seat.look().allow & BOTH_WAYS == BOTH_WAYS } }
+priv fn has_all(path: str, data: [u8]) -> bool needs { std.sys.Fs } { (std.sys.Fs.read(path) catch { _ => [] }) == data }
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+priv fn takes(seat: Seat) -> bool { seat.look().allow & bd.wire.ALLOW_FILES != 0 }
+priv fn chip_of(seat: Seat) -> str { if seat.look().files is .Some(c) { if c.name.is_empty() { c.text.clone() } else { "${c.name} · ${c.text}" } } else { "" } }
+
+priv fn number_of(seat: Seat) -> u32 { if seat.look().files is .Some(c) { c.number } else { 0 } }
+priv fn share_of(seat: Seat) -> u16 { if seat.look().files is .Some(c) { c.share } else { 0 } }
+
+/// So much that it takes a moment, and no two pieces of it are the same.
+priv fn large() -> Vec<u8> { [((i * 7 + i / 251) * 31 % 256).to_u8() for i in 0..6_000_000u64] }
+
+@tag("video")
+test "a file that is dropped on the picture is where it was let go, and is the same" {
+    let scene = std.sync.Shared.new_mutex<Scene>(Scene {})
+    defer std.sync.Shared.release_mutex<Scene>(move scene)
+    let handle = scene.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/home")?
+            std.sys.Fs.make_dir_all("/desk")?
+            let data = large()
+            std.sys.Fs.write("/home/large.bin", data)?
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_FILES, ..settings()? }, .None, 0) { desk, seat =>
+                if !(within(3_000) { takes(seat) && seat.look().allow & bd.wire.ALLOW_CONTROL == bd.wire.ALLOW_CONTROL }) { return "it takes no files" }
+                seat.note(.Hovers(["/home/large.bin"]))
+                if !(within(3_000) { told(scene) == ["lift F 6000000 large.bin"] }) { return "it did not lift it: ${told(scene)}" }
+                seat.note(.Falls { x: 5, y: 6, seq: 1 })
+                if !(within(20_000) { chip_of(seat) == "large.bin · Sent" }) { return "it did not get there: ${chip_of(seat)}" }
+                if told(scene)[1..].to_vec() != ["let go", "done 0 true"] { return "it did ${told(scene)}" }
+                if (std.sys.Fs.read("/desk/taken") catch { _ => [] }) != data { return "it is not the same" }
+                // The owner changes their mind.
+                desk.grant(first(desk), bd.wire.ALLOW_CONTROL)
+                if !(within(3_000) { !takes(seat) }) { return "it still takes files" }
+                if seat.look().allow & bd.wire.ALLOW_CONTROL == bd.wire.ALLOW_CONTROL { "" } else { "the mouse went with them" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "without the mouse the people there are asked, and either side can stop it" {
+    let scene = std.sync.Shared.new_mutex<Scene>(Scene {})
+    defer std.sync.Shared.release_mutex<Scene>(move scene)
+    let handle = scene.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/home")?
+            std.sys.Fs.make_dir_all("/downloads")?
+            std.sys.write_text("/home/a.txt", "hello")?
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_FILES, ..settings()? }, .None, 0) { _, seat =>
+                if !(within(3_000) { takes(seat) }) { return "it takes no files" }
+                seat.note(.Hovers(["/home/a.txt"]))
+                seat.note(.Falls { x: 5, y: 6, seq: 1 })
+                if !(within(3_000) { chip_of(seat) == "a.txt · Waiting for an answer" && card(scene) == "1 1 a.txt" }) { return "nobody is asked: ${chip_of(seat)}, ${card(scene)}" }
+                answer(scene, bd.native.Fate { parcel: 1, what: bd.native.PARCEL_ACCEPTED, path: "/downloads" })
+                if !(within(3_000) { chip_of(seat) == "a.txt · Sent" }) { return "it did not get there: ${chip_of(seat)}" }
+                if (std.sys.Fs.read_text("/downloads/a.txt") catch { _ => "" }) != "hello" { return "it is not there" }
+
+                seat.note(.Hovers(["/home/a.txt"]))
+                seat.note(.Falls { x: 5, y: 6, seq: 2 })
+                if !(within(3_000) { card(scene) == "2 1 a.txt" }) { return "nobody is asked again" }
+                answer(scene, bd.native.Fate { parcel: 2, what: bd.native.PARCEL_DECLINED })
+                if !(within(3_000) { chip_of(seat) == "a.txt · Declined" }) { return "she did not hear of it: ${chip_of(seat)}" }
+
+                seat.note(.Hovers(["/home/a.txt"]))
+                seat.note(.Falls { x: 5, y: 6, seq: 3 })
+                if !(within(3_000) { card(scene) == "3 1 a.txt" }) { return "nobody is asked for the third time" }
+                seat.stop_files(number_of(seat))
+                if !(within(3_000) { card(scene).starts_with("3 0") }) { return "they are still asked" }
+                if told(scene).is_empty() { "" } else { "something was lifted" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "a file goes on where it was after the connection was lost, and is the same" {
+    let scene = std.sync.Shared.new_mutex<Scene>(Scene {})
+    defer std.sync.Shared.release_mutex<Scene>(move scene)
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let (handle, cable) = (scene.share(), cut.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), Cable(move cable), std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/home")?
+            std.sys.Fs.make_dir_all("/desk")?
+            // More than goes out before anyone says that it arrived.
+            let data: Vec<u8> = []
+            for _i in 0..5u64 { data.push_bytes(large()) }
+            std.sys.Fs.write("/home/large.bin", data)?
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_FILES, ..settings()? }, .None, 0) { desk, seat =>
+                if !(within(3_000) { takes(seat) }) { return "it takes no files" }
+                seat.note(.Hovers(["/home/large.bin"]))
+                if !(within(3_000) { !told(scene).is_empty() }) { return "it did not lift it" }
+                seat.note(.Falls { x: 5, y: 6, seq: 1 })
+                if !(within(10_000) { share_of(seat) > 0 }) { return "it did not start: ${chip_of(seat)}" }
+                if !lose(cut, desk, seat) { return "nobody noticed" }
+                let before = share_of(seat)
+                if before >= 1_000 { return "it was too quick" }
+                if !(within(1_000) { chip_of(seat).ends_with("Paused") && card(scene) == "1 5 large.bin" }) { return "it does not wait: ${chip_of(seat)}, ${card(scene)}" }
+                pull(cut, .No)
+                if !(within(10_000) { seat.look().stage is .Live }) { return "she did not come back" }
+                if !(within(30_000) { chip_of(seat) == "large.bin · Sent" }) { return "it did not get there: ${chip_of(seat)}, ${card(scene)}" }
+                if told(scene).len() != 3 { return "it did ${told(scene)}" }
+                if (std.sys.Fs.read("/desk/taken") catch { _ => [] }) != data { return "it is not the same" }
+
+                // One that she stops while there is no connection.
+                seat.note(.Hovers(["/home/large.bin"]))
+                if !(within(3_000) { told(scene).len() == 4 }) { return "it did not lift the second one" }
+                seat.note(.Falls { x: 5, y: 6, seq: 2 })
+                if !(within(10_000) { share_of(seat) > 0 && share_of(seat) < 1_000 }) { return "the second one did not start: ${chip_of(seat)}" }
+                if !lose(cut, desk, seat) { return "nobody noticed the second time" }
+                seat.stop_files(number_of(seat))
+                if !chip_of(seat).is_empty() { return "it is still there: ${chip_of(seat)}" }
+                pull(cut, .No)
+                if (within(15_000) { card(scene) == "2 4 large.bin" }) { "" } else { "the computer still waits for it: ${card(scene)}" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "a computer whose owner allows no files takes none, whatever a visitor sends" {
+    let scene = std.sync.Shared.new_mutex<Scene>(Scene {})
+    defer std.sync.Shared.release_mutex<Scene>(move scene)
+    let handle = scene.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), std.sys.MemFs } {
+            visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_USUAL, ..settings()? }, .None, 0) { _, seat =>
+                if !(within(3_000) { seat.look().allow == bd.wire.ALLOW_USUAL }) { return "she may do ${seat.look().allow}" }
+                // As a version would that does not care.
+                seat.face.with { mut f => f.allow |= bd.wire.ALLOW_FILES }
+                seat.on_link { mut l =>
+                    let raw = bd.wire.encode(.Parcel { number: 1, items: [bd.wire.Item { name: "a", size: 1 }], paste: 0 })
+                    l.outbox.push(raw)
+                    l.outbox.push(bd.wire.encode(.ParcelDrop { number: 1, x: 0, y: 0, seq: 1 }))
+                    l.bulk.push(bd.wire.encode(.ParcelBytes { number: 1, item: 0, data: [1], last: true }))
+                }
+                if (within(1_000) { !told(scene).is_empty() || !card(scene).is_empty() }) { return "it did something about it" }
+                if seat.link.with({ l => l.all({ x => x.bulk.is_idle() }) }) { "" } else { "she sends it over and over" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "files that were copied here can be pasted there like any others, and only by whoever copied them" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let (handle, hands) = (mine.share(), theirs.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), Typing(move hands), std.sys.MemFs } {
+            for f in ["/home", "/desk", "/menu", "/downloads"] { std.sys.Fs.make_dir_all(f)? }
+            let data = large()
+            std.sys.Fs.write("/home/large.bin", data)?
+            std.sys.Fs.write("/home/small.bin", [1, 2, 3])?
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { desk, seat =>
+                if !may_all(seat) { return "it takes no files" }
+                let held: u16 = if seat.look().os == bd.wire.OS_MAC { 0xE3 } else { 0xE0 }
+                if press(seat, held, true) || press(seat, 0x19, true) || press(seat, 0x19, false) { return "it pastes what nobody copied" }
+
+                // With the keys: they are pressed there, and the files follow to where that led.
+                copy(mine, ["/home/large.bin"])
+                if !press(seat, 0x19, true) || !press(seat, 0x19, false) { return "it does not paste" }
+                if !(within(3_000) { told(theirs) == ["key 25 1", "key 25 0"] && offered(theirs) != 0 }) { return "it did not press the key: ${told(theirs)}" }
+                land(theirs, "/desk")
+                if !(within(20_000) { chip_of(seat) == "large.bin · Sent" }) { return "it did not get there: ${chip_of(seat)}" }
+                if !has_all("/desk/large.bin", data) { return "it is not the same" }
+
+                // Someone there pastes them, while the visitor does nothing.
+                let before = offered_which(theirs)
+                copy(mine, ["/home/small.bin"])
+                if !(within(3_000) { offered_which(theirs) > before }) { return "the next ones are not offered" }
+                land(theirs, "/desk")
+                if (within(1_000) { exists("/desk/small.bin") }) { return "someone else got them" }
+                // With a menu: all that is known here is that the visitor did something.
+                let _ = press(seat, 0x04, true)
+                land(theirs, "/menu")
+                if !(within(5_000) { has_all("/menu/small.bin", [1, 2, 3]) }) { return "the menu does nothing: ${chip_of(seat)}" }
+                // What stands in for them there is not something that was copied there.
+                if offered(mine) != 0 { return "they came back" }
+
+                // With another program in front the people there are asked.
+                std.sync.Shared.with_mutex<Scene, ()>(theirs, |mut s: Scene| { s.folders = false })
+                if !press(seat, 0x19, true) || !press(seat, 0x19, false) { return "it does not paste twice" }
+                if !(within(5_000) { card(theirs).contains("small.bin") && chip_of(seat).contains("Waiting for an answer") }) { return "nobody was asked: ${chip_of(seat)}, ${card(theirs)}" }
+
+                // What is copied there later is what the next press is about.
+                copy(theirs, [])
+                say(seat, .Paste)
+                if !(within(3_000) { told(theirs)[2..].to_vec() == ["key 25 1", "key 25 0"] }) { return "it did not press the key again: ${told(theirs)}" }
+
+                // Whoever keeps their clipboard to themselves pastes only what is there. And nothing is left on a clipboard
+                // that is not shared.
+                copy(mine, ["/home/large.bin"])
+                if !(within(3_000) { offered(theirs) != 0 }) { return "it is not offered again" }
+                desk.grant(first(desk), bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_FILES)
+                if !(within(3_000) { offered(theirs) == 0 }) { return "it is still offered" }
+                desk.grant(first(desk), BOTH_WAYS)
+                if !(within(3_000) { offered(theirs) != 0 }) { return "it does not come back" }
+                desk.grant(first(desk), bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_FILES)
+                if !(within(3_000) { offered(theirs) == 0 }) { return "it is still offered after that" }
+                seat.uses.store((bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CLIPBOARD).to_u32(), .Release)
+                if press(seat, 0x19, true) { "it pastes files of someone who does not share their clipboard" } else { "" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "files that were copied there can be pasted here, as long as they are what was copied there last" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene { copied: ["/attic/old.bin"] }))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let handle = mine.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), std.sys.MemFs } {
+            for f in ["/attic", "/desk", "/other"] { std.sys.Fs.make_dir_all(f)? }
+            let data = large()
+            std.sys.Fs.write("/attic/large.bin", data)?
+            std.sys.Fs.write("/attic/old.bin", [1])?
+            std.sys.Fs.write("/attic/small.bin", [1, 2, 3])?
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { desk, seat =>
+                if !may_all(seat) { return "it gives no files" }
+                // What was copied before she came is not hers.
+                if (within(800) { offered(mine) != 0 }) { return "she hears of old files" }
+
+                copy(theirs, ["/attic/large.bin"])
+                if !(within(3_000) { offered(mine) != 0 }) { return "they are not offered" }
+                land(mine, "/desk")
+                if !(within(20_000) { card(mine) == "1 ${bd.native.CARD_DONE} large.bin" }) { return "it did not get here: ${card(mine)}, ${line(mine)}" }
+                if !has_all("/desk/large.bin", data) || line(mine) != "Saved to desk" { return "it is not the same: ${line(mine)}" }
+                if !(within(3_000) { card(theirs) == "1 ${bd.native.CARD_DONE} large.bin" && line(theirs) == "To Ann · Sent" }) { return "nobody there saw it: ${card(theirs)}, ${line(theirs)}" }
+                // Nobody was asked, and what stands in for them here is not something that was copied here.
+                if !told(mine).is_empty() || !told(theirs).is_empty() || offered(theirs) != 0 { return "it did more than that" }
+                // As often as she likes.
+                land(mine, "/other")
+                if !(within(20_000) { card(mine) == "2 ${bd.native.CARD_DONE} large.bin" }) || !has_all("/other/large.bin", data) { return "it only works once: ${card(mine)}" }
+
+                // Something else was copied there, and she did not hear of it yet.
+                copy(theirs, [])
+                land(mine, "/other")
+                if !(within(3_000) { card(mine).ends_with("${bd.native.CARD_FAILED} Nothing was pasted") }) { return "nobody tells her: ${card(mine)}" }
+                if line(mine) != "Something else was copied on Attic since then" { return "it says ${line(mine)}" }
+                if !(within(3_000) { offered(mine) == 0 }) { return "what is gone is still offered" }
+                copy(theirs, ["/attic/small.bin"])
+                if !(within(3_000) { offered(mine) != 0 }) { return "they are not offered again" }
+                land(mine, "/other")
+                if !(within(5_000) { has_all("/other/small.bin", [1, 2, 3]) }) { return "the next ones do not come: ${line(mine)}" }
+
+                // What she copied herself stays.
+                copy(mine, ["/desk/large.bin"])
+                copy(theirs, [])
+                if (within(800) { mine_is_gone(mine) }) { return "her own are gone" }
+
+                // Whoever keeps their clipboard to themselves finds nothing on it, and gets nothing.
+                let _ = press(seat, 0x04, true)
+                copy(theirs, ["/attic/small.bin"])
+                if !(within(3_000) { offered(mine) != 0 }) { return "they are not offered for the third time" }
+                seat.uses.store((bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CLIPBOARD).to_u32(), .Release)
+                if !(within(3_000) { offered(mine) == 0 }) { return "it is on a clipboard that she does not share" }
+                seat.uses.store(bd.wire.ALLOW_ALL.to_u32(), .Release)
+                if !(within(3_000) { offered(mine) != 0 }) { return "it does not come back" }
+                // Unless she copied something in the meantime.
+                seat.uses.store((bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CLIPBOARD).to_u32(), .Release)
+                if !(within(3_000) { offered(mine) == 0 }) { return "it is there again" }
+                copy(mine, ["/desk/large.bin"])
+                seat.uses.store(bd.wire.ALLOW_ALL.to_u32(), .Release)
+                if (within(800) { mine_is_gone(mine) }) { return "her own are gone after that" }
+                let _ = press(seat, 0x04, true)
+                copy(theirs, ["/attic/small.bin"])
+                if !(within(3_000) { offered(mine) != 0 }) { return "new ones do not come" }
+                // The switch of the owner counts for this way, too.
+                desk.grant(first(desk), bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_CLIPBOARD)
+                if (within(3_000) { offered(mine) == 0 }) { "" } else { "it is still offered" }
+            }
+        }
+    }
+}
+
+priv fn mine_is_gone(scene: std.sync.Shared<std.sync.Mutex<Scene>>) -> bool { std.sync.Shared.with_mutex<Scene, bool>(scene, |mut s: Scene| -> bool { s.copied != ["/desk/large.bin"] }) }
+
+@tag("video")
+test "whoever has no permission for files gets none, whatever they ask for" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let handle = mine.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), std.sys.MemFs } {
+            for f in ["/attic", "/desk"] { std.sys.Fs.make_dir_all(f)? }
+            std.sys.Fs.write("/attic/small.bin", [1, 2, 3])?
+            apart(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_CLIPBOARD, ..settings()? }, theirs) { desk, seat =>
+                if !(within(3_000) { seat.look().allow & bd.wire.ALLOW_CLIPBOARD != 0 }) { return "she may do nothing" }
+                copy(theirs, ["/attic/small.bin"])
+                if (within(800) { offered(mine) != 0 }) { return "she hears of them" }
+                // As a version would that does not care.
+                for copied in 0u32..4 { say(seat, .PasteFiles { paste: 2, copied }) }
+                say(seat, .ParcelWants { number: 1, first: 0, count: 1 })
+                if (within(800) { !card(theirs).is_empty() || !card(mine).is_empty() }) { return "something came of it: ${card(theirs)}, ${card(mine)}" }
+                // With the permission these are hers at once: they were copied while she was here.
+                desk.grant(first(desk), BOTH_WAYS)
+                if !(within(3_000) { offered(mine) != 0 }) { return "they are not offered" }
+                land(mine, "/desk")
+                if (within(5_000) { has_all("/desk/small.bin", [1, 2, 3]) }) { "" } else { "they do not come: ${card(mine)}, ${line(mine)}" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "files from there go on after the connection was lost, and either side can stop them" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let (handle, cable) = (mine.share(), cut.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), Cable(move cable), std.sys.MemFs } {
+            for f in ["/attic", "/desk"] { std.sys.Fs.make_dir_all(f)? }
+            // More than goes out before anyone says that it arrived.
+            let data: Vec<u8> = []
+            for _i in 0..5u64 { data.push_bytes(large()) }
+            std.sys.Fs.write("/attic/large.bin", data)?
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { desk, seat =>
+                if !may_all(seat) { return "it gives no files" }
+                copy(theirs, ["/attic/large.bin"])
+                if !(within(3_000) { offered(mine) != 0 }) { return "they are not offered" }
+                land(mine, "/desk")
+                if !(within(10_000) { line(mine).contains("MB of") || line(theirs).contains("%") && !line(theirs).contains(" 0 %") }) { return "it did not start: ${line(mine)}, ${line(theirs)}" }
+                if !lose(cut, desk, seat) { return "nobody noticed" }
+                if !(within(1_000) { line(mine).starts_with("Waiting for Attic to come back") && line(theirs).ends_with("Paused") }) { return "it does not wait: ${line(mine)}, ${line(theirs)}" }
+                // Nothing can be pasted from a computer that nobody hears.
+                if offered(mine) != 0 { return "it is still offered" }
+                pull(cut, .No)
+                if !(within(10_000) { seat.look().stage is .Live }) { return "she did not come back" }
+                if !(within(30_000) { card(mine) == "1 ${bd.native.CARD_DONE} large.bin" }) { return "it did not get here: ${card(mine)}, ${line(mine)}, ${line(theirs)}" }
+                if !has_all("/desk/large.bin", data) { return "it is not the same" }
+
+                // She can paste them again right away, and changes her mind.
+                if !(within(3_000) { offered(mine) != 0 }) { return "they are not offered after that" }
+                land(mine, "/desk")
+                if !(within(10_000) { card(mine) == "2 ${bd.native.CARD_ARRIVES} large.bin" && exists("/desk/large 2.bin") }) { return "the second one did not start: ${card(mine)}" }
+                cancel(mine, bd.native.FETCHED, 2)
+                if !(within(3_000) { line(theirs) == "To Ann · Cancelled there" && !exists("/desk/large 2.bin") }) { return "it goes on: ${line(theirs)}" }
+
+                // This time someone there does.
+                land(mine, "/desk")
+                if !(within(10_000) { card(mine) == "3 ${bd.native.CARD_ARRIVES} large.bin" && exists("/desk/large 2.bin") }) { return "the third one did not start: ${card(mine)}" }
+                if !(within(2_000) { card(theirs).contains(" ${bd.native.CARD_ARRIVES} ") }) { return "nobody there sees it: ${card(theirs)}" }
+                cancel(theirs, bd.native.LEAVING, number_on(card(theirs)))
+                if !(within(3_000) { line(mine) == "Cancelled on Attic" && !exists("/desk/large 2.bin") }) { return "it goes on here: ${line(mine)}" }
+
+                // And this time the owner takes the permission away.
+                land(mine, "/desk")
+                if !(within(10_000) { card(mine) == "4 ${bd.native.CARD_ARRIVES} large.bin" && exists("/desk/large 2.bin") }) { return "the fourth one did not start: ${card(mine)}" }
+                desk.grant(first(desk), bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_CLIPBOARD)
+                if (within(3_000) { line(mine) == "You may not take files from Attic any more" && !exists("/desk/large 2.bin") }) { "" } else { "she gets it all the same: ${line(mine)}" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "what was pasted is what comes, whatever is copied right after that" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let (handle, hands) = (mine.share(), theirs.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), Typing(move hands), std.sys.MemFs } {
+            for f in ["/home", "/attic", "/desk", "/one", "/two"] { std.sys.Fs.make_dir_all(f)? }
+            for f in ["/home/a", "/home/b", "/attic/c", "/attic/d"] { std.sys.write_text(f, f)? }
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { _, seat =>
+                if !may_all(seat) { return "it takes no files" }
+                copy(mine, ["/home/a"])
+                if !(within(3_000) { offered(theirs) != 0 }) { return "a is not offered" }
+                let (whose, which) = (offered(theirs), offered_which(theirs))
+                // She pastes that twice in a row, into two folders.
+                let _ = press(seat, 0x04, true)
+                let _ = press(seat, 0x04, true)
+                land(theirs, "/one")
+                land(theirs, "/two")
+                if !(within(5_000) { exists("/one/a") && exists("/two/a") }) { return "only one of the two came" }
+                // And once more, and copies something else before that computer could ask for it.
+                let _ = press(seat, 0x04, true)
+                copy(mine, ["/home/b"])
+                land_late(theirs, whose, which, "/desk")
+                if (within(1_500) { exists("/desk/b") || exists("/desk/a") }) { return "she sends what nobody pasted" }
+                if !(within(3_000) { offered_which(theirs) > which }) { return "b is not offered" }
+
+                // The same the other way.
+                let _ = press(seat, 0x04, true)
+                copy(theirs, ["/attic/c"])
+                if !(within(3_000) { offered(mine) != 0 }) { return "c is not offered" }
+                let (here, last) = (offered(mine), offered_which(mine))
+                copy(theirs, ["/attic/d"])
+                land_late(mine, here, last, "/desk")
+                if !(within(3_000) { card(mine).ends_with("Nothing was pasted") }) { return "nobody tells her: ${card(mine)}" }
+                if exists("/desk/c") || exists("/desk/d") { return "she gets what she did not paste" }
+                if !(within(3_000) { offered_which(mine) > last }) { return "d is not offered" }
+                land(mine, "/desk")
+                if (within(5_000) { exists("/desk/d") }) { "" } else { "d does not come: ${line(mine)}" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "when both copy files at once one of them can be pasted on both sides, and nobody is left with nothing" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let handle = mine.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), std.sys.MemFs } {
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { _, seat =>
+                if !may_all(seat) { return "it takes no files" }
+                for _i in 0..3 {
+                    copy(theirs, ["/attic/c"])
+                    copy(mine, ["/home/a"])
+                    if !(within(3_000) { offered(theirs) != 0 }) { return "nothing can be pasted there" }
+                    if (within(700) { copied(mine) != ["/home/a"] || offered(theirs) == 0 }) { return "it does not stay" }
+                }
+                // Whoever does so after that is the last one again, once she did something there.
+                let _ = press(seat, 0x04, true)
+                copy(theirs, ["/attic/c"])
+                if (within(3_000) { offered(mine) != 0 }) && copied(mine).is_empty() && copied(theirs) == ["/attic/c"] { "" } else { "what is copied there later is not offered" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "a visited computer that says it has newer files does not get those that were copied here off the clipboard" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let handle = mine.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), std.sys.MemFs } {
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { desk, seat =>
+                if !may_all(seat) { return "it takes no files" }
+                copy(mine, ["/home/a"])
+                if !(within(3_000) { offered(theirs) != 0 }) { return "nothing can be pasted there" }
+                let raw = bd.wire.encode(.Copied { number: 1, after: std.u32.MAX })
+                desk.links.with { mut l => for x in mut l { x.outbox.push(raw) } }
+                if (within(800) { offered(mine) != 0 || copied(mine) != ["/home/a"] }) { "hers are gone" } else { "" }
+            }
+        }
+    }
+}
+
+/// How much of files the host would still send, if it sent all at once.
+priv fn still_goes(desk: bd.host.Desk) -> u64 {
+    let n: u64 = 0
+    let out = desk.links.with { l => l[0].bulk.clone() }
+    out.window = std.u32.MAX.to_u64()
+    let scratch = std.bytes.Bytes.new()
+    // One byte says what it is, four which one, and one whether it is the last of something.
+    out.flush(std.u64.MAX, 0, mut scratch) { p => n += p.len() - 6 }
+    n
+}
+
+@tag("video")
+test "what waits to go out does not go out any more once the owner takes the permission away" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let (handle, cable) = (mine.share(), cut.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), Cable(move cable), std.sys.MemFs } {
+            for f in ["/attic", "/desk"] { std.sys.Fs.make_dir_all(f)? }
+            let data: Vec<u8> = []
+            for _i in 0..10u64 { data.push_bytes(large()) }
+            std.sys.Fs.write("/attic/large.bin", data)?
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { desk, seat =>
+                if !may_all(seat) { return "it gives no files" }
+                copy(theirs, ["/attic/large.bin"])
+                if !(within(3_000) { offered(mine) != 0 }) { return "they are not offered" }
+                land(mine, "/desk")
+                if !(within(10_000) { desk.links.with({ l => l.any({ x => x.bulk.waiting() > 40 }) }) }) { return "it did not start: ${line(mine)}" }
+                // Nothing gets through for a moment, and all of it waits.
+                pull(cut, .All)
+                desk.grant(first(desk), bd.wire.ALLOW_CONTROL | bd.wire.ALLOW_CLIPBOARD)
+                if !(within(3_000) { still_goes(desk) == 0 }) { return "${still_goes(desk)} bytes still go out" }
+                pull(cut, .No)
+                // What comes next comes, as no number is missing.
+                if !(within(3_000) { desk.links.with({ l => l.all({ x => x.bulk.is_idle() }) }) }) { return "it is stuck" }
+                if !(within(3_000) { offered(mine) == 0 }) { return "it is still offered" }
+                desk.grant(first(desk), BOTH_WAYS)
+                if !(within(3_000) { offered(mine) != 0 }) { return "it is not offered again" }
+                std.sys.Fs.write("/attic/small.bin", [1, 2, 3]) catch { _ => return "no room" }
+                let _ = press(seat, 0x04, true)
+                let before = offered_which(mine)
+                copy(theirs, ["/attic/small.bin"])
+                if !(within(3_000) { offered_which(mine) > before }) { return "nobody hears of the next one" }
+                land(mine, "/desk")
+                if (within(5_000) { has_all("/desk/small.bin", [1, 2, 3]) }) { "" } else { "the next one does not come: ${line(mine)}" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "what was pasted while the connection was about to be lost comes once it is back" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let (handle, cable) = (mine.share(), cut.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), Cable(move cable), std.sys.MemFs } {
+            for f in ["/home", "/attic", "/desk"] { std.sys.Fs.make_dir_all(f)? }
+            for f in ["/home/a", "/attic/c"] { std.sys.write_text(f, f)? }
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { desk, seat =>
+                if !may_all(seat) { return "it takes no files" }
+                copy(mine, ["/home/a"])
+                if !(within(3_000) { offered(theirs) != 0 }) { return "a is not offered" }
+                let _ = press(seat, 0x04, true)
+                pull(cut, .All)
+                land(theirs, "/desk")
+                if !both_lost(desk, seat) { return "nobody noticed" }
+                if offered(theirs) != 0 { return "it is still offered" }
+                pull(cut, .No)
+                if !(within(10_000) { seat.look().stage is .Live }) { return "she did not come back" }
+                if !(within(5_000) { exists("/desk/a") }) { return "a does not come: ${chip_of(seat)}" }
+                if !(within(3_000) { offered(theirs) != 0 }) { return "a is not offered again" }
+
+                copy(theirs, ["/attic/c"])
+                if !(within(3_000) { offered(mine) != 0 }) { return "c is not offered" }
+                pull(cut, .All)
+                land(mine, "/desk")
+                if !both_lost(desk, seat) { return "nobody noticed the second time" }
+                pull(cut, .No)
+                if !(within(10_000) { seat.look().stage is .Live }) { return "she did not come back the second time" }
+                if (within(5_000) { exists("/desk/c") }) { "" } else { "c does not come: ${card(mine)}, ${line(mine)}" }
+            }
+        }
+    }
+}
+
+@tag("video")
+test "nobody gets files from someone who does not share their clipboard, whatever that computer asks for" {
+    let (mine, theirs) = (std.sync.Shared.new_mutex<Scene>(Scene {}), std.sync.Shared.new_mutex<Scene>(Scene {}))
+    defer std.sync.Shared.release_mutex<Scene>(move mine)
+    defer std.sync.Shared.release_mutex<Scene>(move theirs)
+    let handle = mine.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pulling(move handle), std.sys.MemFs } {
+            for f in ["/home", "/desk"] { std.sys.Fs.make_dir_all(f)? }
+            for f in ["/home/a", "/home/b"] { std.sys.write_text(f, f)? }
+            apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { _, seat =>
+                if !may_all(seat) { return "it takes no files" }
+                copy(mine, ["/home/a"])
+                if !(within(3_000) { offered(theirs) != 0 }) { return "a is not offered" }
+                let (whose, which) = (offered(theirs), offered_which(theirs))
+                seat.uses.store((bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_CLIPBOARD).to_u32(), .Release)
+                if !(within(3_000) { offered(theirs) == 0 }) { return "it is still offered" }
+                let _ = press(seat, 0x04, true)
+                land_late(theirs, whose, which, "/desk")
+                if (within(1_000) { exists("/desk/a") }) { return "it gets a" }
+                copy(mine, ["/home/b"])
+                for n in 0u32..4 {
+                    let _ = press(seat, 0x04, true)
+                    land_late(theirs, whose, which + n, "/desk")
+                }
+                if (within(1_000) { exists("/desk/a") || exists("/desk/b") }) { "it gets b" } else { "" }
+            }
+        }
+    }
+}

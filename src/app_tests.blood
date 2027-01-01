@@ -300,7 +300,7 @@ test "going home discards an unfinished password" {
 
 test "a server of one's own is kept with its key, and codes typed here lead there" {
     let key = "0123456789abcdef"
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { std.sys.MemFs } {
             let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
             defer desk.close()
@@ -333,7 +333,7 @@ test "a server of one's own is kept with its key, and codes typed here lead ther
 }
 
 test "who needs no password on the tailnet is kept, and holds for visitors at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { std.sys.MemFs } {
             let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
             defer desk.close()
@@ -345,6 +345,27 @@ test "who needs no password on the tailnet is kept, and holds for visitors at on
                 assert desk.config.with { c => c.own_account == account && c.whole_tailnet == whole }
                 a.choices = Choices.of(saved)
                 assert a.opens_tailnet() == (account != 0) && a.choices.whole_tailnet == whole
+            }
+        }
+    }
+}
+
+test "the place of the cards about files is kept, with everything else that was decided" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab", open_lan: true }, "One")
+            defer desk.close()
+            let around = Around.new("One", .None, Start {})
+            defer around.close()
+            let a = App { name: "One", page: .Settings }
+            for at in [bd.native.CARDS_TOP_RIGHT, bd.native.CARDS_BOTTOM_LEFT, bd.native.CARDS_BOTTOM] {
+                let cmds = ui.Cmds.new<Msg>()
+                on(mut a, desk, around, .Some("/home"), .PlaceCards { at }, mut cmds)
+                let saved = bd.config.load_host("/home")
+                assert saved.cards_at == at && saved.open_lan && saved.seed == "ab"
+                assert Choices.of(saved).cards_at == at && desk.config.with { c => c.cards_at } == at
+                // The one in the background is told.
+                assert desk.saved.swap(false, .AcqRel)
             }
         }
     }
