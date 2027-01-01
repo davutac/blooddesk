@@ -1,10 +1,18 @@
 // Pictures for windows that let what is under them shine through.
 #pragma once
+#include "../bd.h"
 #include "../bd_ink.h"
 #include <windows.h>
 
 // In view_win.c: one of BD_WINDOWS, if it is there.
 HWND bd_window_at(uint32_t window);
+
+// In tab_win.c: shows which place a window would get that is held `x` points from the left over its home, and answers
+// which one that is. It stays until bd_tab_unhint, or until nobody holds anything any more. A strip that comes up for
+// it does so right behind the window `held`.
+int32_t bd_tab_hint(const BdHome *home, const WCHAR *title, double x);
+void bd_tab_unhint(void);
+#define BD_TITLE_MAX 256
 
 // In notice_win.c.
 BOOL bd_desktop_shows(void);        // and not the lock screen, the sign-in screen or a prompt for an administrator

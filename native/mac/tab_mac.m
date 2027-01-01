@@ -1,5 +1,5 @@
-// macOS: the tab outside the band, and how it becomes a window and a window becomes a tab. bd_tab.h says how it
-// looks and moves.
+// macOS: the tab outside the band, how it becomes a window and a window becomes a tab, and the picture of the place
+// for that. bd_tab.h says how it looks and moves.
 //
 // Its windows take neither clicks nor the keyboard. Only the main thread touches what is in here.
 #import "../bd.h"
@@ -16,12 +16,17 @@
 @interface BdTabMover : NSObject
 @end
 
+// A picture of a tab.
+typedef struct {
+    CGContextRef picture, name;
+    BdTab look;
+    NSString *title;
+    double scale; // of the picture. 0: it has to be drawn again
+} Face;
+
 static NSPanel *panel;       // the tab
 static CADisplayLink *frames; // it runs as long as that shows
-static CGContextRef picture, name;
-static BdTab look;
-static NSString *title;
-static double scale;         // of the picture. 0: it has to be drawn again
+static Face face;
 static uint32_t doing;       // one of BD_TAB_*
 static BdTabAt at;
 static BdTabMove move;
@@ -50,21 +55,30 @@ static NSPanel *open_panel(void) {
 
 // ---------------------------------------------------------------- the picture
 
+// Has it look like that from now on.
+static void dress(Face *f, NSString *title, BdTab look) {
+    const BdTab *was = &f->look;
+    if (![f->title isEqual:title] || was->wide != look.wide || was->live != look.live || was->shell != look.shell || was->hint != look.hint || was->minutes != look.minutes) f->scale = 0;
+    f->title = title;
+    f->look.wide = look.wide, f->look.live = look.live, f->look.shell = look.shell, f->look.hint = look.hint, f->look.minutes = look.minutes;
+}
+
 // Says in `look` where the time in it starts.
-static CGContextRef open_name(double w, double k) {
+static CGContextRef open_name(Face *f, double k) {
+    double w = bd_tab_room(&f->look);
     CGContextRef c = open_picture(w, BD_TAB_H, k);
     if (!c) return NULL;
     NSMutableParagraphStyle *cut = [NSMutableParagraphStyle new];
     cut.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSAttributedString *text = [[NSAttributedString alloc] initWithString:title attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:BD_TAB_SIZE], NSForegroundColorAttributeName : NSColor.whiteColor, NSParagraphStyleAttributeName : cut}];
+    NSAttributedString *text = [[NSAttributedString alloc] initWithString:f->title attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:BD_TAB_SIZE], NSForegroundColorAttributeName : NSColor.whiteColor, NSParagraphStyleAttributeName : cut}];
     double high = ceil(text.size.height), room = w;
     NSAttributedString *time = nil;
-    look.time_x = (int)CGBitmapContextGetWidth(c);
-    if (look.minutes >= 0) {
-        time = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%02d:%02d", look.minutes / 60, look.minutes % 60] attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:BD_TAB_TIME_SIZE], NSForegroundColorAttributeName : NSColor.whiteColor}];
+    f->look.time_x = (int)CGBitmapContextGetWidth(c);
+    if (f->look.minutes >= 0) {
+        time = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%02d:%02d", f->look.minutes / 60, f->look.minutes % 60] attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:BD_TAB_TIME_SIZE], NSForegroundColorAttributeName : NSColor.whiteColor}];
         double from = w - ceil(time.size.width);
-        look.time_x = (int)floor(from * k);
-        room = from - BD_TAB_TIME_GAP;
+        f->look.time_x = (int)floor(from * k);
+        room = fmax(0, from - BD_TAB_TIME_GAP);
     }
     CGContextTranslateCTM(c, 0, CGBitmapContextGetHeight(c));
     CGContextScaleCTM(c, k, -k);
@@ -77,45 +91,64 @@ static CGContextRef open_name(double w, double k) {
 }
 
 // Whoever calls this releases it. NULL: there is no memory for one.
-static CGImageRef draw(double k) {
-    if (k != scale) {
-        CGContextRelease(name);
-        CGContextRelease(picture);
-        name = open_name(look.wide - BD_TAB_TEXT_X - BD_TAB_TEXT_END, k);
-        picture = open_picture(look.wide + 2 * BD_TAB_AIR, BD_TAB_H + 2 * BD_TAB_AIR, k);
-        scale = k;
+static CGImageRef draw(Face *f, double k, double lift) {
+    if (k != f->scale) {
+        CGContextRelease(f->name);
+        CGContextRelease(f->picture);
+        f->name = open_name(f, k);
+        f->picture = open_picture(f->look.wide + 2 * BD_TAB_AIR, BD_TAB_H + 2 * BD_TAB_AIR, k);
+        f->scale = k;
     }
-    if (!name || !picture) return NULL;
-    look.lift = move.lift;
-    look.name = CGBitmapContextGetData(name), look.name_w = (int)CGBitmapContextGetWidth(name), look.name_h = (int)CGBitmapContextGetHeight(name);
-    bd_tab_paint(CGBitmapContextGetData(picture), (int)CGBitmapContextGetWidth(picture), (int)CGBitmapContextGetHeight(picture), k, &look);
-    return CGBitmapContextCreateImage(picture);
+    if (!f->name || !f->picture) return NULL;
+    f->look.lift = lift;
+    f->look.name = CGBitmapContextGetData(f->name), f->look.name_w = (int)CGBitmapContextGetWidth(f->name), f->look.name_h = (int)CGBitmapContextGetHeight(f->name);
+    bd_tab_paint(CGBitmapContextGetData(f->picture), (int)CGBitmapContextGetWidth(f->picture), (int)CGBitmapContextGetHeight(f->picture), k, &f->look);
+    return CGBitmapContextCreateImage(f->picture);
+}
+
+// Shows it in its panel, with its top left corner there.
+static void show_face(Face *f, NSPanel *p, NSPoint corner, double k, const BdTabMove *m) {
+    if (k != f->scale || f->look.lift != m->lift) {
+        CGImageRef i = draw(f, k, m->lift);
+        [CATransaction begin];
+        CATransaction.disableActions = YES;
+        p.contentView.layer.contentsScale = k;
+        p.contentView.layer.contents = (__bridge id)i;
+        [CATransaction commit];
+        [p setContentSize:NSMakeSize(f->look.wide + 2 * BD_TAB_AIR, BD_TAB_H + 2 * BD_TAB_AIR)];
+        CGImageRelease(i);
+    }
+    p.alphaValue = bd_tab_seen(m);
+    [p setFrameTopLeftPoint:NSMakePoint(corner.x - BD_TAB_AIR, corner.y + BD_TAB_AIR)];
 }
 
 static double scale_at(NSPoint p) {
     for (NSScreen *s in NSScreen.screens)
         if (NSMouseInRect(p, s.frame, NO)) return s.backingScaleFactor;
-    return scale ?: 2;
+    return NSScreen.mainScreen.backingScaleFactor ?: 2;
 }
 
 // ---------------------------------------------------------------- where it is
 
 static BOOL is_held(void) { return NSEvent.pressedMouseButtons & 1; }
 
-// Whether the button has been up for so long that nobody can have missed it.
-static BOOL is_late(double now) {
-    if (is_held()) up_at = 0;
-    else if (!up_at) up_at = now;
-    return up_at && now - up_at > BD_TAB_LATE;
+// Whether the button has been up for so long that nobody can have missed it. `since`: when that was first seen.
+static BOOL is_late(double *since, double now) {
+    if (is_held()) *since = 0;
+    else if (!*since) *since = now;
+    return *since && now - *since > BD_TAB_LATE;
+}
+
+// That place in a window, on the screen.
+static BOOL find_place(uint32_t window, double x, double y, NSPoint *out) {
+    NSWindow *w = bd_window_at(window);
+    if (!w.visible || w.miniaturized) return NO;
+    *out = NSMakePoint(NSMinX(w.frame) + x, NSMaxY(w.frame) - y);
+    return YES;
 }
 
 // Its place in the band.
-static BOOL find_home(NSPoint *out) {
-    NSWindow *w = bd_window_at(at.window);
-    if (at.w <= 0 || !w.visible || w.miniaturized) return NO;
-    *out = NSMakePoint(NSMinX(w.frame) + at.x, NSMaxY(w.frame) - at.y);
-    return YES;
-}
+static BOOL find_home(NSPoint *out) { return at.w > 0 && find_place(at.window, at.x, at.y, out); }
 
 // Otherwise it belongs where it did.
 static void aim(void) {
@@ -140,27 +173,33 @@ static void hide(void) {
     [panel orderOut:nil];
 }
 
-static void show(void) {
-    double k = scale_at(corner());
-    if (k != scale || look.lift != move.lift) {
-        CGImageRef i = draw(k);
-        [CATransaction begin];
-        CATransaction.disableActions = YES;
-        panel.contentView.layer.contentsScale = k;
-        panel.contentView.layer.contents = (__bridge id)i;
-        [CATransaction commit];
-        [panel setContentSize:NSMakeSize(look.wide + 2 * BD_TAB_AIR, BD_TAB_H + 2 * BD_TAB_AIR)];
-        CGImageRelease(i);
-    }
-    panel.alphaValue = bd_tab_seen(&move);
-    [panel setFrameTopLeftPoint:NSMakePoint(corner().x - BD_TAB_AIR, corner().y + BD_TAB_AIR)];
+static void show(void) { show_face(&face, panel, corner(), scale_at(corner()), &move); }
+
+// ---------------------------------------------------------------- where a window would become one
+
+static struct {
+    NSPanel *panel;
+    CADisplayLink *frames; // it runs as long as that shows
+    Face face;
+    BdTabMove move;
+    BdHome home;
+    int32_t place;         // which one of those there
+    NSPoint goal;          // where that is, on the screen
+    BOOL goes;             // nobody holds a window there any more
+    double up_at;          // as above
+} hint;
+
+static void show_hint(void) {
+    find_place(hint.home.home, hint.home.x + hint.place * hint.home.step, hint.home.y, &hint.goal);
+    NSPoint corner = NSMakePoint(hint.goal.x + hint.move.x, hint.goal.y + hint.move.y);
+    show_face(&hint.face, hint.panel, corner, scale_at(corner), &hint.move);
 }
 
 @implementation BdTabMover
 - (void)frame:(CADisplayLink *)link {
     (void)link;
     double now = CACurrentMediaTime();
-    BOOL late = is_late(now);
+    BOOL late = is_late(&up_at, now);
     // Nobody wants it any more.
     if ((doing == BD_TAB_HANGS && late) || (doing == BD_TAB_OPENS && now - since > 1)) turn_to(BD_TAB_HOME);
     aim();
@@ -168,12 +207,48 @@ static void show(void) {
     if (move.seen > 0) show();
     else hide();
 }
+
+- (void)hint:(CADisplayLink *)link {
+    (void)link;
+    double now = CACurrentMediaTime();
+    // Let go there, it stays until the tab is there, but not if none comes.
+    if (is_late(&hint.up_at, now)) hint.goes = YES;
+    bd_tab_step_hint(&hint.move, now, hint.goes, bd_is_calm());
+    if (hint.move.seen > 0 || !hint.goes) {
+        show_hint();
+        return;
+    }
+    [hint.frames invalidate];
+    hint.frames = nil;
+    [hint.panel orderOut:nil];
+}
 @end
+
+int32_t bd_tab_hint(const BdHome *home, NSString *title, double x) {
+    int32_t place = bd_tab_place(x, home->x, home->step, home->tabs);
+    NSPoint to;
+    if (!find_place(home->home, home->x + place * home->step, home->y, &to)) return place;
+    dress(&hint.face, title, (BdTab){.wide = home->w, .live = home->live != 0, .shell = home->shell != 0, .hint = 1, .minutes = home->w < BD_TAB_MIN ? -1 : home->minutes});
+    BOOL comes = !hint.frames;
+    // It comes up together with the strip, and from one place to another it slides.
+    if (comes) hint.move = (BdTabMove){.y = (double)home->there - home->rise, .lift = 1, .at = CACurrentMediaTime()};
+    else if (place != hint.place || home->home != hint.home.home) bd_tab_turn(&hint.move, hint.goal.x + hint.move.x - to.x, hint.goal.y + hint.move.y - to.y);
+    hint.home = *home, hint.place = place, hint.goal = to, hint.goes = NO, hint.up_at = 0;
+    if (!comes) return place;
+    if (!hint.panel) hint.panel = open_panel();
+    show_hint();
+    [hint.panel orderFrontRegardless];
+    hint.frames = [NSScreen.mainScreen displayLinkWithTarget:[BdTabMover new] selector:@selector(hint:)];
+    [hint.frames addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    return place;
+}
+
+void bd_tab_unhint(void) { hint.goes = YES; }
 
 uint32_t bd_tab(uint32_t what, const BdTabAt *to, const uint8_t *text, size_t len) {
     NSString *called = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] ?: @"";
-    double now = CACurrentMediaTime(), wide = bd_tab_wide(to->w);
-    BOOL late = is_late(now) && what == BD_TAB_HANGS;
+    double now = CACurrentMediaTime();
+    BOOL late = is_late(&up_at, now) && what == BD_TAB_HANGS;
     // Where it leaves from is where it was seen last.
     if (what == BD_TAB_HANGS && !frames) {
         if (!is_held()) return !late;
@@ -181,12 +256,12 @@ uint32_t bd_tab(uint32_t what, const BdTabAt *to, const uint8_t *text, size_t le
         doing = BD_TAB_HOME;
         move = (BdTabMove){.seen = 1, .at = now};
         if (!find_home(&goal)) goal = NSMakePoint(NSEvent.mouseLocation.x - to->hold_x, NSEvent.mouseLocation.y + to->hold_y);
-        scale = 0;
+        face.scale = 0;
         frames = [NSScreen.mainScreen displayLinkWithTarget:[BdTabMover new] selector:@selector(frame:)];
         [frames addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
-    if (![title isEqual:called] || look.wide != wide || look.live != (to->live != 0) || look.shell != (to->shell != 0) || look.minutes != to->minutes) scale = 0;
-    title = called, look.wide = wide, look.live = to->live != 0, look.shell = to->shell != 0, look.minutes = to->minutes, at = *to;
+    dress(&face, called, (BdTab){.wide = bd_tab_wide(to->w), .live = to->live != 0, .shell = to->shell != 0, .minutes = to->minutes});
+    at = *to;
     if (what == BD_TAB_OPENS) since = now;
     if (what != doing) turn_to(what);
     if (frames && !panel.visible) {
@@ -220,9 +295,9 @@ static id color(uint32_t rgb) { return (__bridge id)[NSColor colorWithSRGBRed:(r
 // Its inside is counted from the top left corner, so that what is in it stays there.
 static NSValue *inside(NSRect r) { return [NSValue valueWithRect:NSMakeRect(0, -r.size.height, r.size.width, r.size.height)]; }
 
-// A plain sheet goes from one place to the other, and lets what has come there in the meantime shine through. `face`:
-// the picture of the tab it was.
-static void turn_into(NSRect from, NSRect to, BOOL is_window, double seen, CGImageRef face) {
+// A plain sheet goes from one place to the other, and lets what has come there in the meantime shine through.
+// `tab_face`: the picture of the tab it was.
+static void turn_into(NSRect from, NSRect to, BOOL is_window, double seen, CGImageRef tab_face) {
     if (!sheet) sheet = open_panel();
     NSRect all = NSInsetRect(NSUnionRect(from, to), -BD_TAB_AIR, -BD_TAB_AIR);
     NSPoint a = NSMakePoint(NSMinX(from) - NSMinX(all), NSMaxY(from) - NSMinY(all)), b = NSMakePoint(NSMinX(to) - NSMinX(all), NSMaxY(to) - NSMinY(all));
@@ -250,10 +325,10 @@ static void turn_into(NSRect from, NSRect to, BOOL is_window, double seen, CGIma
     leave.duration = way.duration;
     [box addAnimation:way forKey:@"way"];
     [box addAnimation:leave forKey:@"leave"];
-    if (face) {
+    if (tab_face) {
         CALayer *tab = [CALayer layer];
-        tab.contents = (__bridge id)face;
-        tab.frame = NSMakeRect(-BD_TAB_AIR, -BD_TAB_H - BD_TAB_AIR, look.wide + 2 * BD_TAB_AIR, BD_TAB_H + 2 * BD_TAB_AIR);
+        tab.contents = (__bridge id)tab_face;
+        tab.frame = NSMakeRect(-BD_TAB_AIR, -BD_TAB_H - BD_TAB_AIR, face.look.wide + 2 * BD_TAB_AIR, BD_TAB_H + 2 * BD_TAB_AIR);
         tab.opacity = 0;
         CAKeyframeAnimation *go = fade(1, 0, 0, 0.4);
         go.duration = way.duration;
@@ -275,9 +350,9 @@ void bd_tab_unfold(NSWindow *w) {
     BOOL calm = bd_is_calm();
     if (!frames) move.lift = 0;
     if (!calm) {
-        CGImageRef face = draw(scale_at(from));
-        turn_into(tab_at(from, look.wide), w.frame, YES, 1, face);
-        CGImageRelease(face);
+        CGImageRef was = draw(&face, scale_at(from), move.lift);
+        turn_into(tab_at(from, face.look.wide), w.frame, YES, 1, was);
+        CGImageRelease(was);
     }
     hide();
     doing = BD_TAB_HOME;

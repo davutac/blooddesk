@@ -4,7 +4,7 @@ namespace bd.native
 /// any difference between the two. A structure that is missing here does too, once a function takes it.
 priv fn compared() -> str {
     let types = abi.c_header("BD_TYPES", [
-        Event.c_decl(.None), Place.c_decl(.None), Display.c_decl(.None), TabAt.c_decl(.None),
+        Event.c_decl(.None), Place.c_decl(.None), Display.c_decl(.None), TabAt.c_decl(.None), Home.c_decl(.None),
         Capture.c_decl(.None), View.c_decl(.None), Heard.c_decl(.None), Network.c_decl(.None), Sender.c_decl(.None),
     ])
     let out: str = """

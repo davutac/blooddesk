@@ -551,8 +551,10 @@ typedef struct {
     NSTimer *corner_timer;    // for as long as that shows
     double corner_until;
     BOOL had_corner;
-    uint32_t home, home_top, home_high; // where it may be let go to become a tab again: in which window, and there
-    int32_t dropped;          // where that was, and one more
+    BdHome home;              // where it may be let go to become a tab again,
+    NSString *called;         // and what that is called
+    BOOL moves;               // its owner has it by the band
+    int32_t over, dropped;    // the place there that it is held over, and was let go at, and one more
 } Win;
 
 static Win wins[BD_WINDOWS]; // the first has the tabs
@@ -1129,8 +1131,9 @@ static void forget(Win *w) {
     }
     drop_corner(w);
     w->news = nil, w->corner = nil, w->grip = nil, w->toolkit = nil, w->window = nil;
-    w->front = 0, w->dropped = 0, w->below = 0, w->home_high = 0;
-    w->covered = w->filled = w->had_corner = w->typing = w->taken_back = NO;
+    if (w->over) bd_tab_unhint();
+    w->front = 0, w->over = 0, w->dropped = 0, w->below = 0, w->home.high = 0, w->called = nil;
+    w->covered = w->filled = w->had_corner = w->typing = w->taken_back = w->moves = NO;
 }
 
 static void attend(Win *w) {
@@ -1300,35 +1303,45 @@ void bd_window_new(uint32_t window, uint32_t at_mouse) {
 NSWindow *bd_window_at(uint32_t window) { return window < BD_WINDOWS ? wins[window].window : nil; }
 
 void bd_window_fold(uint32_t window) {
+    bd_tab_unhint();
     if (window && window < BD_WINDOWS && wins[window].window) bd_tab_fold(wins[window].window);
 }
 
 // ---------------------------------------------------------------- back to the tabs
 
-void bd_window_home(uint32_t window, uint32_t home, uint32_t top, uint32_t high) {
-    if (window < BD_WINDOWS && home < BD_WINDOWS) wins[window].home = home, wins[window].home_top = top, wins[window].home_high = high;
+void bd_window_home(uint32_t window, const BdHome *at, const uint8_t *name, size_t len) {
+    if (window >= BD_WINDOWS || at->home >= BD_WINDOWS) return;
+    wins[window].home = *at;
+    wins[window].called = [[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding] ?: @"";
 }
 
 // Where the mouse is among the tabs it belongs to, unless another window lies over them there. -1: elsewhere.
 static double over_tabs(const Win *w) {
-    NSWindow *moving = w->window, *tabs = wins[w->home].window;
+    NSWindow *moving = w->window, *tabs = wins[w->home.home].window;
     NSPoint at = NSEvent.mouseLocation;
     NSRect all = tabs.frame;
-    double top = NSMaxY(all) - w->home_top;
-    if (!w->home_high || !tabs.visible || tabs.miniaturized || at.x < NSMinX(all) || at.x > NSMaxX(all) || at.y > top || at.y < top - w->home_high) return -1;
+    double top = NSMaxY(all) - w->home.top;
+    if (!w->home.high || !tabs.visible || tabs.miniaturized || at.x < NSMinX(all) || at.x > NSMaxX(all) || at.y > top || at.y < top - w->home.high) return -1;
     return [NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:moving.windowNumber] == tabs.windowNumber ? at.x - NSMinX(all) : -1;
 }
 
-// AppKit moves the window and says nothing when it is let go. Over the tabs it lets them shine through.
+// AppKit moves the window and says nothing when it is let go. Over the tabs it lets them shine through, and a picture
+// shows which place it would get.
 static void follow(Win *w) {
     NSWindow *moving = w->window;
     NSPoint from = moving.frame.origin;
     __block double seen = 1;
+    w->moves = YES;
     NSTimer *look = [NSTimer timerWithTimeInterval:1 / 60. repeats:YES block:^(NSTimer *t) {
         BOOL there = w->window == moving, held = there && NSEvent.pressedMouseButtons & 1;
         double x = there && !NSEqualPoints(from, moving.frame.origin) ? over_tabs(w) : -1;
+        if (x >= 0) w->over = bd_tab_hint(&w->home, w->called, x) + 1;
+        else if (there && w->over) {
+            w->over = 0;
+            bd_tab_unhint();
+        }
         // Let go there, it stays like this until it is a tab.
-        double now = x >= 0 ? 0.6 : 1;
+        double now = x >= 0 ? 0.4 : 1;
         if (there && now != seen) {
             seen = now;
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
@@ -1338,15 +1351,22 @@ static void follow(Win *w) {
         }
         if (held) return;
         [t invalidate];
-        if (x >= 0) w->dropped = (int32_t)lround(x) + 1;
+        if (there) w->moves = NO;
+        if (x >= 0) w->dropped = w->over;
     }];
     [NSRunLoop.mainRunLoop addTimer:look forMode:NSRunLoopCommonModes];
+}
+
+int32_t bd_window_over(uint32_t window) {
+    if (window >= BD_WINDOWS || (!wins[window].over && !wins[window].moves)) return -2;
+    return wins[window].over - 1;
 }
 
 int32_t bd_window_dropped(uint32_t window) {
     if (window >= BD_WINDOWS) return -1;
     int32_t at = wins[window].dropped - 1;
     wins[window].dropped = 0;
+    if (at >= 0) wins[window].over = 0;
     return at;
 }
 

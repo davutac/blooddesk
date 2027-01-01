@@ -1042,6 +1042,98 @@ test "a terminal that is pulled out of the strip hangs from the mouse, and the o
     }
 }
 
+test "the strip keeps the place free where a terminal that is held over it would go" {
+    for slot in 0..3u64 {
+        let a = with_terminal(OWN_MIN_W, HEIGHT, 3)
+        apart(mut a, 1)
+        // What the one in front has to say makes room for that.
+        a.shelves[0].all[0].note = "That is too long to paste"
+        let home = a.shell_home(0, 0)
+        assert home.tabs == 2 && home.shell == 1 && home.high == bd.terminal.HEAD.to_u32()
+        a.coming = .Some(bd.app.Coming { tab: 1, shell: true, slot })
+        let numbers = order(a)
+        for i in 0..numbers.len() {
+            let to = if i < slot { i } else { i + 1 }
+            let r = rect_in(a, shelf_tab(numbers[i]))
+            assert r.x.to_i32() == home.x + to.to_i32() * home.step && r.w.to_i32() == home.w
+            // The picture is a little higher than a tab here, and has the same middle.
+            assert std.f32.abs(r.y + r.h * 0.5 - home.y.to_f32() - TAB_H * 0.5) <= 1.0
+        }
+        // The band has nothing to do with that.
+        assert a.free_slot().is_none() && a.free_shell_slot(2).is_none()
+    }
+    // Without a strip it goes where one would come up, and nowhere while another tab is in front.
+    let a = with_terminal(WIDTH, HEIGHT, 1)
+    apart(mut a, 1)
+    let _ = a.shelves.try_remove(0)
+    let home = a.shell_home(0, 0)
+    assert home.tabs == 0 && home.top == (HEIGHT - bd.terminal.HEAD).to_u32() && home.x == SHELF_PAD.to_i32() && home.rise == bd.terminal.HEAD.to_u32()
+    a.front = 0
+    assert a.shell_home(0, 0).high == 0
+}
+
+test "where no terminals are there to see, a strip comes up for one that is held there, and goes again" {
+    let head = root_id().child("terminal").child("head")
+    // There never was one, or its owner has hidden those that are there.
+    for hidden in [false, true] {
+        let a = with_terminal(WIDTH, HEIGHT, 3)
+        apart(mut a, 1)
+        if hidden { a.shelves[0].sink(true, 0) } else { let _ = a.shelves.try_remove(0) }
+        assert a.seen_shelf(1).is_none() && rect_in(a, head).h == 0.0
+        let home = a.shell_home(0, 0)
+        assert home.tabs == (if hidden { 2 } else { 0 }) && home.rise > 0
+        a.coming = .Some(bd.app.Coming { tab: 1, shell: true, slot: 0 })
+        a.peek(0)
+        let k = a.shelf_of(1) ?? 99
+        let last: f32 = 0.0
+        for ms in 0..60u64 {
+            a.shelves[k].go_on(ms * 10_000)
+            let now = a.shelves[k].seen(a.inside(0).h)
+            assert now >= last && now <= bd.terminal.HEAD
+            last = now
+        }
+        // All of the strip is there, and nothing of what would be under it. The place is where the picture shows it.
+        assert last == bd.terminal.HEAD && a.shown_shelf(1).is_none() && a.shell_home(0, 0) == bd.native.Home { there: home.rise, ..home }
+        // Those that are hidden do not hear of a size for that.
+        assert a.shelves[k].pane(a.inside(0)).is_none()
+        // In a window that becomes lower or higher it is still all of the strip.
+        for (height, at) in [(HEIGHT * 0.6, 600_000u64), (HEIGHT, 1_200_000)] {
+            let before = a.shelves[k].high(a.inside(0).h)
+            a.height = height
+            assert a.shelves[k].high(a.inside(0).h) != before
+            a.peek(at)
+            a.shelves[k].go_on(at + 600_000)
+            assert a.shelves[k].seen(a.inside(0).h) == bd.terminal.HEAD
+        }
+        assert rect_in(a, head).y.to_i32() == home.y - (bd.terminal.GRIP - (TAB_H - SHELF_TAB_H) * 0.5).to_i32() + bd.terminal.GRIP.to_i32()
+        if hidden { assert rect_in(a, shelf_tab(2)).x.to_i32() == home.x + home.step }
+        // The mouse leaves with it.
+        a.coming = .None
+        a.peek(1_800_000)
+        a.shelves[k].go_on(2_400_000)
+        assert !a.shelves[k].is_there() && a.shelves[k].done == !hidden
+        assert a.shelves[k].pane(a.inside(0)).is_none()
+        // Let go there, all of it comes up from where it was.
+        a.coming = .Some(bd.app.Coming { tab: 1, shell: true, slot: 0 })
+        a.peek(2_400_000)
+        a.shelves[k].go_on(3_000_000)
+        a.shelves[k].rise(false, 3_000_000)
+        assert !a.shelves[k].peeks && a.shelves[k].seen(a.inside(0).h) == bd.terminal.HEAD
+        a.coming = .None
+        a.peek(3_000_000)
+        a.shelves[k].go_on(3_800_000)
+        assert a.shelves[k].seen(a.inside(0).h) == a.shelves[k].high(a.inside(0).h)
+        assert a.shelves[k].pane(a.inside(0)).is_some() == hidden
+    }
+    // Held there while they are still on their way down, the picture of the tab starts where they are.
+    let a = with_terminal(WIDTH, HEIGHT, 3)
+    apart(mut a, 1)
+    a.shelves[0].sink(false, 0)
+    a.shelves[0].go_on(30_000)
+    let home = a.shell_home(0, 0)
+    assert home.there.to_f32() == a.shelves[0].seen(a.inside(0).h) && home.there > home.rise
+}
+
 test "a terminal in a window of its own has all of it, with its keys and the way back" {
     let win: bd.app.Win = .Shell { tab: 1, number: 2 }
     let a = with_terminal(WIDTH, HEIGHT, 2)
@@ -1749,6 +1841,51 @@ test "a tab out of the band leaves its place to the others, and has it again whe
     assert pull(with_tabs(3, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: near }]).a.drag is .Some(d) && !d.away
     assert pull(with_tabs(3, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: BAND + 100.0 }, .Move { x, y: near }]).a.drag is .Some(d) && d.away
     assert pull(with_tabs(3, WIDTH), [.Move { x, y }, .Down { x, y }, .Move { x, y: BAND + 100.0 }, .Move { x, y }]).a.drag is .Some(d) && !d.away
+}
+
+test "the band keeps the place free where a window that is held over it would become a tab, and it becomes one there" {
+    let room = ui.Size.new(WIDTH, HEIGHT)
+    let apart = bd.app.Own { size: room, width: WIDTH, height: HEIGHT }
+    for (n, width) in [(1u32, WIDTH), (3, WIDTH), (4, 960.0), (8, MIN_W)] {
+        // The first one has files on their way, which take room from the tabs once it is in front. What is in front until
+        // then may have less to show than that, or more.
+        for (out, front) in [(1u32, 0u32), (n, 0), (n, 1), (1, n)] {
+            if out == front { continue }
+            for slot in 0..n.to_u64() {
+                let a = with_files(n, width, .Live, true)
+                a.front = front
+                a.tabs[out.to_u64() - 1].own = .Some(apart)
+                let home = a.home_of(out.to_u64() - 1)
+                assert home.high == BAND.to_u32() && home.home == 0 && home.tabs == n - 1 && home.shell == 0
+                // It only looked.
+                assert a.front == front && a.tabs[out.to_u64() - 1].own.is_some()
+                a.coming = .Some(bd.app.Coming { tab: out, slot, w: home.w.to_f32() })
+                // Holding it there does not change where it would go.
+                assert a.home_of(out.to_u64() - 1) == home && a.coming.is_some()
+                // The others are there already, unless what is in front now leaves less room for them.
+                let (from, step) = tab_steps(a)
+                assert from.to_i32() == home.x && step.to_i32() <= home.step && (front != 0 || n > 3 || step.to_i32() == home.step)
+                let ids = a.docked()
+                for i in 0..ids.len() {
+                    let to = if i < slot { i } else { i + 1 }
+                    let r = rect_in(a, tab_id(ids[i]))
+                    assert r.x == from + to.to_f32() * step && r.w == step - TAB_GAP && r.y.to_i32() == home.y
+                }
+                a.attach(out, .Some(slot))
+                let r = rect_in(a, tab_id(out))
+                assert a.front == out && a.docked()[slot] == out
+                assert r.x.to_i32() == home.x + slot.to_i32() * home.step && r.w.to_i32() == home.w && r.y.to_i32() == home.y
+            }
+        }
+    }
+    // A picture in full screen has no band over it. Home has one there, too.
+    for (front, high) in [(1u32, 0u32), (0, BAND.to_u32())] {
+        let a = with_files(2, WIDTH, .Live, false)
+        a.tabs[1].own = .Some(apart)
+        a.full = true
+        a.front = front
+        assert a.home_of(1).high == high && (rect_in(a, tab_id(1)).w > 0.0) == (high > 0)
+    }
 }
 
 test "the picture of a tab leaves from where the band shows it" {
