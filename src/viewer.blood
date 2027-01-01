@@ -10,8 +10,6 @@ const REPORT_US: u64 = 50_000
 const STALE_US: u64 = 100_000_000
 /// Frames per second for a screen nobody is looking at.
 const AWAY_HZ: u32 = 1
-/// And for one next to the one that someone works in.
-const BESIDE_HZ: u32 = 30
 /// Between looks whether the host still waits for this visitor.
 const LOOK_EVERY_US: u64 = 3_000_000
 /// Between questions to Tailscale how it gets there, while someone looks at the numbers.
@@ -392,8 +390,8 @@ pub enum Sight {
     Front
 }
 
-/// Says whether anyone is looking. A screen in the background costs next to nothing. One beside another costs less than
-/// that one, and makes no sound.
+/// Says whether anyone is looking. A screen in the background costs next to nothing. One beside another
+/// makes no sound.
 pub fn Seat.see(seat: Seat, how: Sight) needs { bd.native.Native } {
     let (on, beside) = (!(how is .Away), how is .Beside)
     let was = seat.front.swap(on, .AcqRel)
@@ -592,7 +590,7 @@ priv fn Seat.wish(seat: Seat) -> Option<bd.wire.Want> {
             next.hz = AWAY_HZ
             next.audio = false
         } else if seat.beside.load(.Acquire) {
-            next.hz = std.num.min(next.hz, BESIDE_HZ)
+            // All that others who watch the same computer could notice stays as it is.
             next.audio = false
         }
         if next == w.asked { return .None }
