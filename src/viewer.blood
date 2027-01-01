@@ -1370,8 +1370,17 @@ pub fn greet(stop: Atomic<bool>, sock: bd.link.Sockets, mut ears: bd.link.Ears, 
             for _i in 0..64u64 {
                 let .Some(from) = bd.link.receive(sock.main, mut packet) else { break }
                 if from != to { continue }
-                let met = bd.crypt.finish(offer, packet) catch { _ => continue }
-                return .Some(move met)
+                // Many want in there at the moment. It answers once it knows that this address is ours.
+                if offer.take_cookie(packet) {
+                    until = 0
+                    break
+                }
+                let (answer, keys) = bd.crypt.finish(offer, packet) catch { _ => continue }
+                // Shows right away that this address is ours, before anyone has typed a password. A host does nothing else
+                // about a ping without a time.
+                keys.sealer.seal(answer.session, [bd.wire.F_PING], mut packet)
+                bd.link.transmit(sock.main, to, packet)
+                return .Some((move answer, move keys))
             }
         }
     }

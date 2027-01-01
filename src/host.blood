@@ -14,7 +14,13 @@ const PATIENCE_US: u64 = 120_000_000
 const MISSED_EVERY_US: u64 = 1_000_000
 /// How long to keep repeating a last message nobody acknowledges.
 const FAREWELL_US: u64 = 2_000_000
-const CALLERS_MAX: u64 = 16
+/// Of those who are not in yet: all of them, those at one address, and those who may have made up theirs.
+const CALLERS_MAX: u64 = 64
+const CALLERS_EACH: u64 = 8
+const STRANGERS_MAX: u64 = 16
+/// Someone who has not shown in this time that their address is real never will, or has an older version, which only does so
+/// with the password. Less than the five seconds for which viewers say hello, so that the next one still gets in.
+const SETTLE_US: u64 = 4_000_000
 const GUESTS_MAX: u64 = 8
 /// Someone who has just come does not change the size of a display that others look at already.
 const MANNERS_US: u64 = 3_000_000
@@ -38,7 +44,11 @@ const ACCESS_EVERY_US: u64 = 2_000_000
 const GIVE_WAY_US: u64 = 1_000_000
 /// Between looks for networks this computer has joined or left.
 const JOIN_EVERY_US: u64 = 5_000_000
+/// How many hellos get a reply in a second: from all who may have made up their address, and from one address that is real.
 const HELLOS_PER_S: u32 = 40
+const HELLOS_EACH: u32 = 16
+/// How many real addresses get one in a second.
+const SOURCES_MAX: u64 = 64
 /// How long the mouse stays with someone at this computer after they last used it.
 const HAND_MS: u32 = 1_000
 /// Longest message accepted from someone who has not proved the password.
@@ -354,12 +364,24 @@ priv struct Caller {
     goes_on: Option<u32> = .None
     reply: std.bytes.Bytes
     until_us: u64
+    /// Gets what is sent to their address, so they did not make it up.
+    real: bool = false
     /// Was told to go. Stays only until that message is acknowledged.
     done: bool = false
     /// Their password has had its turn, see `Server.takes_turn`.
     looked: bool = false
     /// May come in, but has not said yet who it is.
     knock: Option<Knock> = .None
+}
+
+/// What to do about a hello.
+@derive(Copy, Eq, Show)
+priv enum Greeting {
+    /// The caller at this index has to go for that, if any.
+    Reply(Option<u64>)
+    /// Have them show first that their address is theirs.
+    AskAgain
+    Ignore
 }
 
 /// What `Msg.Auth` said.
@@ -651,7 +673,9 @@ priv struct Server {
     /// What the system lets this program do, and when that was last asked for the owner's window.
     access: u32 = 0
     access_us: u64 = 0
+    /// In the second since `hellos_from_us`: replies to those who may have made up their address, and to each that is real.
     hellos: u32 = 0
+    sources: Vec<(std.sys.SocketAddr, u32)> = []
     hellos_from_us: u64 = 0
     plain: std.bytes.Bytes = std.bytes.Bytes.new()
 }
@@ -982,7 +1006,7 @@ priv fn Server.is_busy(s: Server, desk: Desk) -> bool {
     s.callers.any({ c => !c.link.outbox.is_idle() }) || s.keepers.any({ k => !k.link.outbox.is_idle() }) || desk.links.with { l => l.any({ x => !x.outbox.is_idle() }) }
 }
 
-priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: std.sys.SocketAddr, packet: [u8], invited: bool, through: u32) needs { bd.native.System } {
+pub fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: std.sys.SocketAddr, packet: [u8], invited: bool, through: u32) needs { bd.native.System } {
     if packet.is_empty() { return }
     if invited && packet[0] != bd.wire.P_HELLO && packet[0] != bd.wire.P_DATA {
         if s.invitation.active() {
@@ -1013,6 +1037,8 @@ priv fn Server.on_packet(mut s: Server, desk: Desk, sock: bd.link.Sockets, from:
     let .Some(i) = s.callers.find_index({ c => c.link.session == session }) else { return }
     if s.callers[i].link.invited != invited || s.callers[i].link.peer != from { return }
     if s.callers[i].opener.open(packet, mut s.plain).is_none() || s.plain.is_empty() { return }
+    // Without our reply they could not have sent this.
+    s.callers[i].real = true
     s.on_caller(desk, sock, i)
 }
 
@@ -1042,12 +1068,17 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
         sock.send(invited, from, s.callers[i].reply)
         return
     }
-    if now > s.hellos_from_us + 1_000_000 {
-        s.hellos_from_us = now
-        s.hellos = 0
+    // Whoever has the key of a code got it at one of its addresses.
+    let real = invited || s.me.knows(from, packet, bd.p2p.now_s())
+    let instead: Option<u64> = .None
+    match s.greeting(from, real, now) {
+        .Reply(i) => instead = i
+        .AskAgain => {
+            sock.send(invited, from, s.me.ask_again(from, packet, bd.p2p.now_s()))
+            return
+        }
+        .Ignore => return
     }
-    s.hellos += 1
-    if s.hellos > HELLOS_PER_S { return }
     let (lock, secret) = s.door(desk, from, invited, through)
     let session = bd.crypt.random_u32() catch { _ => return }
     let a = bd.crypt.Answer {
@@ -1057,18 +1088,92 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
     let veil: Option<[u8; 32]> = if passage is .Some(p) { .Some(p.path.veil()) } else { .None }
     let (reply, keys) = bd.crypt.accept(packet, s.me, a, veil) catch { _ => return }
     sock.send(invited, from, reply)
-    // Rather someone who has only said hello, which takes no more than a made-up address, than someone in line.
-    if s.callers.len() >= CALLERS_MAX { let _ = s.callers.try_remove(s.callers.find_index({ c => c.knock.is_none() }) ?? 0) }
+    if instead is .Some(i) { let _ = s.callers.try_remove(i) }
     let bd.crypt.Keys { sealer, opener, binding, again } = move keys
     s.callers.push(Caller {
         client
         link: bd.link.Link { session, peer: from, invited, sealer: move sealer }
         opener: move opener
         inbox: bd.channel.Inbox { limit: STRANGER_MSG_MAX }
-        binding, again, lock, secret, through, passage, goes_on
+        binding, again, lock, secret, through, passage, goes_on, real
         reply: move reply
         until_us: now + PATIENCE_US
     })
+}
+
+/// Whether two addresses may well be the same computer. Whoever has an IPv6 address usually has all of its /64.
+priv fn same_source(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
+    match (a, b) {
+        (.V4 { ip: x, .. }, .V4 { ip: y, .. }) => x == y
+        (.V6 { ip: x, .. }, .V6 { ip: y, .. }) => x.octets()[0..8] == y.octets()[0..8]
+        _ => false
+    }
+}
+
+/// How many who are not in yet are at the address of `from`.
+pub fn Server.crowd(s: Server, from: std.sys.SocketAddr) -> u64 {
+    s.callers.count { c => !c.done && same_source(c.link.peer, from) }
+}
+
+/// Whether a hello gets a reply, which costs a signature and a place among `callers`. No one address may use up what there
+/// is for everyone. `real`: that address is not made up. Others get a reply only while few ask, and never the place of
+/// anyone who may still show that theirs is real. Versions up to 0.10.2 only do so with the password, which is why strangers
+/// get a reply at all.
+pub fn Server.greeting(mut s: Server, from: std.sys.SocketAddr, real: bool, now: u64) -> Greeting {
+    if now >= s.hellos_from_us + 1_000_000 {
+        s.hellos_from_us = now
+        s.hellos = 0
+        s.sources.clear()
+    }
+    let crowded = s.crowd(from) >= CALLERS_EACH
+    // Those who were told to go are gone in a moment.
+    let full = s.callers.count({ c => !c.done }) >= CALLERS_MAX
+    let instead: Option<u64> = .None
+    if !real {
+        if s.hellos >= HELLOS_PER_S || full { return .AskAgain }
+        if crowded || s.callers.count({ c => !c.done && !c.real }) >= STRANGERS_MAX {
+            let old = s.callers.find_index { c =>
+                is_idle(c) && !c.real && c.until_us + SETTLE_US <= now + PATIENCE_US && (!crowded || same_source(c.link.peer, from))
+            }
+            if old.is_none() { return .AskAgain }
+            instead = old
+        }
+        s.hellos += 1
+        return .Reply(instead)
+    }
+    if crowded || full {
+        instead = s.weakest(if crowded { .Some(from) } else { .None })
+        // All of them are in line already.
+        if instead.is_none() { return .Ignore }
+    }
+    if s.sources.find_index({ x => same_source(x.0, from) }) is .Some(i) {
+        if s.sources[i].1 >= HELLOS_EACH { return .Ignore }
+        s.sources[i].1 += 1
+    } else {
+        if s.sources.len() >= SOURCES_MAX { return .Ignore }
+        s.sources.push((from, 1))
+    }
+    .Reply(instead)
+}
+
+/// Has only said hello so far.
+priv fn is_idle(c: Caller) -> bool { c.knock.is_none() && !c.done }
+
+/// Who has to go first, of all or of those at one address, if someone has only said hello: whoever may have made up their
+/// address, and then the oldest from the address with the most, so that it takes many addresses to keep someone out.
+priv fn Server.weakest(s: Server, at: Option<std.sys.SocketAddr>) -> Option<u64> {
+    let found: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..s.callers.len() {
+        let c: view Caller = s.callers[i]
+        if !is_idle(c) || at is .Some(from) && !same_source(c.link.peer, from) { continue }
+        let rank = if c.real { s.crowd(c.link.peer) } else { std.u64.MAX }
+        if rank > most {
+            found = .Some(i)
+            most = rank
+        }
+    }
+    found
 }
 
 /// Which visit with a code this hello is from. Its connection was lost, though that may not have been noticed here yet.

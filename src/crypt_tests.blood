@@ -51,6 +51,34 @@ test "a tampered reply is refused" {
     }
 }
 
+test "a cookie is good for one hello from one address, for a while" {
+    provide { bd.native.Native, std.sys.Random.Live } {
+        let me = Identity.from_seed(random32()?)
+        let (here, there) = (std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 41000), std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 41001))
+        let o = offer()?
+        let other = Offer { client: o.client ^ 1, ..offer()? }
+        assert !me.knows(here, o.packet, 0) && !me.knows(here, o.packet, 100)
+        let cookie = me.ask_again(here, o.packet, 100)
+        assert cookie.len() == 21
+        assert !other.take_cookie(cookie) && !o.take_cookie(cookie.view_range(0, 20))
+        assert (try finish(o, cookie)).is_err()
+        assert o.take_cookie(cookie)
+        // The same one again is no reason to send the hello once more.
+        assert !o.take_cookie(cookie)
+        assert hello_client(o.packet)? == o.client
+        assert me.knows(here, o.packet, 100) && me.knows(here, o.packet, 110)
+        assert !me.knows(here, o.packet, 120) && !me.knows(here, o.packet, 89)
+        assert !me.knows(there, o.packet, 100) && !Identity.from_seed(random32()?).knows(here, o.packet, 100)
+        let into = other.packet.slice_mut(HELLO_LEN, COOKIE_END)
+        let _ = std.slice.copy_bytes(mut into, cookie.view_range(5, 21))
+        assert !me.knows(here, other.packet, 100)
+        // It changes nothing about the session.
+        let (reply, host) = accept(o.packet, me, answer("Studio"))?
+        let (_a, viewer) = finish(o, reply)?
+        assert host.binding == viewer.binding
+    }
+}
+
 test "a host cannot ask for a proof that gives the password away, or for all our memory" {
     provide { bd.native.Native, std.sys.Random.Live } {
         let me = Identity.from_seed(random32()?)

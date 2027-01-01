@@ -921,3 +921,197 @@ test "after many wrong passwords the next ones have to wait for their turn, and 
         }
     }
 }
+
+/// Sends hellos without end and counts them. It never looks at an answer, as from made-up addresses.
+priv fn flood(port: u16, sent: Atomic<u64>, over: Atomic<bool>) needs { bd.native.System } {
+    let sock = bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)) catch { _ => return }
+    defer sock.close()
+    while !over.load(.Acquire) {
+        for _i in 0..10u64 {
+            let o = bd.crypt.offer() catch { _ => return }
+            bd.link.transmit(sock.main, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), o.packet)
+            let _ = sent.fetch_add(1, .AcqRel)
+        }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => return }
+    }
+}
+
+test "whoever floods a host with hellos keeps nobody out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
+        defer desk.close()
+        let sent: Atomic<u64> = Atomic.new(0)
+        let over = Atomic.new(false)
+        scope {
+            let served = fork {
+                let r: Option<()> = try run(desk, HERE)
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert soon() { desk.status.with { st => st.port != 0 } }
+            let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
+            let noise = fork { flood(port, sent, over) }
+            defer { let _ = noise.join_ok() }
+            defer over.store(true, .Release)
+            assert soon() { sent.load(.Acquire) > 300 }
+            for _i in 0..3u64 {
+                // They take a moment to type the password.
+                let told = come_late(desk, port, password) {
+                    let before = sent.load(.Acquire)
+                    soon() { sent.load(.Acquire) > before + 1_000 }
+                }?
+                assert told is .Some(.Refused { why: .NoCodec, .. })
+            }
+        }
+    }
+}
+
+/// Someone who said hello at `since_us`.
+priv fn someone(from: std.sys.SocketAddr, real: bool, since_us: u64 = 0) -> Caller needs { bd.native.Native, std.sys.Random } fails { std.os.Errno, bd.crypt.HandshakeError } {
+    let me = bd.crypt.Identity.from_seed([7; 32])
+    let answer = bd.crypt.Answer { session: 9, identity: me.public, salt: [1; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Rotating, name: "Attic" }
+    let (reply, keys) = bd.crypt.accept(bd.crypt.offer()?.packet, me, answer)?
+    let bd.crypt.Keys { sealer, opener, binding, again } = move keys
+    Caller {
+        client: 1, link: bd.link.Link { session: 9, peer: from, sealer: move sealer }, opener: move opener, inbox: bd.channel.Inbox {}
+        binding, again, lock: .Rotating, secret: Secret { salt: [1; 16], key: [2; 32] }, reply: move reply, until_us: since_us + PATIENCE_US, real
+    }
+}
+
+/// Who waits for their password to be looked at.
+priv fn in_line_since(us: u64) -> Option<Knock> {
+    .Some(Knock { proof: [], name: "Ann", decodes: 0, want: bd.wire.Want {}, waits: true, since_us: us, line_us: us })
+}
+
+priv fn at(a: u32, port: u16 = 41000) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0B01_0000 + a), port) }
+
+/// What `Server.on_hello` does to the others.
+priv fn come(mut s: Server, from: std.sys.SocketAddr, real: bool, now: u64) -> Greeting needs { bd.native.Native, std.sys.Random } fails { std.os.Errno, bd.crypt.HandshakeError } {
+    let way = Server.greeting(mut s, from, real, now)
+    if way is .Reply(instead) {
+        if instead is .Some(i) { let _ = s.callers.try_remove(i) }
+        s.callers.push(someone(from, real, now)?)
+    }
+    way
+}
+
+priv fn lone_server() -> Server needs { bd.native.Native } {
+    Server { me: bd.crypt.Identity.from_seed([7; 32]), name: "Attic", synthetic: true, rotating: Secret { salt: [1; 16], key: [2; 32] } }
+}
+
+test "those who may have made up their address get replies only while few ask" {
+    provide { std.sys.Host, bd.native.Native } {
+        let s = lone_server()
+        for i in 0..HELLOS_PER_S { assert Server.greeting(mut s, at(i), false, 5_000_000) is .Reply(.None) }
+        assert Server.greeting(mut s, at(99), false, 5_999_999) is .AskAgain
+        // That takes nothing from someone whose address is real.
+        assert Server.greeting(mut s, at(99), true, 5_999_999) is .Reply(.None)
+        assert Server.greeting(mut s, at(99), false, 6_000_000) is .Reply(.None)
+        for i in 0..STRANGERS_MAX { s.callers.push(someone(at(i.to_u32()), false, 8_000_000)?) }
+        assert Server.greeting(mut s, at(99), false, 9_000_000) is .AskAgain
+        // Whoever has used the reply is no stranger any more.
+        s.callers[0].real = true
+        assert Server.greeting(mut s, at(99), false, 9_000_000) is .Reply(.None)
+        s.callers.push(someone(at(99), false, 9_000_000)?)
+        // After a while a stranger has to make room, but nobody else.
+        assert Server.greeting(mut s, at(98), false, 11_999_999) is .AskAgain
+        assert Server.greeting(mut s, at(98), false, 12_000_000) is .Reply(.Some(1))
+    }
+}
+
+test "someone with an older version may change their mind about the password again and again" {
+    provide { std.sys.Host, bd.native.Native } {
+        let s = lone_server()
+        for i in 0..40u64 { assert come(mut s, at(1, 41000 + i.to_u16()), false, 5_000_000 + i * 1_100_000)? is .Reply(_) }
+        assert Server.crowd(s, at(1)) == CALLERS_EACH
+    }
+}
+
+test "nobody takes more than their share of the places in front of a host" {
+    provide { std.sys.Host, bd.native.Native } {
+        let s = lone_server()
+        for _i in 0..HELLOS_EACH { assert Server.greeting(mut s, at(1), true, 5_000_000) is .Reply(.None) }
+        assert Server.greeting(mut s, at(1, 41001), true, 5_000_000) is .Ignore && Server.greeting(mut s, at(2), true, 5_000_000) is .Reply(.None)
+        // One is typing, and another computer comes again and again.
+        let now: u64 = 10_000_000
+        assert come(mut s, at(1), true, now)? is .Reply(.None)
+        for i in 0..20u16 {
+            now += 100_000
+            assert come(mut s, at(2, 42000 + i), true, now)? is .Reply(_)
+        }
+        assert Server.crowd(s, at(2)) == CALLERS_EACH && Server.crowd(s, at(1)) == 1
+        assert s.callers[1].link.peer.port() == 42012
+        // Whoever makes up that address takes no place from someone who is really there, however long that one types.
+        assert Server.greeting(mut s, at(2), false, now + 60_000_000) is .AskAgain
+        s.callers[4].real = false
+        assert Server.greeting(mut s, at(2), true, now) is .Reply(.Some(4))
+        s.callers[4].real = true
+        // With many addresses, all places are taken. Whoever has the most of them loses one.
+        for a in 3..=9u32 {
+            for i in 0..CALLERS_EACH { s.callers.push(someone(at(a, 42000 + i.to_u16()), true, now)?) }
+        }
+        s.callers.truncate(CALLERS_MAX)
+        assert Server.greeting(mut s, at(20), false, now) is .AskAgain
+        assert Server.greeting(mut s, at(20), true, now) is .Reply(.Some(1))
+    }
+}
+
+test "nobody in line loses their place to someone who has just come" {
+    provide { std.sys.Host, bd.native.Native } {
+        let s = lone_server()
+        for i in 0..CALLERS_MAX {
+            s.callers.push(someone(at((i / CALLERS_EACH).to_u32(), 42000 + i.to_u16()), true)?)
+            s.callers[i].knock = in_line_since(1)
+            assert in_line(s.callers[i])
+        }
+        assert Server.greeting(mut s, at(20), true, 5_000_000) is .Ignore && Server.greeting(mut s, at(20), false, 5_000_000) is .AskAgain
+        // Those who were told to go take no place from anyone.
+        s.callers[9].knock = .None
+        s.callers[9].done = true
+        assert Server.greeting(mut s, at(20), true, 5_000_000) is .Reply(.None)
+        assert Server.greeting(mut s, at(0), true, 5_000_000) is .Ignore
+        s.callers.push(someone(at(20), true)?)
+        assert Server.greeting(mut s, at(21), true, 5_000_000) is .Reply(.Some(64))
+    }
+}
+
+priv fn greets(stop: Atomic<bool>, sock: bd.link.Sockets, to: std.sys.SocketAddr) -> bool needs { bd.native.System } {
+    let ears = bd.link.Ears.open(sock.main) catch { _ => return false }
+    defer ears.close()
+    bd.viewer.greet(stop, sock, mut ears, to).is_some()
+}
+
+test "a viewer shows that its address is real before anyone has typed a password" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
+        defer desk.close()
+        let (near, far) = (bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?, bd.link.Sockets.open(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?)
+        defer near.close()
+        defer far.close()
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(near.main)?)
+        let (stop, packet) = (Atomic.new(false), std.bytes.Bytes.with_capacity(2048))
+        let s = lone_server()
+        scope {
+            let met = fork { greets(stop, far, to) }
+            defer { let _ = met.join_ok() }
+            defer stop.store(true, .Release)
+            assert soon() {
+                while bd.link.receive(near.main, mut packet) is .Some(from) { Server.on_packet(mut s, desk, near, from, packet, false, 0) }
+                s.callers.any { c => c.real && c.knock.is_none() && !c.done }
+            }
+        }
+    }
+}
+
+priv fn six(a: u8, b: u8) -> std.sys.SocketAddr {
+    let o: [u8; 16] = [0x20; 16]
+    o[7] = a
+    o[15] = b
+    std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.from_octets(o), port: 41000 }
+}
+
+test "one IPv6 network counts as one address" {
+    assert same_source(six(1, 1), six(1, 2)) && !same_source(six(1, 1), six(2, 1)) && !same_source(six(1, 1), at(1))
+    assert same_source(at(1, 1), at(1, 2)) && !same_source(at(1), at(2))
+}

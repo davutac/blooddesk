@@ -23,6 +23,8 @@ pub const SEGMENT: u64 = 1190
 pub const P_HELLO: u8 = 0x48
 pub const P_REPLY: u8 = 0x52
 pub const P_DATA: u8 = 0x44
+/// Instead of a reply, see `bd.crypt.Identity.cookie`. Versions up to 0.10.2 ignore it.
+pub const P_COOKIE: u8 = 0x43
 
 // First byte of a decrypted packet.
 pub const F_VIDEO: u8 = 1
