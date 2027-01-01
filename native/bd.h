@@ -207,6 +207,9 @@ uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len
 int32_t bd_capture_start(const BdCapture *c);         // again to change a running capture
 void bd_capture_stop(void);
 void bd_key_frame(void);
+// Packs what came with BD_AUDIO as Opus, and answers how long that is. 0: it has to go out as it is, as the empty one always
+// does. One thread at a time, and every one of them, because it goes on from the last.
+uint32_t bd_sound_pack(const uint8_t *pcm, size_t len, uint8_t *out, size_t out_len);
 void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d);
 void bd_input_release(uint32_t what);                 // lets go of the mouse buttons (1), the keys (2) or both (3)
 uint32_t bd_acts(void);                               // what bd_do would do right now, as BD_ACT_*. Never waits. 0: it is only a test picture
@@ -292,7 +295,8 @@ void bd_view_scale(uint32_t view, uint32_t scale);
 void bd_view_allow(uint32_t view, uint32_t bits);     // 1: the mouse is that of the remote computer. 32: a click points at something. 64: it takes files
 void bd_view_video(uint32_t view, const uint8_t *data, size_t len, uint32_t codec, uint32_t key, uint32_t ts);
 void bd_view_clear(uint32_t view); // takes the last picture away and shows black until another one comes, which has to be a whole one
-void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *pcm, size_t len); // after `lost` blocks that never came. Nothing: silence follows
+// A block, after `lost` ones that never came. `packed`: by `bd_sound_pack`. Nothing: silence follows, and is never packed.
+void bd_view_audio(uint32_t view, uint32_t lost, uint32_t packed, const uint8_t *data, size_t len);
 void bd_view_volume(uint32_t view, uint32_t percent); // of what bd_view_audio plays. Silent until this is called
 void bd_sound_told(uint32_t view, BdHeard *out);
 void bd_view_cursor(uint32_t view, uint32_t size, uint32_t hot, uint32_t scale, const uint8_t *rgba, size_t len);

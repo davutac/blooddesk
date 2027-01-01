@@ -70,8 +70,8 @@ int main(void) {
 }
 """
 
-/// Whether a C program finds nothing wrong. It ends with 0 then, or else with the number of what it found.
-priv fn is_content(source: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+/// Whether a C program, compiled with `more`, finds nothing wrong. It ends with 0 then, or else with the number of what it found.
+priv fn is_content(source: str, more: [str] = []) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
     let folder = std.r#test.TempDir.with_prefix("bd-native")?
     defer { std.r#test.TempDir.close_quiet(move folder) }
     let file = folder.join("program.c")?
@@ -80,12 +80,153 @@ priv fn is_content(source: str) -> bool needs { std.sys.Host } fails { std.sys.I
     std.sys.write_text(file, source)?
     let clang = std.sys.command(std.r#test.find_clang())
     clang.args = ["-std=c23", "-I", "native", "-o", program.clone(), file]
+    for one in more { clang.args.push(one.clone()) }
     let made = std.sys.Process.run_status(clang)?
     if !(made.status is .Code { code: 0 }) { std.sys.Stdio.eprintln(made.stderr) }
     assert made.status is .Code { code: 0 }
     let code = if std.sys.Process.run_status(std.sys.command(program))?.status is .Code { code } { code.to_i64() } else { -1 }
     if code != 0 { std.sys.Stdio.eprintln("ended with $code") }
     code == 0
+}
+
+/// Two tones with a beat, packed and unpacked. Ends with the line that found something wrong.
+priv const PACKING: str = """
+#include "bd.h"
+#include "bd_sound.h"
+#include <math.h>
+#include <opus.h>
+#include <stdlib.h>
+#define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+#define HALF (BD_BLOCK - BD_PACKED_LATE)
+#define N 400
+static BdSound s;
+static int16_t in[N][BD_BLOCK * 2], out[BD_BLOCK * 2];
+static uint8_t packed[N][BD_PACKED_MAX];
+static uint32_t len[N];
+static double size(const int16_t *p) {
+    double all = 0;
+    for (int i = 0; i < BD_BLOCK * 2; i++) all += (double)p[i] * p[i];
+    return sqrt(all / (BD_BLOCK * 2));
+}
+static int peak(const int16_t *p) {
+    int most = 0;
+    for (int i = 0; i < BD_BLOCK * 2; i++) most = abs(p[i]) > most ? abs(p[i]) : most;
+    return most;
+}
+// What the block adds last. Nobody plays, so all of it counts as played.
+static uint32_t add(int k, uint32_t lost) {
+    uint32_t from = s.in;
+    bd_sound_unpack(&s, packed[k], len[k], lost);
+    for (uint32_t i = 0; i < BD_BLOCK * 2; i++) out[i] = s.ring[((s.in - BD_BLOCK) % BD_RING * 2 + i) % (BD_RING * 2)];
+    s.out = s.in;
+    return s.in - from;
+}
+int main(void) {
+    // Quiet, which is where a wrong start would be heard most.
+    for (int k = 0; k < N; k++)
+        for (int i = 0; i < BD_BLOCK; i++) {
+            double t = (k * BD_BLOCK + i) / 48000.0, beat = 300 + 100 * sin(18 * t);
+            in[k][i * 2] = (int16_t)(beat * sin(1400 * t)), in[k][i * 2 + 1] = (int16_t)(beat * sin(7000 * t));
+        }
+    s.volume = 100;
+    CHECK(!bd_sound_pack(NULL, 0, packed[0], BD_PACKED_MAX) && !bd_sound_pack((uint8_t *)in[0], 100, packed[0], BD_PACKED_MAX));
+    CHECK(!bd_sound_pack((uint8_t *)in[0], sizeof in[0], packed[0], 20));
+    for (int k = 0; k < N; k++) CHECK((len[k] = bd_sound_pack((uint8_t *)in[k], sizeof in[k], packed[k], BD_PACKED_MAX)) == 120);
+    // It is 120 frames late, and otherwise the same.
+    double off = 0, all = 0;
+    int16_t before[BD_BLOCK * 2] = {0};
+    for (int k = 0; k < N; k++) {
+        CHECK(add(k, 0) == (k ? BD_BLOCK : HALF));
+        for (int i = 0; k > 4 && i < BD_BLOCK * 2; i++) {
+            double was = i < BD_BLOCK ? before[i + BD_BLOCK] : in[k][i - BD_BLOCK];
+            off += (out[i] - was) * (out[i] - was), all += was * was;
+        }
+        memcpy(before, in[k], sizeof before);
+    }
+    CHECK(all > off * 100);
+    // Whoever begins in the middle hears it as loud as it is.
+    for (int k = 20; k < N - 2; k += 31) {
+        bd_sound_drop(&s);
+        CHECK(add(k, 3) == HALF);
+        add(k + 1, 0);
+        CHECK(size(out) > size(in[k + 1]) * .7 && size(out) < size(in[k + 1]) * 1.4);
+    }
+    // Lost ones are made up for, but not without end.
+    for (int k = 0; k < 10; k++) add(k, 0);
+    CHECK(add(12, 2) == BD_BLOCK * 3 && size(out) < size(in[12]) * 1.5);
+    CHECK(add(40, 20) == BD_BLOCK * (1 + BD_LOST_MAX));
+    // What was made up never takes the room of what came.
+    s.out = s.in - (BD_RING - 8 - BD_BLOCK - 120);
+    CHECK(add(41, 1) == BD_BLOCK);
+    // After an end nothing is left of before, neither for whoever packs nor for whoever unpacks.
+    static int16_t loud[BD_BLOCK * 2], none[BD_BLOCK * 2];
+    static BdSound other;
+    uint8_t one[BD_PACKED_MAX];
+    for (int i = 0; i < BD_BLOCK; i++) loud[i * 2] = loud[i * 2 + 1] = (int16_t)(30000 * sin(i * .2));
+    uint32_t n = 0;
+    for (int k = 0; k < 4; k++) n = bd_sound_pack((uint8_t *)loud, sizeof loud, one, sizeof one);
+    memcpy(packed[1], one, len[1] = n);
+    bd_sound_pack(NULL, 0, one, sizeof one);
+    memcpy(packed[2], one, len[2] = bd_sound_pack((uint8_t *)none, sizeof none, one, sizeof one));
+    bd_sound_unpack(&other, packed[2], len[2], 0);
+    CHECK(other.in == HALF);
+    for (uint32_t i = 0; i < HALF * 2; i++) CHECK(abs(other.ring[i]) < 4);
+    for (int way = 0; way < 3; way++) {
+        add(1, 0), add(1, 0);
+        CHECK(peak(out) > 20000);
+        if (way == 0) bd_sound_drop(&s);
+        if (way == 1) bd_sound_put(&s, NULL, 0, 0), s.out = s.in;
+        // As it came before the other side knew that it may pack.
+        if (way == 2) bd_sound_drop(&s), bd_sound_put(&s, (uint8_t *)none, BD_BLOCK, 0), s.out = s.in;
+        CHECK(add(2, 2) == HALF + (way == 2 ? 2 * BD_BLOCK : 0));
+        add(2, 0);
+        CHECK(peak(out) < 4);
+    }
+    // One of another length is not for here, and changes nothing.
+    int error;
+    OpusEncoder *e = opus_encoder_create(48000, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
+    len[1] = (uint32_t)opus_encode(e, loud, BD_BLOCK / 2, packed[1], BD_PACKED_MAX);
+    CHECK(!add(1, 2) && add(2, 0) == BD_BLOCK && peak(out) < 4);
+    // From one that is not packed to one that is, a tone goes on without a step.
+    bd_sound_drop(&s), bd_sound_pack(NULL, 0, one, sizeof one);
+    int last = 0, step = 0;
+    for (int k = 0; k < 40; k++) {
+        for (int i = 0; i < BD_BLOCK; i++) loud[i * 2] = loud[i * 2 + 1] = (int16_t)(28000 * sin((k * BD_BLOCK + i) * (2 * 3.14159265 * 200 / 48000)));
+        len[3] = bd_sound_pack((uint8_t *)loud, sizeof loud, packed[3], BD_PACKED_MAX);
+        uint32_t from = s.in;
+        if (k < 10) bd_sound_put(&s, (uint8_t *)loud, BD_BLOCK, 0);
+        else bd_sound_unpack(&s, packed[3], len[3], 0);
+        for (; from != s.in; from++) {
+            int now = s.ring[from % BD_RING * 2];
+            if (abs(now - last) > step) step = abs(now - last);
+            last = now;
+        }
+        s.out = s.in;
+    }
+    CHECK(step < 733 * 3 / 2);
+    // Nonsense adds nothing, or something, but never more than a block.
+    uint32_t r = 1;
+    for (int k = 0; k < 20000; k++) {
+        n = (r = r * 1103515245 + 12345) >> 16 & 255;
+        for (uint32_t i = 0; i < n; i++) packed[0][i] = (uint8_t)((r = r * 1103515245 + 12345) >> 16);
+        len[0] = n;
+        CHECK(add(0, 0) <= BD_BLOCK);
+    }
+    return 0;
+}
+"""
+
+test "sound comes back from Opus as it was, also in the middle, after some was lost and after something else" {
+    provide { std.sys.Host } {
+        // As the program itself is built.
+        let quoted = std.sys.Fs.read_text("package.blood")?.split("// libopus")[1].split("}")[0].split("\"")
+        let more: Vec<str> = []
+        for i in 0..quoted.len() / 2 {
+            let one = quoted[i * 2 + 1].clone()
+            more.push(if one.ends_with(".c") || one.starts_with("-") { one } else { "-I$one" })
+        }
+        assert is_content(PACKING, more)?
+    }
 }
 
 test "the size of an H.264 picture is read from its header" {

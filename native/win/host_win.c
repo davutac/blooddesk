@@ -923,6 +923,13 @@ static void pass_on(int cut) {
     if (cut) bd_push(&bd_queues[BD_SOUND], (BdEvent){.kind = BD_AUDIO}, cutter.at, cut == BD_CUT_BLOCK ? sizeof cutter.at : 0);
 }
 
+// What is heard after this has nothing to do with what was heard before, and may be for someone else. Only while nobody
+// listens.
+static void end_sound(void) {
+    cutter = (BdCutter){0};
+    pass_on(BD_CUT_END);
+}
+
 static void hear(const int16_t *from, UINT32 frames) {
     for (UINT32 i = 0; i < frames; i++) pass_on(bd_hear(&cutter, from ? from[i * 2] : 0, from ? from[i * 2 + 1] : 0));
 }
@@ -985,6 +992,7 @@ static void set_hearing(BOOL on) {
     CloseHandle(hearing);
     CloseHandle(deaf);
     hearing = deaf = NULL;
+    end_sound();
 }
 
 // ---------------------------------------------------------------- pointer shape
@@ -1812,6 +1820,7 @@ void bd_capture_stop(void) {
     bd_hand_watch(FALSE);
     bd_queue_clear(out);
     bd_queue_clear(&bd_queues[BD_SOUND]);
+    end_sound();
 }
 
 int bd_is_shared(void) {

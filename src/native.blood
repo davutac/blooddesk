@@ -371,6 +371,9 @@ pub shareable extern service Native {
     fn capture_start(c: Capture) -> i32 = "bd_capture_start";
     fn capture_stop() = "bd_capture_stop";
     fn key_frame() = "bd_key_frame";
+    /// Packs the payload of an `AUDIO` as Opus, and answers how long that is. 0: it has to go out as it is, as the empty one
+    /// always does. One thread at a time, and every one of them, because it goes on from the last.
+    fn sound_pack(pcm: [u8], mut out: [u8]) -> u32 = "bd_sound_pack";
     fn input(kind: u32, a: i32, b: i32, c: i32, d: i32) = "bd_input";
     /// Lets go of the mouse buttons and the keys that `what`, as `bd.wire.ALLOW_*`, names.
     fn input_release(what: u32) = "bd_input_release";
@@ -468,8 +471,9 @@ pub shareable extern service Native {
     fn view_video(view: u32, data: [u8], codec: u32, key: u32, ts: u32) = "bd_view_video";
     /// Takes the last picture away, and shows black until a whole one comes.
     fn view_clear(view: u32) = "bd_view_clear";
-    /// Plays a block that came after `lost` ones that did not. An empty one says that silence follows.
-    fn view_audio(view: u32, lost: u32, pcm: [u8]) = "bd_view_audio";
+    /// Plays a block that came after `lost` ones that did not. `packed` is 1 for one that `sound_pack` made. An empty one
+    /// says that silence follows.
+    fn view_audio(view: u32, lost: u32, packed: u32, data: [u8]) = "bd_view_audio";
     /// How loud that is, in percent. Nothing is heard before this is called.
     fn view_volume(view: u32, percent: u32) = "bd_view_volume";
     fn sound_told(view: u32, mut out: Heard) = "bd_sound_told";

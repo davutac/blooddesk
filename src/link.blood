@@ -21,6 +21,8 @@ pub struct Link {
     pub blind: bool = false
     /// The viewer wants to hear this computer.
     pub sound: bool = true
+    /// And takes it as Opus.
+    pub opus: bool = false
     /// Packets get lost on the way there, or did until this time. Sound goes out twice then: nobody can wait
     /// for a block that has to be asked for again.
     pub lossy_until_us: u64 = 0

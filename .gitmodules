@@ -1,0 +1,4 @@
+[submodule "native/opus"]
+	path = native/opus
+	url = https://github.com/xiph/opus.git
+	shallow = true

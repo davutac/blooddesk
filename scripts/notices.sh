@@ -1,6 +1,6 @@
 #!/bin/bash
 # Writes THIRD-PARTY-NOTICES.txt and src/notices.blood: the licenses that every copy of BloodDesk comes with.
-# Run it on a Mac after changing LICENSE or moving to another version of Blood or AWS-LC, whose own notices it takes.
+# Run it on a Mac after changing LICENSE or moving to another version of Blood, AWS-LC or Opus, whose own notices it takes.
 # "blood pkg fetch" has to come first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -27,6 +27,10 @@ line() { printf '%.0s-' {1..80}; echo; }
         echo; line; echo "AWS-LC and Argon2: $file"; line; echo
         cat "$awslc/$file"
     done
+    echo; line; echo
+    echo "BloodDesk also contains Opus. What follows is its license."
+    echo; line; echo "Opus: COPYING"; line; echo
+    cat native/opus/COPYING
 } >"$work/notices"
 
 # The texts go into the program as raw strings, which end at the first "##.

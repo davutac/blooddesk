@@ -10,6 +10,8 @@
 Both need Blood 0.0.30. The Mac needs Apple Clang 17 or Clang 18, or newer. Windows needs Clang 16 or newer,
 `lld-link`, the MSVC C++ Build Tools and a Windows SDK. Run `blood pkg fetch` once before the first build.
 It also gets AWS-LC and Argon2, already built, and checks them against the SHA-256 in `package.blood`.
+Opus is built along with BloodDesk, from the submodule `native/opus`: clone with `--recurse-submodules`, or run
+`git submodule update --init` in each checkout and worktree, also after pulling a change to it.
 The Windows version has been tried on Windows 11 with an NVIDIA card, in both directions with a Mac.
 
 With `--release` on macOS and `-Release` on Windows, the scripts also make the files of a release. On
@@ -33,7 +35,7 @@ router pair, use two computers on different networks and follow
 [Over the internet](usage.md#over-the-internet). Confirm that Decline keeps the visitor out, then
 start over with a new code and verify video and disconnect.
 
-After changing `LICENSE` or moving to another version of Blood or AWS-LC, run `scripts/notices.sh` on a Mac. It renews the
+After changing `LICENSE` or moving to another version of Blood, AWS-LC or Opus, run `scripts/notices.sh` on a Mac. It renews the
 license notices that every download comes with.
 
 ## The exchange

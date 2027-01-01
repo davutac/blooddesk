@@ -2278,6 +2278,7 @@ priv fn Server.obey(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
             let barges = s.guests.len() > 1 && bd.link.now_us() < s.guests[i].came_us + MANNERS_US
             if s.may_arrange(i) && !s.guests[i].blind && !barges && !s.synthetic { s.resize(desk, sock, i, to) }
         }
+        .TakesOpus => desk.on_link(session) { mut l => l.opus = true }
         .Decodes(bits) => {
             if !s.can_show(bits) { return }
             s.guests[i].decodes = bits
@@ -3030,24 +3031,37 @@ priv fn hand_over(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } 
 priv fn pass_sound(desk: Desk, sock: bd.link.Sockets) needs { bd.native.System } {
     let ev = bd.native.Event {}
     let count: u32 = 0
-    let last = std.bytes.Bytes.new()
+    // The one before, plain and as Opus.
+    let last = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     while !desk.is_over() {
         if bd.native.Native.wait(bd.native.SOUND, mut ev, 100) == 0 || ev.kind != bd.native.AUDIO { continue }
         count = count.wrapping_add(1)
-        let body = std.bytes.Bytes.with_capacity(bd.wire.MTU)
-        body.push_byte(bd.wire.F_AUDIO)
-        body.push_u32_le(count)
-        body.push_bytes(bd.native.payload(bd.native.SOUND, ev))
+        let pcm = bd.native.payload(bd.native.SOUND, ev)
+        let small: [u8; 256] = [0; 256]
+        let len = bd.native.Native.sound_pack(pcm, mut small).to_u64()
+        let plain = sound_body(bd.wire.F_AUDIO, count, pcm)
+        // What cannot be packed goes out as it is, and so does the word that silence follows.
+        let opus = if len == 0 { plain.clone() } else { sound_body(bd.wire.F_OPUS, count, small[0..len]) }
         let now = bd.link.now_us()
         desk.on_links(.None) { mut l =>
             if l.sound && l.gets & bd.wire.ALLOW_AUDIO != 0 {
+                let before: [u8] = if l.opus { last.1.view_of() } else { last.0.view_of() }
+                let body: [u8] = if l.opus { opus.view_of() } else { plain.view_of() }
                 // Before the new one: the viewer passes over anything older than what it has.
-                if now < l.lossy_until_us && !last.is_empty() { l.send(sock, last) }
+                if now < l.lossy_until_us && !before.is_empty() { l.send(sock, before) }
                 l.send(sock, body)
             }
         }
-        last = move body
+        last = (move plain, move opus)
     }
+}
+
+priv fn sound_body(kind: u8, count: u32, data: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(bd.wire.MTU)
+    body.push_byte(kind)
+    body.push_u32_le(count)
+    body.push_bytes(data)
+    body
 }
 
 /// Sends what the encoder and the rest of this computer produce, as soon as they do.
