@@ -96,6 +96,8 @@ pub struct Options {
     /// Where the owner's window writes down what it decides, if that is another program. Whoever comes in gets what it
     /// says there by then.
     pub home: Option<str> = .None
+    /// Where to write down who is banned. Without it that is forgotten when this ends.
+    pub record: Option<str> = .None
     /// With `synthetic`: how long it takes until there is a display for a visitor. For tests.
     pub dawn_us: u64 = 0
     /// How long a visitor waits for that.
@@ -122,6 +124,9 @@ pub struct Status {
     pub background: bool = false
     pub access: u32 = 0
     pub invitation: bd.p2p.Status = .Idle
+    /// Who is banned for guessing passwords, once whoever shares this computer has said so. An older BloodDesk in the
+    /// background does not.
+    pub bans: Option<Vec<bd.wire.Ban>> = .None
 }
 
 /// An invite on its way to a visitor, and what comes back.
@@ -298,6 +303,12 @@ pub fn Desk.reveal(desk: Desk, session: u32, screens: bd.config.Screens) {
 /// Has a visitor leave.
 pub fn Desk.dismiss(desk: Desk, session: u32) { desk.orders.with { mut o => o.push(.Dismiss(session)) } }
 
+/// Lets an address that is banned try passwords again.
+pub fn Desk.unban(desk: Desk, ip: str) {
+    desk.orders.with { mut o => o.push(.Unban(ip.clone())) }
+    desk.status.with { mut st => st.bans = st.bans.map { move all => all.filter { b => b.ip != ip } } }
+}
+
 /// Gets a code for a visit over the internet, lets in who used it, or takes it back.
 pub fn Desk.invite(desk: Desk, request: bd.p2p.Request) {
     desk.orders.with { mut o => o.push(.Invite(request)) }
@@ -341,6 +352,8 @@ priv struct Caller {
     until_us: u64
     /// Was told to go. Stays only until that message is acknowledged.
     done: bool = false
+    /// Their password has had its turn, see `Server.takes_turn`.
+    looked: bool = false
     /// May come in, but has not said yet who it is.
     knock: Option<Knock> = .None
 }
@@ -351,9 +364,11 @@ priv struct Knock {
     name: str
     decodes: u32
     want: bd.wire.Want
-    /// They wait for a display. That counts from when they knocked.
+    /// They wait for a display, or for their turn. For a display that counts from `since_us`.
     waits: bool = false
     since_us: u64
+    /// Since when they have waited until their password may be looked at, or 0 if they do not.
+    line_us: u64 = 0
     /// What they said in the meantime: who they are, and the message that comes after that.
     id: Option<str> = .None
     next: Option<bd.wire.Msg> = .None
@@ -557,6 +572,7 @@ priv struct Keeper {
     told_sights: Option<bd.wire.Msg> = .None
     told_us: u64 = 0
     invitation: bd.p2p.Status = .Idle
+    told_bans: Option<Vec<bd.wire.Ban>> = .None
 }
 
 priv struct Server {
@@ -582,6 +598,9 @@ priv struct Server {
     stun: bd.stun.Client = bd.stun.Client {}
     relay: bd.relay.Client = bd.relay.Client {}
     guard: bd.password.Guard = bd.password.Guard {}
+    /// As in `Options`, and who the owner was last told is banned.
+    record: Option<str> = .None
+    bans: Option<Vec<bd.wire.Ban>> = .None
     repairs: Vec<std.bytes.Bytes> = video_buffers()
     callers: Vec<Caller> = []
     guests: Vec<Guest> = []
@@ -883,6 +902,7 @@ priv fn serve(desk: Desk, sock: bd.link.Sockets, me: bd.crypt.Identity, port: u1
     let _ = bd.native.Native.encoders()
     let s = Server {
         me, synthetic: o.synthetic, dawn_us: o.dawn_us, patience_us: o.patience_us, home: o.home.clone()
+        record: o.record.clone(), guard: if o.record is .Some(dir) { bd.password.Guard.resume(bd.config.load_bans(dir)) } else { bd.password.Guard {} }
         name: desk.name.clone()
         takes_files: bd.native.Native.is_person() != 0
         rotating: new_password(desk)?
@@ -1020,7 +1040,8 @@ priv fn Server.on_hello(mut s: Server, desk: Desk, sock: bd.link.Sockets, from: 
     let veil: Option<[u8; 32]> = if passage is .Some(p) { .Some(p.path.veil()) } else { .None }
     let (reply, keys) = bd.crypt.accept(packet, s.me, a, veil) catch { _ => return }
     sock.send(invited, from, reply)
-    if s.callers.len() >= CALLERS_MAX { let _ = s.callers.try_remove(0) }
+    // Rather someone who has only said hello, which takes no more than a made-up address, than someone in line.
+    if s.callers.len() >= CALLERS_MAX { let _ = s.callers.try_remove(s.callers.find_index({ c => c.knock.is_none() }) ?? 0) }
     let bd.crypt.Keys { sealer, opener, binding, again } = move keys
     s.callers.push(Caller {
         client
@@ -1113,6 +1134,12 @@ priv fn Server.hear(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
     if m is .Auth { proof, name, decodes, want } {
         if s.callers[i].knock.is_some() { return }
         let since_us = bd.link.now_us()
+        if !s.takes_turn(i, proof, s.callers.any({ c => in_line(c) })) {
+            // From now on it is this computer that takes its time.
+            s.callers[i].until_us = since_us + PATIENCE_US
+            s.callers[i].knock = .Some(Knock { proof: proof.clone(), name: name.clone(), decodes, want, waits: true, since_us, line_us: since_us })
+            return
+        }
         let way = s.opens(desk, sock, i, proof, decodes, want, since_us)
         if way is .Out { return }
         // What they may see depends on who they are, and every version says that right behind this, or says at least
@@ -1139,6 +1166,17 @@ priv fn Server.hear(mut s: Server, desk: Desk, sock: bd.link.Sockets, i: u64, m:
             .Out => {}
         }
     }
+}
+
+/// Whether the password of caller `i` may be looked at now. After many wrong ones that is only so once in a while, and
+/// `others` in line come first. Nobody hears whether it was right before that, so more addresses do not make guessing
+/// any faster. It is the turn of this caller only once. Whoever needs no password, or is banned, need not wait.
+priv fn Server.takes_turn(mut s: Server, i: u64, proof: [u8], others: bool) -> bool needs { bd.native.System } {
+    let c: view Caller = s.callers[i]
+    if c.looked || c.lock is .Open || s.guard.is_banned(c.link.peer.ip().text(), bd.p2p.now_s()) || s.returns(i, proof).is_some() { return true }
+    if others || !s.guard.may_look(bd.link.now_us()) { return false }
+    s.callers[i].looked = true
+    true
 }
 
 /// Whether caller `i` may come in now. If there is a reason why not, they are told.
@@ -1212,16 +1250,25 @@ priv fn Server.awaits_dawn(mut s: Server, want: bd.wire.Want, decodes: u32, sinc
     }
 }
 
-/// Lets in whoever has waited for a display once there is one.
+/// Lets in whoever has waited for a display once there is one, and looks at the password of whoever is next in line.
 priv fn Server.attend(mut s: Server, desk: Desk, sock: bd.link.Sockets, now: u64) needs { bd.native.System } {
     if now < s.dawn_look_us { return }
     s.dawn_look_us = now + DAWN_LOOK_US
-    let waiting = [c.link.session for c in s.callers if is_waiting(c)]
+    let waiting = [(line_of(c), c.link.session) for c in s.callers if is_waiting(c)]
+    waiting.sort_by { a, b => a.0.cmp(b.0) }
     // Whoever it was meant for may have left. It should not change under someone who is about to come in.
-    if s.dawn.is_some() && s.lit_us == 0 && s.callers.find_index({ c => is_waiting(c) }) is .Some(i) && s.callers[i].knock is .Some(k) { s.dawn = .Some(k.want) }
-    for session in waiting {
+    if s.dawn.is_some() && s.lit_us == 0 && s.callers.find_index({ c => is_waiting(c) && !in_line(c) }) is .Some(i) && s.callers[i].knock is .Some(k) { s.dawn = .Some(k.want) }
+    for (_, session) in waiting {
         let .Some(i) = s.callers.find_index({ c => c.link.session == session }) else { continue }
         let .Some(k) = s.callers[i].knock.take() else { continue }
+        if k.line_us != 0 {
+            if !s.takes_turn(i, k.proof, false) {
+                s.callers[i].knock = .Some(k)
+                continue
+            }
+            k.line_us = 0
+            k.since_us = now
+        }
         match s.opens(desk, sock, i, k.proof, k.decodes, k.want, k.since_us) {
             .Wait => s.callers[i].knock = .Some(k)
             .Out => {}
@@ -1237,11 +1284,9 @@ priv fn Server.attend(mut s: Server, desk: Desk, sock: bd.link.Sockets, now: u64
             }
         }
     }
-    if !s.callers.any({ c => is_waiting(c) }) {
-        // They have all left. If it came up, `tick` gives them a moment.
-        if s.dawn.is_some() && s.lit_us == 0 { s.put_out() }
-        return
-    }
+    // They have all left. If it came up, `tick` gives them a moment.
+    if s.dawn.is_some() && s.lit_us == 0 && !s.callers.any({ c => is_waiting(c) && !in_line(c) }) { s.put_out() }
+    if !s.callers.any({ c => is_waiting(c) }) { return }
     if now < s.still_here_us { return }
     s.still_here_us = now + STILL_HERE_US
     for i in 0..s.callers.len() {
@@ -1252,6 +1297,11 @@ priv fn Server.attend(mut s: Server, desk: Desk, sock: bd.link.Sockets, now: u64
 }
 
 priv fn is_waiting(c: Caller) -> bool { if !c.done && c.knock is .Some(k) { k.waits } else { false } }
+
+/// Whether they wait for their password to be looked at, and since when.
+priv fn in_line(c: Caller) -> bool { is_waiting(c) && line_of(c) != 0 }
+
+priv fn line_of(c: Caller) -> u64 { if c.knock is .Some(k) { k.line_us } else { 0 } }
 
 /// Takes the virtual monitor away again if whoever it came up for, or should have, is not in.
 priv fn Server.put_out(mut s: Server) needs { bd.native.Native, std.sys.Clock } {
@@ -1318,9 +1368,23 @@ priv fn heed(desk: Desk, m: bd.wire.Msg) {
         .Grant { session, allow } => desk.grant(session, allow)
         .Reveal { session, screens } => desk.reveal(session, screens)
         .Dismiss(session) => desk.dismiss(session)
+        .Unban(ip) => desk.unban(ip)
         .Invite(request) => desk.invite(request)
         _ => {}
     }
+}
+
+/// Writes down who is banned, and has the owner see it.
+priv fn Server.tell_bans(mut s: Server, desk: Desk) needs { std.sys.Clock, std.sys.Fs } {
+    if s.guard.changed {
+        s.guard.changed = false
+        // Without it they are banned all the same, until this ends.
+        if s.record is .Some(dir) { let _ = try bd.config.save_bans(dir, s.guard.record()) }
+    }
+    let now: Option<Vec<bd.wire.Ban>> = .Some(s.guard.bans(bd.p2p.now_s()))
+    if s.bans == now { return }
+    desk.status.with { mut st => st.bans = now.clone() }
+    s.bans = now
 }
 
 /// Tells the owner's window what is new, and now and then that this is still here.
@@ -1350,6 +1414,10 @@ priv fn Server.tell_keepers(mut s: Server, desk: Desk, sock: bd.link.Sockets) ne
         if k.told_sights != .Some(sights.clone()) {
             k.link.tell(sock, sights)
             k.told_sights = .Some(sights.clone())
+        }
+        if s.bans is .Some(bans) && k.told_bans != s.bans {
+            k.link.tell(sock, .Bans(bans.clone()))
+            k.told_bans = .Some(bans.clone())
         }
         let same = if k.told is .Some(old) { old == news } else { false }
         if !same || now > k.told_us + TELL_EVERY_US {
@@ -1382,7 +1450,7 @@ pub fn Server.judge(s: Server, desk: Desk, i: u64, proof: [u8], decodes: u32, ba
     // Nobody has to prove anything here, except that a visit still goes on. This one does not.
     if c.lock is .Open && back.is_none() && (!proof.is_empty() || c.goes_on.is_some()) { return .Some(.WrongPassword) }
     if !(c.lock is .Open) && back.is_none() {
-        if s.guard.is_locked(c.link.peer.ip().text(), bd.link.now_us()) { return .Some(.LockedOut) }
+        if s.guard.is_banned(c.link.peer.ip().text(), bd.p2p.now_s()) { return .Some(.LockedOut) }
         if !bd.awslc.same(proof, bd.crypt.prove(c.secret.key, c.binding)) { return .Some(.WrongPassword) }
     }
     // The password may have changed since they said hello, or now they need one. They start over and see.
@@ -1403,9 +1471,16 @@ priv fn Server.refuse(mut s: Server, sock: bd.link.Sockets, i: u64, why: bd.wire
     let now = bd.link.now_us()
     let left: u32 = 0
     if why is .WrongPassword {
-        let (tries, rotate) = s.guard.wrong_guess(s.callers[i].link.peer.ip().text(), now)
-        left = tries
-        if rotate { s.turn = true }
+        let ip = s.callers[i].link.peer.ip().text()
+        if s.callers[i].lock is .Open {
+            // That was no guess. They needed no password when they said hello.
+            left = s.guard.left(ip)
+        } else {
+            let (tries, rotate) = s.guard.wrong_guess(ip, bd.p2p.now_s())
+            left = tries
+            s.guard.heat_up(now)
+            if rotate { s.turn = true }
+        }
     }
     if s.callers[i].link.invited && s.callers[i].goes_on.is_none() { s.invitation.stop() }
     s.callers[i].done = true
@@ -2428,6 +2503,7 @@ priv fn Server.follow_orders(mut s: Server, desk: Desk, sock: bd.link.Sockets) n
             }
             if s.guests.find_index({ g => g.visit == session }) is .Some(i) { s.reveal(desk, sock, i, screens) }
         }
+        if m is .Unban(ip) { s.guard.pardon(ip) }
         if m is .Dismiss(session) {
             s.absent.retain { a => a.visit != session }
             if s.guests.find_index({ g => g.visit == session }) is .Some(i) { s.end(desk, sock, i, .Some(.HostEnded)) }
@@ -2692,6 +2768,7 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
     s.absent.retain { a => now < a.until_us }
     for c in mut s.callers { c.link.flush(sock) }
     s.callers.retain { c => now < c.until_us && !(c.done && c.link.outbox.is_idle()) }
+    s.tell_bans(desk)
     s.tell_keepers(desk, sock)
     if !desk.config.with({ c => c.sharing }) {
         s.end_all(desk, sock)
@@ -2706,7 +2783,7 @@ priv fn Server.tick(mut s: Server, desk: Desk, sock: bd.link.Sockets) needs { bd
     end_shells(desk, sock) { visit => s.has_shells(visit) }
     s.attend(desk, sock, now)
     desk.expects.store(s.dawn.is_some(), .Release)
-    if s.lit_us != 0 && now > s.lit_us + LIT_US && !s.callers.any({ c => is_waiting(c) }) { s.put_out() }
+    if s.lit_us != 0 && now > s.lit_us + LIT_US && !s.callers.any({ c => is_waiting(c) && !in_line(c) }) { s.put_out() }
     if s.guests.is_empty() { return }
     s.tell_acts(desk, sock, now)
     for i in 0..s.guests.len() { s.type_on(i, now) }

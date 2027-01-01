@@ -810,3 +810,41 @@ uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len
         return copied ? 1 : 0;
     }
 }
+
+static NSMutableDictionary *secret(const uint8_t *name, size_t len) {
+    NSString *whom = [[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding];
+    if (!whom.length) return nil;
+    return [@{(id)kSecClass : (id)kSecClassGenericPassword, (id)kSecAttrService : @"BloodDesk", (id)kSecAttrAccount : whom} mutableCopy];
+}
+
+int32_t bd_secret_forget(const uint8_t *name, size_t name_len) {
+    @autoreleasepool {
+        NSDictionary *which = secret(name, name_len);
+        return which && SecItemDelete((__bridge CFDictionaryRef)which) == errSecSuccess;
+    }
+}
+
+int32_t bd_secret_keep(const uint8_t *name, size_t name_len, const uint8_t *bytes, size_t len) {
+    @autoreleasepool {
+        NSMutableDictionary *new = secret(name, name_len);
+        if (!new) return 0;
+        // A new one belongs to this build. Changing one that another build made would have macOS ask.
+        bd_secret_forget(name, name_len);
+        new[(id)kSecValueData] = [NSData dataWithBytes:bytes length:len];
+        return SecItemAdd((__bridge CFDictionaryRef)new, NULL) == errSecSuccess;
+    }
+}
+
+int32_t bd_secret_find(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) {
+    @autoreleasepool {
+        NSMutableDictionary *which = secret(name, name_len);
+        CFTypeRef found = NULL;
+        if (!which) return 0;
+        which[(id)kSecReturnData] = @YES;
+        if (SecItemCopyMatching((__bridge CFDictionaryRef)which, &found) != errSecSuccess) return 0;
+        NSData *data = CFBridgingRelease(found);
+        if (data.length != out_len) return 0;
+        [data getBytes:out length:out_len];
+        return 1;
+    }
+}

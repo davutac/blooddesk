@@ -8,7 +8,7 @@ pub layer Route(move profile: bd.native.Network): bd.native.Routes needs { bd.na
 }
 
 test "the router client is idle without a request" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let n = bd.native.Network { ipv4: 0xC0A8_0123, gateway: 0xC0A8_0101 }
         provide { Route(n) } {
             assert bd.native.Routes.primary() == n && allowed(n, 44021)

@@ -65,12 +65,13 @@ pub fn attend(desk: bd.host.Desk, port: u16) needs { bd.native.System } {
                         st.keeps_monitors = true
                     }
                 }
+                if m is .Bans(all) { desk.status.with { mut st => st.bans = .Some(all.clone()) } }
                 if m is .State { password, viewers, access, askers } {
                     desk.status.with { mut st =>
                         st = bd.host.Status {
                             port, password: password.clone(), viewers: viewers.map { v => bd.wire.Visitor { session: v.session, name: bd.wire.printable(v.name), allow: v.allow, id: v.id.clone() } }
                             fingerprint: bd.crypt.fingerprint(me.public), background: true, access, invitation: st.invitation.clone()
-                            sights: st.sights.clone(), watched: st.watched, keeps_monitors: st.keeps_monitors
+                            sights: st.sights.clone(), watched: st.watched, keeps_monitors: st.keeps_monitors, bans: st.bans.clone()
                         }
                     }
                     desk.askers.with { mut a =>

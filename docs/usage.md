@@ -201,6 +201,16 @@ its BloodDesk has restarted.
 
 When you visit a computer, the password you type shows as dots. The eye next to it shows or hides what you typed.
 
+**Saving a password.** If the owner set their own password, there is a "Save password" box under the field. Tick it, and
+once the password has worked, BloodDesk does not ask you for it again on this computer. There is no such box for a password
+that changes after every visit.
+
+- It is kept in the Keychain on a Mac and in the Credential Manager on Windows, for your account there. What is kept is not
+  the password itself but a key made from it, which only works for that one computer, and only until its owner sets
+  another password. Then you are asked again.
+- Whoever can use your account on this computer can then visit the other one. "Forget" under "Saved passwords" in
+  Settings removes all of them. That is only there while any are saved.
+
 On a first visit, compare the fingerprint in the password prompt with the one in Settings on the other
 computer. The button next to the fingerprint in Settings copies it. If BloodDesk warns that the identity
 has changed, close the tab unless you can verify the new fingerprint. What you copied before a first visit
@@ -208,6 +218,23 @@ stays on your computer. Only what you copy during it reaches the other one.
 
 To set a password, choose "My own" in Settings. The eye shows or hides what you type. Save applies the
 change and Escape discards it. Once you have set a password, the pencil on Home opens the editor.
+
+**Wrong passwords.** After five wrong passwords from one address, a computer bans that address: it takes no password from
+there any more, not even the right one. The first ban lasts 5 minutes, the next ones 30 minutes, 3 hours and then 24 hours
+each. Getting in clears the count, and so does a day without another try.
+
+- "Banned addresses" in Settings on the computer that was visited lists them, with the time that is left. "Unban" lets an
+  address try again right away.
+- Bans also last when BloodDesk or the computer restarts. They are in `bans.json`, next to the other settings.
+- Computers behind the same router or VPN can have the same address, and then a ban is for all of them.
+- Only passwords count. Whoever needs none still gets in, and so does a visit that goes on after its connection was lost.
+- Someone on your network can take on many addresses and gets five tries from each. So after ten wrong passwords from
+  everyone together, the computer also takes its time with every password, wherever it comes from: one second between two
+  of them, then two, four and eight, and ten at most. One wrong password is forgotten every minute. During such an attack
+  you wait in line with the others, and see "Checking the password" for longer.
+- A password that changes also changes after ten wrong ones from everyone together. If you set your own, make it long.
+- The password you set is not stored on the computer, only a salted Argon2id hash of it. Neither of them is ever sent:
+  who connects proves to know the password with an answer that is good for that one connection.
 
 **Who is visiting.** The computer you visit shows your user name along with the name of your computer, as in
 `ann (DESKTOP-7QX)`. It gets the user name you sign in to your computer with, and keeps that along with what
@@ -421,7 +448,8 @@ computers need a version that knows about actions, except for Refresh picture, w
   with unsaved work can stop the restart. The first time, macOS asks at the Mac whether BloodDesk may control
   "loginwindow", and someone has to allow that there within a minute, while the visit goes on.
 
-After a restart BloodDesk tries for five minutes to connect again, and may ask for the password. That takes a
+After a restart BloodDesk tries for five minutes to connect again, and may ask for the password if you have not
+[saved it](#passwords-and-permissions). That takes a
 Windows computer with "Share in the background" on, visited by name or address, and either a password its owner
 chose or none at all. Otherwise someone has to be there before you can connect again. A visit with a code always
 takes a new one.

@@ -20,6 +20,9 @@ const RETURN_US: u64 = 300_000_000
 const RESTART_US: u64 = 300_000_000
 /// Said with the question for a password that a visit needs to go on.
 const ASK_AGAIN: str = "The connection was lost, and going on takes the password there is now."
+/// The same when one was saved that is no longer good.
+const ASK_NEW: str = "The owner has set another password since you saved it."
+const ASK_ANYWAY: str = "The saved password did not work."
 
 /// Whom to visit.
 @derive(Eq, Show)
@@ -99,6 +102,13 @@ pub struct Face {
     pub stats: str = ""
     /// How it goes with the files that were dropped on the picture or pasted.
     pub files: Option<bd.courier.Chip> = .None
+}
+
+/// What the person here answers.
+priv struct Reply {
+    text: str
+    /// To save that password.
+    keep: bool
 }
 
 /// The sizes the display over there can take, and the one chosen from here.
@@ -199,7 +209,7 @@ pub struct Seat {
     order: std.sync.Mutex<Order>
     face: std.sync.Mutex<Face>
     /// What the person typed or decided: empty, or one. Consent to a changed computer is an empty text.
-    answer: std.sync.Mutex<Vec<str>>
+    answer: std.sync.Mutex<Vec<Reply>>
     link: std.sync.Mutex<Vec<bd.link.Link>>
     /// The identity of the host.
     whom: std.sync.Mutex<str>
@@ -355,11 +365,12 @@ pub fn Seat.leave(seat: Seat) needs { bd.native.Native } {
 
 pub fn Seat.look(seat: Seat) -> Face { seat.face.with { f => f.clone() } }
 
-/// Hands over a password, or with an empty text the consent to go on with a changed computer.
-pub fn Seat.reply(seat: Seat, text: str) {
+/// Hands over a password, or with an empty text the consent to go on with a changed computer. With `keep` a password that
+/// the owner chose is saved once it has worked.
+pub fn Seat.reply(seat: Seat, text: str, keep: bool = false) {
     seat.answer.with { mut a =>
         a.clear()
-        a.push(text.clone())
+        a.push(Reply { text: text.clone(), keep })
     }
 }
 
@@ -991,6 +1002,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
     }
     let note = ""
     let given = o.password.clone()
+    let keep = false
     let way: Option<Return> = .None
     // The computer this visit is to, once it was live, and whether that one was known before.
     let met: Option<([u8; 32], bool)> = .None
@@ -1051,6 +1063,9 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             met = .None
         }
         let proof: Vec<u8> = []
+        // What Argon2id made of a password that was typed just now.
+        let typed_key: Option<[u8; 32]> = .None
+        let by_saved = false
         let kept = until.is_some() && way is .Some(w) && still_fits(w, answer)
         if way is .Some(w) && kept {
             // Also where nobody needs a password: its owner may have sent this visitor away in the meantime.
@@ -1058,12 +1073,17 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
         } else if answer.lock is .Open {
             // Starting over is for the person here to decide, and by restarting it they did.
             if until.is_some() && !seat.look().restarting { return .Some(not_back(host)) }
+        } else if given.is_none() && book.saved(answer) is .Some(key) {
+            // Nobody has to type anything, so it is the same as above.
+            if until.is_none() { seat.at(.Checking) } else if !seat.look().restarting { return .Some(not_back(host)) }
+            by_saved = true
+            proof.push_bytes(bd.crypt.prove(key, keys.binding))
         } else {
             if until.is_some() {
                 note = ASK_AGAIN
                 until = .None
                 way = .None
-            }
+            } else if note.is_empty() && book.has_old(answer) { note = ASK_NEW }
             let typed = given.take() ?? ""
             if typed.is_empty() {
                 if o.hidden { return .Some(Parting { title: "$host needs a password" }) }
@@ -1071,7 +1091,9 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
                     chosen: answer.lock is .Chosen, note: note.clone()
                     fingerprint: if trust is .Known { "" } else { bd.crypt.fingerprint(answer.identity) }
                 })
-                let .Some(text) = seat.wait_reply() else { return .None }
+                let .Some(reply) = seat.wait_reply() else { return .None }
+                let Reply { text, keep: wanted } = move reply
+                keep = wanted
                 if bd.link.now_us() > greeted + STALE_US {
                     given = .Some(text)
                     continue
@@ -1081,6 +1103,7 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             seat.at(.Checking)
             let key = bd.crypt.stretch(bd.password.canonical(typed, answer.lock), answer.salt, answer.mem_kib, answer.iterations)
             proof.push_bytes(bd.crypt.prove(key, keys.binding))
+            typed_key = .Some(key)
         }
         let bd.crypt.Keys { sealer, opener, again, .. } = move keys
         let last = book.prefs.with { p => p.about(identity) }
@@ -1127,15 +1150,16 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
                     tries += 1
                     continue
                 }
-                // Nobody asks for a password there.
-                if why is .WrongPassword && answer.lock is .Open && until.is_some() {
+                if why is .WrongPassword && by_saved { book.forget([identity.clone()]) }
+                // Nobody asks for a password there, or the one that was saved is still good.
+                if why is .WrongPassword && !by_saved && (answer.lock is .Open || book.has_saved(answer)) && until.is_some() {
                     if !seat.look().restarting || way.is_none() { return .Some(not_back(host)) }
                     // A computer that restarted remembers nothing of this visit.
                     way = .None
                     continue
                 }
                 if !(why is .WrongPassword) || o.hidden { return .Some(refusal(why, host)) }
-                note = if left == 0 { "That was the last try for now. Wait half a minute." } else if until.is_some() { ASK_AGAIN } else if left == 1 { "Wrong password. 1 try left." } else { "Wrong password. $left tries left." }
+                note = if left == 0 { "That was the last try for now. Try again in a while, or ask the owner to unban you." } else if by_saved { ASK_ANYWAY } else if until.is_some() { ASK_AGAIN } else if left == 1 { "Wrong password. 1 try left." } else { "Wrong password. $left tries left." }
                 until = .None
                 way = .None
                 continue
@@ -1154,13 +1178,21 @@ priv fn visit(seat: Seat, book: Book, o: Order) -> Option<Parting> needs { bd.na
             _ => {}
         }
         if book.home is .Some(home) {
-            book.prefs.with { mut p =>
+            // The system may ask the person about this, and the window must not wait for that.
+            let saved = keep && answer.lock is .Chosen && typed_key is .Some(key) && bd.native.Safe.keep(identity, key)
+            // Nobody needs the key to a computer that is no longer remembered, or one that is not good any more.
+            let gone = book.prefs.with { mut p =>
+                let before = p.with_saved()
                 p.pin(address, identity, host, s.os)
+                if answer.lock is .Chosen && typed_key.is_some() { p.note(identity) { mut k => k.saved = if saved { std.enc.hex_str(answer.salt) } else { "" } } }
                 // On the first visit there was nowhere to write that down until now.
                 if !s.cards.is_empty() { p.note(identity) { mut k => k.cards = s.cards.clone() } }
                 // Only a convenience: without it the next visit asks to compare fingerprints again.
                 let _ = try bd.config.save_viewer(home, p)
+                let after = p.with_saved()
+                before.filter { id => !after.contains(id) }
             }
+            for id in gone { bd.native.Safe.forget(id) }
         }
         // The same goes for what was done since, except for something copied.
         if cut && seat.drain() is .Some(copied) && seat.wants(bd.wire.ALLOW_CLIPBOARD) {
@@ -1222,9 +1254,9 @@ priv fn no_socket() -> Option<Parting> {
 }
 
 /// What the person answers, or nothing when they leave instead.
-priv fn Seat.wait_reply(seat: Seat) -> Option<str> needs { std.tasks.Tasks } {
+priv fn Seat.wait_reply(seat: Seat) -> Option<Reply> needs { std.tasks.Tasks } {
     while !seat.stop.load(.Acquire) {
-        let got: Option<str> = seat.answer.with { mut a => (try a.pop()).ok() }
+        let got: Option<Reply> = seat.answer.with { mut a => (try a.pop()).ok() }
         if got.is_some() { return got }
         std.tasks.sleep(std.time.millis(30)) catch { _ => return .None }
     }
@@ -1322,7 +1354,7 @@ pub fn greet(stop: Atomic<bool>, sock: bd.link.Sockets, mut ears: bd.link.Ears, 
 priv fn refusal(why: bd.wire.Refusal, host: str) -> Parting {
     match why {
         .WrongPassword => Parting { title: "Wrong password" }
-        .LockedOut => Parting { title: "Too many wrong passwords", text: "$host is not taking more guesses from here for a while." }
+        .LockedOut => Parting { title: "Too many wrong passwords", text: "$host is not taking any passwords from here for a while. Its owner can change that in Settings there." }
         .NoCodec => Parting { title: "No common video codec", text: "Both computers need AV1, HEVC or H.264, and the same one. The newest version of BloodDesk on both may help. If $host runs Windows without a monitor, it may also need the virtual one from Settings there." }
         .Full => Parting { title: "$host is full", text: "As many people are connected as BloodDesk lets in at once." }
         .NoCapture => Parting { title: "$host may not record its screen", text: "Its owner has to allow BloodDesk under Screen Recording in System Settings." }
@@ -2041,6 +2073,35 @@ priv fn Book.change(book: Book, edit: |mut bd.config.ViewerConfig| -> ()) needs 
             let _ = try bd.config.save_viewer(dir, p)
         }
     }
+}
+
+/// Whether a password is saved for the computer that says `a`, and is still the one its owner chose.
+priv fn Book.has_saved(book: Book, a: bd.crypt.Answer) -> bool {
+    book.home.is_some() && a.lock is .Chosen && book.prefs.with { p => p.about(std.enc.hex_str(a.identity)).saved == std.enc.hex_str(a.salt) }
+}
+
+/// Whether one is saved that no longer is.
+priv fn Book.has_old(book: Book, a: bd.crypt.Answer) -> bool {
+    a.lock is .Chosen && !book.has_saved(a) && book.prefs.with { p => !p.about(std.enc.hex_str(a.identity)).saved.is_empty() }
+}
+
+/// What Argon2id made of that password.
+priv fn Book.saved(book: Book, a: bd.crypt.Answer) -> Option<[u8; 32]> needs { bd.native.Safe } {
+    if book.has_saved(a) { bd.native.Safe.find(std.enc.hex_str(a.identity)) } else { .None }
+}
+
+/// Forgets the passwords saved for these computers.
+priv fn Book.forget(book: Book, whom: [str]) needs { bd.native.Safe, std.sys.Fs } {
+    book.change { mut p =>
+        for id in whom { p.note(id) { mut k => k.saved = "" } }
+    }
+    for id in whom { bd.native.Safe.forget(id) }
+}
+
+/// Forgets every password that is saved.
+pub fn Book.forget_all(book: Book) needs { bd.native.Safe, std.sys.Fs } {
+    let all = book.prefs.with { p => p.with_saved() }
+    book.forget(all)
 }
 
 /// Does only this over there, as `bd.wire.ALLOW_*`, from now on and next time.

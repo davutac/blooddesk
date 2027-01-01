@@ -355,7 +355,7 @@ priv fn plain() -> Program {
 }
 
 test "a shell does what is typed, and says how it went" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let sum = if std.os.target() is .Windows { "set /a 40+2\r" } else { "echo $$((40+2))\r" }
         let (why, text) = talk(plain(), [sum.clone(), "exit\r"], { _t => false })
         assert why is .Finished && text.contains("42")
@@ -369,7 +369,7 @@ test "a shell does what is typed, and says how it went" {
 
 test "a shell starts where its owner is at home, in the size of the pane" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let p = Program { home: "/usr", env: [("BD_SAID", "hello")], ..plain() }
         let (why, text) = talk(p, ["stty size; pwd; echo \"$$BD_SAID-$$TERM\"\r", "exit\r"], { _t => false })
         assert why is .Finished
