@@ -1174,6 +1174,13 @@ static void forget_files(void) {
     DROP(offered);
 }
 
+// Brings a window to the front without the keyboard, which Windows may not let go from the program that the files
+// came from: above everything for a moment, and then above everything that does not stay on top.
+static void raise_window(HWND w) {
+    SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 // Files are at `at`, a place on the desktop. Answers whether the picture there takes them.
 static BOOL hover(Win *o, POINTL at, DWORD can) {
     POINT in = {at.x, at.y};
@@ -1191,6 +1198,8 @@ static BOOL hover(Win *o, POINTL at, DWORD can) {
         if (!paths) return FALSE;
         bd_push_owned(&bd_queues[side_of(p)], (BdEvent){.kind = BD_DROP, .a = BD_DROP_HOVERS, .c = x, .d = y, .len = (uint32_t)len}, (uint8_t *)paths);
         hovers = o->front;
+        // Whoever holds them sees where they go. The keyboard stays with the other program until they fall.
+        raise_window(o->window);
     }
     hover_x = x, hover_y = y;
     return TRUE;
@@ -1236,14 +1245,6 @@ static HRESULT STDMETHODCALLTYPE files_go(IDropTarget *t) {
     return S_OK;
 }
 
-// Windows may refuse to let the keyboard go from the program that the files came from. The window comes to the
-// front either way: above everything for a moment, and then above everything that does not stay on top.
-static void come_forward(HWND w) {
-    if (SetForegroundWindow(w)) return;
-    SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-}
-
 static HRESULT STDMETHODCALLTYPE files_fall(IDropTarget *t, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
     (void)keys;
     POINT p = {at.x, at.y};
@@ -1253,7 +1254,7 @@ static HRESULT STDMETHODCALLTYPE files_fall(IDropTarget *t, IDataObject *data, D
     if (taken) tell(&panes[hovers], BD_DROP, BD_DROP_FALLS, 0, hover_x, hover_y);
     hovers = 0;
     forget_files();
-    if (taken) come_forward(wins[t - takers].window);
+    if (taken) SetForegroundWindow(wins[t - takers].window);
     return S_OK;
 }
 

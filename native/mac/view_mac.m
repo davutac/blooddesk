@@ -1031,6 +1031,8 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
         NSData *paths = bd_file_paths(d.draggingPasteboard);
         if (!paths.length) return NSDragOperationNone;
         pane->drops = YES;
+        // Whoever holds them sees where they go. The keyboard stays with the other program until they fall.
+        [self.window orderFrontRegardless];
         bd_push(&bd_queues[side_of(pane)], (BdEvent){.kind = BD_DROP, .a = BD_DROP_HOVERS, .c = x, .d = y}, paths.bytes, paths.length);
     }
     return NSDragOperationCopy;
