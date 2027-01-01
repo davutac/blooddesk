@@ -208,6 +208,13 @@ pub struct Pane {
     pub y: i32 = 0
     pub w: i32 = 0
     pub h: i32 = 0
+    /// How much of what the window grows by each edge moves, from 0 to 1, for as long as this program has to wait for that.
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub foot: f32 = 0.0
+    /// How high the room of all of them is. The window can take no more than that away from them.
+    pub room: f32 = 0.0
 }
 
 /// A tab, in points: its place in the band of the window with the tabs, if it has any, and where the mouse has it.
@@ -496,8 +503,9 @@ pub shareable extern service Native {
     /// click into the picture takes it back. Answers whether it has it now, or -1 while there is no such window.
     fn view_split(window: u32, below: u32, typing: u32) -> i32 = "bd_view_split";
     /// Shows several views in a window at once, after `view_show` said which of them is in front. None: that one has all the
-    /// room again. Answers for which of them the program has to stay clear, view 1 in the lowest bit.
-    fn view_lay(window: u32, all: [Pane]) -> u32 = "bd_view_lay";
+    /// room again. Answers for which of them the program has to stay clear, view 1 in the lowest bit. The places are for a
+    /// window with an inside of `w` by `h`.
+    fn view_lay(window: u32, w: f32, h: f32, all: [Pane]) -> u32 = "bd_view_lay";
     /// The view that a click into it has brought to the front since. 0: none. Says it once.
     fn view_picked(window: u32) -> u32 = "bd_view_picked";
     /// Can be read from as soon as there is one, until `view_picked` is asked. -1: this system has no such thing.
