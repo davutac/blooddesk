@@ -13,8 +13,8 @@ const TELL_EVERY: u64 = 32_768
 const TELL_TYPED: u64 = 4_096
 /// No shell has the visitor keep more than this. One that tries is cut off.
 const SAID_MAX: u64 = 1_048_576
-const COLS_MAX: u16 = 1_000
-const ROWS_MAX: u16 = 500
+pub const COLS_MAX: u16 = 1_000
+pub const ROWS_MAX: u16 = 500
 /// How long to wait for the shell to say more: right after it said something or was told something, and otherwise.
 const SOON_US: u64 = 2_000
 const LATER_US: u64 = 10_000

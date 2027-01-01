@@ -426,3 +426,275 @@ test "the keys for the shelf are none that a shell knows" {
     let letters: Vec<u32> = ['w', 't']
     for ch in letters { assert wish_of(.Char { ch }, control()).is_none() && some().takes(.Char { ch }, control()) }
 }
+
+priv fn deed(mut t: Terminal, what: Deed) -> Option<Vec<ui.terminal.PaneAction>> { t.act(what, NOW) }
+
+/// What goes to the clipboard.
+priv fn copied(all: Vec<ui.terminal.PaneAction>) -> str {
+    for one in all { if one is .CopyText(text) { return text.clone() } }
+    ""
+}
+
+priv fn pastes(all: Option<Vec<ui.terminal.PaneAction>>) -> bool { if all is .Some(out) { out.any { one => one is .RequestPaste } } else { false } }
+
+priv fn select(mut t: Terminal, row: u64, from: u64, to: u64) {
+    t.pane.term.set_selection(vt.Selection { anchor: vt.AbsPoint.new(row, from), focus: vt.AbsPoint.new(row, to), kind: .Char })
+    let out: Vec<ui.terminal.PaneAction> = []
+    t.look_again(NOW, mut out)
+}
+
+test "on Windows the keys do what they do in its own terminal" {
+    let (ctrl, both, shift) = (vt.KeyMods { ctrl: true }, vt.KeyMods { ctrl: true, shift: true }, vt.KeyMods { shift: true })
+    assert deed_of(.Char { ch: 'v' }, ctrl, false) == .Some(.Paste) && deed_of(.Insert, shift, false) == .Some(.Paste)
+    assert deed_of(.Char { ch: 'c' }, ctrl, false) == .Some(.Copy) && deed_of(.Insert, ctrl, false) == .Some(.Copy)
+    assert deed_of(.Char { ch: 'a' }, both, false) == .Some(.All)
+    assert deed_of(.PageUp, both, false) == .Some(.PageBack) && deed_of(.PageDown, both, false) == .Some(.PageOn)
+    assert deed_of(.PageUp, shift, false) == .Some(.PageBack) && deed_of(.PageDown, shift, false) == .Some(.PageOn)
+    assert deed_of(.Home, both, false) == .Some(.Top) && deed_of(.End, both, false) == .Some(.Bottom)
+    assert deed_of(.Char { ch: '=' }, ctrl, false) == .Some(.Larger) && deed_of(.Char { ch: '+' }, ctrl, false) == .Some(.Larger)
+    assert deed_of(.Char { ch: '-' }, ctrl, false) == .Some(.Smaller) && deed_of(.Char { ch: '0' }, ctrl, false) == .Some(.Usual)
+    // These are for the shell, and so is what AltGr types.
+    let letters: Vec<u32> = ['a', 'd', 'e', 'k', 'l', 'r', 'u', 'w', 'x', 'z']
+    for ch in letters { assert deed_of(.Char { ch }, ctrl, false).is_none() }
+    for key in [ui.KeyIn.Insert, .Home, .End, .PageUp, .PageDown, .Char { ch: 'v' }] { assert deed_of(key, vt.KeyMods {}, false).is_none() }
+    for key in [ui.KeyIn.Home, .End] { assert deed_of(key, ctrl, false).is_none() && deed_of(key, shift, false).is_none() }
+    assert deed_of(.Char { ch: '-' }, both, false).is_none() && deed_of(.Char { ch: 'v' }, vt.KeyMods { ctrl: true, alt: true }, false).is_none()
+    assert wish_in(.Char { ch: '2' }, vt.KeyMods { ctrl: true, alt: true }, false) == .Some(.Place { nth: 2 }) && wish_in(.Char { ch: '2' }, ctrl, false).is_none()
+}
+
+test "on a Mac Control is for the shell, and Command for the terminal" {
+    let (cmd, both) = (vt.KeyMods { super_key: true }, vt.KeyMods { super_key: true, shift: true })
+    let letters: Vec<u32> = ['a', 'c', 'v', 'k', '-', '0', '=']
+    for ch in letters { assert deed_of(.Char { ch }, vt.KeyMods { ctrl: true }, true).is_none() }
+    assert deed_of(.Char { ch: 'a' }, cmd, true) == .Some(.All) && deed_of(.Char { ch: 'k' }, cmd, true) == .Some(.Clear)
+    assert deed_of(.Home, cmd, true) == .Some(.Top) && deed_of(.End, cmd, true) == .Some(.Bottom)
+    assert deed_of(.PageUp, cmd, true) == .Some(.PageBack) && deed_of(.PageDown, vt.KeyMods { shift: true }, true) == .Some(.PageOn)
+    assert deed_of(.Char { ch: '+' }, both, true) == .Some(.Larger) && deed_of(.Char { ch: '-' }, cmd, true) == .Some(.Smaller)
+    assert wish_in(.Char { ch: '9' }, cmd, true) == .Some(.Place { nth: 9 }) && wish_in(.Char { ch: '0' }, cmd, true).is_none()
+    assert wish_in(.Char { ch: '[' }, both, true) == .Some(.Back) && wish_in(.Char { ch: '}' }, both, true) == .Some(.Next)
+}
+
+test "the key that pastes asks for the clipboard here, and nothing of it reaches the shell" {
+    let t = some()
+    let keys: Vec<(ui.KeyIn, ui.Mods)> = if ON_MAC { [(.Char { ch: 'v' }, ui.Mods { cmd: true })] } else {
+        [(.Char { ch: 'v' }, control()), (.Char { ch: 'v' }, ui.Mods { cmd: true, shift: true }), (.Insert, ui.Mods { shift: true })]
+    }
+    for (key, mods) in keys {
+        assert t.takes(key, mods)
+        let out = t.on(did(.Key { key, repeat: false }, mods), NOW)
+        assert typed(out) == "" && pastes(.Some(out))
+    }
+}
+
+test "Control-C copies what is selected once, and then it is for the shell again" {
+    let t = some()
+    let _ = t.show(std.bytes.of_str("hello world"), NOW)
+    assert deed(mut t, .Copy).is_none()
+    select(mut t, 0, 0, 4)
+    assert copied(deed(mut t, .Copy) ?? []) == "hello" && t.pane.selection.is_none()
+    assert deed(mut t, .Copy).is_none()
+    assert typed(t.on(did(.Key { key: .Char { ch: 'c' }, repeat: false }, control()), NOW)) == "\u{3}"
+}
+
+test "holding Control-C to copy does not stop what runs, and holding it to stop that does" {
+    let t = some()
+    let (c, ctrl) = (ui.KeyIn.Char { ch: 'c' }, vt.KeyMods { ctrl: true })
+    let _ = t.show(std.bytes.of_str("hello world"), NOW)
+    select(mut t, 0, 0, 4)
+    assert copied(t.press(c, ctrl, .Press, false, NOW) ?? []) == "hello"
+    for _ in 0..3 { assert t.press(c, ctrl, .Repeat, false, NOW) is .Some(out) && out.is_empty() }
+    // Pressed again, it is for the shell, also while it is held.
+    assert t.press(c, ctrl, .Press, false, NOW).is_none() && t.press(c, ctrl, .Repeat, false, NOW).is_none()
+    // On a Mac it always is.
+    select(mut t, 0, 0, 4)
+    assert t.press(c, ctrl, .Press, true, NOW).is_none() && t.pane.selection.is_some()
+}
+
+test "on Windows each key that pastes asks for the clipboard here" {
+    let t = some()
+    for (key, mods) in [(ui.KeyIn.Char { ch: 'v' }, vt.KeyMods { ctrl: true }), (.Insert, vt.KeyMods { shift: true })] {
+        let out = t.press(key, mods, .Press, false, NOW)
+        assert pastes(out) && typed(out ?? []) == ""
+        assert t.press(key, mods, .Press, true, NOW).is_none()
+    }
+}
+
+test "the right button copies what is selected, or pastes, unless a program wants the mouse" {
+    let t = some()
+    let _ = t.show(std.bytes.of_str("hello"), NOW)
+    assert pastes(t.right_click(vt.KeyMods {}, NOW))
+    select(mut t, 0, 0, 4)
+    assert copied(t.right_click(vt.KeyMods {}, NOW) ?? []) == "hello" && pastes(t.right_click(vt.KeyMods {}, NOW))
+    let _ = t.show(std.bytes.of_str("\u{1b}[?1000h"), NOW)
+    assert t.right_click(vt.KeyMods {}, NOW).is_none() && pastes(t.right_click(vt.KeyMods { shift: true }, NOW))
+}
+
+test "all of it is selected, also what has left at the top, but not the empty lines below" {
+    let t = some()
+    let _ = deed(mut t, .All)
+    assert t.pane.selection.is_none()
+    for n in 0..40 { let _ = t.show(std.bytes.of_str("line $n\r\n"), NOW) }
+    let _ = deed(mut t, .All)
+    let all = copied(deed(mut t, .Copy) ?? [])
+    assert all.starts_with("line 0\n") && all.ends_with("line 39")
+}
+
+test "keys go through what was said by pages and to its ends, and a program with the whole screen gets them" {
+    let t = some()
+    for n in 0..3_000 { let _ = t.show(std.bytes.of_str("line $n\r\n"), NOW) }
+    let page = t.pane.term.size().rows - 1
+    let _ = deed(mut t, .PageBack)
+    let _ = deed(mut t, .PageBack)
+    assert t.pane.term.viewport_offset() == 2 * page
+    let _ = deed(mut t, .PageOn)
+    assert t.pane.term.viewport_offset() == page
+    let _ = deed(mut t, .Top)
+    assert t.pane.term.viewport_offset() == t.pane.term.scrollback_len() && row(t, 0) == "line 0"
+    let _ = deed(mut t, .Bottom)
+    assert t.pane.term.viewport_offset() == 0
+    let _ = t.show(std.bytes.of_str("\u{1b}[?1049h"), NOW)
+    for what in [Deed.PageBack, .PageOn, .Top, .Bottom] { assert deed(mut t, what).is_none() }
+}
+
+test "clearing leaves nothing to scroll back to, and has the shell write its prompt again" {
+    let t = some()
+    for n in 0..40 { let _ = t.show(std.bytes.of_str("line $n\r\n"), NOW) }
+    assert typed(deed(mut t, .Clear) ?? []) == "\u{c}" && t.pane.term.scrollback_len() == 0
+    // As shells do then.
+    let _ = t.show(std.bytes.of_str("\u{1b}[H\u{1b}[2J$ "), NOW)
+    assert t.pane.term.scrollback_len() == 0 && row(t, 0) == "$"
+    let _ = t.show(std.bytes.of_str("\u{1b}[?1049h"), NOW)
+    assert typed(deed(mut t, .Clear) ?? []) == ""
+}
+
+test "larger letters leave room for fewer of them, and the shell hears of it" {
+    let t = some()
+    let (usual, cell) = (t.grid(), t.pane.metrics)
+    for _ in 0..5 { let _ = deed(mut t, .Larger) }
+    assert t.pane.font_size_pt == TYPE_SIZE + 5.0 && t.pane.metrics.cell_w > cell.cell_w && t.pane.metrics.cell_h > cell.cell_h
+    let out = t.tick(NOW + 1_000_000)
+    assert out.any({ one => one is .ResizePty { .. } }) && t.grid().0 < usual.0 && t.grid().1 < usual.1
+    for _ in 0..60 { let _ = deed(mut t, .Larger) }
+    assert t.letters == TYPE_MOST
+    for _ in 0..60 { let _ = deed(mut t, .Smaller) }
+    assert t.letters == TYPE_LEAST
+    let _ = deed(mut t, .Usual)
+    let _ = t.tick(NOW + 2_000_000)
+    assert t.pane.metrics == cell && t.grid() == usual
+}
+
+/// Presses a key as on Windows, and answers whether the shell would get it.
+priv fn leaks(mut t: Terminal, key: ui.KeyIn, mods: vt.KeyMods, action: vt.KeyAction = .Press) -> bool { t.press(key, mods, action, false, NOW).is_none() }
+
+test "no way of holding the key that copied stops what runs" {
+    let (c, ctrl, both) = (ui.KeyIn.Char { ch: 'c' }, vt.KeyMods { ctrl: true }, vt.KeyMods { ctrl: true, shift: true })
+    let t = some()
+    let _ = t.show(std.bytes.of_str("hello world"), NOW)
+    select(mut t, 0, 0, 4)
+    assert !leaks(mut t, c, ctrl)
+    // Shift goes down and up again meanwhile, and the shell says something.
+    assert !leaks(mut t, c, both, .Repeat) && !leaks(mut t, c, ctrl, .Repeat)
+    let _ = t.show(std.bytes.of_str("more"), NOW)
+    assert !leaks(mut t, c, ctrl, .Repeat)
+    assert leaks(mut t, c, ctrl)
+    // With Shift it is for copying also if there is nothing to copy.
+    let _ = t.press(c, both, .Press, false, NOW)
+    assert !leaks(mut t, c, ctrl, .Repeat)
+    // Another key in between ends that.
+    let _ = t.press(.Up, vt.KeyMods {}, .Press, false, NOW)
+    assert leaks(mut t, c, ctrl, .Repeat)
+}
+
+test "what is selected is copied or let go, also where there are only spaces" {
+    let t = some()
+    let _ = t.show(std.bytes.of_str("one   two"), NOW)
+    select(mut t, 0, 3, 5)
+    let out = t.press(.Char { ch: 'c' }, vt.KeyMods { ctrl: true }, .Press, false, NOW)
+    assert out is .Some(all) && typed(all) == "" && t.pane.selection.is_none()
+    select(mut t, 0, 3, 5)
+    assert !pastes(t.right_click(vt.KeyMods {}, NOW)) && t.pane.selection.is_none() && pastes(t.right_click(vt.KeyMods {}, NOW))
+}
+
+test "copying works while a program is in the middle of drawing" {
+    let t = some()
+    let _ = t.show(std.bytes.of_str("hello world"), NOW)
+    let _ = t.show(std.bytes.of_str("\u{1b}[?2026h"), NOW)
+    assert t.pane.sync_hold_since_ns.is_some()
+    let _ = deed(mut t, .All)
+    assert copied(deed(mut t, .Copy) ?? []) == "hello world" && deed(mut t, .Copy).is_none()
+    // With the mouse, and it does not come back afterwards.
+    let cell = t.pane.metrics
+    let (y, from, to) = (cell.pad_y + 2.0, cell.pad_x + 1.0, cell.pad_x + 4.5 * cell.cell_w)
+    let _ = t.on(did(.Down { button: .Left, clicks: 1 }, ui.Mods {}, from, y), NOW)
+    let _ = t.on(did(.Move, ui.Mods {}, to, y), NOW)
+    let _ = t.on(did(.Up { button: .Left }, ui.Mods {}, to, y), NOW)
+    assert t.pane.selection.is_some() && copied(deed(mut t, .Copy) ?? []) == "hello" && t.pane.selection.is_none()
+    let _ = t.show(std.bytes.of_str("\u{1b}[?2026l"), NOW)
+    assert t.pane.sync_hold_since_ns.is_none() && t.pane.selection.is_none()
+    // What was selected in the meantime is there to see then.
+    let _ = t.show(std.bytes.of_str("\u{1b}[?2026h"), NOW)
+    let _ = deed(mut t, .All)
+    let _ = t.show(std.bytes.of_str("\u{1b}[?2026l"), NOW)
+    assert t.pane.selection.is_some() && copied(deed(mut t, .Copy) ?? []) == "hello world"
+}
+
+test "the ends are the ends, however much was kept" {
+    let t = some()
+    let lines = ""
+    for n in 0..5_600 { lines.push("$n\r\n") }
+    let _ = t.show(std.bytes.of_str(lines), NOW)
+    assert t.pane.term.scrollback_len() > KEPT_LINES
+    let _ = deed(mut t, .Top)
+    assert t.pane.term.viewport_offset() == t.pane.term.scrollback_len()
+    let _ = deed(mut t, .LineOn)
+    assert t.pane.term.viewport_offset() == t.pane.term.scrollback_len() - 1
+    let _ = deed(mut t, .Bottom)
+    assert t.pane.term.viewport_offset() == 0
+    let _ = deed(mut t, .LineBack)
+    assert t.pane.term.viewport_offset() == 1
+}
+
+test "while something is looked for, the keys are about that" {
+    let t = some()
+    for n in 0..40 { let _ = t.show(std.bytes.of_str("line $n\r\n"), NOW) }
+    let kept = t.pane.term.scrollback_len()
+    let out: Vec<ui.terminal.PaneAction> = []
+    t.pane.handle_input(.OpenFind, NOW * 1_000, mut out)
+    let _ = t.on(did(.Text { text: "line" }), NOW)
+    // The bar selects what was typed there.
+    assert deed(mut t, .All).is_none()
+    if ON_MAC {
+        let _ = t.on(did(.Key { key: .Char { ch: 'a' }, repeat: false }, ui.Mods { cmd: true }), NOW)
+        let _ = t.on(did(.Text { text: "line 3" }), NOW)
+        assert t.pane.overlay is .Find(bar) && bar.query == "line 3" && t.pane.selection.is_none()
+    }
+    assert typed(deed(mut t, .Clear) ?? []) == "" && t.pane.term.scrollback_len() == kept
+    let _ = t.tick(NOW + 1_000_000)
+    let before = if t.pane.overlay is .Find(bar) { bar.active } else { 0 }
+    let _ = deed(mut t, .FindBack)
+    assert t.pane.overlay is .Find(bar) && bar.matches.len() > 1 && bar.active != before
+    let _ = deed(mut t, .FindNext)
+    assert t.pane.overlay is .Find(bar) && bar.active == before
+}
+
+test "a shell has as many columns and rows as there are here, however small the letters" {
+    let wide = ui.Size.new(5_120.0, 6_000.0)
+    let t = Terminal.new(1, wide, ui.terminal.CellMetrics.default_mono())
+    while t.letters > TYPE_LEAST { let _ = deed(mut t, .Smaller) }
+    let _ = t.tick(NOW + 1_000_000)
+    let size = t.pane.term.size()
+    assert size.cols == bd.shell.COLS_MAX.to_u64() && size.rows == bd.shell.ROWS_MAX.to_u64() && t.grid() == (bd.shell.COLS_MAX, bd.shell.ROWS_MAX)
+    let _ = t.resize(ui.Size.new(700.0, 216.0), NOW + 1_000_000)
+    let _ = t.resize(wide, NOW + 2_000_000)
+    let _ = t.tick(NOW + 3_000_000)
+    assert t.pane.term.size() == size
+}
+
+test "lines and what was found have the keys of each system" {
+    let (both, far) = (vt.KeyMods { ctrl: true, shift: true }, vt.KeyMods { super_key: true, alt: true })
+    assert deed_of(.Up, both, false) == .Some(.LineBack) && deed_of(.Down, both, false) == .Some(.LineOn) && deed_of(.Up, both, true).is_none()
+    assert deed_of(.PageUp, far, true) == .Some(.LineBack) && deed_of(.PageDown, far, true) == .Some(.LineOn) && deed_of(.PageUp, far, false).is_none()
+    assert deed_of(.Char { ch: 'g' }, vt.KeyMods { super_key: true }, true) == .Some(.FindNext)
+    assert deed_of(.Char { ch: 'g' }, vt.KeyMods { super_key: true, shift: true }, true) == .Some(.FindBack)
+    assert deed_of(.Char { ch: 'g' }, vt.KeyMods { ctrl: true }, false).is_none()
+}

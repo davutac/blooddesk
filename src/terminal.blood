@@ -13,6 +13,8 @@ pub const PICTURE: f32 = 160.0
 const NARROW: f32 = 120.0
 /// How much of the room it takes at first.
 const SHARE: f32 = 0.4
+/// The pane scrolls by no more lines than this at once.
+const SCROLL_MOST: i64 = 1_000
 /// Lines that have left at the top and can be looked at again.
 const KEPT_LINES: u64 = 5_000
 /// More on the clipboard than this is not meant for a terminal.
@@ -28,6 +30,9 @@ const SHAKE: f32 = 5.0
 const AWAY: f32 = 16.0
 
 const TYPE_SIZE: f32 = 13.0
+/// How small and how large the person can have the letters.
+const TYPE_LEAST: f32 = 7.0
+const TYPE_MOST: f32 = 32.0
 const AIR_X: f32 = 12.0
 const AIR_Y: f32 = 8.0
 /// How often to look for something new, in milliseconds: while something happens, a while after that, and while
@@ -117,6 +122,13 @@ pub struct Terminal {
     pub asked: Option<Question> = .None
     /// How large the pane was at the last look.
     size: ui.Size
+    /// The letters of this one, and a cell for them at their usual size.
+    letters: f32 = TYPE_SIZE
+    cell: ui.terminal.CellMetrics
+    /// The key that is down was for copying.
+    copying: bool = false
+    /// All of it is selected, which is there to see once the program is done with what it draws.
+    all_soon: bool = false
     /// Parts of a line that were scrolled.
     scrolled: f32 = 0.0
     stirred_us: u64 = 0
@@ -134,7 +146,18 @@ pub struct Question {
 
 /// What the person wants of the shelf with a key, and not of the shell.
 @derive(Copy, Eq, Show)
-pub enum Wish { New, Close, Next, Back }
+pub enum Wish {
+    New
+    Close
+    Next
+    Back
+    /// The one in that place, from 1. The last one is 9, however many there are.
+    Place { nth: u64 }
+}
+
+/// What the person wants of the terminal itself with a key, besides what the pane knows.
+@derive(Copy, Eq, Show)
+priv enum Deed { Copy, Paste, All, Clear, FindNext, FindBack, LineBack, LineOn, PageBack, PageOn, Top, Bottom, Larger, Smaller, Usual }
 
 /// How high it is where there is so much room for it and the picture. In whole points: the picture ends where it starts.
 pub fn Shelf.high(s: Shelf, room: f32) -> f32 { fit(s.height, room) }
@@ -306,11 +329,12 @@ pub fn Shelf.next(s: Shelf, back: bool) -> u64 {
 
 /// A new one, in a pane of that size, with letters as large as `cell`.
 pub fn Terminal.new(number: u32, size: ui.Size, cell: ui.terminal.CellMetrics) -> Terminal {
-    let grid = cell.grid_for(size.w, size.h)
+    let most = room_for(cell, size)
+    let grid = cell.grid_for(most.w, most.h)
     let pane = ui.terminal.PaneState.with_scrollback(grid.rows, grid.cols, .Dark, KEPT_LINES, ui.terminal.HostPlatform.current())
     pane.set_custom_theme(theme(), .Dark)
     pane.set_metrics(cell, TYPE_SIZE)
-    Terminal { number, pane: move pane, size }
+    Terminal { number, pane: move pane, size, cell }
 }
 
 /// What to call it. Windows names a new one after the file of its program.
@@ -331,6 +355,13 @@ pub fn Terminal.grid(t: Terminal) -> (u16, u16) { grid_of(t.pane.term.size()) }
 pub fn grid_of(size: vt.GridSize) -> (u16, u16) { (short(size.cols), short(size.rows)) }
 
 priv fn short(n: u64) -> u16 { std.num.clamp(n, 1, 1_000).to_u16() }
+
+/// How much of a pane of that size a shell can fill. With small letters in a large window there would be more columns or
+/// rows than it can have, and it would write its lines for other ones than are here.
+priv fn room_for(cell: ui.terminal.CellMetrics, size: ui.Size) -> ui.Size {
+    let (cols, rows) = (bd.shell.COLS_MAX.to_f32() + 0.5, bd.shell.ROWS_MAX.to_f32() + 0.5)
+    ui.Size.new(std.num.min(size.w, 2.0 * cell.pad_x + cols * cell.cell_w), std.num.min(size.h, 2.0 * cell.pad_y + rows * cell.cell_h))
+}
 
 /// The colours around it, and softer ones than usual on them.
 priv fn theme() -> ui.terminal.Theme {
@@ -368,7 +399,13 @@ pub fn Terminal.resize(mut t: Terminal, size: ui.Size, now_us: u64) -> Vec<ui.te
     if size == t.size { return [] }
     t.size = size
     t.stirred_us = now_us
-    t.give(.Resize { width_pt: size.w, height_pt: size.h }, now_us)
+    t.fill(now_us)
+}
+
+/// Has the pane take the room there is.
+priv fn Terminal.fill(mut t: Terminal, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let most = room_for(t.pane.metrics, t.size)
+    t.give(.Resize { width_pt: most.w, height_pt: most.h }, now_us)
 }
 
 /// Shows what the shell said. What comes back are answers for it, and what the program there would like to do here.
@@ -448,6 +485,19 @@ pub fn Terminal.caret(t: Terminal) -> ui.Rect {
 pub fn Terminal.on(mut t: Terminal, ev: ui.InputEvent, now_us: u64) -> Vec<ui.terminal.PaneAction> {
     let out = if ev.kind is .Down { .. } { t.focus(true, now_us) } else { [] }
     if ev.kind is .Cancel { t.pane.cancel_pointer() }
+    // That selects something else.
+    if ev.kind is .Down { button: .Left, .. } { t.all_soon = false }
+    let done: Option<Vec<ui.terminal.PaneAction>> = match ev.kind {
+        .Key { key, repeat } => t.press(key, mods_of(ev.mods), if repeat { .Repeat } else { .Press }, ON_MAC, now_us)
+        .Down { button: .Right, .. } if !ON_MAC => t.right_click(mods_of(ev.mods), now_us)
+        _ => .None
+    }
+    if done is .Some(more) {
+        t.stirred_us = now_us
+        t.note = ""
+        for one in more { out.push(one.clone()) }
+        return out
+    }
     let .Some(input) = t.read(ev) else { return out }
     if !(input is .PointerMove { .. }) {
         t.stirred_us = now_us
@@ -455,6 +505,163 @@ pub fn Terminal.on(mut t: Terminal, ev: ui.InputEvent, now_us: u64) -> Vec<ui.te
     }
     t.pane.handle_input(input, now_us * 1_000, mut out)
     out
+}
+
+/// Does what a key means on that system, or answers nothing if it is not for the terminal itself.
+fn Terminal.press(mut t: Terminal, key: ui.KeyIn, mods: vt.KeyMods, action: vt.KeyAction, mac: bool, now_us: u64) -> Option<Vec<ui.terminal.PaneAction>> {
+    let deed = deed_of(key, mods, mac)
+    if action is .Repeat {
+        // Nothing is selected any more after the first time, and Shift may be up by now. Whoever holds the key for a moment
+        // does not mean to stop what runs.
+        if t.copying && is_copy(key) { return .Some([]) }
+        if deed == .Some(.All) || deed == .Some(.Clear) { return .Some([]) }
+    } else { t.copying = false }
+    let out: Option<Vec<ui.terminal.PaneAction>> = if deed is .Some(what) { t.act(what, now_us) } else { .None }
+    // With Shift it is never for the shell.
+    if deed == .Some(.Copy) && (out.is_some() || mods.shift) { t.copying = true }
+    out
+}
+
+/// Whether the key can be one for copying, whatever else is down.
+priv fn is_copy(key: ui.KeyIn) -> bool {
+    match key {
+        .Insert => true
+        .Char { ch } => ch == 'c' || ch == 'C'
+        _ => false
+    }
+}
+
+/// Does that, or answers nothing if there is no use for it here. Then the key is for the shell, as Control-C without anything
+/// to copy is.
+fn Terminal.act(mut t: Terminal, deed: Deed, now_us: u64) -> Option<Vec<ui.terminal.PaneAction>> {
+    // A program that has the whole screen has nothing above it, and goes through its pages itself.
+    let whole = t.pane.term.modes().screen is .Alternate
+    let finds = t.pane.overlay is .Find(_)
+    match deed {
+        .Paste => .Some(t.give(.Paste(""), now_us))
+        .Copy => t.copy_out(now_us)
+        // What is typed there has a key for that itself.
+        .All if finds => .None
+        .All => .Some(t.select_all(now_us))
+        .Clear => {
+            if whole || finds || t.over.is_some() { return .Some([]) }
+            t.pane.clear_scrollback()
+            // The shell clears the rest, and writes its prompt again. Only it knows where that is.
+            .Some(t.give(.Key(vt.KeyEvent { key: .Char('l'), mods: vt.KeyMods { ctrl: true }, action: .Press, text: "" }), now_us))
+        }
+        .FindNext | .FindBack => {
+            if finds { t.pane.find_next(if deed == .FindNext { 1 } else { -1 }) }
+            .Some([])
+        }
+        .LineBack | .LineOn | .PageBack | .PageOn | .Top | .Bottom if whole => .None
+        .LineBack => .Some(t.scroll(1, now_us))
+        .LineOn => .Some(t.scroll(-1, now_us))
+        .PageBack => .Some(t.scroll(t.page(), now_us))
+        .PageOn => .Some(t.scroll(-t.page(), now_us))
+        .Top => .Some(t.scroll((t.pane.term.scrollback_len() - t.pane.term.viewport_offset()).to_i64(), now_us))
+        .Bottom => .Some(t.scroll(-t.pane.term.viewport_offset().to_i64(), now_us))
+        .Larger => .Some(t.zoom(t.letters + 1.0, now_us))
+        .Smaller => .Some(t.zoom(t.letters - 1.0, now_us))
+        .Usual => .Some(t.zoom(TYPE_SIZE, now_us))
+    }
+}
+
+/// Copies what is selected, and then nothing is any more, so that the next Control-C is for the shell again. Answers nothing if
+/// nothing was. There may be only spaces in it, which leave the clipboard as it is.
+priv fn Terminal.copy_out(mut t: Terminal, now_us: u64) -> Option<Vec<ui.terminal.PaneAction>> {
+    let held = t.pane.sync_hold_since_ns.is_some()
+    let out: Vec<ui.terminal.PaneAction> = []
+    if t.all_soon && held {
+        let text = t.pane.term.selected_text()
+        if !text.is_empty() { out.push(.CopyText(text)) }
+    } else {
+        let some = t.pane.selection.is_some()
+        out = t.give(.Copy, now_us)
+        if !some && !out.any({ one => one is .CopyText(_) }) { return .None }
+    }
+    t.all_soon = false
+    t.pane.term.clear_selection()
+    if held {
+        // The pane keeps what it shows until the program is done, and would take the selection along from there.
+        t.pane.selection = .None
+        t.pane.sel_line_range = .None
+        t.pane.selection_from_hold = true
+    }
+    t.look_again(now_us, mut out)
+    .Some(out)
+}
+
+/// The right button copies what is selected, and pastes if nothing is, as in the terminals of Windows. A program that
+/// wants the mouse gets it, unless Shift is down.
+fn Terminal.right_click(mut t: Terminal, mods: vt.KeyMods, now_us: u64) -> Option<Vec<ui.terminal.PaneAction>> {
+    if !(t.pane.overlay is .None) || (!(t.pane.term.modes().mouse_tracking is .None) && !mods.shift) { return .None }
+    if t.copy_out(now_us) is .Some(out) { return .Some(out) }
+    t.act(.Paste, now_us)
+}
+
+/// As many lines as there are to see, but for one to go on from.
+priv fn Terminal.page(t: Terminal) -> i64 { std.num.max(t.pane.term.size().rows, 2).to_i64() - 1 }
+
+/// Goes back by so many lines, or on if it is less than nothing.
+priv fn Terminal.scroll(mut t: Terminal, lines: i64, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let out: Vec<ui.terminal.PaneAction> = []
+    let left = lines
+    while left != 0 {
+        // The pane takes no more than that at once.
+        let some = std.num.clamp(left, -SCROLL_MOST, SCROLL_MOST)
+        // With Shift it is never for the program.
+        t.pane.handle_input(.Scroll { delta_lines: some, mods: vt.KeyMods { shift: true }, col: 0, row: 0, x_pt: 0.0, y_pt: 0.0 }, now_us * 1_000, mut out)
+        left -= some
+    }
+    out
+}
+
+/// Selects all there is, without the empty lines below the last one.
+priv fn Terminal.select_all(mut t: Terminal, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let out: Vec<ui.terminal.PaneAction> = []
+    let size = t.pane.term.size()
+    let end = t.pane.term.total_rows()
+    let to = vt.AbsPoint.new(0, std.num.max(size.cols, 1) - 1)
+    // They are on the screen. What has left at the top had something after it.
+    let first = end - std.num.min(end, size.rows)
+    while end > first {
+        to.abs_row = end - 1
+        t.pane.term.set_selection(vt.Selection { anchor: vt.AbsPoint.new(end - 1, 0), focus: to, kind: .Char })
+        if !t.pane.term.selected_text().trim().is_empty() { break }
+        end -= 1
+    }
+    if end == 0 { t.pane.term.clear_selection() } else {
+        to.abs_row = end - 1
+        t.pane.term.set_selection(vt.Selection { anchor: vt.AbsPoint.new(0, 0), focus: to, kind: .Char })
+    }
+    // The pane takes it over from there, and not what the mouse selected before.
+    t.pane.selection_from_hold = false
+    t.all_soon = t.pane.sync_hold_since_ns.is_some()
+    t.look_again(now_us, mut out)
+    out
+}
+
+/// Has the pane see that something else is selected.
+fn Terminal.look_again(mut t: Terminal, now_us: u64, mut out: Vec<ui.terminal.PaneAction>) {
+    t.pane.feed([], now_us * 1_000, mut out)
+    t.pane.dirty = true
+}
+
+/// Makes the letters that large. The shell hears how many fit now, as after another size of the pane.
+priv fn Terminal.zoom(mut t: Terminal, letters: f32, now_us: u64) -> Vec<ui.terminal.PaneAction> {
+    let to = std.f32.clamp(letters, TYPE_LEAST, TYPE_MOST)
+    if to == t.letters { return [] }
+    t.letters = to
+    t.pane.set_metrics(scaled(t.cell, to / TYPE_SIZE), to)
+    t.fill(now_us)
+}
+
+/// The cell for letters that are `k` times as large. Lines stay a whole number of points high.
+priv fn scaled(cell: ui.terminal.CellMetrics, k: f32) -> ui.terminal.CellMetrics {
+    if k == 1.0 { return cell }
+    let cell_h = std.f32.ceil(cell.cell_h * k)
+    let more = (cell_h - cell.cell_h * k) / 2.0
+    ui.terminal.CellMetrics { cell_w: cell.cell_w * k, cell_h, ascent: cell.ascent * k + more, descent: cell.descent * k + more, ..cell }
 }
 
 /// Types what was on the clipboard here. More than one line asks first.
@@ -587,7 +794,7 @@ pub fn is_web(url: str) -> bool {
 /// it takes the same ones: none of them may press a button instead.
 pub fn Terminal.takes(t: Terminal, key: ui.KeyIn, mods: ui.Mods) -> bool {
     if t.asks() { return false }
-    !(ON_MAC && mods.cmd) || shortcut(t.pane, code_of(key), mods_of(mods)).is_some()
+    !(ON_MAC && mods.cmd) || deed_of(key, mods_of(mods), ON_MAC).is_some() || shortcut(t.pane, code_of(key), mods_of(mods)).is_some()
 }
 
 /// What goes with the letters among the keys for the shelf. On a Mac they are the ones of Terminal. Elsewhere Control
@@ -595,21 +802,71 @@ pub fn Terminal.takes(t: Terminal, key: ui.KeyIn, mods: ui.Mods) -> bool {
 pub fn wish_mods() -> ui.Mods { ui.Mods { cmd: true, shift: !ON_MAC } }
 
 /// The keys for the shelf.
-pub fn wish_of(key: ui.KeyIn, mods: ui.Mods) -> Option<Wish> {
-    let m = mods_of(mods)
+pub fn wish_of(key: ui.KeyIn, mods: ui.Mods) -> Option<Wish> { wish_in(key, mods_of(mods), ON_MAC) }
+
+priv fn wish_in(key: ui.KeyIn, m: vt.KeyMods, mac: bool) -> Option<Wish> {
+    if key is .Char { ch } && ch >= '1' && ch <= '9' && !m.shift && (if mac { m.super_key && !m.ctrl && !m.alt } else { m.ctrl && m.alt && !m.super_key }) {
+        return .Some(.Place { nth: (ch - '0').to_u64() })
+    }
     if m.alt { return .None }
     match key {
         .Tab if m.ctrl && !m.super_key => .Some(if m.shift { .Back } else { .Next })
-        .Char { ch } if (if ON_MAC { m.super_key && !m.ctrl && !m.shift } else { m.ctrl && m.shift && !m.super_key }) => {
+        .Char { ch } if mac && m.super_key && m.shift && !m.ctrl => match ch {
+            '[' | '{' => .Some(.Back)
+            ']' | '}' => .Some(.Next)
+            _ => .None
+        }
+        .Char { ch } if (if mac { m.super_key && !m.ctrl && !m.shift } else { m.ctrl && m.shift && !m.super_key }) => {
             if ch == 't' || ch == 'T' { .Some(.New) } else if ch == 'w' || ch == 'W' { .Some(.Close) } else { .None }
         }
         _ => .None
     }
 }
 
-/// Copy, paste, find, and going from one prompt to the next.
+/// The keys that terminals have on this system, besides those of `shortcut`. On Windows, Control-C and Control-V are among
+/// them, as in its own terminal: everyone there pastes with that, and the shell would take it for its own clipboard.
+priv fn deed_of(key: ui.KeyIn, m: vt.KeyMods, mac: bool) -> Option<Deed> {
+    if m.alt {
+        if !mac || !m.super_key || m.ctrl || m.shift { return .None }
+        return match key {
+            .PageUp => .Some(.LineBack)
+            .PageDown => .Some(.LineOn)
+            _ => .None
+        }
+    }
+    let none = !m.ctrl && !m.super_key
+    let main = if mac { m.super_key && !m.ctrl } else { m.ctrl && !m.super_key }
+    // Where Control alone is for the shell, Shift goes with it.
+    let ours = main && m.shift != mac
+    match key {
+        .Insert if !mac && none && m.shift => .Some(.Paste)
+        .Insert if !mac && main && !m.shift => .Some(.Copy)
+        .Up if !mac && ours => .Some(.LineBack)
+        .Down if !mac && ours => .Some(.LineOn)
+        .PageUp if ours || (none && m.shift) => .Some(.PageBack)
+        .PageDown if ours || (none && m.shift) => .Some(.PageOn)
+        .Home if ours => .Some(.Top)
+        .End if ours => .Some(.Bottom)
+        .Char { ch } if main => match ch {
+            'c' | 'C' if !mac => .Some(.Copy)
+            'v' | 'V' if !mac && !m.shift => .Some(.Paste)
+            'a' | 'A' if ours => .Some(.All)
+            'g' | 'G' if mac => .Some(if m.shift { .FindBack } else { .FindNext })
+            'k' | 'K' if mac && !m.shift => .Some(.Clear)
+            '=' | '+' => .Some(.Larger)
+            // With Shift it undoes in many shells.
+            '-' if !m.shift => .Some(.Smaller)
+            '0' if !m.shift => .Some(.Usual)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Copy, paste, find, and on a Mac going from one prompt to the next. Elsewhere those keys go through the lines.
 priv fn shortcut(pane: ui.terminal.PaneState, code: i32, mods: vt.KeyMods) -> Option<ui.terminal.PaneInput> {
-    ui.terminal.shortcut_from_host(code, mods, ui.terminal.InputContext { overlay_open: !(pane.overlay is .None), has_selection: pane.selection.is_some() })
+    let meant = ui.terminal.shortcut_from_host(code, mods, ui.terminal.InputContext { overlay_open: !(pane.overlay is .None), has_selection: pane.selection.is_some() })
+    if !ON_MAC && meant is .Some(.JumpPrompt(_)) { .None } else { meant }
 }
 
 /// The first of the two is Command for the toolkit, and Control everywhere but on a Mac.
