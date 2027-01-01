@@ -684,7 +684,7 @@ static void hush(uint32_t view) {
     ReleaseSRWLockExclusive(&sound_lock);
 }
 
-void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *data, size_t len) {
+void bd_view_audio(uint32_t view, uint32_t lost, uint32_t packed, const uint8_t *data, size_t len) {
     Pane *p = pane_of(view);
     if (p->view.hidden || !is_front(p)) return;
     AcquireSRWLockExclusive(&sound_lock);
@@ -696,7 +696,8 @@ void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *data, size_t len
     }
     if (speaking && is_front(p)) {
         heard[side_of(p)] = TRUE;
-        if (bd_sound_put(&sounds[side_of(p)], data, (uint32_t)(len / 4), lost)) bd_echo_mark();
+        BdSound *s = &sounds[side_of(p)];
+        if (packed ? bd_sound_unpack(s, data, len, lost) : bd_sound_put(s, data, (uint32_t)(len / 4), lost)) bd_echo_mark();
     }
     ReleaseSRWLockExclusive(&sound_lock);
 }

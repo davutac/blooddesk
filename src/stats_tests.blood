@@ -259,14 +259,16 @@ test "sound says how much of it waits, and how often it ran out since the number
     assert value(m.tell(1_000_000, Known {}, []), "Sound") == "off"
     assert value(m.tell(2_000_000, Known { sound: .Refused }, []), "Sound") == "not allowed"
     let n = Meter {}
-    assert value(n.tell(1_000_000, Known { sound: .On { held_us: 26_000, gaps: 7 } }, []), "Sound") == "26.0 ms buffered, no gaps"
-    assert value(n.tell(2_000_000, Known { sound: .On { held_us: 31_250, gaps: 8 } }, []), "Sound") == "31.3 ms buffered, 1 gap"
-    assert value(n.tell(3_000_000, Known { sound: .On { held_us: 40_000, gaps: 10 } }, []), "Sound") == "40.0 ms buffered, 3 gaps"
+    assert value(n.tell(1_000_000, Known { sound: .On { held_us: 26_000, gaps: 7, opus: true } }, []), "Sound") == "Opus, 26.0 ms buffered, no gaps"
+    assert value(n.tell(2_000_000, Known { sound: .On { held_us: 31_250, gaps: 8, opus: true } }, []), "Sound") == "Opus, 31.3 ms buffered, 1 gap"
+    assert value(n.tell(3_000_000, Known { sound: .On { held_us: 40_000, gaps: 10, opus: true } }, []), "Sound") == "Opus, 40.0 ms buffered, 3 gaps"
+    // From a computer with an older version.
+    assert value(n.tell(3_500_000, Known { sound: .On { held_us: 40_000, gaps: 10, opus: false } }, []), "Sound") == "PCM, 40.0 ms buffered, 3 gaps"
     // Nothing plays there now.
-    assert value(n.tell(4_000_000, Known { sound: .On { held_us: 0, gaps: 10 } }, []), "Sound") == "silent, 3 gaps"
+    assert value(n.tell(4_000_000, Known { sound: .On { held_us: 0, gaps: 10, opus: true } }, []), "Sound") == "silent, 3 gaps"
     // Wanted only later: what ran out in another visit is not of this one.
     let o = Meter {}
     let _ = o.tell(1_000_000, Known {}, [])
     let _ = o.tell(2_000_000, Known {}, [])
-    assert value(o.tell(3_000_000, Known { sound: .On { held_us: 26_000, gaps: 7 } }, []), "Sound") == "26.0 ms buffered, no gaps"
+    assert value(o.tell(3_000_000, Known { sound: .On { held_us: 26_000, gaps: 7, opus: true } }, []), "Sound") == "Opus, 26.0 ms buffered, no gaps"
 }

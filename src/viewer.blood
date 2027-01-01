@@ -615,6 +615,8 @@ priv struct Session {
     received: u64 = 0
     repaired: u64 = 0
     sound: Option<u32> = .None
+    /// The last of it that was not silence came as Opus.
+    opus: bool = false
     /// What has arrived of a picture that was copied there.
     copying: bd.picture.Parts = bd.picture.Parts {}
     /// The stream, as the host announced it.
@@ -1392,7 +1394,7 @@ priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: bd.link.S
         s.frames.on_chunk(body, s.heard_us)
         // Show it before reading on: the next packet may be a millisecond away.
         s.show(seat)
-    } else if kind == bd.wire.F_AUDIO {
+    } else if kind == bd.wire.F_AUDIO || kind == bd.wire.F_OPUS {
         if body.len() < 4 { return }
         let seq = std.bytes.load_u32_le(body, 0)
         let lost: u32 = 0
@@ -1403,7 +1405,8 @@ priv fn Session.on_frame(mut s: Session, seat: Seat, book: Book, sock: bd.link.S
             if missing <= 20 { lost = missing }
         }
         s.sound = .Some(seq)
-        if seat.wants(bd.wire.ALLOW_AUDIO) { bd.native.Native.view_audio(seat.side, lost, body[4..]) }
+        if body.len() > 4 { s.opus = kind == bd.wire.F_OPUS }
+        if seat.wants(bd.wire.ALLOW_AUDIO) { bd.native.Native.view_audio(seat.side, lost, if kind == bd.wire.F_OPUS { 1 } else { 0 }, body[4..]) }
     } else if kind == bd.wire.F_SEGMENT {
         let ready: Vec<Vec<u8>> = []
         s.inbox.on_segment(body, mut ready)
@@ -1484,6 +1487,7 @@ pub fn Session.on_message(mut s: Session, seat: Seat, book: Book, sock: bd.link.
         .Welcome { os, displays, .. } => {
             s.phase = .In
             s.os = os
+            seat.on_link { mut l => l.tell(sock, .TakesOpus) }
             // Before anything is said about files on this connection.
             seat.visit.store(book.hall.with({ mut h => h.enter(seat.visit.load(.Acquire), .Some(s.session)) }), .Release)
             let mine = if std.os.target() is .Windows { bd.wire.OS_WINDOWS } else { bd.wire.OS_MAC }
@@ -1702,7 +1706,7 @@ priv fn Session.heard(s: Session, seat: Seat) -> bd.stats.Sound needs { bd.nativ
     if !seat.wants(bd.wire.ALLOW_AUDIO) { return .Off }
     let h = bd.native.Heard {}
     bd.native.Native.sound_told(seat.side, mut h)
-    .On { held_us: h.held_us, gaps: h.gaps }
+    .On { held_us: h.held_us, gaps: h.gaps, opus: s.opus }
 }
 
 pub fn Session.report(mut s: Session, seat: Seat, now: u64) -> Vec<u8> {

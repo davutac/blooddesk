@@ -217,8 +217,17 @@ static void on_frame(CVPixelBufferRef frame, uint32_t ts) {
 
 static dispatch_queue_t hearing; // never waits for a picture
 
+static BdCutter cutter;
+
+// What is heard after this has nothing to do with what was heard before, and may be for someone else.
+static void end_sound(void) {
+    dispatch_sync(hearing, ^{
+        cutter = (BdCutter){0};
+        bd_push(&bd_queues[BD_SOUND], (BdEvent){.kind = BD_AUDIO}, NULL, 0);
+    });
+}
+
 static void on_sound(CMSampleBufferRef sb) {
-    static BdCutter cutter;
     const AudioStreamBasicDescription *f = CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sb));
     if (!f || !(f->mFormatFlags & kAudioFormatFlagIsFloat) || f->mBitsPerChannel != 32) return;
     struct {
@@ -562,7 +571,9 @@ int32_t bd_capture_start(const BdCapture *c) {
         // Someone who needs H.264 may not be able to decode the last frame of before, which can be larger.
         if ((next.codec & BD_AVC) != (want.codec & BD_AVC)) same_source = NO;
         BOOL same_picture = same_source && next.w == want.w && next.h == want.h && next.codec == want.codec && next.fps == want.fps && next.audio == want.audio && next.cursor == want.cursor;
+        BOOL hushed = want.audio && !next.audio;
         want = next;
+        if (hushed) end_sound();
         if (same_picture) {
             if (encoder) set_rate();
             return;
@@ -573,6 +584,7 @@ int32_t bd_capture_start(const BdCapture *c) {
             return;
         }
         stop_all();
+        end_sound();
         if (next.synthetic) start_synthetic();
         else start_stream();
         start_pointer();
@@ -590,6 +602,7 @@ void bd_capture_stop(void) {
     bd_hand_watch(NO);
     bd_queue_clear(out);
     bd_queue_clear(&bd_queues[BD_SOUND]);
+    end_sound();
 }
 
 void bd_key_frame(void) {

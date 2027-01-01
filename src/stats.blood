@@ -29,8 +29,8 @@ pub enum Sound {
     /// Not allowed there.
     Refused
     /// How much of it waits to be played, 0 while there is nothing to hear, and how often it ran out since the
-    /// program started.
-    On { held_us: u32, gaps: u32 }
+    /// program started. `opus`: it comes as Opus, and not as it is.
+    On { held_us: u32, gaps: u32, opus: bool }
 }
 
 /// What the other parts of a visit already know.
@@ -221,11 +221,11 @@ priv fn Meter.sound(mut m: Meter, now: Sound) -> str {
     match now {
         .Off => "off"
         .Refused => "not allowed"
-        .On { held_us, gaps } => {
+        .On { held_us, gaps, opus } => {
             let from = m.gaps ?? gaps
             m.gaps = .Some(from)
             let n = gaps.wrapping_sub(from)
-            "${if held_us == 0 { "silent" } else { "${ms(held_us)} buffered" }}, ${if n == 0 { "no gaps" } else if n == 1 { "1 gap" } else { "$n gaps" }}"
+            "${if held_us == 0 { "silent" } else { "${if opus { "Opus" } else { "PCM" }}, ${ms(held_us)} buffered" }}, ${if n == 0 { "no gaps" } else if n == 1 { "1 gap" } else { "$n gaps" }}"
         }
     }
 }

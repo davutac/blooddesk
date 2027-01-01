@@ -43,6 +43,8 @@ pub const F_MADE: u8 = 11
 /// says of more segments whether they arrived.
 pub const F_BULK: u8 = 12
 pub const F_BULK_ACK: u8 = 13
+/// As `F_AUDIO`, and counted with it, but the block is packed as Opus. Only after `Msg.TakesOpus`.
+pub const F_OPUS: u8 = 14
 
 // What the host lets a viewer do. The host enforces these; the viewer only displays them.
 pub const ALLOW_MOUSE: u8 = 1
@@ -400,6 +402,8 @@ pub enum Msg {
     Bans(Vec<Ban>)
     // Back: this address no longer is.
     Unban(str)
+    // Viewer to host: sound may come as `F_OPUS`. An older host passes over it, and an older viewer never says so.
+    TakesOpus
 }
 
 /// Switches `bit`, which may be several that belong together. It counts as on when all of them are.

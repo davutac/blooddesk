@@ -77,6 +77,9 @@ typedef struct {
     uint32_t gaps, held;  // for the statistics
     uint32_t volume;      // in percent, from whoever chooses it
     float level;          // how much of it is played by now
+    // Only for whoever adds to it: what unpacks, and where that left off.
+    void *decoder;
+    uint32_t unpacked;
 } BdSound;
 
 #define bd_sound_get(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
@@ -108,6 +111,11 @@ static inline int bd_sound_put(BdSound *s, const uint8_t *data, uint32_t frames,
     bd_sound_set(&s->in, in);
     return heard && bd_sound_get(&s->volume);
 }
+
+// The same for a block that `bd_sound_pack` made.
+#define BD_PACKED_MAX 1000
+#define BD_PACKED_LATE 120 // frames by which it comes later than what went in
+int bd_sound_unpack(BdSound *s, const uint8_t *data, size_t len, uint32_t lost);
 
 // Forgets what has not been played. Same thread as `bd_sound_put`.
 static inline void bd_sound_drop(BdSound *s) { bd_sound_set(&s->skip, s->in); }

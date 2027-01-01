@@ -493,7 +493,7 @@ static void hush(uint32_t view) {
     pthread_mutex_unlock(&sound_lock);
 }
 
-void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *data, size_t len) {
+void bd_view_audio(uint32_t view, uint32_t lost, uint32_t packed, const uint8_t *data, size_t len) {
     Pane *v = pane_of(view);
     if (v->view.hidden || !is_front(v)) return;
     pthread_mutex_lock(&sound_lock);
@@ -501,7 +501,8 @@ void bd_view_audio(uint32_t view, uint32_t lost, const uint8_t *data, size_t len
     if (speaker && !speaking && is_front(v)) speaking = !AudioOutputUnitStart(speaker);
     if (speaking && is_front(v)) {
         heard[side_of(v)] = YES;
-        if (bd_sound_put(&sounds[side_of(v)], data, (uint32_t)(len / 4), lost)) bd_echo_mark();
+        BdSound *s = &sounds[side_of(v)];
+        if (packed ? bd_sound_unpack(s, data, len, lost) : bd_sound_put(s, data, (uint32_t)(len / 4), lost)) bd_echo_mark();
     }
     pthread_mutex_unlock(&sound_lock);
 }
@@ -788,7 +789,7 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
 - (void)setText:(NSString *)text {
     _text = [text copy];
     self.accessibilityLabel = text;
-    self.frame = NSMakeRect(12, 12, 312, ceil([[self lines] boundingRectWithSize:NSMakeSize(1000, 1000) options:NSStringDrawingUsesLineFragmentOrigin].size.height) + 18);
+    self.frame = NSMakeRect(12, 12, 344, ceil([[self lines] boundingRectWithSize:NSMakeSize(1000, 1000) options:NSStringDrawingUsesLineFragmentOrigin].size.height) + 18);
     self.needsDisplay = YES;
 }
 - (void)drawRect:(NSRect)dirty {

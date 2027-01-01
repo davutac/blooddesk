@@ -1771,7 +1771,7 @@ priv fn draw_row(s: bd.app.Spot, open: Option<Open>, waking: Option<Open>, w: f3
 priv fn draw_stats(t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
     if t.face.stats.is_empty() { return }
     let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(GROUND, 0.82)), radius: 8.0 })
-    v.col("stats", ui.Box { style: panel, w: pt(312.0), pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+    v.col("stats", ui.Box { style: panel, w: pt(344.0), pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
         let at: u64 = 0
         for line in t.face.stats.lines() {
             at += 1

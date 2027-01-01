@@ -401,7 +401,7 @@ missing may only be late.
 | Network queue | How much longer packets take now than at best. It grows when the connection is full |
 | Packet loss | Of everything the other computer sent, how much did not arrive the first time |
 | Received | Everything that arrives, with sound and what else a visit needs, and how much that was since the visit began |
-| Sound | How much of it waits to be played, and how often it ran out since these numbers came up. "Silent" while nothing plays |
+| Sound | How it arrives: as Opus, or as PCM, which is uncompressed, from a computer with BloodDesk 0.9.0 or older. Then how much of it waits to be played, and how often it ran out since these numbers came up. "Silent" while nothing plays |
 
 Encoding, Transfer and the second number of the bitrate need a version on the other computer that knows about them.
 
@@ -409,7 +409,8 @@ During a visit over [Tailscale](#tailscale) they say how that gets there in plac
 quickest, "through a peer relay" goes by way of another computer in the tailnet, and "relayed" through one of
 Tailscale's own servers, with the short name of its region. A visit often starts relayed and becomes direct after a moment.
 
-**Sound.** The computer in front of you keeps about 30 ms of it in reserve, and more on a network that
+**Sound.** It travels as Opus and takes about 0.3 Mbit/s, or 1.7 if one of the two computers has BloodDesk 0.9.0 or older.
+The computer in front of you keeps about 30 ms of it in reserve, and more on a network that
 needs it. If each of two computers visits the other, only one of them can be heard at a time, because
 otherwise both would hear themselves. You hear the tab in front and every visit in a window of its own, all
 at once. Turn off "Sound" under Options for those you do not want to hear. The slider next to it sets how
