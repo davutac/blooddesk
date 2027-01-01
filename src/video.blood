@@ -218,9 +218,10 @@ priv fn Slot.tail_due(s: Slot, rtt_us: u64) -> Option<u64> {
     .Some(s.progress_us + std.num.clamp(rtt_us / 2, 2_000, 8_000))
 }
 
-/// Wake in time to ask for a missing tail, even when there is no other traffic.
-pub fn Assembler.wait_ms(a: Assembler, now_us: u64, rtt_us: u64) -> u64 {
-    if a.slots.is_empty() { return 20 }
+/// Wake in time to ask for a missing tail, even when there is no other traffic. `idle`: how long it may be while no frame is
+/// on its way.
+pub fn Assembler.wait_ms(a: Assembler, now_us: u64, rtt_us: u64, idle: u64 = 20) -> u64 {
+    if a.slots.is_empty() { return idle }
     let s: view Slot = a.slots[a.slots.len() - 1]
     if s.asked_to == s.head.count.to_u64() { return 4 }
     let .Some(due) = s.tail_due(rtt_us) else { return 4 }

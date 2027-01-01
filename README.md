@@ -5,7 +5,8 @@
 A small, fast remote desktop for macOS and Windows, written in [Blood](https://github.com/anomalyco/blood).
 
 Start it on two computers on the same network. Each one shares itself and lists the other. Double-click
-a computer to open it in a tab, and drag the tab out to give it a window of its own.
+a computer to open it in a tab, and drag the tab out to give it a window of its own. Drop it on
+another computer’s picture instead to [see both side by side](docs/usage.md).
 
 With [Tailscale](docs/usage.md#tailscale) on both, they also list each other wherever they are.
 

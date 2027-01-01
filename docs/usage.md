@@ -36,12 +36,34 @@ long as the tabs are wide enough.
 Point at a tab for the cross that closes it. The plus, or Command-T, goes there for the next address. Command-W closes a tab, but never Home. On
 Windows both work with Ctrl. Drag a tab along the band to put it somewhere else.
 
-**Windows.** Drag a tab out of the band and it hangs from the mouse, also outside the window. Let go to give
-that visit a window of its own, or go back over the band to keep it there. "Own window" under Options does
+**Windows.** Drag a tab out of the band and it hangs from the mouse. Let go outside the window to give
+that visit a window of its own, or go back over the band to keep it there. Inside the window it shares the view with what is
+there, and gets its own window only if nothing is. "Own window" under Options does
 the same. The window has its own options, full screen and statistics. "Attach" puts the
 visit back among the tabs, and so does dragging its window by the band onto the tabs. While you hold it there,
 a picture of the tab shows the place it will get. Closing the window, or
 Command-W in it, ends the visit. Closing the window with the tabs closes the others too.
+
+**Together.** Drag a tab down into the picture of another computer and both share the window. The side of the picture that
+is nearest to the mouse is where it goes: left, right, above or below. The others make way while you hold it there, so you
+see the place it will get, and it lands there when you let go. Do that again with the next tab, as often as you like.
+Visits that share a view have one tab with their names, and there can be several such views.
+
+- Click a picture to give that computer the mouse, the keyboard and the sound. This first click does nothing over there.
+  It has a red frame.
+- Drag the gap between two pictures to make one larger and the other smaller. Double-click it to make them even again.
+- Double-click the bar over a picture, or click the two arrows on it, to enlarge that one for a while. It gets all the room, and
+  the others fold up. They stay connected. Double-click again or click "Shrink" to put everything back where it was.
+- Drag the bar over a picture to move it to another place in the view. Let go of it over the tabs to give it its own tab
+  again, or outside the window to give it a window of its own.
+- Terminal, Actions and Options are on the bar over each picture while several share the view, and not at the top right. Using one
+  of them picks that computer, too. The bar of a small picture has fewer buttons: enlarge it to have all of them. What they open
+  can reach past the edges of the window.
+- The arrow on that bar that points up puts the visit back into its own tab, and the cross ends it.
+- The button next to Home, which is there with two or more computers connected, does it all at once. "Combine" puts all of
+  them into a grid, also those in windows of their own. "Split horizontally" puts those in view one above the other, and
+  "Split vertically" side by side. "Unsplit" gives each of them its own tab again. In a narrow window with many tabs there is no room
+  for the button.
 
 **Connecting.** Hover over a computer on Home and click Connect, double-click the computer, or select it
 with Tab and press Enter. You can also type a computer name or IP address and press Enter. Click an
@@ -413,7 +435,7 @@ Tailscale's own servers, with the short name of its region. A visit often starts
 The computer in front of you keeps about 30 ms of it in reserve, and more on a network that
 needs it. If each of two computers visits the other, only one of them can be heard at a time, because
 otherwise both would hear themselves. You hear the tab in front and every visit in a window of its own, all
-at once. Turn off "Sound" under Options for those you do not want to hear. The slider next to it sets how
+at once. Of those in one view it is the one you clicked last. Turn off "Sound" under Options for those you do not want to hear. The slider next to it sets how
 loud the others are, 80% to begin with, and BloodDesk remembers both for each computer. It changes nothing over there.
 
 **Full screen** goes on and off with Control-Command-F on macOS and Ctrl+Alt+Enter on Windows, at home as

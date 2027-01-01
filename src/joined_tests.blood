@@ -1,0 +1,393 @@
+namespace bd.app
+
+priv fn live(ids: [u32]) -> App {
+    let a = App { name: "x", front: ids[0] }
+    for id in ids { a.tabs.push(visit(id, "c$id", "", .Live)) }
+    a
+}
+
+test "all visits join one view, also those in windows of their own, and the one in front stays there" {
+    let a = live([1, 2, 3])
+    a.tabs.push(visit(4, "d", "", .Reaching))
+    a.front = 2
+    a.tabs[2].own = .Some(own())
+    a.join(.Grid)
+    assert a.panes() == [1, 2, 3] && a.front == 2 && a.docked() == [1, 2, 3, 4]
+    // From home, the first one gets the keyboard.
+    let b = live([1, 2])
+    b.front = 0
+    b.join(.Rows)
+    assert b.front == 1 && b.panes() == [1, 2]
+}
+
+test "one visit has nothing to join" {
+    let a = live([1])
+    a.join(.Grid)
+    assert a.joined.is_empty() && a.panes().is_empty()
+}
+
+test "another split keeps those that are in view, and combining takes in the others" {
+    let a = live([1, 2, 3])
+    a.join(.Columns)
+    a.part(3)
+    a.join(.Rows)
+    assert a.panes() == [1, 2] && a.joined[0].split == .Some(.Rows)
+    a.join(.Grid)
+    assert a.panes() == [1, 2, 3]
+}
+
+test "every visit gets its own tab back, and the one in front stays there" {
+    let a = live([1, 2, 3])
+    a.join(.Grid)
+    a.front = 3
+    a.unjoin()
+    assert a.panes().is_empty() && a.front == 3 && a.docked() == [1, 2, 3]
+}
+
+test "one visit can go back to its own tab, and two are the least that share a view" {
+    let a = live([1, 2, 3])
+    a.join(.Grid)
+    a.part(1)
+    assert a.panes() == [2, 3] && a.front == 2
+    a.part(3)
+    assert a.joined.is_empty() && a.front == 2 && a.docked() == [1, 2, 3]
+}
+
+test "a visit that ends leaves the view, and its neighbour there takes over" {
+    let a = live([1, 2, 3, 4])
+    a.join(.Grid)
+    a.part(3)
+    a.front = 2
+    a.tabs[1].face.stage = over()
+    a.settle_joined()
+    // Not 3, which has a tab of its own.
+    assert a.panes() == [1, 4] && a.front == 4
+    // A lost connection may come back, so that one stays.
+    a.tabs[0].face.stage = .Reconnecting
+    a.settle_joined()
+    assert a.panes() == [1, 4]
+}
+
+test "closing the one in front or taking it out of the band brings up another one in view" {
+    let a = live([1, 2, 3])
+    a.join(.Grid)
+    a.part(2)
+    a.front = 1
+    a.leave_band(1)
+    assert a.front == 3
+    a.tabs[0].own = .Some(own())
+    a.settle_joined()
+    assert a.joined.is_empty() && a.front == 3
+}
+
+test "other tabs and home are as they were while some visits share a view" {
+    let a = live([1, 2])
+    a.join(.Grid)
+    a.tabs.push(visit(3, "c", "", .Reaching))
+    a.front = 3
+    assert a.panes().is_empty()
+    a.front = 0
+    assert a.panes().is_empty()
+    a.bring(2)
+    assert a.panes() == [1, 2]
+}
+
+test "those that share a view have one tab, and it goes along the band with all of them" {
+    let a = live([1, 2, 3, 4])
+    a.join(.Columns)
+    assert a.band_tabs() == [1]
+    a.part(2)
+    a.part(4)
+    assert a.band_tabs() == [1, 2, 4] && a.panes() == [1, 3]
+    a.move_tab(1, 1)
+    assert a.band_tabs() == [2, 1, 4] && a.docked() == [2, 1, 3, 4] && a.panes() == [1, 3]
+    a.move_tab(4, 0)
+    a.move_tab(1, 2)
+    assert a.docked() == [4, 2, 1, 3]
+    a.move_tab(2, 9)
+    assert a.band_tabs() == [4, 1, 2]
+    a.unjoin()
+    assert a.band_tabs() == [4, 1, 3, 2]
+}
+
+test "their tab brings back the one that was in front last" {
+    let a = live([1, 2, 3])
+    a.join(.Grid)
+    a.part(3)
+    a.front = 2
+    a.settle_joined()
+    a.front = 3
+    a.settle_joined()
+    assert a.held(1) == 2 && a.held(3) == 3
+    // So does closing the tab next to it.
+    a.leave_band(3)
+    assert a.front == 2
+}
+
+test "a tab that several share cannot be pulled out of the band" {
+    let a = live([1, 2, 3])
+    a.width = 1_200.0
+    a.join(.Grid)
+    a.part(3)
+    a.front = 2
+    a.settle_joined()
+    for (tab, out) in [(1u32, false), (3, true)] {
+        let _ = a.pull(tab, pulls(.Start, 0.0))
+        let _ = a.pull(tab, pulls(.Move, 5_000.0))
+        assert a.pull(tab, pulls(.End, 5_000.0)) == out
+        assert a.front == if out { 3 } else { 2 }
+    }
+}
+
+priv fn pulls(kind: ui.DragKind, down: f32) -> ui.DragEvent {
+    ui.DragEvent { kind, x: 200.0, y: 20.0 + down, start_x: 200.0, start_y: 20.0, dx: 0.0, dy: down, rect: ui.Rect.new(190.0, 6.0, 130.0, 32.0) }
+}
+
+/// Pulls a tab, or a pane by its caption, from `from` to there, and lets go of it unless it `hangs`.
+priv fn pulled(mut a: App, tab: u32, to: (f32, f32), pane: bool = false, hangs: bool = false) -> bool {
+    let ev = ui.DragEvent { kind: .Start, x: 200.0, y: 20.0, start_x: 200.0, start_y: 20.0, dx: 0.0, dy: 0.0, rect: ui.Rect.new(190.0, 6.0, 130.0, 32.0) }
+    let _ = a.pull(tab, ev, pane)
+    let there = ui.DragEvent { kind: .Move, x: to.0, y: to.1, dx: to.0 - 200.0, dy: to.1 - 20.0, ..ev }
+    let _ = a.pull(tab, there, pane)
+    !hangs && a.pull(tab, ui.DragEvent { kind: .End, ..there }, pane)
+}
+
+priv fn room() -> App {
+    let a = live([1, 2, 3])
+    a.width = 1_000.0
+    a.height = 600.0 + bd.face.BAND
+    a.settle_joined()
+    a
+}
+
+/// One at the left, and two at the right, one above the other.
+priv fn three() -> App {
+    let a = room()
+    a.put_beside(2, 1, .Right)
+    a.put_beside(3, 2, .Below)
+    a
+}
+
+priv fn at(a: App, tab: u32) -> ui.Rect {
+    let r = a.split_room()
+    let .Some(plan) = a.shown_plan() else { return ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    for p in plan.places(ui.Rect.new(0.0, 0.0, r.w, r.h)) { if p.0 == tab { return p.1 } }
+    ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+}
+
+test "a tab that is let go over another one shares its room, on the side where it was" {
+    let (w, h) = (1_000.0f32, 600.0f32)
+    for (x, y, side, want) in [
+        (950.0f32, 300.0f32, Side.Right, ui.Rect.new(500.0, 0.0, 500.0, h)), (50.0, 300.0, Side.Left, ui.Rect.new(0.0, 0.0, 500.0, h))
+        (500.0, 580.0, Side.Below, ui.Rect.new(0.0, 300.0, w, 300.0)), (500.0, 30.0, Side.Above, ui.Rect.new(0.0, 0.0, w, 300.0))
+    ] {
+        let a = room()
+        // The other one is in front again while this one hangs over it, and has made way.
+        assert !pulled(mut a, 2, (x, y + bd.face.BAND), false, true)
+        assert a.front == 1 && a.land() == Land.Beside { tab: 1, side } && a.hanging() == .Some(2) && a.joined.is_empty()
+        let kept = at(a, 2)
+        assert kept == want
+        assert !pulled(mut a, 2, (x, y + bd.face.BAND))
+        // It lands exactly where that was.
+        assert a.front == 2 && a.drag.is_none() && at(a, 2) == kept && a.band_tabs() == [1, 3]
+    }
+}
+
+test "a tab that was in front already goes over the one before it" {
+    let a = room()
+    a.front = 3
+    a.settle_joined()
+    a.front = 2
+    a.settle_joined()
+    assert !pulled(mut a, 2, (950.0, 300.0))
+    assert a.panes() == [3, 2]
+}
+
+test "a view is split as often as one likes, and there can be more than one" {
+    let a = room()
+    for id in [4u32, 5] { a.tabs.push(visit(id, "c$id", "", .Live)) }
+    a.put_beside(2, 1, .Right)
+    a.put_beside(3, 2, .Below)
+    assert at(a, 1) == ui.Rect.new(0.0, 0.0, 500.0, 600.0) && at(a, 2) == ui.Rect.new(500.0, 0.0, 500.0, 300.0) && at(a, 3) == ui.Rect.new(500.0, 300.0, 500.0, 300.0)
+    a.put_beside(5, 4, .Left)
+    assert a.band_tabs() == [1, 4] && a.panes() == [5, 4] && a.joined.len() == 2
+    // Only the one in front comes apart.
+    a.unjoin()
+    assert a.band_tabs() == [1, 4, 5] && a.joined.len() == 1
+    // What was next to one that leaves has its room.
+    a.front = 1
+    a.part(2)
+    assert at(a, 3) == ui.Rect.new(500.0, 0.0, 500.0, 600.0)
+}
+
+test "a pane goes to another place, gets its own tab or its own window" {
+    // Below the left one.
+    let a = three()
+    assert !pulled(mut a, 3, (250.0, 640.0), true)
+    assert a.front == 3 && at(a, 3) == ui.Rect.new(0.0, 300.0, 500.0, 300.0) && at(a, 2) == ui.Rect.new(500.0, 0.0, 500.0, 600.0)
+    // Over its own place nothing happens.
+    let b = three()
+    let before = b.joined.clone()
+    assert !pulled(mut b, 3, (900.0, 600.0), true)
+    assert b.joined == before && b.front == 3
+    // On the band it is a tab, in that place.
+    let c = three()
+    assert !pulled(mut c, 3, (900.0, 20.0), true, true)
+    assert c.free_slot() == .Some(1) && c.panes() == [1, 2]
+    assert !pulled(mut c, 3, (900.0, 20.0), true)
+    assert c.band_tabs() == [1, 3] && c.front == 3 && c.joined.len() == 1
+    // Outside it gets a window.
+    let d = three()
+    assert pulled(mut d, 3, (1_200.0, 300.0), true) && d.front != 3
+}
+
+test "the others make way while a tab hangs over them, without a gap, and go back when it leaves" {
+    let a = room()
+    a.glide(1_000_000)
+    assert !a.gliding
+    let _ = pulled(mut a, 2, (950.0, 300.0), false, true)
+    let now: u64 = 1_000_000
+    let between: u32 = 0
+    for _n in 0..100u32 {
+        a.glide(now)
+        let (.Some(one), .Some(two)) = (a.glides.find_index({ g => g.tab == 1 }), a.glides.find_index({ g => g.tab == 2 })) else { assert false; return }
+        let (l, r) = (a.glides[one].now, a.glides[two].now)
+        assert l.x == 0.0 && l.x + l.w == r.x && r.x + r.w == 1_000.0 && l.h == 600.0 && r.h == 600.0
+        if l.w > 500.0 && l.w < 1_000.0 { between += 1 }
+        now += 8_000
+    }
+    assert between > 5 && !a.gliding && a.glides.len() == 2
+    // Whoever wants it calm gets it at once.
+    a.drag = .None
+    a.glide(now)
+    a.calm = true
+    a.put_beside(2, 1, .Below)
+    a.glide(now)
+    assert !a.gliding && a.glides.len() == 2 && a.glides[1].now == ui.Rect.new(0.0, 300.0, 1_000.0, 300.0)
+}
+
+test "hearing that the mouse has left the window does not lose the place under it" {
+    let a = room()
+    let _ = pulled(mut a, 2, (950.0, 300.0), false, true)
+    let land = a.land()
+    let ev = ui.DragEvent { kind: .Move, x: -1.0, y: -1.0, start_x: 200.0, start_y: 20.0, dx: -201.0, dy: -21.0, rect: ui.Rect.new(190.0, 6.0, 130.0, 32.0) }
+    assert !a.pull(2, ev) && a.land() == land && land is .Beside { .. }
+}
+
+test "a visit without a picture cannot share a view, so its tab gets a window as before" {
+    let a = room()
+    a.tabs.push(visit(4, "d", "", .Reaching))
+    assert pulled(mut a, 4, (500.0, 300.0)) && a.joined.is_empty()
+}
+
+priv fn pull(mut a: App, at: u64, kind: ui.DragKind, dx: f32, dy: f32) {
+    a.pull_seam(at, ui.DragEvent { kind, x: 500.0 + dx, y: 300.0 + dy, start_x: 500.0, start_y: 300.0, dx, dy, rect: ui.Rect.new(0.0, 0.0, 1.0, 1.0) })
+}
+
+test "a seam goes where the mouse pulls it, but leaves everyone enough room, and comes back if that is called off" {
+    let a = three()
+    let before = a.joined.clone()
+    pull(mut a, 1, .Start, 0.0, 0.0)
+    pull(mut a, 1, .Move, 100.0, 40.0)
+    assert at(a, 1).w == 600.0 && at(a, 2).x == 600.0 && at(a, 3).x == 600.0 && a.pointer(.Main) is .ResizeEW
+    pull(mut a, 1, .Move, 900.0, 0.0)
+    assert at(a, 2).w == LEAST_W
+    pull(mut a, 1, .Cancel, 900.0, 0.0)
+    assert a.joined == before && a.haul.is_none() && a.pointer(.Main) is .Default
+    // The one between the two at the right moves only them.
+    pull(mut a, 3, .Start, 0.0, 0.0)
+    pull(mut a, 3, .Move, 0.0, -900.0)
+    pull(mut a, 3, .End, 0.0, -900.0)
+    assert at(a, 2).h == LEAST_H && at(a, 1) == ui.Rect.new(0.0, 0.0, 500.0, 600.0)
+    a.even_seam(3)
+    assert at(a, 2).h == 300.0 && a.joined == before
+}
+
+test "two clicks on a seam give all in line the same room" {
+    let a = room()
+    a.join(.Columns)
+    let size = a.split_room()
+    let whole = ui.Rect.new(0.0, 0.0, size.w, size.h)
+    let plan = Plan.even([1, 2, 3], .Columns, size)
+    let first = plan.seams(whole)[0]
+    let moved = plan.pulled(first, 0.2)
+    assert moved != plan && moved.evened(first) == plan
+}
+
+test "the side where something lands does not flip near a diagonal, and is one with room for two" {
+    let r = ui.Rect.new(0.0, 0.0, 1_000.0, 1_000.0)
+    assert side_at(r, 200.0, 210.0) is .Left && side_at(r, 210.0, 200.0) is .Above
+    assert side_at(r, 210.0, 200.0, .Some(.Left)) is .Left && side_at(r, 300.0, 200.0, .Some(.Left)) is .Above
+    assert side_at(ui.Rect.new(0.0, 0.0, 300.0, 600.0), 5.0, 200.0) is .Above
+    assert side_at(ui.Rect.new(0.0, 0.0, 600.0, 200.0), 200.0, 5.0) is .Left
+}
+
+test "one can have all the room for a while, and shrinks back to just where it was" {
+    let a = three()
+    pull(mut a, 1, .Start, 0.0, 0.0)
+    pull(mut a, 1, .End, 100.0, 0.0)
+    let before = a.joined.clone()
+    for id in [1u32, 2, 3] {
+        a.enlarge(id)
+        a.settle_joined()
+        assert a.front == id && a.enlarged() == .Some(id) && at(a, id) == ui.Rect.new(0.0, 0.0, 1_000.0, 600.0)
+        for other in [1u32, 2, 3] { if other != id { assert at(a, other).w * at(a, other).h == 0.0 } }
+        // There is nothing to pull at, and still one tab for all.
+        assert a.seams().is_empty() && a.band_tabs() == [1]
+        a.enlarge(id)
+        assert a.enlarged().is_none() && a.joined[0].plan == before[0].plan
+    }
+}
+
+test "the others are there again once someone goes to one of them, or pulls something over the view" {
+    let a = three()
+    a.enlarge(2)
+    a.settle_joined()
+    // From home it is as large as before.
+    a.front = 0
+    a.settle_joined()
+    a.front = a.held(1)
+    a.settle_joined()
+    assert a.front == 2 && a.enlarged() == .Some(2)
+    assert !pulled(mut a, 2, (20.0, 300.0), true, true)
+    assert at(a, 1).w > 0.0 && at(a, 3).w > 0.0
+    assert !pulled(mut a, 2, (20.0, 300.0), true)
+    a.settle_joined()
+    assert a.enlarged().is_none() && at(a, 1).w > 0.0
+    a.enlarge(2)
+    a.front = 1
+    a.settle_joined()
+    assert a.enlarged().is_none()
+    // One that ends gives its room back. One that ends behind it does not.
+    a.enlarge(2)
+    a.part(3)
+    assert a.enlarged() == .Some(2)
+    a.put_beside(3, 1, .Below)
+    a.enlarge(3)
+    a.part(3)
+    a.front = 1
+    assert a.enlarged().is_none() && a.panes().len() == 2
+}
+
+test "a visit lands just where the view has shown that it will, however the view is shared" {
+    let spots: Vec<(f32, f32)> = [(60.0, 200.0), (440.0, 200.0), (560.0, 200.0), (940.0, 200.0), (250.0, 620.0), (750.0, 620.0), (500.0, 400.0)]
+    for split in [Split.Grid, .Rows, .Columns] {
+        for large in [false, true] {
+            for to in spots {
+                let a = live([1, 2, 3, 4])
+                a.width = 1_000.0
+                a.height = 600.0 + bd.face.BAND
+                a.join(split)
+                if large { a.enlarge(1) }
+                a.settle_joined()
+                let _ = pulled(mut a, 1, to, true, true)
+                let shown = a.shown_plan()
+                let _ = a.pull(1, ui.DragEvent { kind: .End, x: to.0, y: to.1, start_x: 200.0, start_y: 20.0, dx: to.0 - 200.0, dy: to.1 - 20.0, rect: ui.Rect.new(190.0, 6.0, 130.0, 32.0) }, true)
+                a.settle_joined()
+                // Over its own place it stays as it was.
+                a.joined[0].large = .None
+                assert a.shown_plan() == shown && a.panes().len() == 4
+            }
+        }
+    }
+}

@@ -68,6 +68,8 @@ const GREEN: u32 = 0x81C672
 const BLOOD: u32 = 0xC4121F
 const BLOOD_LIT: u32 = 0xD91C29
 const BLOOD_DEEP: u32 = 0x9C0D18
+/// Where something lands that hangs from the mouse.
+const LANDING: u32 = 0x261215
 /// What files fill up with, from the start to where they are, and small text on that. As in `native/bd_card.h`.
 const FILLED: u32 = 0x5E0B16
 const FILLING: u32 = 0xB01220
@@ -179,6 +181,7 @@ pub fn draw(id: bd.app.Win, a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         .Shell { tab, number } => {
             if a.terminal_at(tab, number) is .Some(at) && a.index_of(tab) is .Some(i) && a.shelves[at.0].own is .Some(own) { draw_shell(a, a.tabs[i], at.0, own, mut v) }
         }
+        .Float { id: number } => { if a.floats.find_index({ f => f.id == number }) is .Some(k) { draw_float(a, a.floats[k], mut v) } }
     }
 }
 
@@ -199,8 +202,9 @@ priv fn draw_own(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.View<b
             draw_terminal(a, t.id, mut v)
         }
         draw_loss(t, own.width, own.height, !own.full, mut v)
-        draw_drawers(a, t.id, own.width, own.height, mut v)
-        if a.editing is .Some(e) && e.line.tab() == t.id { draw_editing(a, e, own.width, own.height, mut v) }
+        let win = bd.app.Win.Visit { tab: t.id }
+        draw_drawers(a, t.id, stage_in(a, win, .Visit { tab: t.id }, own.width, own.height, own.full), own.width, mut v)
+        if a.editing is .Some(e) && e.line.tab() == t.id { draw_editing(a, e, stage_in(a, win, .Editing, own.width, own.height, own.full), mut v) }
     }
 }
 
@@ -243,14 +247,17 @@ priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     }
     let shows = a.has_picture()
     // Where the remote screen lies under this drawing, only what is meant to be over it may cover it.
-    let open = shows && a.under
+    let together = !a.panes().is_empty()
+    let open = shows && (if together { !a.clear.is_empty() } else { a.under })
     v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("root", ui.Box { style: v.style(ui.Style { bg: if open { .None } else { .Some(rgb(GROUND)) } }), w: .Fill, h: .Fill }) { mut v =>
             if !(shows && a.full) {
                 draw_band(a, mut v)
                 v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(LINE)) }), w: .Fill, h: pt(1.0) })
             }
-            if open {
+            if together {
+                draw_panes(a, mut v)
+            } else if open {
                 v.col("open", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
                     if a.front_tab() is .Some(i) { draw_stats(a.tabs[i], mut v) }
                 }
@@ -262,14 +269,11 @@ priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             if a.front != 0 { draw_terminal(a, a.front, mut v) }
         }
         if a.front_tab() is .Some(i) {
-            draw_loss(a.tabs[i], a.width, a.height, !a.full, mut v)
-            draw_drawers(a, a.front, a.width, a.height, mut v)
+            if !together { draw_loss(a.tabs[i], a.width, a.height, !a.full, mut v) }
+            draw_drawers(a, a.front, stage_in(a, .Main, .Visit { tab: a.front }, a.width, a.height, a.full), a.width, mut v)
         }
-        let offer = way("offer", a.offer && offers(a) is .Button && !a.update.is_busy(), mut v)
-        if offer.shows() && a.update.news is .Newer { release } { draw_price(a, release.version, offer, mut v) }
-        let monitors = way("monitors", a.picking.is_some() && a.front == 0, mut v)
-        if monitors.shows() && a.front == 0 && (if a.picking.is_some() { a.picking } else { a.picked }) is .Some(p) { draw_monitors(a, p, monitors, mut v) }
-        if a.editing is .Some(e) && e.line.tab() == a.front { draw_editing(a, e, a.width, a.height, mut v) }
+        for menu in [bd.app.Menu.Offer, .Joining, .Monitors] { draw_small(a, menu, stage_in(a, .Main, menu, a.width, a.height, a.full), mut v) }
+        if a.editing is .Some(e) && e.line.tab() == a.front { draw_editing(a, e, stage_in(a, .Main, .Editing, a.width, a.height, a.full), mut v) }
     }
 }
 
@@ -298,6 +302,7 @@ priv fn shell_id() -> ui.Id { root_id().child("under").child("pane") }
 
 /// Where to start typing or retry a connection when a prompt appears, or in a terminal.
 pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
+    if win is .Float { .. } { return ui.Id.none() }
     if win is .Shell { .. } { return if a.typing_on(win).is_some() { shell_id() } else { ui.Id.none() } }
     if (if win is .Visit { tab } { a.index_of(tab) } else { a.front_tab() }) is .Some(i) {
         let t = a.tabs[i]
@@ -318,7 +323,7 @@ pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
 const ICON: f32 = 16.0
 
 @derive(Copy)
-priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person, Prompt, Files, Apart, Fill }
+priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person, Prompt, Files, Apart, Fill, Grid, Rows, Columns, Grow, Fold, Up }
 
 /// Lines on a grid of 16, all as thin as the type beside them.
 priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
@@ -495,11 +500,44 @@ priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
                 path([(5.5, 14.0), (2.0, 14.0), (2.0, 10.5)], s, mut c)
             }
             // Up into the band of a window.
+            .Grid => {
+                frame(1.7, 2.7, 12.6, 10.6, 2.0, s, mut c)
+                path([(8.0, 2.7), (8.0, 13.3)], s, mut c)
+                path([(1.7, 8.0), (14.3, 8.0)], s, mut c)
+            }
+            .Rows => {
+                frame(1.7, 2.7, 12.6, 10.6, 2.0, s, mut c)
+                path([(1.7, 8.0), (14.3, 8.0)], s, mut c)
+            }
+            .Columns => {
+                frame(1.7, 2.7, 12.6, 10.6, 2.0, s, mut c)
+                path([(8.0, 2.7), (8.0, 13.3)], s, mut c)
+            }
             .Dock => {
                 frame(1.7, 2.7, 12.6, 10.6, 2.0, s, mut c)
                 path([(1.7, 5.9), (14.3, 5.9)], s, mut c)
                 path([(8.0, 11.4), (8.0, 8.0)], s, mut c)
                 path([(6.3, 9.6), (8.0, 8.0), (9.7, 9.6)], s, mut c)
+            }
+            // One of several pictures takes all the room, and goes back to its place. Not as `Fill` and `Shrink`, which are
+            // about the screen.
+            .Grow => {
+                path([(8.8, 2.8), (13.2, 2.8), (13.2, 7.2)], s, mut c)
+                path([(13.2, 2.8), (9.2, 6.8)], s, mut c)
+                path([(7.2, 13.2), (2.8, 13.2), (2.8, 8.8)], s, mut c)
+                path([(2.8, 13.2), (6.8, 9.2)], s, mut c)
+            }
+            .Fold => {
+                path([(9.2, 2.4), (9.2, 6.8), (13.6, 6.8)], s, mut c)
+                path([(9.2, 6.8), (13.4, 2.6)], s, mut c)
+                path([(6.8, 13.6), (6.8, 9.2), (2.4, 9.2)], s, mut c)
+                path([(6.8, 9.2), (2.6, 13.4)], s, mut c)
+            }
+            // To the tabs.
+            .Up => {
+                path([(3.6, 3.4), (12.4, 3.4)], s, mut c)
+                path([(8.0, 12.8), (8.0, 6.3)], s, mut c)
+                path([(4.9, 9.4), (8.0, 6.3), (11.1, 9.4)], s, mut c)
             }
             .Sliders => {
                 path([(1.8, 5.0), (8.0, 5.0)], s, mut c)
@@ -601,6 +639,7 @@ priv fn right_w(a: bd.app.App) -> f32 {
     // At home the settings are here.
     let .Some(i) = a.front_tab() else { return edge + OPTIONS_W + (if offers(a) is .Button { UPDATE_W } else { 0.0 }) }
     if !(a.tabs[i].face.stage is .Live) { return edge + 12.0 + files_w(a, i) }
+    if !a.panes().is_empty() { return edge + 12.0 + files_w(a, i) + limits_w(shown_limits(a, i)) }
     edge + ACTIONS_W + OPTIONS_W - BAND_BUTTON_W + options_w(a, i) + terminal_w(a, i) + files_w(a, i) + limits_w(shown_limits(a, i))
 }
 
@@ -626,8 +665,8 @@ priv fn files_room(a: bd.app.App, i: u64) -> (f32, f32) {
         let room = own.width - band_left(a) - buttons_w(a, own.full) - ATTACH_W - menus - terminal
         (room - NAME_W, room - NAME_LEAST)
     } else {
-        let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - buttons_w(a, a.full) - menus
-        let n = a.docked().len().to_f32()
+        let room = a.width - band_left(a) - home_w(a) - plus_w(a) - GRIP_MIN - buttons_w(a, a.full) - menus
+        let n = a.band_tabs().len().to_f32()
         (room - terminal - n * (TAB_SNUG + TAB_GAP), room - n * (TAB_MIN + TAB_GAP))
     }
 }
@@ -670,8 +709,8 @@ priv enum Offer { Nothing, Button, Dot }
 /// A button, or a dot on the settings where the tabs would have to shrink for one.
 priv fn offers(a: bd.app.App) -> Offer {
     if a.front != 0 || !(a.update.news is .Newer { .. }) { return .Nothing }
-    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - OPTIONS_W - UPDATE_W - buttons_w(a, a.full)
-    if room < a.docked().len().to_f32() * (TAB_MAX + TAB_GAP) { .Dot } else { .Button }
+    let room = a.width - band_left(a) - home_w(a) - plus_w(a) - GRIP_MIN - OPTIONS_W - UPDATE_W - buttons_w(a, a.full)
+    if room < a.band_tabs().len().to_f32() * (TAB_MAX + TAB_GAP) { .Dot } else { .Button }
 }
 
 /// Gets the newer version, or says first what that ends. While it is on its way, how far it is.
@@ -692,10 +731,10 @@ priv fn draw_offer(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 priv fn shown_limits(a: bd.app.App, i: u64) -> str {
     let text = limits(a.tabs[i])
     if text == VIEW_ONLY { return "" }
-    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - terminal_w(a, i) - files_w(a, i) - limits_w(text) - buttons_w(a, a.full)
+    let room = a.width - band_left(a) - home_w(a) - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - terminal_w(a, i) - files_w(a, i) - limits_w(text) - buttons_w(a, a.full)
     // The tabs do not shrink for something that is over in a moment.
     let least = if is_taken(a.tabs[i]) { TAB_MAX } else { TAB_SNUG }
-    if room < a.docked().len().to_f32() * (least + TAB_GAP) { "" } else { text }
+    if room < a.band_tabs().len().to_f32() * (least + TAB_GAP) { "" } else { text }
 }
 
 /// The button for the terminal of tab `i`, where there may be one. The options have it too, for where the tabs would
@@ -703,19 +742,19 @@ priv fn shown_limits(a: bd.app.App, i: u64) -> str {
 priv fn terminal_w(a: bd.app.App, i: u64) -> f32 {
     if a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL == 0 && a.shelf_of(a.tabs[i].id).is_none() { return 0.0 }
     if a.tabs[i].own.is_some() { return ACTIONS_W }
-    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - ACTIONS_W - files_w(a, i) - buttons_w(a, a.full)
-    if room < a.docked().len().to_f32() * (TAB_MIN + TAB_GAP) { 0.0 } else { ACTIONS_W }
+    let room = a.width - band_left(a) - home_w(a) - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - ACTIONS_W - files_w(a, i) - buttons_w(a, a.full)
+    if room < a.band_tabs().len().to_f32() * (TAB_MIN + TAB_GAP) { 0.0 } else { ACTIONS_W }
 }
 
 /// How many places for tabs the band has, with the one it keeps free for a window that is held over it.
-priv fn places(a: bd.app.App) -> u64 { a.docked().len() + if a.free_slot().is_some() { 1 } else { 0 } }
+priv fn places(a: bd.app.App) -> u64 { a.band_tabs().len() + if a.free_slot().is_some() { 1 } else { 0 } }
 
 /// How wide each of them is. Those that make way already are as wide as they will be, if what the band has now leaves room
 /// for that.
 priv fn tab_w(a: bd.app.App) -> f32 {
     let n = places(a)
     if n == 0 { return TAB_MAX }
-    let free = a.width - band_left(a) - HOME_W - plus_w(a) - right_w(a) - GRIP_MIN
+    let free = a.width - band_left(a) - home_w(a) - plus_w(a) - right_w(a) - GRIP_MIN
     let w = std.f32.floor(std.f32.clamp(free / n.to_f32() - TAB_GAP, TAB_MIN, TAB_MAX))
     if a.coming is .Some(c) && !c.shell { std.num.min(w, c.w) } else { w }
 }
@@ -727,7 +766,7 @@ pub fn free_strip(a: bd.app.App) -> (f32, f32) {
 }
 
 /// Where the first tab after home starts, and how far it is from each to the next.
-pub fn tab_steps(a: bd.app.App) -> (f32, f32) { (band_left(a) + HOME_W, tab_w(a) + TAB_GAP) }
+pub fn tab_steps(a: bd.app.App) -> (f32, f32) { (band_left(a) + home_w(a), tab_w(a) + TAB_GAP) }
 
 /// The same as `free_strip` in the window that tab `i` has to itself. The name in there is no obstacle.
 pub fn own_strip(a: bd.app.App, i: u64, own: bd.app.Own) -> (f32, f32) {
@@ -779,6 +818,7 @@ priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let edge: f32 = if a.own_buttons { 0.0 } else { 12.0 }
     v.row("band", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)) }), h: pt(BAND - 1.0), align: .Center, gap: TAB_GAP, pad: inset(band_left(a), 1.0, edge, 0.0) }) { mut v =>
         draw_home_tab(a, mut v)
+        if join_w(a) > 0.0 { draw_join_button(a, mut v) }
         // What comes after the tabs makes way for a new one, and moves up after one that has left.
         let room = v.spring("room", places(a).to_f32() * (w + TAB_GAP), even(0.2))
         if room > TAB_GAP { draw_tabs(a, w, room - TAB_GAP, mut v) }
@@ -788,7 +828,8 @@ priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             draw_files(a, i, mut v)
             if a.tabs[i].face.stage is .Live {
                 draw_limits(shown_limits(a, i), mut v)
-                draw_menus(a, a.front, mut v)
+                // Those that share the view have them on their captions.
+                if a.panes().is_empty() { draw_menus(a, a.front, mut v) }
             }
         } else {
             let open = a.page is .Settings
@@ -806,8 +847,8 @@ priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 /// open one for a window that is held over them, where the native side shows what would become of it.
 priv fn draw_tabs(a: bd.app.App, w: f32, room: f32, mut v: ui.View<bd.app.Msg>) {
     let step = w + TAB_GAP
-    let ids = a.docked()
-    let pulled: Option<bd.app.Drag> = if a.drag is .Some(d) && d.moved { .Some(d) } else { .None }
+    let ids = a.band_tabs()
+    let pulled: Option<bd.app.Drag> = if a.drag is .Some(d) && d.moved && !d.pane { .Some(d) } else { .None }
     v.stack("tabs", ui.Box { w: pt(room), h: pt(TAB_H) }) { mut v =>
         let slot: f32 = 0.0
         let free = if a.free_slot() is .Some(n) { n.to_f32() } else { -1.0 }
@@ -835,7 +876,10 @@ priv fn place_tab(a: bd.app.App, id: u32, x: f32, w: f32, away: bool, mut v: ui.
     // It comes and goes softly, but when it is pulled out its picture is over it already.
     let soft = ui.Transition.Curve(motion.Spring { duration: 0.2, bounce: 0.0 })
     let style = v.style(ui.Style { opacity: if away { 0.0 } else { 1.0 }, fade_enter: true, fade_exit: true, transition: if away { .Snap } else { soft } })
-    v.row("place$id", ui.Box { style, w: pt(x + w), h: pt(TAB_H), pad: inset(x, 0.0, 0.0, 0.0) }) { mut v => draw_tab(a.tabs[i], id == a.front, w, mut v) }
+    v.row("place$id", ui.Box { style, w: pt(x + w), h: pt(TAB_H), pad: inset(x, 0.0, 0.0, 0.0) }) { mut v =>
+        let all = a.sharing_tab(id)
+        if all.len() > 1 { draw_joined_tab(a, all, w, mut v) } else { draw_tab(a.tabs[i], id == a.front, w, mut v) }
+    }
 }
 
 /// What can be set for the page in front, at the same place for all of them.
@@ -878,7 +922,7 @@ priv fn draw_buttons(win: bd.app.Win, mut v: ui.View<bd.app.Msg>) {
     v.row("buttons", ui.Box { w: pt(3.0 * BUTTON_W), h: .Fill }) { mut v =>
         window_button("Minimise", PICKED, .Window { win, what: bd.native.MINIMIZE }, mut v) { mut c, s => path([(0.0, 5.0), (10.0, 5.0)], s, mut c) }
         window_button("Maximise", PICKED, .Window { win, what: bd.native.ZOOM }, mut v) { mut c, s => path([(0.5, 0.5), (9.5, 0.5), (9.5, 9.5), (0.5, 9.5), (0.5, 0.5)], s, mut c) }
-        let close: bd.app.Msg = match win { .Main => .Quit, .Visit { tab } => .Close { tab }, .Shell { tab, number } => .EndTerminal { tab, number } }
+        let close: bd.app.Msg = match win { .Main => .Quit, .Visit { tab } => .Close { tab }, .Shell { tab, number } => .EndTerminal { tab, number }, .Float { .. } => .Fold }
         window_button("Close", 0xC42B1C, move close, mut v) { mut c, s =>
             path([(0.0, 0.0), (10.0, 10.0)], s, mut c)
             path([(10.0, 0.0), (0.0, 10.0)], s, mut c)
@@ -966,9 +1010,9 @@ priv fn clock(minutes: u64) -> str {
 }
 
 /// The icon of a visit.
-priv fn draw_mark(live: bool, on: bool, ink: u32, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_mark(live: bool, on: bool, ink: u32, mut v: ui.View<bd.app.Msg>, which: Icon = .Screen) {
     v.stack("mark", ui.Box { w: pt(ICON), h: pt(ICON) }) { mut v =>
-        icon("icon", .Screen, ink, mut v)
+        icon("icon", which, ink, mut v)
         if live { draw_badge(GREEN, on, mut v) }
     }
 }
@@ -1469,18 +1513,24 @@ pub fn price(a: bd.app.App) -> str {
     "Updating ends the open connections."
 }
 
+/// Where that goes: its right edge is the one of the button.
+priv fn price_at(a: bd.app.App, b: Bounds) -> (f32, f32) {
+    let edge = if a.own_buttons { buttons_w(a, a.full) + TAB_GAP } else { buttons_w(a, a.full) + 12.0 }
+    let left = a.width - edge - BAND_BUTTON_W - NEAR - SIDE_W
+    (std.f32.clamp(left, b.left, std.num.max(b.right - SIDE_W, b.left)), std.num.max(std.num.min(BAND + PANEL_AIR, b.bottom - PRICE_H), b.top))
+}
+
 /// Asks once more when an update would end something, under the button that gets it. A click beside it
 /// closes it.
-priv fn draw_price(a: bd.app.App, version: str, way: Way, mut v: ui.View<bd.app.Msg>) {
-    // Its right edge is the one of the button.
-    let edge = if a.own_buttons { buttons_w(a, a.full) + TAB_GAP } else { buttons_w(a, a.full) + 12.0 }
-    let right = a.width - edge - BAND_BUTTON_W - NEAR
+priv fn draw_price(a: bd.app.App, version: str, s: Stage, way: Way, mut v: ui.View<bd.app.Msg>) {
+    let (left, top) = price_at(a, s.b)
     v.stack("offer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
         if way.open {
             v.key(.Escape, ui.Mods {}, .Offer)
             beside(.Offer, mut v)
         } else { let_go(mut v) }
-        v.col("place", ui.Box { w: pt(right), h: .Hug, pad: inset(right - SIDE_W, BAND + PANEL_AIR - way.above(), 0.0, 0.0) }) { mut v =>
+        if !s.panel { return }
+        at_place(s, left, top - way.above(), SIDE_W, .Hug, mut v) { mut v =>
             v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(SIDE_W), pad: ui.Insets.all(INSIDE) }) { mut v =>
                 v.text_box("title", "BloodDesk $version is available.", .Fill, .Hug, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
                 v.spacer("air", pt(1.0), pt(4.0))
@@ -2029,10 +2079,9 @@ const AFTER_ICON: f32 = 24.0
 
 const ZOOMS: [u32; 6] = [50, 75, 100, 125, 150, 200]
 
-/// How high the panel would like to be. It scrolls where the window is lower.
-priv fn panel_h(d: bd.app.Drawer) -> f32 {
-    let o = d.now
-    let lines = match d.sheet {
+/// How high the panel would like to be. It scrolls where there is less room.
+priv fn panel_h(sheet: bd.app.Sheet, o: bd.viewer.Options) -> f32 {
+    let lines = match sheet {
         .All => {
             // Quality, size and the statistics are always there, and have lines between them.
             let n: u64 = 3
@@ -2067,10 +2116,10 @@ priv fn way(name: str, open: bool, mut v: ui.View<bd.app.Msg>, soon: bool = fals
     Way { open, at: std.f32.clamp(v.spring("way.$name", if open { 1.0 } else { 0.0 }, token), 0.0, 1.0) }
 }
 
-priv fn Way.shows(w: Way) -> bool { w.open || w.at > 0.0 }
+fn Way.shows(w: Way) -> bool { w.open || w.at > 0.0 }
 
 /// How far above its place it still is, or is again.
-priv fn Way.above(w: Way) -> f32 { 6.0 * (1.0 - w.at) }
+fn Way.above(w: Way) -> f32 { 6.0 * (1.0 - w.at) }
 
 /// What catches a click beside a panel.
 priv fn beside(move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
@@ -2095,44 +2144,88 @@ priv fn panel_style(way: Way) -> ui.Style {
     }
 }
 
-/// The two menus of a visit in a window of that size, of which one is open at most. The other may still be leaving. It
+/// The two menus of a visit in a window that wide, of which one is open at most. The other may still be leaving. It
 /// does so under the open one, which covers it: through each other nobody could read them.
-priv fn draw_drawers(a: bd.app.App, tab: u32, width: f32, height: f32, mut v: ui.View<bd.app.Msg>) {
-    let now: Option<bd.app.Sheet> = if a.options is .Some(d) && d.tab == tab { .Some(d.sheet.menu()) } else { .None }
+priv fn draw_drawers(a: bd.app.App, tab: u32, s: Stage, width: f32, mut v: ui.View<bd.app.Msg>) {
+    let now: Option<bd.app.Sheet> = if s.up && a.options is .Some(d) && d.tab == tab { .Some(d.sheet.menu()) } else { .None }
     let left: f32 = 0.0
     for menu in if now == .Some(.All) { [bd.app.Sheet.Actions, .All] } else { [bd.app.Sheet.All, .Actions] } {
         let way = way("${if menu is .All { "options" } else { "actions" }}$tab", now == .Some(menu), mut v, left > 0.0)
         left = way.at
         if !way.shows() { continue }
         if way.open {
-            if a.options is .Some(d) { draw_options(a, d, width, height, way, mut v) }
-        } else if a.left is .Some(d) && d.tab == tab && d.sheet.menu() == menu { draw_options(a, d, width, height, way, mut v) }
+            if a.options is .Some(d) { draw_options(a, d, s, width, way, mut v) }
+        } else if a.left is .Some(d) && d.tab == tab && d.sheet.menu() == menu { draw_options(a, d, s, width, way, mut v) }
     }
 }
 
-/// One of the menus of a visit, under the button that opened it, in a window of that size. A click beside it closes
-/// it, and one on the button of the other menu opens that instead.
-priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, way: Way, mut v: ui.View<bd.app.Msg>) {
+/// Where a menu of a visit goes: where it ends at the right, where it starts, and how high it is, without the line that says
+/// whose it is, if it has one. And where the button of the other one is, if there is one.
+@derive(Copy)
+priv struct Spot { right: f32, top: f32, h: f32, named: bool = false, other: Option<ui.Rect> = .None }
+
+/// Under the button that opens it, or over it, whichever side has room for all of it, and else where it can scroll. Without
+/// room for that on either side it covers the button. In a shared view it says then whose it is, as the caption would.
+priv fn place_options(a: bd.app.App, tab: u32, sheet: bd.app.Sheet, o: bd.viewer.Options, b: Bounds, width: f32) -> Spot {
+    let menu = sheet.menu()
+    let shared = a.panes().contains(tab)
+    let (at, other) = menu_buttons(a, tab, menu, width)
+    let right = std.f32.floor(std.f32.clamp(at.x + at.w, b.left + PANEL_W, std.num.max(b.right, b.left + PANEL_W)))
+    let low = at.y + at.h
+    let (under, over) = (b.bottom - low, at.y - PANEL_AIR - b.top)
+    // Its lists open on the side where it is.
+    let (h, all) = (panel_h(sheet, o), panel_h(menu, o))
+    let least = std.num.min(all, SCROLLS_LEAST)
+    if under >= all || under >= least && over < all { return Spot { right, top: std.f32.floor(low), h: std.num.min(h, under), other } }
+    if over >= least {
+        let fits = std.num.min(h, over)
+        return Spot { right, top: std.f32.floor(at.y - PANEL_AIR - fits), h: fits, other }
+    }
+    let fits = std.num.min(h, b.bottom - b.top - if shared { WHOSE_H } else { 0.0 })
+    let top = b.bottom - fits - if shared { WHOSE_H } else { 0.0 }
+    Spot { right, top: std.f32.floor(std.num.max(if shared { top } else { std.num.min(top, low) }, b.top)), h: fits, named: shared, other }
+}
+
+/// Where the button of a menu is, with what is above it and the air below, and that of the other one, if there is one.
+priv fn menu_buttons(a: bd.app.App, tab: u32, menu: bd.app.Sheet, width: f32) -> (ui.Rect, Option<ui.Rect>) {
+    if a.panes().contains(tab) {
+        let (mine, other): (Key, Key) = if menu is .All { (.Options, .Actions) } else { (.Actions, .Options) }
+        // It can have lost its button when the view got narrower.
+        let at = key_spot(a, tab, mine) ?? ui.Rect.new(width - KEY, (if a.full { 0.0 } else { BAND }) + PANEL_AIR, 0.0, 0.0)
+        return (at, key_spot(a, tab, other))
+    }
+    // As `draw_menus` has them.
     let edge: f32 = if a.own_buttons { 3.0 * BUTTON_W + TAB_GAP } else { 12.0 }
-    let h = std.num.min(panel_h(d), height - BAND - 2.0 * PANEL_AIR)
+    let wide = if a.index_of(tab) is .Some(i) { options_w(a, i) } else { BAND_BUTTON_W }
+    let options = ui.Rect.new(width - edge - wide, 0.0, wide, BAND - 1.0)
+    let acts = ui.Rect.new(options.x - TAB_GAP - TAB_H, 0.0, TAB_H, BAND - 1.0)
+    let (mine, other) = if menu is .All { (options, acts) } else { (acts, options) }
+    (ui.Rect { h: BAND + PANEL_AIR, ..mine }, .Some(other))
+}
+
+/// One of the menus of a visit, by the button that opened it in a window that wide. A click beside it closes it, and one on
+/// the button of the other menu opens that instead.
+priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, s: Stage, width: f32, way: Way, mut v: ui.View<bd.app.Msg>) {
     let menu = d.sheet.menu()
-    // Where the two buttons are, as `draw_menus` has them.
-    let wide = if a.index_of(d.tab) is .Some(i) { options_w(a, i) } else { BAND_BUTTON_W }
-    let options = width - edge - wide
-    let acts = options - TAB_GAP - TAB_H
-    let (other, from, to) = if menu is .All { (bd.app.Sheet.Actions, acts, acts + TAB_H) } else { (bd.app.Sheet.All, options, options + wide) }
-    let right = if menu is .All { width - edge } else { std.num.max(acts + TAB_H, PANEL_W + PANEL_AIR) }
+    let other: bd.app.Sheet = if menu is .All { .Actions } else { .All }
+    let at = place_options(a, d.tab, d.sheet, d.now, s.b, width)
+    let (h, head): (f32, f32) = (at.h, if at.named { WHOSE_H } else { 0.0 })
     v.stack(if menu is .All { "options" } else { "actions" }, ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
         if way.open {
             v.key(.Escape, ui.Mods {}, .Options { tab: d.tab, sheet: menu })
             beside(.Options { tab: d.tab, sheet: menu }, mut v)
-            v.row("other", ui.Box { w: pt(to), h: pt(BAND - 1.0), pad: inset(from, 0.0, 0.0, 0.0) }) { mut v => beside(.Options { tab: d.tab, sheet: other }, mut v) }
+            if at.other is .Some(r) && r.x + r.w > s.x && r.y + r.h > s.y {
+                let (left, top) = (std.num.max(r.x - s.x, 0.0), std.num.max(r.y - s.y, 0.0))
+                v.row("other", ui.Box { w: pt(r.x + r.w - s.x), h: pt(r.y + r.h - s.y), pad: inset(left, top, 0.0, 0.0) }) { mut v => beside(.Options { tab: d.tab, sheet: other }, mut v) }
+            }
         } else { let_go(mut v) }
+        if !s.panel { return }
         // It grows and shrinks to what it shows. That has its own height from the start, so there is nothing to scroll.
-        let now = v.spring("high", h, even(0.2))
-        let top = BAND + PANEL_AIR - way.above()
-        v.col("place", ui.Box { w: pt(right), h: pt(top + now), pad: inset(right - PANEL_W, top, 0.0, 0.0) }) { mut v =>
+        let now = v.spring("high", h + head, even(0.2))
+        let top = v.spring("top${d.tab}", at.top, even(0.2)) - way.above()
+        at_place(s, at.right - PANEL_W, top, PANEL_W, pt(now), mut v) { mut v =>
             v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(PANEL_W), h: pt(now) }) { mut v =>
+                if at.named && a.index_of(d.tab) is .Some(i) { draw_whose(a.tabs[i], mut v) }
                 v.scroll("all", ui.Box { h: pt(h) }) { mut v =>
                     // Each of them fades in where another one was.
                     let list: str = match d.sheet { .All | .Actions => "list", .Displays => "displays", .Sizes => "sizes", .Restart => "restart" }

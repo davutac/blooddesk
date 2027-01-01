@@ -2237,19 +2237,19 @@ test "the menu with the monitors goes when its button does" {
 
 test "in the settings the menu hangs under its button, or stands on it where there is no room" {
     let r = ui.Rect { x: 700.0, y: 100.0, w: 32.0, h: 32.0 }
-    assert monitors_at(.Some(r), false, WIDTH, HEIGHT, 300.0) == (732.0 - PANEL_W, 132.0 + PANEL_AIR, -6.0)
-    assert monitors_at(.Some(ui.Rect { y: 500.0, ..r }), false, WIDTH, HEIGHT, 300.0) == (732.0 - PANEL_W, 200.0 - PANEL_AIR, 6.0)
+    assert monitors_at(.Some(r), false, within(.Monitors, WIDTH, HEIGHT), 300.0) == (732.0 - PANEL_W, 132.0 + PANEL_AIR, -6.0)
+    assert monitors_at(.Some(ui.Rect { y: 500.0, ..r }), false, within(.Monitors, WIDTH, HEIGHT), 300.0) == (732.0 - PANEL_W, 200.0 - PANEL_AIR, 6.0)
 }
 
 test "on Home the menu leaves the visitors and the password in sight, and it never leaves the window" {
     let r = ui.Rect { x: 128.0, y: 300.0, w: 32.0, h: 32.0 }
-    let (x, y, _) = monitors_at(.Some(r), true, WIDTH, HEIGHT, 300.0)
+    let (x, y, _) = monitors_at(.Some(r), true, within(.Monitors, WIDTH, HEIGHT), 300.0)
     assert x > SIDE_W && y + 150.0 == r.y + 16.0
     for y in [60.0f32, 200.0, 300.0, 560.0] {
         for h in [200.0f32, 400.0, MIN_H - BAND - PANEL_AIR - MARGIN] {
             for at in [Option<ui.Rect>.None, .Some(ui.Rect { y, ..r })] {
                 for beside in [true, false] {
-                    let (x, top, _) = monitors_at(at, beside, MIN_W, MIN_H, h)
+                    let (x, top, _) = monitors_at(at, beside, within(.Monitors, MIN_W, MIN_H), h)
                     assert x >= MARGIN && x + PANEL_W <= MIN_W - MARGIN && top >= BAND + PANEL_AIR && top + h <= MIN_H - MARGIN
                     assert !beside || x > SIDE_W
                 }

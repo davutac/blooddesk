@@ -1,0 +1,477 @@
+/// Several visits in one view, and the menu that puts them there.
+namespace bd.face
+
+/// Each visit in the view is a card with round corners: a caption with the name of the computer, its picture, and a line
+/// around both, which is red for the one with the mouse and the keyboard. Inside of that line the corners are as round as
+/// `BD_PANE_ROUND`.
+const CAPTION_H: f32 = 34.0
+const CARD_LINE: f32 = 2.0
+const CARD_ROUND: f32 = 11.0
+/// As much lies between two of them as between them and the window. The mouse can pull them wider or narrower there.
+const CARD_GAP: f32 = 8.0
+/// A seam is easier to hit than it is wide: it takes the lines next to it too. On macOS the pictures start right after them.
+const SEAM: f32 = CARD_GAP + 2.0 * CARD_LINE
+const BAR: f32 = 36.0
+/// A place for a visit says whose it is only when it is this wide.
+const LANDING_LEAST: f32 = 180.0
+/// The buttons on a caption, what is between them, and between two groups of them, which have a line there. A caption
+/// narrower than `APART_LEAST` has no room for that.
+const KEY: f32 = 24.0
+const KEY_GAP: f32 = 2.0
+const KEYS_APART: f32 = 13.0
+const APART_LEAST: f32 = 300.0
+/// What a caption needs besides its buttons: its edges, the light, and a name that one can still tell.
+const NAMED_LEAST: f32 = 98.0
+const SHRINK_W: f32 = 80.0
+/// A menu that is higher than its room on one side of a caption scrolls there if that is this high.
+const SCROLLS_LEAST: f32 = 360.0
+/// The line over a menu that says whose it is.
+const WHOSE_H: f32 = 36.0
+/// How much of its place a picture has at first when it is let go there.
+const LANDS: f32 = 0.3
+const JOIN_W: f32 = TAB_H + TAB_GAP
+const JOIN_PANEL_W: f32 = 320.0
+
+/// The button that joins the visits, next to Home. It is there once there are two to join, as long as the tabs keep their
+/// room whatever is in front.
+priv fn join_w(a: bd.app.App) -> f32 {
+    if a.joined.is_empty() && a.pictures().len() < 2 { return 0.0 }
+    let room = a.width - band_left(a) - HOME_W - JOIN_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - buttons_w(a, a.full)
+    if room < places(a).to_f32() * (TAB_MIN + TAB_GAP) { 0.0 } else { JOIN_W }
+}
+
+/// Whether the band shows it.
+pub fn joins(a: bd.app.App) -> bool { join_w(a) > 0.0 }
+
+/// What comes before the tabs.
+priv fn home_w(a: bd.app.App) -> f32 { HOME_W + join_w(a) }
+
+/// How many of `n` go next to each other, so that pictures of the usual shape become as large as possible.
+pub fn cells_across(n: u64, w: f32, h: f32) -> u64 {
+    let (best, most): (u64, f32) = (1, 0.0)
+    for c in 1..=n {
+        let rows = (n + c - 1) / c
+        let room = std.num.max(h / rows.to_f32() - CAPTION_H, 1.0)
+        let wide = std.num.min(w / c.to_f32(), room * 16.0 / 9.0)
+        if wide > most + 0.5 { best = c; most = wide }
+    }
+    best
+}
+
+/// Where the visits are that are in view together, under the band and over the terminal of the one in front. `late`:
+/// where the drawing on the screen has them.
+priv fn pane_cells(a: bd.app.App, late: bool = false) -> Vec<(u32, ui.Rect)> {
+    let .Some(plan) = a.shown_plan() else { return [] }
+    let room = a.split_room()
+    let out = plan.places(ui.Rect.new(0.0, 0.0, room.w, room.h))
+    // Until they are sent there, they are there.
+    if room != a.glided { return out }
+    for p in mut out {
+        if a.glides.find_index({ g => g.tab == p.0 }) is .Some(k) { p.1 = if late { a.glides[k].late } else { a.glides[k].now } }
+    }
+    out
+}
+
+/// The card in its share of the room. It keeps its distance from the window on the way there too.
+pub fn card_in(c: ui.Rect, room: ui.Size) -> ui.Rect {
+    let half = CARD_GAP * 0.5
+    let (left, top) = (std.num.max(c.x + half, CARD_GAP), std.num.max(c.y + half, CARD_GAP))
+    let (right, foot) = (std.num.min(c.x + c.w - half, room.w - CARD_GAP), std.num.min(c.y + c.h - half, room.h - CARD_GAP))
+    ui.Rect.new(left, top, std.num.max(right - left, 0.0), std.num.max(foot - top, 0.0))
+}
+
+/// Where their pictures go, in points of the window. What hangs from the mouse has none there yet. The native side cuts
+/// their lower corners round.
+pub fn pane_spots(a: bd.app.App) -> Vec<(u32, ui.Rect)> {
+    let top = if a.full { 0.0 } else { BAND }
+    let hangs = a.hanging() ?? 0
+    let room = a.split_room()
+    let out: Vec<(u32, ui.Rect)> = []
+    for p in pane_cells(a, true) {
+        let (id, cell) = p
+        if id == hangs { continue }
+        let c = card_in(cell, room)
+        // Folded up. The one in front has to have a place, or it would get all of the window.
+        if (c.w <= 2.0 * CARD_LINE || c.h <= CAPTION_H + 2.0 * CARD_LINE) && id != a.front { continue }
+        let r = ui.Rect.new(c.x + CARD_LINE, top + c.y + CARD_LINE + CAPTION_H, std.num.max(c.w - 2.0 * CARD_LINE, 1.0), std.num.max(c.h - CAPTION_H - 2.0 * CARD_LINE, 1.0))
+        out.push((id, if a.landed is .Some(l) && l.tab == id { grown(r, l) } else { r }))
+    }
+    out
+}
+
+/// A picture on the way from the mouse to all of its place, which it never leaves.
+priv fn grown(r: ui.Rect, l: bd.app.Landed) -> ui.Rect {
+    let (w, h) = (r.w * LANDS, r.h * LANDS)
+    let x = std.f32.clamp(l.x - w * 0.5, r.x, r.x + r.w - w)
+    let y = std.f32.clamp(l.y - h * 0.5, r.y, r.y + r.h - h)
+    let (left, top) = (between(x, r.x, l.at), between(y, r.y, l.at))
+    ui.Rect.new(left, top, std.num.max(between(x + w, r.x + r.w, l.at) - left, 1.0), std.num.max(between(y + h, r.y + r.h, l.at) - top, 1.0))
+}
+
+priv fn between(from: f32, to: f32, at: f32) -> f32 { std.f32.floor(from + (to - from) * at + 0.01) }
+
+/// All of them. Where a picture lies under this drawing, nothing but that may be clear.
+priv fn draw_panes(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let room = a.split_room()
+    v.stack("panes", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
+        let held = false
+        for p in pane_cells(a) {
+            let (id, r) = p
+            let .Some(i) = a.index_of(id) else { continue }
+            let c = card_in(r, room)
+            if c.w < 1.0 || c.h < 1.0 { continue }
+            held = held || a.hanging() == .Some(id)
+            let air = inset(c.x - r.x, c.y - r.y, std.num.max(r.x + r.w - c.x - c.w, 0.0), std.num.max(r.y + r.h - c.y - c.h, 0.0))
+            v.col("at$id", ui.Box { w: pt(r.x + r.w), h: pt(r.y + r.h), pad: inset(r.x, r.y, 0.0, 0.0) }) { mut v =>
+                v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    if a.hanging() == .Some(id) { draw_landing(a, a.tabs[i], c.w, air, mut v) } else { draw_card(a, a.tabs[i], id == a.front && a.hanging().is_none(), a.clear.contains(id), a.landed is .Some(l) && l.tab == id, a.enlarged() == .Some(id), c.w, air, mut v) }
+                }
+            }
+        }
+        for s in a.seams() { draw_seam(a, s, mut v) }
+        if a.drag is .Some(d) && d.pane && d.apart && !held && a.index_of(d.tab) is .Some(i) {
+            // Without its caption the mouse would lose it. It has no place, or one that only starts to open.
+            v.col("at${d.tab}", ui.Box { style: v.style(ui.Style { opacity: 0.0, clip_children: true }), w: pt(1.0), h: pt(1.0) }) { mut v =>
+                v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_hold(a, a.tabs[i], mut v) }
+            }
+        }
+    }
+}
+
+/// `lands`: its picture is still on the way there, and what will be under it looks as before.
+priv fn draw_card(a: bd.app.App, t: bd.app.Tab, on: bool, clear: bool, lands: bool, large: bool, w: f32, air: ui.Insets, mut v: ui.View<bd.app.Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(GROUND)) })
+    // On Windows the picture lies under all this, with square corners. This covers them, and what lies around the card.
+    v.col("around", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.rect("top", ui.Box { style: ground, w: .Fill, h: pt(air.top + CARD_LINE + CAPTION_H) })
+        v.row("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.rect("left", ui.Box { style: ground, w: pt(air.left + CARD_LINE), h: .Fill })
+            if clear { v.spacer("open", .Fill, .Fill) } else { v.rect("dark", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(if lands { LANDING } else { 0x000000 })) }), w: .Fill, h: .Fill }) }
+            v.rect("right", ui.Box { style: ground, w: pt(air.right + CARD_LINE), h: .Fill })
+        }
+        v.rect("foot", ui.Box { style: ground, w: .Fill, h: pt(air.bottom + CARD_LINE) })
+    }
+    let out = CARD_GAP * 0.5
+    v.col("corners", ui.Box { w: .Fill, h: .Fill, pad: inset(air.left - out, air.top - out, air.right - out, air.bottom - out) }) { mut v =>
+        v.rect("ring", ui.Box { style: v.style(ui.Style { radius: CARD_ROUND + out, border_w: out, border: .Some(rgb(GROUND)) }), w: .Fill, h: .Fill })
+    }
+    v.col("place", ui.Box { w: .Fill, h: .Fill, pad: air }) { mut v =>
+        // No transition, or the toolkit would also have the card follow its picture with a delay.
+        let line = ui.Style { radius: CARD_ROUND, border_w: CARD_LINE, border: .Some(rgb(if on { BLOOD } else { EDGE })), clip_children: true }
+        v.col("card", ui.Box { style: v.style(line), w: .Fill, h: .Fill }) { mut v =>
+            draw_caption(a, t, on, large, w, mut v)
+            if clear { v.col("open", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 12.0) }) { mut v => draw_stats(t, mut v) } }
+        }
+    }
+}
+
+/// The place that a visit gets when it is let go, just where its card will be.
+priv fn draw_landing(a: bd.app.App, t: bd.app.Tab, w: f32, air: ui.Insets, mut v: ui.View<bd.app.Msg>) {
+    draw_hold(a, t, mut v)
+    v.col("room", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)) }), w: .Fill, h: .Fill, pad: air }) { mut v =>
+        let style = ui.Style { bg: .Some(rgb(LANDING)), radius: CARD_ROUND, border_w: CARD_LINE, border: .Some(rgb(BLOOD)), clip_children: true }
+        v.col("land", ui.Box { style: v.style(style), w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: UNDER }) { mut v =>
+            icon("icon", .Screen, SOFT, mut v)
+            if w >= LANDING_LEAST { v.text_box("title", tab_caption(t.title(), w - 2.0 * INSIDE, mut v), .Hug, .Hug, label(13.0, SOFT, mut v)) }
+        }
+    }
+}
+
+/// The caption that the mouse has pulled the visit away by. It is not there to see, but has to stay, or the mouse would lose it.
+priv fn draw_hold(a: bd.app.App, t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
+    v.col("place", ui.Box { style: v.style(ui.Style { opacity: 0.0, clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_caption(a, t, false, false, 1.0, mut v) }
+    }
+}
+
+/// Between two cards. A bar lights up under the mouse, as on the edge of the terminals.
+priv fn draw_seam(a: bd.app.App, s: bd.app.Seam, mut v: ui.View<bd.app.Msg>) {
+    let (at, r) = (s.at, s.room)
+    let mid = s.mid() - SEAM * 0.5
+    let (x, y) = if s.down { (r.x, mid) } else { (mid, r.y) }
+    let (w, h) = if s.down { (r.w, SEAM) } else { (SEAM, r.h) }
+    let held = a.held_seam() is .Some(now) && now.at == at
+    let lit = v.spring("lit$at", if held { 1.0 } else { 0.0 }, even(0.16))
+    let long = BAR * (0.6 + 0.4 * lit)
+    v.col("seam$at", ui.Box { w: pt(x + w), h: pt(y + h), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
+        v.col("grip", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.rect("bar", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(SOFT)), radius: 1.5, opacity: lit }), w: pt(if s.down { long } else { 3.0 }), h: pt(if s.down { 3.0 } else { long }) })
+        }
+        v.on_drag { ev => .Some(bd.app.Msg.PullSeam { at, ev }) }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Move => .Send(bd.app.Msg.OnSeam { at, on: true })
+                .Leave => .Send(bd.app.Msg.OnSeam { at, on: false })
+                .Down { button: .Left, clicks } if clicks == 2 => .Send(bd.app.Msg.EvenSeam { at })
+                _ => .Pass
+            }
+        }
+        v.describe(0, "Edge between two computers, pull to change their size")
+    }
+}
+
+/// Whose picture is under it, and for how long. The mouse can pull it to another place by that. A click brings that to the
+/// front, as one into the picture does, and two give it all the room or take that back.
+priv fn draw_caption(a: bd.app.App, t: bd.app.Tab, on: bool, large: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
+    let lost = t.face.stage is .Reconnecting
+    let note = if lost { if t.face.restarting { "Waiting for the restart" } else { "Reconnecting" } } else if t.minutes is .Some(n) { clock(n) } else { "" }
+    let ink = if on { SOFT } else { DIM }
+    let keys = caption_keys(a, t, large, w)
+    let apart = w >= APART_LEAST
+    let all = keys_w(keys, large, apart)
+    let face = font(13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    // For the name, and then for the note.
+    let rest = w - 2.0 * CARD_LINE - 10.0 - 14.0 - 7.0 - 5.0 - all - 8.0 - (if watches(t) { ICON + 8.0 } else { 0.0 })
+    let name_w = v.measure_text(t.title(), face)
+    let noted = !note.is_empty() && name_w + 8.0 + v.measure_text(note, font(12.0, ui.FACE_REGULAR)) <= rest
+    let fits = name_w <= rest
+    // As black as what lies around the picture, so that the two are one card.
+    let style = v.style(ui.Style { bg: .Some(rgb(0x000000)), focus_for: v.scope_id().child("caption") })
+    // The line of the card lies over its upper edge.
+    v.row("caption", ui.Box { style, w: .Fill, h: pt(CARD_LINE + CAPTION_H), align: .Center, pad: inset(CARD_LINE + 10.0, CARD_LINE, CARD_LINE + 5.0, 0.0) }) { mut v =>
+        let light = if lost { AMBER } else { GREEN }
+        v.stack("light", ui.Box { w: pt(14.0), h: pt(14.0) }) { mut v =>
+            mark("glow", 0.0, 0.0, 14.0, 14.0, 7.0, ui.Color.from_rgb(light, 0.07), mut v)
+            mark("dot", 4.0, 4.0, 6.0, 6.0, 3.0, rgb(light), mut v)
+        }
+        v.spacer("gap", pt(7.0), pt(1.0))
+        v.text_box("title", t.title(), if fits { .Hug } else { .Fill }, pt(18.0), v.style(ui.Style { font: face, color: .Some(rgb(if on { TEXT } else { SOFT })), text_trim: .Cap }))
+        if noted {
+            v.spacer("gap2", pt(8.0), pt(1.0))
+            v.text_box("note", note, .Hug, .Hug, label(12.0, if lost { AMBER } else if on { QUIET } else { DIM }, mut v))
+        }
+        if watches(t) {
+            v.spacer("gap3", pt(8.0), pt(1.0))
+            icon("eye", .Eye, if on { QUIET } else { DIM }, mut v)
+        }
+        if fits { v.spacer("air", .Fill, pt(1.0)) }
+        v.row("end", ui.Box { w: pt(all), h: pt(KEY) }) { mut v =>
+            for k in 0..keys.len() {
+                if k > 0 { draw_key_gap(k, key_gap(keys, k, apart), mut v) }
+                if large && keys[k] is .Enlarge { draw_shrink(t, KEY, mut v) } else { draw_key(a, t, keys[k], on, ink, mut v) }
+            }
+        }
+    }
+    v.on_click(.Show { tab: t.id })
+    v.on_drag { ev => .Some(bd.app.Msg.Pull { tab: t.id, ev, pane: true }) }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Left, clicks } if clicks == 2 => .Send(bd.app.Msg.Enlarge { tab: t.id })
+            _ => .Pass
+        }
+    }
+    v.describe(if on { ui.SELECTED } else { 0 }, if lost { "${t.title()}, $note" } else { t.title() })
+}
+
+/// What the buttons on a caption do, from the left: first what the band has for a visit that is alone, then what there is to do
+/// with its place, and at the very end, away from all others, what ends it. `Enlarge` shrinks one that is large, at the same
+/// place.
+@derive(Copy, Eq, Show)
+priv enum Key { Terminal, Actions, Options, Part, Enlarge, Close }
+
+priv fn Key.group(k: Key) -> u32 { match k { .Terminal | .Actions | .Options => 0, .Part | .Enlarge => 1, .Close => 2 } }
+
+priv fn Key.w(k: Key, large: bool) -> f32 { if large && k is .Enlarge { SHRINK_W } else { KEY } }
+
+/// Those that fit on a caption as wide as `w`, from the left. The last ones to go are for what can be done in no other way:
+/// one that is large has room for all of them, and the options have the terminal too.
+priv fn caption_keys(a: bd.app.App, t: bd.app.Tab, large: bool, w: f32) -> Vec<Key> {
+    let live = t.face.stage is .Live
+    let out: Vec<Key> = []
+    let room = w - NAMED_LEAST
+    for k in [Key.Enlarge, .Options, .Close, .Actions, .Part, .Terminal] {
+        let there = match k {
+            .Options | .Actions => live
+            .Terminal => live && (t.face.allow & bd.wire.ALLOW_TERMINAL != 0 || a.shelf_of(t.id).is_some())
+            .Part | .Enlarge | .Close => true
+        }
+        if !there { continue }
+        out.push(k)
+        if out.len() > 1 && keys_w(in_order(out), large, w >= APART_LEAST) > room { let _ = out.pop() ?? k; break }
+    }
+    in_order(out)
+}
+
+priv fn in_order(some: [Key]) -> Vec<Key> { [k for k in [Key.Terminal, .Actions, .Options, .Part, .Enlarge, .Close] if some.any({ one => one == k })] }
+
+/// How far number `k` of them is from the one before.
+priv fn key_gap(keys: [Key], k: u64, apart: bool) -> f32 { if apart && keys[k - 1].group() != keys[k].group() { KEYS_APART } else { KEY_GAP } }
+
+/// How wide they are together, from number `from` on.
+priv fn keys_w(keys: [Key], large: bool, apart: bool, from: u64 = 0) -> f32 {
+    let w: f32 = 0.0
+    for k in from..keys.len() { w += keys[k].w(large) + if k > from { key_gap(keys, k, apart) } else { 0.0 } }
+    w
+}
+
+priv fn draw_key_gap(k: u64, w: f32, mut v: ui.View<bd.app.Msg>) {
+    if w < KEYS_APART { v.spacer("air$k", pt(w), pt(1.0)); return }
+    v.col("air$k", ui.Box { w: pt(w), h: pt(KEY), align: .Center, justify: .Center }) { mut v =>
+        v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(EDGE)) }), w: pt(1.0), h: pt(14.0) })
+    }
+}
+
+priv fn draw_key(a: bd.app.App, t: bd.app.Tab, k: Key, on: bool, ink: u32, mut v: ui.View<bd.app.Msg>) {
+    let tab = t.id
+    let menu: Option<bd.app.Sheet> = if a.options is .Some(d) && d.tab == tab { .Some(d.sheet.menu()) } else { .None }
+    match k {
+        .Terminal => {
+            let shown = on && a.shown_shelf(tab).is_some()
+            menu_key("Terminal", .Prompt, shown, ink, .Terminal { tab }, mut v)
+            v.describe(if shown { ui.SELECTED } else { 0 }, if shown { "Hide the terminal of ${t.title()}" } else { "Terminal of ${t.title()}" })
+        }
+        .Actions => {
+            let open = menu == .Some(.Actions)
+            menu_key("Actions", .Bolt, open, ink, .Options { tab, sheet: .Actions }, mut v)
+            v.describe(if open { ui.SELECTED } else { 0 }, "Actions for ${t.title()}")
+        }
+        .Options => {
+            let open = menu == .Some(.All)
+            menu_key("Options", .Sliders, open, ink, .Options { tab, sheet: .All }, mut v)
+            v.describe(if open { ui.SELECTED } else { 0 }, "Options of ${t.title()}")
+        }
+        .Enlarge => icon_button("Enlarge ${t.title()}", .Grow, KEY, ink, PICKED, .Enlarge { tab }, mut v)
+        .Part => {
+            icon_button("Own tab", .Up, KEY, ink, PICKED, .Part { tab }, mut v)
+            v.describe(0, "Put ${t.title()} back into its own tab")
+        }
+        .Close => icon_button("Close ${t.title()}", .Cross, KEY, ink, PICKED, .Close { tab }, mut v)
+    }
+}
+
+/// One that stays lit while what it opened is there.
+priv fn menu_key(name: str, which: Icon, lit: bool, ink: u32, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    let style = ui.Style { radius: 6.0, bg: .Some(if lit { rgb(PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(PICKED)), pressed_bg: .Some(rgb(EDGE)), focus_for: v.scope_id().child(name) }
+    v.col(name, ui.Box { style: v.style(style), w: pt(KEY), h: pt(KEY), align: .Center, justify: .Center }) { mut v => icon("icon", which, if lit { TEXT } else { ink }, mut v) }
+    v.on_click(move msg)
+}
+
+/// Where the button `k` of a visit is in the window, with all of the caption above and below it.
+priv fn key_spot(a: bd.app.App, tab: u32, k: Key) -> Option<ui.Rect> {
+    let i = a.index_of(tab)?
+    let cells = pane_cells(a)
+    let c = card_in(cells[cells.find_index({ p => p.0 == tab })?].1, a.split_room())
+    let large = a.enlarged() == .Some(tab)
+    let keys = caption_keys(a, a.tabs[i], large, c.w)
+    let at = keys.find_index({ one => one == k })?
+    let left = c.x + c.w - CARD_LINE - 5.0 - keys_w(keys, large, c.w >= APART_LEAST, at)
+    .Some(ui.Rect.new(left, (if a.full { 0.0 } else { BAND }) + c.y + CARD_LINE, KEY, CAPTION_H))
+}
+
+priv fn draw_whose(t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
+    v.row("whose", ui.Box { w: .Fill, h: pt(WHOSE_H), align: .End, gap: NEAR, pad: inset(2.0 * PANEL_PAD, 0.0, 2.0 * PANEL_PAD, 6.0) }) { mut v =>
+        icon("icon", .Screen, SOFT, mut v)
+        v.text_box("name", t.title(), .Fill, .Hug, strong(13.0, TEXT, mut v))
+    }
+}
+
+/// Back to the others. With a word on it, as they are not there to see.
+priv fn draw_shrink(t: bd.app.Tab, size: f32, mut v: ui.View<bd.app.Msg>) {
+    let style = ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(PICKED)), pressed_bg: .Some(rgb(EDGE)), focus_for: v.scope_id().child("shrink") }
+    v.row("shrink", ui.Box { style: v.style(style), w: pt(SHRINK_W), h: pt(size), align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+        icon("icon", .Fold, SOFT, mut v)
+        v.text_box("label", "Shrink", .Hug, .Hug, label(13.0, SOFT, mut v))
+    }
+    v.on_click(.Enlarge { tab: t.id })
+    v.describe(0, "Shrink ${t.title()} back to its place")
+}
+
+/// The one tab of all that share the view. It has no cross, because that would end every one of them: the captions
+/// have one each.
+priv fn draw_joined_tab(a: bd.app.App, all: Vec<u32>, w: f32, mut v: ui.View<bd.app.Msg>) {
+    let key = "tab${all[0]}"
+    let on = all.contains(a.front)
+    let ink = if on { TEXT } else { DIM }
+    let snug = w < TAB_SNUG
+    let live = !a.tabs.any({ t => all.contains(t.id) && !(t.face.stage is .Live) })
+    v.row(key, ui.Box { style: tab_style(on, v.scope_id().child(key), mut v), w: pt(w), h: pt(TAB_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(if snug { 8.0 } else { 11.0 }, 0.0) }) { mut v =>
+        if !snug { draw_mark(live, on, ink, mut v, view_icon(a, all[0])) }
+        let title = if snug { "${all.len()}" } else { joined_title([t.title() for t in a.tabs if all.contains(t.id)], w - 2.0 * 11.0 - ICON - 6.0, mut v) }
+        v.text_box("title", title, .Fill, pt(20.0), label(13.0, ink, mut v))
+    }
+    v.on_click(.Show { tab: a.held(all[0]) })
+    v.on_drag { ev => .Some(bd.app.Msg.Pull { tab: all[0], ev }) }
+    let names = [t.title() for t in a.tabs if all.contains(t.id)]
+    v.describe(if on { ui.SELECTED } else { 0 }, "${all.len()} computers: ${std.text.join(names, ", ")}")
+}
+
+/// Who is in the view, as far as there is room: both names, or the first one and how many more there are.
+priv fn joined_title(names: Vec<str>, room: f32, mut v: ui.View<bd.app.Msg>) -> str {
+    let face = font(13.0, ui.FACE_REGULAR)
+    if names.len() == 2 {
+        let both = "${names[0]}, ${names[1]}"
+        if v.measure_text(both, face) <= room { return both }
+    }
+    let more = " + ${names.len() - 1}"
+    "${tab_caption(names[0], room - v.measure_text(more, face), mut v)}$more"
+}
+
+/// How that view is shared.
+priv fn view_icon(a: bd.app.App, tab: u32) -> Icon {
+    let .Some(k) = a.view_of(tab) else { return .Screen }
+    if a.joined[k].split is .Some(how) { return split_icon(how) }
+    let seams = a.joined[k].plan.seams(ui.Rect.new(0.0, 0.0, 1.0, 1.0))
+    if !seams.any({ s => !s.down }) { .Rows } else if !seams.any({ s => s.down }) { .Columns } else { .Grid }
+}
+
+/// What opens the menu.
+priv fn draw_join_button(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let on = a.joining
+    v.col("join", ui.Box { style: tab_style(on, v.scope_id().child("join"), mut v), w: pt(TAB_H), h: pt(TAB_H), align: .Center, justify: .Center }) { mut v => icon("icon", .Grid, if on { TEXT } else { SOFT }, mut v) }
+    v.on_click(.Joining)
+    v.describe(if on { ui.SELECTED } else { 0 }, "Show computers together")
+}
+
+priv fn split_icon(s: bd.app.Split) -> Icon { match s { .Grid => .Grid, .Rows => .Rows, .Columns => .Columns } }
+
+/// Where that menu goes, and how high it is.
+priv fn joining_at(a: bd.app.App, b: Bounds) -> (f32, f32) {
+    (std.f32.clamp(band_left(a) + HOME_W, b.left, std.num.max(b.right - JOIN_PANEL_W, b.left)), std.num.max(std.num.min(BAND + PANEL_AIR, b.bottom - joining_h(a)), b.top))
+}
+priv fn joining_h(a: bd.app.App) -> f32 {
+    let more = if a.view_of(a.front).is_some() { 2.0 * PANEL_ROW + PANEL_PAD + 1.0 } else { 0.0 }
+    2.0 * PANEL_PAD + 4.0 * PANEL_ROW - 6.0 + more
+}
+
+priv fn draw_joining(a: bd.app.App, s: Stage, way: Way, mut v: ui.View<bd.app.Msg>) {
+    let (left, top) = joining_at(a, s.b)
+    let view = a.view_of(a.front)
+    let now: Option<bd.app.Split> = if view is .Some(k) { a.joined[k].split } else { .None }
+    v.stack("joining", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
+        if way.open {
+            v.key(.Escape, ui.Mods {}, .Joining)
+            beside(.Joining, mut v)
+        } else { let_go(mut v) }
+        if !s.panel { return }
+        at_place(s, left, top - way.above(), JOIN_PANEL_W, .Hug, mut v) { mut v =>
+            v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(JOIN_PANEL_W), pad: ui.Insets.all(PANEL_PAD) }) { mut v =>
+                join_row("grid", .Grid, "Combine", "All in one view", now == .Some(.Grid), .Join { split: .Some(.Grid) }, mut v)
+                join_row("rows", .Rows, "Split horizontally", "One above the other", now == .Some(.Rows), .Join { split: .Some(.Rows) }, mut v)
+                join_row("columns", .Columns, "Split vertically", "Side by side", now == .Some(.Columns), .Join { split: .Some(.Columns) }, mut v)
+                if view.is_some() {
+                    let large = a.enlarged().is_some()
+                    join_row("large", if large { .Fold } else { .Grow }, if large { "Shrink" } else { "Enlarge" }, if large { "Back to all of them" } else { "Only this one for now" }, false, .Enlarge { tab: a.front }, mut v)
+                    v.spacer("air", pt(1.0), pt(PANEL_PAD * 0.5))
+                    rule("rule", mut v)
+                    v.spacer("air2", pt(1.0), pt(PANEL_PAD * 0.5))
+                    join_row("tabs", .Dock, "Unsplit", "Back to own tabs", false, .Join { split: .None }, mut v)
+                }
+                v.row("hint", ui.Box { h: pt(PANEL_ROW - 6.0), align: .Center, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+                    v.text_box("text", "Or drag a tab onto a picture.", .Fill, .Hug, label(12.0, DIM, mut v))
+                }
+            }
+            v.describe_dialog()
+        }
+    }
+}
+
+priv fn join_row(key: str, which: Icon, name: str, about: str, on: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>) {
+    v.row(key, ui.Box { style: row_style_on(LIT, v.scope_id().child(key), mut v), h: pt(PANEL_ROW), align: .Center, gap: 10.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+        icon("icon", which, if on { TEXT } else { SOFT }, mut v)
+        v.text_box("label", name, .Fill, .Hug, label(13.0, TEXT, mut v))
+        v.text_box("about", about, .Hug, .Hug, label(12.0, QUIET, mut v))
+        if on { icon("check", .Check, TEXT, mut v) }
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTED } else { 0 }, "$name. $about.")
+}

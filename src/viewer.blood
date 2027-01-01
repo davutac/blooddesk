@@ -47,6 +47,9 @@ pub struct Order {
     pub codecs: u32 = std.u32.MAX
     /// Ends when the connection is lost, instead of trying to go on.
     pub once: bool = false
+    /// What the screens here can show. The window says so: macOS answers only the main thread safely, and several visits
+    /// that start together would ask at the same moment.
+    pub screen: Option<bd.native.Display> = .None
 }
 
 /// How a visit is going.
@@ -223,6 +226,8 @@ pub struct Seat {
     sizes: std.sync.Mutex<Sizes>
     /// Someone is looking at this one.
     front: Atomic<bool>
+    /// They also see others, and work in one of those.
+    beside: Atomic<bool>
     /// The live part is over, so `control` can go.
     over: Atomic<bool>
     /// Swap Command and Control.
@@ -281,6 +286,7 @@ pub fn Seat.new(side: u32) -> Seat {
         want: std.sync.Mutex.new(Wishes {})
         sizes: std.sync.Mutex.new(Sizes {})
         front: Atomic.new(true)
+        beside: Atomic.new(false)
         over: Atomic.new(false)
         swap: Atomic.new(false)
         can_hdr: Atomic.new(false)
@@ -331,6 +337,7 @@ pub fn Seat.begin(seat: Seat, order: Order) {
     seat.busy.store(true, .Release)
     seat.stop.store(false, .Release)
     seat.front.store(true, .Release)
+    seat.beside.store(false, .Release)
     seat.received.store(0, .Relaxed)
     seat.total.store(0, .Relaxed)
     seat.rtt_us.store(0, .Relaxed)
@@ -374,10 +381,25 @@ pub fn Seat.reply(seat: Seat, text: str, keep: bool = false) {
     }
 }
 
-/// Says whether anyone is looking. A screen in the background costs next to nothing.
-pub fn Seat.set_front(seat: Seat, on: bool) needs { bd.native.Native } {
-    if seat.front.swap(on, .AcqRel) != on { bd.native.Native.poke(seat.side) }
+/// How someone sees a screen.
+@derive(Copy, Eq, Show)
+pub enum Sight {
+    Away
+    /// Next to the one that they work in.
+    Beside
+    Front
 }
+
+/// Says whether anyone is looking. A screen in the background costs next to nothing. One beside another
+/// makes no sound.
+pub fn Seat.see(seat: Seat, how: Sight) needs { bd.native.Native } {
+    let (on, beside) = (!(how is .Away), how is .Beside)
+    let was = seat.front.swap(on, .AcqRel)
+    if seat.beside.swap(beside, .AcqRel) != beside || was != on { bd.native.Native.poke(seat.side) }
+}
+
+/// Whether it has the mouse and the keyboard.
+priv fn Seat.is_used(seat: Seat) -> bool { seat.front.load(.Acquire) && !seat.beside.load(.Acquire) }
 
 /// What can be changed about a live visit, and how it is now.
 @derive(Eq, Show)
@@ -567,6 +589,9 @@ priv fn Seat.wish(seat: Seat) -> Option<bd.wire.Want> {
         if !front {
             next.hz = AWAY_HZ
             next.audio = false
+        } else if seat.beside.load(.Acquire) {
+            // All that others who watch the same computer could notice stays as it is.
+            next.audio = false
         }
         if next == w.asked { return .None }
         w.asked = next
@@ -674,7 +699,7 @@ priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
 pub fn Seat.serve(seat: Seat, book: Book) needs { bd.native.System, std.sys.Dns } {
     let o = seat.order.with { mut o => std.mem.replace(mut o, Order {}) }
     let prefs = book.prefs.with { p => p.clone() }
-    let screen = bd.native.screen()
+    let screen = if o.screen is .Some(d) { d } else { bd.native.screen() }
     seat.scale.store(prefs.scale, .Relaxed)
     seat.stats.store(prefs.stats, .Release)
     seat.hdr.store(prefs.hdr, .Release)
@@ -1366,7 +1391,8 @@ priv fn refusal(why: bd.wire.Refusal, host: str) -> Parting {
 /// Waits for packets, handles them, and does what is due. Answers whether to go on.
 priv fn Session.step(mut s: Session, seat: Seat, book: Book, sock: bd.link.Sockets, mut ears: bd.link.Ears) -> bool needs { bd.native.System } {
     let waiting = seat.link.with { l => l.any({ x => !x.outbox.is_idle() }) }
-    let wait = s.frames.wait_ms(bd.link.now_us(), s.pulse.rtt_us.to_u64())
+    // Where nobody is at work, the next report is the next thing to do.
+    let wait = s.frames.wait_ms(bd.link.now_us(), s.pulse.rtt_us.to_u64(), if seat.is_used() { 20 } else { REPORT_US / 1_000 })
     ears.wait(if waiting { std.num.min(wait, 4) } else { wait })
     for _i in 0..512u64 {
         let .Some(from) = bd.link.receive(sock.main, mut s.packet) else { break }
@@ -1950,6 +1976,8 @@ priv fn Seat.passes_on(seat: Seat, sock: bd.link.Sockets, ev: bd.native.Event, s
 /// Between looks at the files that are on their way, and at whether there are any.
 priv const FILES_US: u64 = 2_000
 priv const NO_FILES_US: u64 = 30_000
+/// The same for a computer that nobody is at work in.
+const UNUSED_US: u64 = 120_000
 
 /// Sends the files that the person here drops on the picture or pastes. They have a lane of their own, so that no click waits
 /// until one of them has been read. What is not over when the connection is lost goes on with the next one of this visit.
@@ -1985,7 +2013,7 @@ priv fn send_files(seat: Seat, book: Book, sock: bd.link.Sockets) needs { bd.nat
         seat.on_link { mut l => l.flush_bulk(sock) }
         seat.face.with { mut f => if f.files != chip { f.files = chip.clone() } }
         let rests = !busy && seat.link.with({ l => l.all({ x => x.bulk.is_idle() }) })
-        std.tasks.sleep(std.time.nanos((if rests { NO_FILES_US } else { FILES_US }) * 1_000)) catch { _ => break }
+        std.tasks.sleep(std.time.nanos((if !rests { FILES_US } else if seat.is_used() { NO_FILES_US } else { UNUSED_US }) * 1_000)) catch { _ => break }
     }
     seat.offer(.Lost)
     seat.copied.with { mut c => c = .None }

@@ -18,11 +18,11 @@ priv fn text_line(key: str, hint: str, line: bd.app.Line, f: ui.TextField, spec:
     }
 }
 
-/// Where the menu goes in a window of that size: down and right of the mouse, or to its other side without room there.
-pub fn editing_at(x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {
-    let left = if x + EDIT_W + NEAR <= width { x } else { x - EDIT_W }
-    let top = if y + EDIT_H + NEAR <= height { y } else { y - EDIT_H }
-    (std.f32.floor(std.num.max(left, NEAR)), std.f32.floor(std.num.max(top, NEAR)))
+/// Where the menu goes: down and right of the mouse, or to its other side without room there.
+pub fn editing_at(x: f32, y: f32, b: Bounds) -> (f32, f32) {
+    let left = if x + EDIT_W <= b.right { x } else { x - EDIT_W }
+    let top = if y + EDIT_H <= b.bottom { y } else { y - EDIT_H }
+    (std.f32.floor(std.num.max(left, b.left)), std.f32.floor(std.num.max(top, b.top)))
 }
 
 /// What can be done with `f` now. Dots are nothing to take along. The clipboard is only looked at once someone pastes.
@@ -42,20 +42,23 @@ priv fn edit_name(what: bd.app.Edit) -> (str, str) {
 priv fn edit_id(what: bd.app.Edit) -> ui.Id { ui.key("window").child("editing").child("place").child("panel").child(edit_name(what).0) }
 
 /// A click beside it closes it, with either button. It comes and goes at once, as a menu under the mouse does.
-priv fn draw_editing(a: bd.app.App, e: bd.app.Editing, width: f32, height: f32, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_editing(a: bd.app.App, e: bd.app.Editing, s: Stage, mut v: ui.View<bd.app.Msg>) {
     let .Some(f) = a.field(e.line) else { return }
     let can = edits(e.line, f)
     let stops = [edit_id(what) for what in can]
-    let (x, y) = editing_at(e.x, e.y, width, height)
+    let (x, y) = editing_at(e.x, e.y, s.b)
     v.stack("editing", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fill, h: .Fill }) { mut v =>
         v.key(.Escape, ui.Mods {}, .ShutEditMenu)
-        v.key(.Down, ui.Mods {}, .Focus(stops[0]))
-        v.key(.Up, ui.Mods {}, .Focus(stops[stops.len() - 1]))
+        if s.panel {
+            v.key(.Down, ui.Mods {}, .Focus(stops[0]))
+            v.key(.Up, ui.Mods {}, .Focus(stops[stops.len() - 1]))
+        }
         v.rect("beside", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
         v.on_click(.ShutEditMenu)
         v.on_right_click(.ShutEditMenu)
         v.decorative()
-        v.col("place", ui.Box { w: pt(x + EDIT_W), h: pt(y + EDIT_H), pad: inset(x, y, 0.0, 0.0) }) { mut v =>
+        if !s.panel { return }
+        at_place(s, x, y, EDIT_W, pt(EDIT_H), mut v) { mut v =>
             v.col("panel", ui.Box { style: v.style(ui.Style { radius: 10.0, ..panel_style(Way { open: true, at: 1.0 }) }), w: pt(EDIT_W), h: pt(EDIT_H), pad: ui.Insets.all(EDIT_PAD) }) { mut v =>
                 for what in [bd.app.Edit.Cut, .Copy, .Paste, .SelectAll] {
                     if what is .SelectAll {

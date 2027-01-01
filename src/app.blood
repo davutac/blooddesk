@@ -10,7 +10,14 @@ namespace bd.app
 const SOON_MS: i64 = 100
 /// While someone moves a window that the tabs may have to make way for.
 const HOVER_MS: i64 = 16
+/// How far from its left edge the mouse holds a visit that was taken by its caption.
+const HOLD_MOST: f32 = 60.0
 const TICK_MS: i64 = 500
+/// How long a menu takes to leave, and how often to see whether one has.
+const LEAVES_US: u64 = 200_000
+const FOLD_MS: i64 = 50
+/// A menu whose window is not there by then has to do without.
+const AFLOAT_US: u64 = 700_000
 const COPIED_MS: i64 = 1_600
 /// Until one page at home has made way for the other.
 const SETTLE_MS: i64 = 300
@@ -127,12 +134,33 @@ pub struct Waking {
     called: bool = false
 }
 
-/// The one with the tabs, that of a visit that was taken out of them, or that of one of its terminals.
+/// The one with the tabs, that of a visit that was taken out of them, that of one of its terminals, or that of a menu.
 @derive(Copy, Eq, Show)
 pub enum Win {
     Main
     Visit { tab: u32 }
     Shell { tab: u32, number: u32 }
+    Float { id: u32 }
+}
+
+/// What can open over a window: the options and the actions of a visit, how to share the view, the question before an
+/// update, the monitors for a visitor, and the menu of a text field.
+@derive(Copy, Eq, Show)
+pub enum Menu { Visit { tab: u32 }, Joining, Offer, Monitors, Editing }
+
+/// A menu with a window of its own, which can reach past the edges of the one it belongs to.
+pub struct Float {
+    pub id: u32
+    pub over: Win
+    pub menu: Menu
+    /// What the screen leaves for it and where its window is, seen from the top left corner of the one it belongs to.
+    pub room: ui.Rect
+    pub at: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// When it was asked for, and that it is in its place and may come in.
+    pub since_us: u64
+    pub shows: bool = false
+    /// When it was closed, for as long as it takes to leave. 0: it is open.
+    pub left_us: u64 = 0
 }
 
 /// The window a visit or a terminal has to itself.
@@ -165,8 +193,18 @@ pub struct Drag {
     pub hold_y: f32
     /// It has gone further than a hand shakes during a click.
     pub moved: bool = false
-    /// Out of the band. It hangs from the mouse, and gets a window of its own when it is let go.
+    /// Out of the band. It hangs from the mouse, and `land` says what becomes of it when it is let go.
     pub away: bool = false
+    /// It was taken by its caption in a view, and not by its tab.
+    pub pane: bool = false
+    /// Who is in front while it hangs over the view. 0: nobody could.
+    pub under: u32 = 0
+    /// It has been over the view, so that one is in front now.
+    pub apart: bool = false
+    pub land: Land = .Nowhere
+    /// Where the mouse is.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
 }
 
 /// A window that is held over the tabs it can go back to: that of a visit, or of a terminal in one.
@@ -362,6 +400,11 @@ pub struct App {
     pub kept: bd.config.WindowConfig = bd.config.WindowConfig {}
     /// The system asks for less motion.
     pub calm: bool = false
+    /// How many pictures a second the screen shows.
+    pub hz: u32 = 60
+    hz_us: u64 = 0
+    /// `bd.native.Native.view_bell`.
+    pub bell: i32 = -1
     /// The window has no buttons but those drawn here. macOS brings its own.
     pub own_buttons: bool = false
     /// The remote screen lies under this window's own drawing, which has to stay clear there.
@@ -420,9 +463,29 @@ pub struct App {
     pub tabs: Vec<Tab> = []
     /// The tab in front, or 0 for the home page.
     pub front: u32 = 0
+    /// Those that share one view, and whether the menu for that is open.
+    pub joined: Vec<Joined> = []
+    /// Who is on the way to which place in the view in front, for a view of that size.
+    pub glides: Vec<Glide> = []
+    pub glided: ui.Size = ui.Size.new(0.0, 0.0)
+    pub gliding: bool = false
+    pub landed: Option<Landed> = .None
+    /// The seam between them that the mouse is on, and the one it pulls.
+    pub seam: Option<u64> = .None
+    pub haul: Option<Haul> = .None
+    /// The tab in front, and the one before that.
+    pub facing: u32 = 0
+    pub behind: u32 = 0
+    pub joining: bool = false
+    /// Those of them whose picture lies under this window's own drawing.
+    pub clear: Vec<u32> = []
     pub options: Option<Drawer> = .None
     /// The one that was closed last, for as long as it takes to leave.
     pub left: Option<Drawer> = .None
+    /// The menus that have a window, and how many had one so far. `stays_in`: this system has none for them.
+    pub floats: Vec<Float> = []
+    pub floated: u32 = 0
+    pub stays_in: bool = false
     /// The terminals under the pictures and in windows of their own, by visit, and how large letters are in them once a window could tell.
     pub shelves: Vec<bd.terminal.Shelf> = []
     pub cell: Option<ui.terminal.CellMetrics> = .None
@@ -438,6 +501,8 @@ pub struct App {
     raise: Option<u32> = .None
     /// Windows in which a prompt has come up that nobody has the cursor in yet.
     wants: Vec<Win> = []
+    /// What gets the keyboard next, and in which window. What asked for it may have been a menu in another one.
+    refocus: Vec<(Win, ui.Id)> = []
     /// When a computer in the list was clicked and its tab came to the front.
     pub gone_us: u64 = 0
     /// `bd.native.MONITOR_*`, `HELPER_*` and `SERVICE_*`, and when the system was last asked for them.
@@ -565,7 +630,10 @@ pub enum Msg {
     Leave { tab: u32 }
     CloseFront
     /// The mouse has a tab.
-    Pull { tab: u32, ev: ui.DragEvent }
+    Pull { tab: u32, ev: ui.DragEvent, pane: bool = false }
+    Glide
+    /// A click into a picture brought that visit to the front.
+    Picked
     /// Gives a visit a window of its own, or puts it back among the tabs.
     Detach { tab: u32 }
     Attach { tab: u32 }
@@ -597,14 +665,30 @@ pub enum Msg {
     /// The mouse has the edge above them, or is on it.
     PullTerminal { tab: u32, ev: ui.DragEvent }
     OnEdge { tab: u32, on: bool }
+    /// The same for a seam between those that share a view. A double click makes both sides even.
+    PullSeam { at: u64, ev: ui.DragEvent }
+    OnSeam { at: u64, on: bool }
+    EvenSeam { at: u64 }
+    /// Gives one of them all the room for a while, or has it shrink back.
+    Enlarge { tab: u32 }
     /// Whether to paste what this one asks about.
     AnswerPaste { tab: u32, number: u32, yes: bool }
     /// The keyboard and the mouse in one of them.
     InTerminal { tab: u32, number: u32, ev: ui.InputEvent }
     /// Time to see what the terminals have to say.
     Beat
+    /// The window of a menu has opened.
+    Afloat
+    /// A menu may have left by now.
+    Fold
     /// `bd.native.MINIMIZE`, `ZOOM` or `FILL`.
     Window { win: Win, what: u32 }
+    /// Opens the menu that puts visits into one view, or closes it.
+    Joining
+    /// Joins them like this, or gives each its own tab again.
+    Join { split: Option<Split> }
+    /// Does the latter for one of them.
+    Part { tab: u32 }
     Quit
 }
 
@@ -739,6 +823,7 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
             a.looks = bd.config.load_update(dir).looks
             a.finish_us = .Some(bd.link.now_us() + FINISH_US)
         }
+        a.bell = bd.native.Native.view_bell()
         a.tick(desk, around)
         if start.visit is .Some(o) { a.open(around, o, o.to, 0) }
         let live_from: u64 = 0
@@ -780,6 +865,18 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
                 if r.is_open(win) { s.own = .Some(Own { opened: true, ..own }) } else if r.has_open_error(win) { failed = .Some((s.tab, s.all[0].number)) }
             }
             if failed is .Some((tab, number)) { a.dock_terminal(around, tab, number, .None) }
+            for f in mut a.floats {
+                if !f.shows && r.has_open_error(.Float { id: f.id }) { a.stays_in = true }
+            }
+            if a.stays_in { a.floats.clear() }
+            for id in [f.id for f in a.floats if !f.shows && f.left_us == 0] {
+                if r.is_open(.Float { id }) { let _ = r.send(mut a, .Float { id }, .Afloat, { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) }) }
+            }
+            for (win, id) in std.mem.take(mut a.refocus) {
+                // The menu with the monitors takes it itself once its window is there.
+                if a.picking.is_some() && a.float_of(.Main, .Monitors).is_some() { continue }
+                let _ = r.send(mut a, win, .Focus(id), { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) })
+            }
             for win in std.mem.take(mut a.wants) {
                 if r.is_open(win) {
                     let _ = r.send(mut a, win, .FocusPrompt { win }, { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) })
@@ -918,6 +1015,10 @@ priv fn window_spec(a: App, size: ui.Size, min: ui.Size) -> ui.app.WindowSpec {
     }
 }
 
+/// How long to wait between two pictures of something that moves: a little longer than the screen shows each. With less, those
+/// that wait for it would pile up, and everything that the mouse does would wait behind them.
+pub fn frame_ns(hz: u32) -> u64 { 1_030_000_000 / std.num.clamp(hz, 30, 240).to_u64() }
+
 pub fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     sh.window_with(.Main, "BloodDesk", window_spec(a, a.size, ui.Size.new(bd.face.MIN_W, bd.face.MIN_H)))
     sh.on_change { info => Msg.Resized { win: .Main, w: info.w, h: info.h } }
@@ -938,10 +1039,20 @@ pub fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
         sh.on_change { info => Msg.Resized { win, w: info.w, h: info.h } }
         sh.on_close(.EndTerminal { tab: s.tab, number: s.all[0].number })
     }
+    for f in a.floats {
+        // Its room is clear, and the keyboard stays with the window it belongs to, which hands the keys on.
+        let kind = ui.app.WindowKind.OverlayHud { size: ui.Size.new(f.at.w, f.at.h), level: .Normal, close: .Ask }
+        sh.window_with(.Float { id: f.id }, "Menu", ui.app.WindowSpec { kind, theme: .Dark, motion: if a.calm { .Reduced } else { .Full } })
+    }
+    if a.floats.any({ f => f.left_us != 0 }) { sh.every("fold", std.time.millis(FOLD_MS), .Fold) }
+    // A click into one of several pictures should show at once who has the keyboard now.
+    let shares = a.view_of(a.front).is_some()
+    if shares && a.bell >= 0 { sh.fd(a.bell, .Picked) }
     // A window that is let go over the tabs should not lie there for long, and a newer version arrives within seconds.
-    let soon = out || a.update.doing is .Loading || a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking || t.face.stage is .Reconnecting }) || a.own_buttons && !a.under && a.has_picture()
+    let soon = out || a.update.doing is .Loading || a.invitation is .Finding || a.tabs.any({ t => t.face.stage is .Reaching || t.face.stage is .Checking || t.face.stage is .Reconnecting }) || a.own_buttons && !a.under && a.has_picture() || a.bell < 0 && shares
     sh.every(if soon { "soon" } else { "tick" }, std.time.millis(if soon { SOON_MS } else { TICK_MS }), .Tick)
     if a.moving || a.coming.is_some() { sh.every("hover", std.time.millis(HOVER_MS), .Hover) }
+    if a.gliding { sh.every("glide", std.time.nanos(frame_ns(a.hz)), .Glide) }
     if !a.shelves.is_empty() { sh.every("beat", std.time.millis(a.beat), .Beat) }
 }
 
@@ -995,6 +1106,10 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     } else if a.access_us == 0 || now > a.access_us + ACCESS_EVERY_US {
         a.access = bd.native.Native.access()
         a.access_us = now
+    }
+    if now > a.hz_us + ACCESS_EVERY_US {
+        a.hz = bd.native.screen().hz
+        a.hz_us = now
     }
     if around.fitted.with({ mut f => std.mem.take(mut f) }) is .Some(done) {
         a.fitting = .None
@@ -1248,6 +1363,8 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native, std.sy
         if slot >= 0 { a.dock_terminal(around, a.shelves[k].tab, a.shelves[k].all[0].number, .Some(slot.to_u64())); break }
     }
     a.make_way(around)
+    a.settle_joined()
+    if a.joining && (a.full || !bd.face.joins(a)) { a.joining = false }
     if a.drag is .Some(d) && !a.tabs.any({ t => t.id == d.tab && t.own.is_none() }) { a.drag = .None }
     a.carry()
     // They belong to the button in the band, and to one visit.
@@ -1261,16 +1378,21 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native, std.sy
     let side: u32 = 0
     // While a connection is lost, this program has something to say over the last picture.
     let over = false
+    // Nobody sees those that have folded up behind one that is large.
+    let panes: Vec<u32> = if a.enlarged() is .Some(tab) { [tab] } else { a.panes() }
     for t in a.tabs {
-        around.seats[t.seat].set_front(t.own.is_some() || t.id == a.front)
+        around.seats[t.seat].see(if t.own.is_some() || t.id == a.front { .Front } else if panes.contains(t.id) { .Beside } else { .Away })
         if t.own.is_none() && t.id == a.front && t.face.stage.has_picture() {
             side = around.seats[t.seat].side
-            over = t.face.stage is .Reconnecting
+            // Next to others only its caption says so.
+            over = t.face.stage is .Reconnecting && panes.is_empty()
         }
     }
-    a.under = bd.native.Native.view_show(0, side, if over || open != 0 && open == a.front { 1 } else { 0 }) != 0
+    a.under = bd.native.Native.view_show(0, side, if over || a.joining || open != 0 && open == a.front { 1 } else { 0 }) != 0
     let (from, to) = bd.face.free_strip(a)
     a.full = bd.native.Native.band(0, bd.face.BAND.to_u32(), from.to_u32(), to.to_u32()) != 0
+    a.glide(bd.link.now_us())
+    a.lay(around)
     for i in 0..a.tabs.len() {
         let .Some(own) = a.tabs[i].own else { continue }
         let win = around.seats[a.tabs[i].seat].side
@@ -1288,6 +1410,35 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native, std.sy
         a.shelves[k].own = .Some(Own { full, ..own })
     }
     if a.raise.take() is .Some(tab) { bd.native.Native.window(a.number(around, tab), bd.native.RAISE) }
+    a.float_menus(around)
+}
+
+/// Says where the pictures of the visits go that are in view together. None: the one in front has all the room.
+priv fn App.lay(mut a: App, around: Around) needs { bd.native.Native } {
+    let all: Vec<bd.native.Pane> = []
+    for p in bd.face.pane_spots(a) {
+        let (id, r) = p
+        let .Some(i) = a.index_of(id) else { continue }
+        all.push(bd.native.Pane { view: around.seats[a.tabs[i].seat].side, x: r.x.to_i32(), y: r.y.to_i32(), w: r.w.to_i32(), h: r.h.to_i32() })
+    }
+    let clear = bd.native.Native.view_lay(0, all)
+    a.clear = [t.id for t in a.tabs if all.any({ p => p.view == around.seats[t.seat].side && clear >> (p.view - 1) & 1 != 0 })]
+    if !all.is_empty() { a.under = a.clear.len() == all.len() }
+}
+
+/// Hears which of them was clicked. The native side has given it the mouse and the keyboard already, so this comes before
+/// anything else that happened since.
+priv fn App.follow_click(mut a: App, around: Around) needs { bd.native.Native } {
+    let side = bd.native.Native.view_picked(0)
+    if side == 0 { return }
+    for id in a.panes() {
+        if a.index_of(id) is .Some(i) && around.seats[a.tabs[i].seat].side == side && id != a.front {
+            a.shut_options()
+            a.cover_up()
+            a.front = id
+            return
+        }
+    }
 }
 
 /// Sees which window is held over the tabs, if any is, and has them make way for it.
@@ -1322,7 +1473,10 @@ pub fn App.peek(mut a: App, now: u64) {
 }
 
 /// The place that the tabs in the band keep free for a visit, and the same for the terminals of visit `tab`.
-pub fn App.free_slot(a: App) -> Option<u64> { if a.coming is .Some(c) && !c.shell { .Some(std.num.min(c.slot, a.docked().len())) } else { .None } }
+pub fn App.free_slot(a: App) -> Option<u64> {
+    if a.land() is .Band { slot } { return .Some(std.num.min(slot, a.band_tabs().len())) }
+    if a.coming is .Some(c) && !c.shell { .Some(std.num.min(c.slot, a.band_tabs().len())) } else { .None }
+}
 
 pub fn App.free_shell_slot(a: App, tab: u32) -> Option<u64> { if a.coming is .Some(c) && c.shell && c.tab == tab { .Some(c.slot) } else { .None } }
 
@@ -1330,7 +1484,7 @@ pub fn App.free_shell_slot(a: App, tab: u32) -> Option<u64> { if a.coming is .So
 pub fn App.home_of(mut a: App, i: u64) -> bd.native.Home {
     // A picture in full screen has no band over it.
     if a.full && a.has_picture() { return bd.native.Home {} }
-    let (at, tabs) = (a.tab_at(i), a.docked().len().to_u32())
+    let (at, tabs) = (a.tab_at(i), a.band_tabs().len().to_u32())
     // It will be in front there, and what the band has for the one in front decides how wide the tabs are. So this looks
     // at the band as it will be.
     let (own, front, coming) = (a.tabs[i].own.take(), a.front, a.coming.take())
@@ -1368,6 +1522,62 @@ pub fn App.windows(a: App) -> Vec<Win> {
     for t in a.tabs { if t.own.is_some() { out.push(.Visit { tab: t.id }) } }
     for s in a.shelves { if s.win() is .Some(win) { out.push(win) } }
     out
+}
+
+/// The window that shows a tab.
+pub fn App.home_win(a: App, tab: u32) -> Win { if a.tabs.any({ t => t.id == tab && t.own.is_some() }) { .Visit { tab } } else { .Main } }
+
+/// The open menu of that window, if it has one of its own.
+pub fn App.float_of(a: App, over: Win, menu: Menu) -> Option<Float> {
+    a.floats.get_cloned(a.floats.find_index({ f => f.over == over && f.menu == menu && f.left_us == 0 })?)
+}
+
+/// Gives each menu that is open a window of its own, and has those leave that were closed.
+priv fn App.float_menus(mut a: App, around: Around) needs { bd.native.Native, std.sys.Clock } {
+    let now = bd.link.now_us()
+    if a.floats.any({ f => !f.shows && f.left_us == 0 && now > f.since_us + AFLOAT_US }) { a.stays_in = true }
+    if a.stays_in { a.floats.clear() }
+    let open = if a.stays_in { [] } else { bd.face.open_menus(a) }
+    for (over, menu) in open {
+        let .Some(size) = a.size_of(over) else { continue }
+        let known = a.floats.find_index { f => f.over == over && f.menu == menu }
+        if known is .Some(k) && a.floats[k].left_us == 0 { continue }
+        let .Some(r) = bd.face.menu_at(a, menu, bd.face.within(menu, size.w, size.h), size.w) else { continue }
+        // The screen with the button on it, or else with the most of the menu.
+        let room = bd.native.Place {}
+        if bd.native.Native.float_room(a.number_of(around, over), (r.x + r.w * 0.5).to_i32(), r.y.to_i32(), mut room) == 0 { continue }
+        let room = ui.Rect.new(room.x.to_f32(), room.y.to_f32(), room.w.to_f32(), room.h.to_f32())
+        // It was on its way out.
+        if known is .Some(k) { a.floats[k].left_us = 0; a.floats[k].room = room; continue }
+        a.floated += 1
+        a.floats.push(Float { id: a.floated, over, menu, room, since_us: now })
+    }
+    for k in 0..a.floats.len() {
+        let f = a.floats[k]
+        if !open.any({ o => o.0 == f.over && o.1 == f.menu }) {
+            if f.left_us == 0 { a.floats[k].left_us = now }
+        } else if a.size_of(f.over) is .Some(size) && bd.face.menu_at(a, f.menu, bd.face.on_screen(f.room), size.w) is .Some(r) {
+            a.floats[k].at = bd.face.float_around(r)
+        }
+        let at = a.floats[k].at
+        let place = bd.native.Place { x: at.x.to_i32(), y: at.y.to_i32(), w: at.w.to_i32(), h: at.h.to_i32() }
+        let there = bd.native.Native.float(f.id, a.number_of(around, f.over), place, if a.floats[k].left_us == 0 { 1 } else { 0 }) != 0
+        if there { a.floats[k].shows = true }
+    }
+    let there = a.windows()
+    a.floats.retain { f => there.contains(f.over) && (f.left_us == 0 || now < f.left_us + LEAVES_US) }
+}
+
+/// How large a window is inside.
+priv fn App.size_of(a: App, win: Win) -> Option<ui.Size> {
+    match win {
+        .Main => .Some(ui.Size.new(a.width, a.height))
+        .Visit { tab } => {
+            let own = a.tabs[a.index_of(tab)?].own?
+            .Some(ui.Size.new(own.width, own.height))
+        }
+        _ => .None
+    }
 }
 
 /// The place in `shelves` of the terminals under the picture of a visit.
@@ -1430,6 +1640,7 @@ pub fn App.typing_on(a: App, win: Win) -> Option<u64> {
             let (i, at) = (a.index_of(tab)?, a.terminal_at(tab, number)?)
             if a.tabs[i].face.stage is .Live && a.shelves[at.0].typing() { .Some(at.0) } else { .None }
         }
+        .Float { .. } => .None
     }
 }
 
@@ -1450,8 +1661,9 @@ priv fn App.tall(a: App, i: u64) -> f32 { if a.tabs[i].own is .Some(own) { own.h
 
 /// What the mouse looks like in a window, outside of the picture.
 pub fn App.pointer(a: App, win: Win) -> ui.PointerCursor {
-    let tab = match win { .Main => a.front, .Visit { tab } => tab, .Shell { .. } => return .Default }
-    if a.shelf_of(tab) is .Some(k) && a.shelves[k].pulls() { .ResizeNS } else { .Default }
+    let tab = match win { .Main => a.front, .Visit { tab } => tab, .Shell { .. } | .Float { .. } => return .Default }
+    if a.shelf_of(tab) is .Some(k) && a.shelves[k].pulls() { return .ResizeNS }
+    if win is .Main && a.held_seam() is .Some(s) { if s.down { .ResizeNS } else { .ResizeEW } } else { .Default }
 }
 
 /// Opens a terminal in a visit that has none, and hides them or shows them again where there are some.
@@ -1732,6 +1944,8 @@ priv fn App.number_of(a: App, around: Around, win: Win) -> u32 {
         .Main => 0
         .Visit { tab } => a.number(around, tab)
         .Shell { tab, number } => if a.terminal_at(tab, number) is .Some(at) { a.shelves[at.0].window } else { 0 }
+        // It has no such number.
+        .Float { .. } => 0
     }
 }
 
@@ -1746,6 +1960,7 @@ priv fn App.is_there(a: App, win: Win) -> bool {
         .Main => true
         .Visit { tab } => a.tabs.any { t => t.id == tab && t.own.is_some() }
         .Shell { tab, number } => if a.terminal_at(tab, number) is .Some(at) { a.shelves[at.0].own.is_some() } else { false }
+        .Float { id } => a.floats.any { f => f.id == id }
     }
 }
 
@@ -1754,7 +1969,8 @@ pub fn App.index_of(a: App, tab: u32) -> Option<u64> { a.tabs.find_index { t => 
 /// Whether the band shows the button for the options of this visit.
 priv fn App.may_choose(a: App, tab: u32) -> bool {
     let .Some(i) = a.index_of(tab) else { return false }
-    let seen = if a.tabs[i].own is .Some(own) { !own.full } else { a.front == tab && !a.full }
+    // Full screen has no band, but those that share a view have buttons of their own there too.
+    let seen = if a.tabs[i].own is .Some(own) { !own.full } else { a.front == tab && (!a.full || a.panes().contains(tab)) }
     seen && a.tabs[i].face.stage is .Live
 }
 
@@ -1767,41 +1983,96 @@ pub fn App.bring(mut a: App, tab: u32) {
     if a.tabs.any({ t => t.id == tab && t.own.is_some() }) { a.raise = .Some(tab) } else { a.front = tab }
 }
 
-/// Puts a tab in the `slot`th place of those in the band.
+/// Puts a tab in the `slot`th place of those in the band, with all the visits that share it.
 pub fn App.move_tab(mut a: App, tab: u32, slot: u64) {
-    let .Some(i) = a.index_of(tab) else { return }
-    let .Some(t) = a.tabs.try_remove(i) else { return }
-    let left = a.docked()
-    // Behind the last one of the band is behind all of them.
-    let at = if slot < left.len() { a.index_of(left[slot]) ?? a.tabs.len() } else { a.tabs.len() }
-    a.tabs.insert(at, move t) catch { _ => {} }
+    let all = a.sharing_tab(tab)
+    let left = [id for id in a.band_tabs() if !all.contains(id)]
+    for id in all {
+        let .Some(i) = a.index_of(id) else { continue }
+        let .Some(t) = a.tabs.try_remove(i) else { continue }
+        // Behind the last one of the band is behind all of them.
+        let at = if slot < left.len() { a.index_of(left[slot]) ?? a.tabs.len() } else { a.tabs.len() }
+        a.tabs.insert(at, move t) catch { _ => {} }
+    }
 }
 
-/// The mouse pulls a tab along the band, or out of it. Answers whether it was let go out there.
-pub fn App.pull(mut a: App, tab: u32, ev: ui.DragEvent) -> bool {
+/// What becomes of the visit that hangs from the mouse.
+pub fn App.land(a: App) -> Land { if a.drag is .Some(d) { d.land } else { .Nowhere } }
+
+/// The mouse pulls a tab along the band, or out of it, or a `pane` out of its place in the view. Answers whether it was
+/// let go where it gets a window of its own.
+pub fn App.pull(mut a: App, tab: u32, ev: ui.DragEvent, pane: bool = false) -> bool {
     if ev.kind is .Start {
         // Whoever pulls does not click any more.
         a.cover_up()
-        a.front = tab
-        a.drag = .Some(Drag { tab, left: 0.0, hold_x: ev.start_x - ev.rect.x, hold_y: ev.start_y - ev.rect.y })
+        let before = a.front
+        a.front = if pane { tab } else { a.held(tab) }
+        let all = a.panes()
+        let under = if !pane { a.beneath(tab, before) } else if all.find_index({ id => id == tab }) is .Some(k) { next_front(all, k) } else { 0 }
+        // It hangs from the mouse as a tab, and that is not as wide as a caption.
+        let hold = ev.start_x - ev.rect.x
+        a.drag = .Some(Drag { tab, left: 0.0, hold_x: if pane { std.num.min(hold, HOLD_MOST) } else { hold }, hold_y: ev.start_y - ev.rect.y, pane, under, x: ev.x, y: ev.y })
         return false
     }
     let .Some(d) = a.drag else { return false }
     if d.tab != tab { return false }
     if ev.kind is .Move {
+        // That is how the toolkit says that the mouse has left the window, and not where it is.
+        if ev.x == -1.0 && ev.y == -1.0 { return false }
         if !d.moved && std.f32.abs(ev.dx) < SHAKE && std.f32.abs(ev.dy) < SHAKE { return false }
+        d.moved = true
+        d.x = ev.x
+        d.y = ev.y
         let (from, step) = bd.face.tab_steps(a)
-        let last = (a.docked().len() - 1).to_f32() * step
-        let left = std.f32.clamp(ev.x - d.hold_x - from, 0.0, last)
+        let n = a.band_tabs().len()
         // At the edge it does not go back and forth.
         let far = if d.away { 0.0 } else { AWAY }
-        let away = ev.y < -far || ev.y > bd.face.BAND + far || ev.x < -far || ev.x > a.width + far
-        a.drag = .Some(Drag { left, moved: true, away, ..d })
-        if !away { a.move_tab(tab, std.f32.floor(left / step + 0.5).to_u64()) }
+        let out = ev.x < -far || ev.x > a.width + far || ev.y < -far
+        if pane {
+            d.away = true
+            // The visit in front has the window now, so this one can go.
+            if d.under != 0 { d.apart = true; a.front = d.under }
+        } else {
+            d.left = std.f32.clamp(ev.x - d.hold_x - from, 0.0, (n - 1).to_f32() * step)
+            // A window has only one visit, so a tab that several share stays in the band.
+            d.away = a.sharing_tab(tab).len() == 1 && (out || ev.y > bd.face.BAND + far)
+        }
+        let inside = !out && ev.y <= a.height && (a.full || ev.y > bd.face.BAND)
+        let land: Land = .Nowhere
+        if d.away && inside && d.under != 0 {
+            d.apart = true
+            a.front = d.under
+            land = a.landing(d, ev.x, ev.y)
+        } else if pane && !out && !a.full && ev.y <= bd.face.BAND {
+            land = .Band { slot: std.f32.floor(std.f32.clamp((ev.x - from) / step, 0.0, n.to_f32())).to_u64() }
+        }
+        d.land = land
+        a.drag = .Some(d)
+        if !d.away { a.move_tab(tab, std.f32.floor(d.left / step + 0.5).to_u64()) }
         return false
     }
     a.drag = .None
-    d.away && ev.kind is .End
+    let land: Land = if ev.kind is .End { d.land } else { .Stays }
+    match land {
+        .Beside { tab: beside, side } => {
+            a.put_beside(tab, beside, side)
+            a.landed = .Some(Landed { tab, x: d.x, y: d.y })
+        }
+        .Band { slot } => {
+            a.part(tab)
+            a.move_tab(tab, slot)
+            a.front = tab
+        }
+        .Stays => if d.apart {
+            a.front = tab
+            if d.pane && ev.kind is .End { a.landed = .Some(Landed { tab, x: d.x, y: d.y }) }
+        }
+        .Nowhere => {
+            if d.away { return true }
+            if d.apart { a.front = tab }
+        }
+    }
+    false
 }
 
 /// Where a tab is in the band. Nowhere without a band.
@@ -1809,14 +2080,25 @@ pub fn App.tab_at(a: App, i: u64) -> bd.native.TabAt {
     let id = a.tabs[i].id
     let live: u32 = if a.tabs[i].face.stage is .Live { 1 } else { 0 }
     let minutes: i32 = if a.tabs[i].minutes is .Some(n) { std.num.min(n, 1_000_000).to_i32() } else { -1 }
-    let .Some(slot) = a.docked().find_index({ t => t == id }) else { return bd.native.TabAt { live, minutes } }
+    let .Some(slot) = a.band_tabs().find_index({ t => t == a.sharing_tab(id)[0] }) else { return bd.native.TabAt { live, minutes } }
     if a.full { return bd.native.TabAt { live, minutes } }
     let (from, step) = bd.face.tab_steps(a)
+    // In a view it goes to its caption there.
+    if a.landed is .Some(l) && l.tab == id && a.shown_plan() is .Some(p) {
+        let room = a.split_room()
+        for q in p.places(ui.Rect.new(0.0, 0.0, room.w, room.h)) {
+            if q.0 == id { return bd.native.TabAt { x: q.1.x.to_i32(), y: (bd.face.BAND + q.1.y).to_i32(), w: (step - bd.face.TAB_GAP).to_i32(), live, minutes } }
+        }
+    }
     let at = bd.native.TabAt { x: (from + slot.to_f32() * step).to_i32(), y: bd.face.TAB_TOP.to_i32(), w: (step - bd.face.TAB_GAP).to_i32(), live, minutes }
     if a.drag is .Some(d) && d.tab == id {
         at.hold_x = d.hold_x.to_i32()
         at.hold_y = d.hold_y.to_i32()
         if d.moved { at.x = (from + d.left).to_i32() }
+        if d.pane {
+            at.x = (d.x - d.hold_x).to_i32()
+            at.y = (d.y - d.hold_y).to_i32()
+        }
     }
     at
 }
@@ -1867,10 +2149,21 @@ pub fn App.attach(mut a: App, tab: u32, slot: Option<u64>) {
     if slot is .Some(at) { a.move_tab(tab, at) }
 }
 
-/// Brings up another tab, because this one leaves the band.
+/// Brings up another tab, because this one leaves the band: one that it shared the view with, if it did.
 pub fn App.leave_band(mut a: App, tab: u32) {
-    let ids = a.docked()
-    if ids.find_index({ id => id == tab }) is .Some(k) { a.front = next_front(ids, k) }
+    let panes = a.panes()
+    if panes.len() > 1 && panes.find_index({ id => id == tab }) is .Some(k) { a.front = next_front(panes, k); return }
+    let ids = a.band_tabs()
+    if ids.find_index({ id => id == tab }) is .Some(k) { a.front = a.held(next_front(ids, k)) }
+}
+
+/// Someone uses a button of a visit that is next to others, so it gets the mouse and the keyboard. Answers whether it did not
+/// have them.
+pub fn App.take_up(mut a: App, tab: u32) -> bool {
+    if a.front == tab || !a.panes().contains(tab) { return false }
+    a.shut_options()
+    a.bring(tab)
+    true
 }
 
 /// Opens a menu of a visit in place of the other one, or closes it.
@@ -2025,6 +2318,7 @@ priv fn Spot.is_called(s: Spot, text: str) -> bool {
 }
 
 pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { bd.native.System } {
+    a.follow_click(around)
     let from = a.page
     let before = a.prompts()
     match move m {
@@ -2051,6 +2345,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             .Shell { tab, number } => {
                 if a.terminal_at(tab, number) is .Some(at) && a.shelves[at.0].own is .Some(own) { a.shelves[at.0].own = .Some(Own { width: w, height: h, ..own }) }
             }
+            .Float { .. } => {}
         }
         .Copy { item } => {
             let value = match item {
@@ -2114,7 +2409,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Monitors { who, at, keys } => {
             a.toggle_monitors(who, at, keys)
             // The mouse needs no help to find the switches.
-            if keys { cmds.focus(bd.face.monitors_focus(a, who)) }
+            if keys { a.refocus.push((.Main, bd.face.monitors_focus(a, who))) }
         }
         .Focus(id) => cmds.focus(id)
         .Dismiss { session } => desk.dismiss(session)
@@ -2193,10 +2488,10 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Edit { line, change } => a.edit(line, move change)
         .EditMenu(e) => a.open_editing(e)
         .EditWith(what) => {
-            if a.editing is .Some(e) { cmds.focus(e.id) }
+            if a.editing is .Some(e) { a.refocus.push((a.home_win(e.line.tab()), e.id)) }
             a.edit_with(what)
         }
-        .ShutEditMenu => { if a.editing.take() is .Some(e) { cmds.focus(e.id) } }
+        .ShutEditMenu => { if a.editing.take() is .Some(e) { a.refocus.push((a.home_win(e.line.tab()), e.id)) } }
         .Visit { spot } => {
             a.gone_us = bd.link.now_us()
             a.visit(around, spot)
@@ -2241,11 +2536,12 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             let id = bd.face.prompt_id(a, win)
             if !id.is_none() { cmds.focus(id) }
         }
-        .Pull { tab, ev } => {
-            if a.pull(tab, ev) { a.detach(around, tab, true) }
+        .Pull { tab, ev, pane } => {
+            let (land, front) = (a.land(), a.front)
+            if a.pull(tab, ev, pane) { a.detach(around, tab, true) }
             if a.drag.is_some() { a.carry() } else { let _ = a.float(tab, bd.native.TAB_HOME) }
-            // Nothing but the band follows the mouse.
-            if ev.kind is .Move { return }
+            // Nothing but the band follows the mouse, unless the others in view have to make way.
+            if ev.kind is .Move && land == a.land() && front == a.front { return }
         }
         .Detach { tab } => a.detach(around, tab, false)
         .Attach { tab } => a.take_in(around, tab, .None)
@@ -2253,6 +2549,13 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Hover => {
             a.make_way(around)
             a.split(around)
+            return
+        }
+        // `follow_click` has seen to it.
+        .Picked => {}
+        .Glide => {
+            a.glide(bd.link.now_us())
+            a.lay(around)
             return
         }
         .Close { tab } => a.close_tab(around, tab)
@@ -2264,13 +2567,30 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             a.shut_options()
             bd.native.Native.window(a.number_of(around, win), what)
         }
+        .Joining => {
+            a.shut_options()
+            a.joining = !a.joining && bd.face.joins(a)
+        }
+        .Join { split } => {
+            a.joining = false
+            if split is .Some(how) { a.join(how) } else { a.unjoin() }
+        }
+        .Part { tab } => a.part(tab)
+        .Enlarge { tab } => {
+            a.joining = false
+            a.enlarge(tab)
+        }
         .Quit => cmds.quit()
-        .Options { tab, sheet } => a.toggle_options(around, tab, sheet)
+        .Options { tab, sheet } => {
+            let _ = a.take_up(tab)
+            a.toggle_options(around, tab, sheet)
+        }
         .Unfold { sheet } => { if a.options.take() is .Some(d) { a.options = .Some(Drawer { tab: d.tab, sheet, now: d.now.clone() }) } }
         .Pick { what, value } => a.pick(around, what, value)
         .Act { what } => a.act(around, what)
         .TypeThere => a.type_there(around)
-        .Terminal { tab } => a.toggle_terminal(around, tab)
+        // Those of one that was not in front come up with it.
+        .Terminal { tab } => { if !(a.take_up(tab) && a.shown_shelf(tab).is_some()) { a.toggle_terminal(around, tab) } }
         .NewTerminal { tab } => {
             a.new_terminal(around, tab)
             a.back_to_terminal(tab)
@@ -2319,6 +2639,18 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             if a.shelf_of(tab) is .Some(k) { a.shelves[k].edge = on && a.shelves[k].shown }
             return
         }
+        .OnSeam { at, on } => {
+            // The one it goes to may have said so already.
+            if on { a.seam = .Some(at) } else if a.seam == .Some(at) { a.seam = .None }
+            return
+        }
+        .PullSeam { at, ev } => {
+            a.pull_seam(at, ev)
+            a.glide(bd.link.now_us())
+            a.lay(around)
+            return
+        }
+        .EvenSeam { at } => a.even_seam(at)
         .PullTerminal { tab, ev } => {
             if a.shown_shelf(tab) is .Some(k) && a.index_of(tab) is .Some(i) { a.shelves[k].pull(ev, a.inside(i).h) }
             a.split(around)
@@ -2345,6 +2677,16 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         }
         .Beat => {
             a.attend(around)
+            return
+        }
+        .Afloat => {
+            a.float_menus(around)
+            // Opened with the keyboard, it has the keyboard.
+            if a.picking is .Some(p) && p.keys && a.float_of(.Main, .Monitors).is_some() { cmds.focus(bd.face.monitors_focus(a, p.who)) }
+            return
+        }
+        .Fold => {
+            a.float_menus(around)
             return
         }
     }
@@ -2437,7 +2779,7 @@ priv fn App.again(mut a: App, around: Around, i: u64) {
 }
 
 /// Goes to the visit to `s`. One computer never has two of them.
-pub fn App.visit(mut a: App, around: Around, s: Spot) {
+pub fn App.visit(mut a: App, around: Around, s: Spot) needs { bd.native.Native } {
     a.trouble = ""
     if a.visit_to(s) is .Some(i) {
         a.bring(a.tabs[i].id)
@@ -2484,7 +2826,7 @@ priv fn App.call(mut a: App, now: u64) needs { std.sys.Net, bd.native.Native } {
 }
 
 /// Starts a visit in a new tab.
-pub fn App.open(mut a: App, around: Around, o: bd.viewer.Order, name: str, os: u8) {
+pub fn App.open(mut a: App, around: Around, o: bd.viewer.Order, name: str, os: u8) needs { bd.native.Native } {
     a.trouble = ""
     // A seat whose visit has ended is free, but its tab may still be there to say so. Those go last.
     let at: Option<u64> = .None
@@ -2502,6 +2844,7 @@ pub fn App.open(mut a: App, around: Around, o: bd.viewer.Order, name: str, os: u
     let order = o.clone()
     order.server = a.server.clone()
     order.server_key = a.server_key.clone()
+    order.screen = .Some(bd.native.screen())
     around.seats[free].begin(order)
     let _ = around.jobs.try_send(free)
     a.serial += 1
