@@ -118,6 +118,8 @@ typedef struct {
     uint32_t live;            // the rest is as in BdTabAt
     int32_t minutes;
     uint32_t shell;
+    int32_t left;             // all that is from there on and so wide. 0: as wide as the window
+    uint32_t wide;
 } BdHome;
 
 // How much sound from the other side waits to be played, 0 while nothing plays, and how often it has run out so far.
@@ -297,6 +299,7 @@ typedef struct {
     // pulls at the window, so until that is over the views find their places by themselves.
     float left, top, right, foot;
     float room; // how high the room of all of them is, and the window can take no more than that away from them
+    uint32_t square; // its terminals lie right under it, so its lower corners are not round
 } BdPane;
 
 // Viewer. Each view draws one remote screen inside a window of the program, below the band at its top.

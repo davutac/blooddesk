@@ -878,7 +878,7 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
                 let _ = r.send(mut a, win, .Focus(id), { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) })
             }
             for win in std.mem.take(mut a.wants) {
-                if r.is_open(win) {
+                if r.is_open(win) && !a.can_focus(win) { a.wants.push(win) } else if r.is_open(win) {
                     let _ = r.send(mut a, win, .FocusPrompt { win }, { mut s, move m, mut cmds => on(mut s, desk, around, start.home, move m, mut cmds) })
                 } else if a.is_there(win) { a.wants.push(win) }
             }
@@ -1421,19 +1421,17 @@ priv fn App.lay(mut a: App, around: Around) needs { bd.native.Native } {
         let (id, r) = p
         let t = if ties.find_index({ t => t.0 == id }) is .Some(k) { ties[k].1 } else { bd.face.Ties {} }
         let .Some(i) = a.index_of(id) else { continue }
-        all.push(bd.native.Pane { view: around.seats[a.tabs[i].seat].side, x: r.x.to_i32(), y: r.y.to_i32(), w: r.w.to_i32(), h: r.h.to_i32(), left: t.left, top: t.top, right: t.right, foot: t.foot, room: t.room })
+        let square: u32 = if a.seen_shelf(id).is_some() { 1 } else { 0 }
+        all.push(bd.native.Pane { view: around.seats[a.tabs[i].seat].side, x: r.x.to_i32(), y: r.y.to_i32(), w: r.w.to_i32(), h: r.h.to_i32(), left: t.left, top: t.top, right: t.right, foot: t.foot, room: t.room, square })
     }
     let clear = bd.native.Native.view_lay(0, a.width, a.height, all)
     a.clear = [t.id for t in a.tabs if all.any({ p => p.view == around.seats[t.seat].side && clear >> (p.view - 1) & 1 != 0 })]
     if !all.is_empty() { a.under = a.clear.len() == all.len() }
 }
 
-/// The terminals have come up, gone down or changed their height, and what is over them has to follow.
-priv fn App.follow_terminal(mut a: App, around: Around) needs { bd.native.Native, std.sys.Clock } {
-    if a.split_room() == a.glided { return }
-    a.glide(bd.link.now_us())
-    a.lay(around)
-}
+/// Terminals have come up, gone down or changed their height, and the pictures over them have to follow. One that is alone has
+/// heard of that already.
+priv fn App.follow_terminal(mut a: App, around: Around) needs { bd.native.Native } { if !a.panes().is_empty() { a.lay(around) } }
 
 /// Hears which of them was clicked. The native side has given it the mouse and the keyboard already, so this comes before
 /// anything else that happened since.
@@ -1471,13 +1469,13 @@ priv fn App.make_way(mut a: App, around: Around) needs { bd.native.Native, std.s
 pub fn App.peek(mut a: App, now: u64) {
     let tab: u32 = if a.coming is .Some(c) && c.shell { c.tab } else { 0 }
     if a.index_of(tab) is .Some(i) && a.shelf_of(tab).is_none() {
-        // There is nothing on it, so it goes once it has left.
+        // There is nothing on it, so it goes once it has left. What is let go there has all the room then.
         a.shelves.push(bd.terminal.Shelf { done: true, ..bd.terminal.Shelf.below(tab, bd.terminal.first_high(a.inside(i).h)) })
     }
     for k in 0..a.shelves.len() {
         let on = a.shelves[k].tab == tab
         if a.shelves[k].own.is_some() || a.shelves[k].shown || !(on || a.shelves[k].peeks) { continue }
-        if !on { a.shelves[k].sink(a.calm, now) } else if a.index_of(tab) is .Some(i) { a.shelves[k].peek(a.inside(i).h, a.calm, now) }
+        if !on { a.shelves[k].sink(a.calm, now) } else if a.index_of(tab) is .Some(i) { a.shelves[k].peek(a.nook(i).h, a.calm, now) }
     }
 }
 
@@ -1510,15 +1508,16 @@ pub fn App.home_of(mut a: App, i: u64) -> bd.native.Home {
 
 /// The same for a terminal of tab `i`, in window `home`. Without a strip that is where one would come up.
 pub fn App.shell_home(a: App, i: u64, home: u32) -> bd.native.Home {
-    let (tab, room) = (a.tabs[i].id, a.inside(i))
-    if a.tabs[i].own.is_none() && a.front != tab { return bd.native.Home { home } }
+    let (tab, room) = (a.tabs[i].id, a.nook(i))
+    // In a low card the strip would lie over the next one.
+    if !a.in_view(i) || room.h < bd.terminal.HEAD { return bd.native.Home { home } }
     let shown = a.shown_shelf(tab)
-    let top = a.tall(i) - (if shown is .Some(d) { a.shelves[d].seen(room.h) } else { bd.terminal.HEAD })
+    let top = room.y + room.h - (if shown is .Some(d) { a.shelves[d].seen(room.h) } else { bd.terminal.HEAD })
     let n = if a.shelf_of(tab) is .Some(k) && !a.shelves[k].done { a.shelves[k].all.len() } else { 0 }
-    let w = bd.face.shelf_tab_w(n + 1, room.w)
+    let (w, gap) = (bd.face.shelf_tab_w(n + 1, room.w), bd.face.shelf_gap(n + 1, room.w))
     bd.native.Home {
-        home, top: top.to_u32(), high: bd.terminal.HEAD.to_u32(), x: bd.face.SHELF_PAD.to_i32(), y: (top + bd.terminal.GRIP - SHELL_ABOVE).to_i32()
-        w: w.to_i32(), step: (w + bd.face.TAB_GAP).to_i32(), tabs: n.to_u32(), shell: 1
+        home, top: top.to_u32(), high: bd.terminal.HEAD.to_u32(), x: (room.x + bd.face.SHELF_PAD).to_i32(), y: (top + bd.terminal.GRIP - SHELL_ABOVE).to_i32()
+        left: room.x.to_i32(), wide: room.w.to_u32(), w: w.to_i32(), step: (w + gap).to_i32(), tabs: n.to_u32(), shell: 1
         rise: if shown.is_none() { bd.terminal.HEAD.to_u32() } else { 0 }
         // One may be on its way up or down.
         there: if shown.is_none() && a.seen_shelf(tab) is .Some(k) { a.shelves[k].seen(room.h).to_u32() } else { 0 }
@@ -1658,48 +1657,99 @@ pub fn App.caret(a: App, win: Win) -> Option<ui.Rect> {
     let k = a.typing_on(win)?
     let s: view bd.terminal.Shelf = a.shelves[k]
     let at = s.all[s.front].caret()
-    let top = if win is .Shell { .. } { bd.face.BAND } else {
-        let i = a.index_of(s.tab)?
-        a.tall(i) - s.seen(a.inside(i).h) + bd.terminal.HEAD
+    let (left, top): (f32, f32) = if win is .Shell { .. } { (0.0, bd.face.BAND) } else {
+        let card = bd.face.drawn_nook(a, s.tab)
+        let r = card ?? a.nook(a.index_of(s.tab)?)
+        let (x, y) = (r.x + at.x, r.y + r.h - s.seen(r.h) + bd.terminal.HEAD + at.y)
+        if card.is_some() {
+            // It may be on the way to another place, or smaller than what the shell was told. What is being composed must not lie
+            // over the next one.
+            return .Some(ui.Rect.new(std.num.max(std.num.min(x, r.x + r.w - at.w), r.x), std.num.max(std.num.min(y, r.y + r.h - at.h), r.y), at.w, at.h))
+        }
+        (x - at.x, y - at.y)
     }
-    .Some(ui.Rect.new(at.x, top + at.y, at.w, at.h))
+    .Some(ui.Rect.new(left + at.x, top + at.y, at.w, at.h))
 }
 
-/// How high the window with tab `i` is inside.
-priv fn App.tall(a: App, i: u64) -> f32 { if a.tabs[i].own is .Some(own) { own.height } else { a.height } }
+/// Whether the cursor can go already where a window wants it. The toolkit forgets about it if nothing of that is to be seen yet,
+/// and in a card a terminal is cut off until it has come up. A card that unfolds is not there at all at first.
+pub fn App.can_focus(a: App, win: Win) -> bool {
+    if !(win is .Main) { return true }
+    let (.Some(k), .Some(r)) = (a.typing_on(win), bd.face.drawn_nook(a, a.front)) else { return true }
+    bd.face.is_unfolded(a, a.front) && a.shelves[k].seen(r.h) > bd.terminal.HEAD
+}
+
+/// Which terminal a key is for that the pane of terminal `j` on shelf `k` heard, as shelf and place there. That pane may still
+/// have the cursor while another one is on its way up, which the person has in mind by then.
+priv fn App.meant(a: App, k: u64, j: u64) -> Option<(u64, u64)> {
+    let win = a.win_of(k)
+    if a.typing_on(win) is .Some(to) { return .Some((to, a.shelves[to].front)) }
+    if win is .Main && a.shelves[k].tab != a.front { .None } else { .Some((k, j)) }
+}
 
 /// What the mouse looks like in a window, outside of the picture.
 pub fn App.pointer(a: App, win: Win) -> ui.PointerCursor {
     let tab = match win { .Main => a.front, .Visit { tab } => tab, .Shell { .. } | .Float { .. } => return .Default }
-    if a.shelf_of(tab) is .Some(k) && a.shelves[k].pulls() { return .ResizeNS }
+    let near: Vec<u32> = if win is .Main { a.panes() } else { [] }
+    if a.shelves.any({ s => s.own.is_none() && (s.tab == tab || near.contains(s.tab)) && s.pulls() }) { return .ResizeNS }
     if win is .Main && a.held_seam() is .Some(s) { if s.down { .ResizeNS } else { .ResizeEW } } else { .Default }
 }
 
-/// Opens a terminal in a visit that has none, and hides them or shows them again where there are some.
-priv fn App.toggle_terminal(mut a: App, around: Around, tab: u32) needs { bd.native.Native, std.sys.Clock } {
+/// Opens a terminal in a visit that has none, and hides them or shows them again where there are some. In a view with others it
+/// has all the room for as long as they are there.
+pub fn App.toggle_terminal(mut a: App, around: Around, tab: u32) needs { bd.native.Native, std.sys.Clock } {
     a.shut_options()
     let there = a.shelf_of(tab)
-    let .Some(k) = there else {
+    let k = there ?? 0
+    if there.is_none() || a.shelves[k].done {
         a.new_terminal(around, tab)
         return
     }
-    if a.shelves[k].done {
-        a.new_terminal(around, tab)
-        return
-    }
-    let (shown, front, now) = (!a.shelves[k].shown, a.shelves[k].front, bd.link.now_us())
-    if shown { a.shelves[k].rise(a.calm, now) } else { a.shelves[k].sink(a.calm, now) }
-    a.serve(around, k, front, a.shelves[k].all[front].focus(shown, now), true)
+    if a.shelves[k].shown { a.hide_terminals(around, tab); return }
+    let (front, now) = (a.shelves[k].front, bd.link.now_us())
+    a.lend_room(tab)
+    a.shelves[k].rise(a.calm, now)
+    a.serve(around, k, front, a.shelves[k].all[front].focus(true, now), true)
 }
 
-/// Opens another one and brings it to the front.
-priv fn App.new_terminal(mut a: App, around: Around, tab: u32) needs { bd.native.Native, std.sys.Clock } {
+/// Gives a visit all the room of its view, or has it shrink back to its place, where there is little for its terminals: those go
+/// then.
+pub fn App.grow_or_shrink(mut a: App, around: Around, tab: u32) needs { bd.native.Native, std.sys.Clock } {
+    let large = a.enlarged() == .Some(tab)
+    a.enlarge(tab)
+    if large { a.hide_terminals(around, tab) }
+}
+
+/// Hides those under the picture of a visit, if they are there to see. What runs in them goes on.
+priv fn App.hide_terminals(mut a: App, around: Around, tab: u32) needs { bd.native.Native, std.sys.Clock } {
+    let .Some(k) = a.shown_shelf(tab) else { return }
+    let (front, now) = (a.shelves[k].front, bd.link.now_us())
+    a.return_room(tab)
+    a.shelves[k].sink(a.calm, now)
+    if front < a.shelves[k].all.len() { a.serve(around, k, front, a.shelves[k].all[front].focus(false, now), true) }
+}
+
+/// Whether this visit can have a terminal more at the moment.
+priv fn App.may_open(a: App, tab: u32) -> bool {
+    let .Some(i) = a.index_of(tab) else { return false }
+    a.tabs[i].face.stage is .Live && a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL != 0 && a.has_room(tab)
+}
+
+/// Brings a visit to the front, and its window too, for a terminal that is about to come up there. In a view with others it gets
+/// all the room, also if there are some already: in a low card nobody would see the new one. This comes before anything looks at
+/// how much there is.
+priv fn App.make_room(mut a: App, tab: u32) {
+    a.come_to(tab)
+    a.lend_room(tab)
+}
+
+/// Opens another one and brings it to the front. Whoever asked for it may be in the window of another one.
+pub fn App.new_terminal(mut a: App, around: Around, tab: u32) needs { bd.native.Native, std.sys.Clock } {
     let .Some(i) = a.index_of(tab) else { return }
-    if !(a.tabs[i].face.stage is .Live) || a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL == 0 { return }
-    if !a.has_room(tab) { return }
-    let (k, all) = (a.make_shelf(i), a.inside(i))
-    let size = ui.Size.new(all.w, a.shelves[k].high(all.h) - bd.terminal.HEAD)
-    let t = bd.terminal.Terminal.new(0, size, a.cell ?? ui.terminal.CellMetrics.default_mono())
+    if !a.may_open(tab) { return }
+    a.make_room(tab)
+    let (k, all) = (a.make_shelf(i), a.nook(i))
+    let t = bd.terminal.Terminal.new(0, a.shelves[k].first_pane(ui.Size.new(all.w, all.h)), a.cell ?? ui.terminal.CellMetrics.default_mono())
     let (cols, rows) = t.grid()
     t.number = around.seats[a.tabs[i].seat].open_terminal(cols, rows)
     let others: Vec<u64> = []
@@ -1707,8 +1757,6 @@ priv fn App.new_terminal(mut a: App, around: Around, tab: u32) needs { bd.native
     a.shelves[k].add(move t, others)
     a.shelves[k].rise(a.calm, bd.link.now_us())
     a.pick_terminal(around, k, a.shelves[k].all.len() - 1)
-    // Whoever asked for it may be in the window of another one.
-    a.come_to(tab)
 }
 
 /// The place of the shelf under the picture of tab `i`, ready for another terminal.
@@ -1723,7 +1771,7 @@ priv fn App.make_shelf(mut a: App, i: u64) -> u64 {
         }
         return k
     }
-    a.shelves.push(bd.terminal.Shelf.below(tab, bd.terminal.first_high(a.inside(i).h)))
+    a.shelves.push(bd.terminal.Shelf.below(tab, bd.terminal.first_high(a.nook(i).h)))
     a.shelves.len() - 1
 }
 
@@ -1740,14 +1788,15 @@ const SHELL_ABOVE: f32 = (bd.face.TAB_H - bd.face.SHELF_TAB_H) / 2.0
 /// the mouse is a little higher, and comes out of there from the middle.
 priv fn App.shell_tab_at(a: App, around: Around, i: u64, k: u64, slot: u64) -> bd.native.TabAt {
     let s: view bd.terminal.Shelf = a.shelves[k]
-    let room = a.inside(i)
-    let step = if s.hand is .Some(h) { h.step } else { bd.face.shelf_tab_w(s.all.len(), room.w) + bd.face.TAB_GAP }
+    let room = a.nook(i)
+    let gap = bd.face.shelf_gap(s.all.len(), room.w)
+    let step = if s.hand is .Some(h) { h.step } else { bd.face.shelf_tab_w(s.all.len(), room.w) + gap }
     let at = bd.native.TabAt {
-        x: (bd.face.SHELF_PAD + slot.to_f32() * step).to_i32(), y: (a.tall(i) - s.high(room.h) + bd.terminal.GRIP - SHELL_ABOVE).to_i32()
-        w: (step - bd.face.TAB_GAP).to_i32(), window: a.number(around, s.tab), shell: 1
+        x: (room.x + bd.face.SHELF_PAD + slot.to_f32() * step).to_i32(), y: (room.y + room.h - s.high(room.h) + bd.terminal.GRIP - SHELL_ABOVE).to_i32()
+        w: (step - gap).to_i32(), window: a.number(around, s.tab), shell: 1
     }
     if s.hand is .Some(h) {
-        at.x = (bd.face.SHELF_PAD + h.left).to_i32()
+        at.x = (room.x + bd.face.SHELF_PAD + h.left).to_i32()
         at.hold_x = h.hold.to_i32()
         at.hold_y = (h.hold_y + SHELL_ABOVE).to_i32()
     }
@@ -1785,6 +1834,7 @@ priv fn App.detach_terminal(mut a: App, around: Around, k: u64, j: u64, at: bd.n
     if a.shelves[k].all.is_empty() {
         a.shelves[k].done = true
         a.shelves[k].sink(a.calm, now)
+        a.return_room(a.shelves[k].tab)
     } else if front { a.pick_terminal(around, k, a.shelves[k].front) }
     bd.native.Native.window_new(window, 1)
 }
@@ -1793,6 +1843,7 @@ priv fn App.detach_terminal(mut a: App, around: Around, k: u64, j: u64, at: bd.n
 priv fn App.dock_terminal(mut a: App, around: Around, tab: u32, number: u32, place: Option<u64>) needs { bd.native.Native, std.sys.Clock } {
     let (.Some((from, j)), .Some(i)) = (a.terminal_at(tab, number), a.index_of(tab)) else { return }
     if a.shelves[from].own.is_none() { return }
+    a.make_room(tab)
     let (k, now, window) = (a.make_shelf(i), bd.link.now_us(), a.shelves[from].window)
     let .Some(t) = a.shelves[from].take(j) else { return }
     a.shelves[from].done = true
@@ -1803,7 +1854,6 @@ priv fn App.dock_terminal(mut a: App, around: Around, tab: u32, number: u32, pla
     a.shelves[k].rise(a.calm, now)
     a.pick_terminal(around, k, slot)
     if a.options is .Some(d) && d.tab == tab { a.shut_options() }
-    a.come_to(tab)
     let _ = bd.native.Native.tab(bd.native.TAB_HOME, a.shell_tab_at(around, i, k, slot), name)
     bd.native.Native.window_fold(window)
     a.back_to(a.win_of(k))
@@ -1818,7 +1868,7 @@ priv fn App.pick_terminal(mut a: App, around: Around, k: u64, j: u64) needs { bd
 }
 
 /// Ends the shell of terminal `j` too.
-priv fn App.end_terminal(mut a: App, around: Around, k: u64, j: u64) needs { bd.native.Native, std.sys.Clock } {
+pub fn App.end_terminal(mut a: App, around: Around, k: u64, j: u64) needs { bd.native.Native, std.sys.Clock } {
     if a.index_of(a.shelves[k].tab) is .Some(i) { around.seats[a.tabs[i].seat].terminal(a.shelves[k].all[j].number) { mut p => p.stop() } }
     a.drop_terminal(around, k, j)
 }
@@ -1831,6 +1881,7 @@ priv fn App.drop_terminal(mut a: App, around: Around, k: u64, j: u64) needs { bd
         // A window the system closes in its own way.
         a.shelves[k].sink(a.calm || a.shelves[k].own.is_some(), now)
         let _ = a.shelves[k].all[0].focus(false, now)
+        if a.shelves[k].own.is_none() { a.return_room(a.shelves[k].tab) }
         return
     }
     if a.shelves[k].drop(j) { a.pick_terminal(around, k, a.shelves[k].front) }
@@ -1902,7 +1953,7 @@ priv fn App.serve(mut a: App, around: Around, k: u64, j: u64, move wishes: Vec<u
 
 /// Tells the native side how much room the terminals take under the pictures and which of the two has the keyboard,
 /// and the terminals how large they are.
-priv fn App.split(mut a: App, around: Around) needs { bd.native.Native, std.sys.Clock } {
+pub fn App.split(mut a: App, around: Around) needs { bd.native.Native, std.sys.Clock } {
     let k: u64 = 0
     while k < a.shelves.len() {
         // They go with the picture.
@@ -1915,6 +1966,7 @@ priv fn App.split(mut a: App, around: Around) needs { bd.native.Native, std.sys.
     for s in mut a.shelves { s.go_on(now) }
     a.shelves.retain { s => !s.done || s.is_there() }
     a.split_in(around, 0, a.front_tab(), now)
+    for i in 0..a.tabs.len() { a.split_beside(around, i, now) }
     for i in 0..a.tabs.len() { if a.tabs[i].own.is_some() { a.split_in(around, around.seats[a.tabs[i].seat].side, .Some(i), now) } }
     for k in 0..a.shelves.len() { a.split_off(around, k, now) }
     let beat: i64 = 1_000
@@ -1929,14 +1981,36 @@ priv fn App.split_in(mut a: App, around: Around, window: u32, i: Option<u64>, no
         let _ = bd.native.Native.view_split(window, 0, 0)
         return
     }
-    let all = a.inside(at)
-    if a.shelves[k].pane(all) is .Some(size) { for j in 0..a.shelves[k].all.len() { a.serve(around, k, j, a.shelves[k].all[j].resize(size, now), true) } }
+    a.fit_shelf(around, at, k, now)
     let typing = a.shelves[k].typing()
+    // In a view with others `lay` says where each picture ends.
+    let free: f32 = if a.tabs[at].own.is_none() && !a.panes().is_empty() { 0.0 } else { a.shelves[k].free(a.nook(at).h) }
     // A click into the picture took the keyboard.
-    if bd.native.Native.view_split(window, a.shelves[k].free(all.h).to_u32(), if typing { 1 } else { 0 }) == 0 && typing {
+    if bd.native.Native.view_split(window, free.to_u32(), if typing { 1 } else { 0 }) == 0 && typing {
         let front = a.shelves[k].front
         a.serve(around, k, front, a.shelves[k].all[front].focus(false, now), true)
     }
+}
+
+/// The same for tab `i`, if it is next to the one in front. That one has the keyboard.
+priv fn App.split_beside(mut a: App, around: Around, i: u64, now: u64) needs { bd.native.Native, std.sys.Clock } {
+    let tab = a.tabs[i].id
+    if a.tabs[i].own.is_some() || tab == a.front || a.hanging() == .Some(tab) || !a.in_view(i) { return }
+    let .Some(k) = a.seen_shelf(tab) else { return }
+    a.fit_shelf(around, i, k, now)
+    if a.shelves[k].typing() {
+        let front = a.shelves[k].front
+        a.serve(around, k, front, a.shelves[k].all[front].focus(false, now), true)
+    }
+}
+
+/// Tells the terminals on shelf `k` under the picture of tab `i` how large they are. They do not hear of each place that a
+/// visit could go to while it hangs from the mouse.
+priv fn App.fit_shelf(mut a: App, around: Around, i: u64, k: u64, now: u64) needs { bd.native.Native, std.sys.Clock } {
+    if a.tabs[i].own.is_none() && a.hanging().is_some() { return }
+    let r = a.nook(i)
+    let .Some(size) = a.shelves[k].pane(ui.Size.new(r.w, r.h)) else { return }
+    for j in 0..a.shelves[k].all.len() { a.serve(around, k, j, a.shelves[k].all[j].resize(size, now), true) }
 }
 
 /// The same for shelf `k`, if it is a window: that only has to know where it can go back.
@@ -2173,6 +2247,11 @@ pub fn App.take_up(mut a: App, tab: u32) -> bool {
     a.shut_options()
     a.bring(tab)
     true
+}
+
+/// The same with one of its terminals. One that is a window of its own is nothing to the view.
+pub fn App.take_up_with(mut a: App, tab: u32, number: u32) -> bool {
+    if a.terminal_at(tab, number) is .Some(at) && a.shelves[at.0].own.is_none() { a.take_up(tab) } else { false }
 }
 
 /// Opens a menu of a visit in place of the other one, or closes it.
@@ -2588,7 +2667,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Part { tab } => a.part(tab)
         .Enlarge { tab } => {
             a.joining = false
-            a.enlarge(tab)
+            a.grow_or_shrink(around, tab)
         }
         .Quit => cmds.quit()
         .Options { tab, sheet } => {
@@ -2599,13 +2678,16 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Pick { what, value } => a.pick(around, what, value)
         .Act { what } => a.act(around, what)
         .TypeThere => a.type_there(around)
-        // Those of one that was not in front come up with it.
-        .Terminal { tab } => { if !(a.take_up(tab) && a.shown_shelf(tab).is_some()) { a.toggle_terminal(around, tab) } }
+        .Terminal { tab } => {
+            let _ = a.take_up(tab)
+            a.toggle_terminal(around, tab)
+        }
         .NewTerminal { tab } => {
             a.new_terminal(around, tab)
             a.back_to_terminal(tab)
         }
         .PickTerminal { tab, number } => {
+            let _ = a.take_up_with(tab, number)
             if a.terminal_at(tab, number) is .Some((k, j)) { a.pick_terminal(around, k, j) }
             a.back_to_terminal(tab)
         }
@@ -2622,11 +2704,14 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         }
         .MoveTerminal { tab, number, ev } => {
             if a.terminal_at(tab, number) is .Some((k, j)) && a.index_of(tab) is .Some(i) {
-                if ev.kind is .Start { a.pick_terminal(around, k, j) }
+                if ev.kind is .Start {
+                    let _ = a.take_up_with(tab, number)
+                    a.pick_terminal(around, k, j)
+                }
                 // A screen that is full has no room for another window.
                 let full = if a.tabs[i].own is .Some(own) { own.full } else { a.full }
-                let was = a.shell_tab_at(around, i, k, j)
-                let out = a.shelves[k].carry(number, ev, bd.face.SHELF_PAD, ev.rect.w + bd.face.TAB_GAP, if full { .None } else { .Some(a.inside(i).w) })
+                let (was, room) = (a.shell_tab_at(around, i, k, j), a.nook(i))
+                let out = a.shelves[k].carry(number, ev, room.x + bd.face.SHELF_PAD, ev.rect.w + bd.face.shelf_gap(a.shelves[k].all.len(), room.w), if full { .None } else { .Some(room.w) })
                 if out {
                     a.detach_terminal(around, k, j, was)
                 } else if a.shelves[k].hand.is_some() { a.carry_terminal(around, k) } else {
@@ -2640,7 +2725,9 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .DockTerminal { tab, number } => a.dock_terminal(around, tab, number, .None)
         .AnswerPaste { tab, number, yes } => {
             if a.terminal_at(tab, number) is .Some((k, j)) {
-                a.serve(around, k, j, a.shelves[k].all[j].answer(yes, bd.link.now_us()), true)
+                if a.take_up_with(tab, number) { a.pick_terminal(around, k, j) }
+                // The button may be older than the size of its card.
+                if !yes || bd.face.question_shows(a, a.shelves[k]) { a.serve(around, k, j, a.shelves[k].all[j].answer(yes, bd.link.now_us()), true) }
                 a.back_to(a.win_of(k))
             }
         }
@@ -2662,21 +2749,36 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         }
         .EvenSeam { at } => a.even_seam(at)
         .PullTerminal { tab, ev } => {
-            if a.shown_shelf(tab) is .Some(k) && a.index_of(tab) is .Some(i) { a.shelves[k].pull(ev, a.inside(i).h) }
+            if a.shown_shelf(tab) is .Some(k) && a.index_of(tab) is .Some(i) { a.shelves[k].pull(ev, a.nook(i).h) }
             a.split(around)
             a.follow_terminal(around)
             return
         }
-        .InTerminal { tab, number, ev } => {
-            let .Some((k, front)) = a.terminal_at(tab, number) else { return }
-            let win = a.win_of(k)
+        .InTerminal { tab: at, number: heard, ev } => {
+            let .Some(from) = a.terminal_at(at, heard) else { return }
+            let keys = ev.kind is .Key { .. } || ev.kind is .Text { .. } || ev.kind is .Composing { .. }
+            let to: Option<(u64, u64)> = if keys { a.meant(from.0, from.1) } else { .Some(from) }
+            let .Some((k, front)) = to else { return }
+            let (win, tab, number) = (a.win_of(k), a.shelves[k].tab, a.shelves[k].all[front].number)
+            if (k, front) != from {
+                // The other one has not said whether it has a use for that.
+                let t: view bd.terminal.Terminal = a.shelves[k].all[front]
+                let takes = if ev.kind is .Key { key, .. } { bd.terminal.wish_of(key, ev.mods).is_some() || t.takes(key, ev.mods) } else { !t.asks() }
+                if !takes { return }
+            }
+            // A click into that of a visit next to the one in front picks the visit too.
+            let shared = (a.front, a.enlarged())
+            let _ = ev.kind is .Down { .. } && a.take_up_with(tab, number)
             if ev.kind is .Key { key, repeat } && bd.terminal.wish_of(key, ev.mods) is .Some(wish) {
                 match wish {
                     .Next => a.pick_terminal(around, k, a.shelves[k].next(false))
                     .Back => a.pick_terminal(around, k, a.shelves[k].next(true))
                     // Whoever holds the key down for a moment wants one.
                     _ if repeat => {}
-                    .New => a.new_terminal(around, tab)
+                    .New => {
+                        a.new_terminal(around, tab)
+                        a.back_to_terminal(tab)
+                    }
                     .Close => a.end_terminal(around, k, front)
                 }
             } else { a.serve(around, k, front, a.shelves[k].all[front].on(ev, bd.link.now_us()), true) }
@@ -2685,12 +2787,15 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             // The question before a paste takes the keyboard from it, and the answer gives it back.
             let asks = if a.terminal_at(tab, number) is .Some((k, j)) { a.shelves[k].all[j].asks() } else { false }
             if ev.kind is .Blur && !asks { a.back_to(win) }
-            return
+            // The others in view move too.
+            if shared == (a.front, a.enlarged()) { return }
         }
         .Beat => {
+            let large = a.enlarged()
             a.attend(around)
             a.follow_terminal(around)
-            return
+            // The last shell has ended, and the others come back.
+            if large == a.enlarged() { return }
         }
         .Afloat => {
             a.float_menus(around)

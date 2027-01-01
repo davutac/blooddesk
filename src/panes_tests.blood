@@ -83,12 +83,20 @@ priv fn pull_to(mut scene: ui.Scene<bd.app.Msg>, mut a: bd.app.App, w: f32, h: f
     let _ = scene.step_with(a, mut sh, ui.OutlineText {}) { _a, mut _v => () }
 }
 
-/// Where the drawing has room for a picture: from under the caption to the lower line of its card.
+/// The terminals in the card of a visit.
+priv fn in_card(id: u32) -> ui.Id { edge_of(parts_of(id).child("shelf").child("share")).child("own").child("terminal") }
+
+/// Where the drawing has room for a picture: from under the caption to the lower line of its card, or to the terminals there.
 priv fn hole(scene: ui.Scene<bd.app.Msg>, id: u32) -> Option<ui.Rect> {
     let caption = scene.rect_of(on_caption(id))?
     let low = scene.rect_of(edge_of(parts_of(id).child("low")).child("foot").child("end").child("place").child("card"))?
     let y = caption.y + caption.h
-    .Some(ui.Rect.new(low.x + CARD_LINE, y, low.w - 2.0 * CARD_LINE, low.y + low.h - CARD_LINE - y))
+    let foot = low.y + low.h - CARD_LINE
+    if scene.rect_of(in_card(id)) is .Some(t) {
+        assert near(t.y + t.h, foot) && near(t.x, low.x + CARD_LINE) && near(t.w, low.w - 2.0 * CARD_LINE)
+        foot = t.y
+    }
+    .Some(ui.Rect.new(low.x + CARD_LINE, y, low.w - 2.0 * CARD_LINE, foot - y))
 }
 
 /// As `bd_pane_in` has it, without the least size.
@@ -142,10 +150,10 @@ test "cards and their pictures follow the window together while someone pulls at
     let right = bd.app.Plan.Two { down: true, part: 0.62, first: .One { tab: 2 }, second: .Two { down: false, part: 0.45, first: .One { tab: 3 }, second: .One { tab: 4 } } }
     own.joined[0].plan = .Two { down: false, part: 0.37, first: .One { tab: 1 }, second: right }
     all.push(own)
-    // Over a terminal, which keeps its height.
-    for split in [bd.app.Split.Rows, .Columns] {
+    // One of them over its terminal, which keeps its height.
+    for (split, height) in [(bd.app.Split.Rows, bd.terminal.LOW), (.Columns, 300.0)] {
         let over = joined(3, 1_500.0, split)
-        over.shelves.push(bd.terminal.Shelf { tab: 1, height: 300.0 })
+        over.shelves.push(bd.terminal.Shelf { tab: 1, height })
         all.push(over)
     }
     for a in mut all {
@@ -159,7 +167,7 @@ test "rows of uneven height do not jump once the window is let go" {
     assert [c.1.h for c in pane_cells(a)] == [132.0, 262.0, 154.0]
     follows(a, [(1_500.0, 900.0), (1_500.0, 1_500.0)], 6.0)
     let over = stacked_up([236.0 / 717.0, 227.0 / 481.0], 600.0)
-    over.shelves.push(bd.terminal.Shelf { tab: 1, height: 388.0 })
+    over.shelves.push(bd.terminal.Shelf { tab: 3, height: bd.terminal.LOW })
     follows(over, [(1_500.0, 1_000.0), (1_500.0, 1_500.0)], 6.0)
 }
 
@@ -288,7 +296,7 @@ test "the sides of a card reach down to its foot, however much higher the window
     }
 }
 
-test "rows over a terminal stay in their order, under the tabs, however low the window gets" {
+test "rows with a terminal stay in their order, under the tabs, however low the window gets" {
     let eight = joined(8, 1_500.0, .Rows)
     eight.height = 1_000.0
     eight.shelves.push(bd.terminal.Shelf { tab: 1, height: 228.0 })
@@ -305,7 +313,7 @@ test "rows over a terminal stay in their order, under the tabs, however low the 
             assert c.y >= over && near(c.h, CARD_LINE + CAPTION_H)
             over = r.y + r.h
         }
-        assert over < 600.0 - 228.0
+        assert over < 600.0
     }
 }
 
@@ -328,26 +336,93 @@ test "a card that is too low for its caption is all there again while the window
     }
 }
 
-test "pictures end over a terminal that is still on its way up" {
+test "a picture ends over its terminal that is still on its way up" {
     for (up, sure) in [(0.3f32, 0.1f32), (0.9, 0.7)] {
-        let a = joined(3, 1_500.0, .Rows)
+        let a = joined(3, 1_500.0, .Columns)
         a.height = 1_000.0
         a.shelves.push(bd.terminal.Shelf { tab: 1, height: 380.0, up, sure })
+        // `hole` ends where the terminal starts.
         follows(a, [(1_500.0, 1_000.0), (1_500.0, 1_300.0), (1_500.0, 700.0)], 8.0)
-        let .Some(strip) = opened(a).rect_of(root_id().child("terminal")) else { assert false; return }
-        for p in pane_spots(a) { assert p.1.y + p.1.h < strip.y }
     }
 }
 
-test "a joined view ends where the terminal under it starts" {
-    for high in [200.0f32, 300.0] {
-        let a = joined(2, 1_500.0, .Columns)
+/// With a terminal in each of these visits, which have the numbers of those.
+priv fn with_shells(move a: bd.app.App, tabs: [u32], height: f32 = 300.0) -> bd.app.App {
+    for tab in tabs {
+        let s = bd.terminal.Shelf { tab, height }
+        s.add(bd.terminal.Terminal.new(tab, ui.Size.new(400.0, 200.0), ui.terminal.CellMetrics.default_mono()))
+        a.shelves.push(move s)
+    }
+    move a
+}
+
+test "each terminal lies in the card of its visit, and takes nothing away from the others" {
+    for full in [false, true] {
+        let a = joined(3, 1_500.0, .Columns)
         a.height = 1_000.0
-        let whole = a.split_room().h
-        a.shelves.push(bd.terminal.Shelf { tab: 1, height: high })
-        assert a.split_room().h == whole - high
-        let .Some(strip) = opened(a).rect_of(root_id().child("terminal")) else { assert false; return }
-        for c in pane_cells(a) { assert near(BAND + c.1.y + c.1.h, strip.y) }
+        a.full = full
+        let before = pane_spots(a)
+        let b = with_shells(a.clone(), [1, 3])
+        let after = pane_spots(b)
+        let scene = opened(b)
+        assert !w_has(b, root_id().child("terminal")) && scene.rect_of(in_card(2)).is_none()
+        for k in 0..3u64 {
+            let (id, r) = after[k]
+            let was = before[k].1
+            assert r.x == was.x && r.y == was.y && r.w == was.w && r.h == was.h - (if id == 2 { 0.0 } else { 300.0 })
+            if id == 2 { continue }
+            let .Some(t) = scene.rect_of(in_card(id)) else { assert false; return }
+            assert near(t.y, r.y + r.h) && near(t.x, r.x) && near(t.w, r.w) && near(t.h, 300.0)
+        }
+    }
+}
+
+test "the keyboard, the next letter and a window that comes back find the terminal in its card" {
+    let a = with_shells(joined(3, 1_500.0, .Columns), [1, 3])
+    a.height = 1_000.0
+    a.front = 3
+    a.shelves[1].all[0].typing = true
+    let pane = rect_in(a, in_card(3).child("under").child("pane"))
+    assert prompt_id(a) == in_card(3).child("under").child("pane") && pane.w > 0.0
+    let .Some(at) = a.caret(.Main) else { assert false; return }
+    assert at.x >= pane.x && at.x < pane.x + pane.w && at.y >= pane.y && at.y < pane.y + pane.h
+    for id in [1u32, 3] {
+        let (home, tab) = (a.shell_home(a.index_of(id) ?? 9, 0), rect_in(a, in_card(id).child("head").child("tabs").child("place$id").child("shell$id")))
+        let strip = rect_in(a, in_card(id))
+        assert home.tabs == 1 && home.x == tab.x.to_i32() && home.w == tab.w.to_i32()
+        assert home.left == strip.x.to_i32() && home.wide == strip.w.to_u32() && home.top == strip.y.to_u32()
+    }
+    // One without any has room for them in its own card. Nobody sees those behind one that is large.
+    let home = a.shell_home(1, 0)
+    assert home.tabs == 0 && home.rise > 0 && home.left > 400 && home.wide < 600
+    a.enlarge(3)
+    assert a.shell_home(1, 0).high == 0 && a.shell_home(0, 0).high == 0 && a.shell_home(2, 0).wide > 1_400
+}
+
+test "the mouse reaches a terminal in a card, also right at its lower edge, and every button there" {
+    let a = with_shells(joined(2, 1_500.0, .Columns), [1, 2])
+    a.height = 1_000.0
+    for id in [1u32, 2] {
+        let head = in_card(id).child("head")
+        assert hears(a, head.child("New terminal")) == "new $id"
+        assert hears(a, head.child("tabs").child("place$id").child("shell$id")).contains("$id")
+        assert hears(a, in_card(id).child("under").child("pane")).contains("in $id")
+        let r = rect_in(a, in_card(id))
+        assert heard_at(a, r.x + r.w * 0.5, r.y + r.h - 4.0).contains("in $id")
+        // It says so for a visit that is not in front too.
+        assert hears(a, on_caption(id).child("end").child("Terminal")) == "terminal $id"
+        assert said(a, on_caption(id).child("end").child("Terminal")).contains("Hide the terminal")
+    }
+}
+
+test "a terminal never covers the caption of its card, however low that is" {
+    for n in [3u32, 6, 8] {
+        let a = with_shells(joined(n, 1_500.0, .Rows), [2], 900.0)
+        a.height = 1_000.0
+        let (caption, strip) = (rect_in(a, on_caption(2)), rect_in(a, in_card(2)))
+        assert strip.h > 0.0 && strip.y + 0.1 >= caption.y + caption.h
+        // Three leave room for the picture too.
+        assert n != 3 || strip.h == bd.terminal.LOW && pane_spots(a)[1].1.h > 100.0
     }
 }
 
@@ -478,15 +553,6 @@ test "a button on the caption enlarges a visit, and another one that is always t
 
 priv fn on_caption(id: u32) -> ui.Id { edge_of(parts_of(id).child("top")).child("head").child("end").child("place").child("card").child("caption") }
 
-priv fn parts_of(id: u32) -> ui.Id { root_id().child("panes").child("at$id").child("pane").child("parts") }
-
-/// As `at_edge` names it.
-priv fn edge_of(all: ui.Id) -> ui.Id {
-    let id = all
-    for _ in 0..=HALVINGS { id = id.child("in") }
-    id.child("off").child("at")
-}
-
 test "each visit in view has the buttons that the end of the band has for one alone" {
     let a = joined(3, 1_500.0, .Columns)
     for id in [1u32, 2, 3] {
@@ -570,7 +636,15 @@ priv fn hears(a: bd.app.App, id: ui.Id) -> str {
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
     let .Some(r) = w.rect_of(id) else { return "nothing there" }
-    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    heard_at(a, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+/// The same for a place in the window.
+priv fn heard_at(a: bd.app.App, x: f32, y: f32) -> str {
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
     let said = ""
     for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
         w.input_with(mut said, ev, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
@@ -584,6 +658,10 @@ priv fn hears(a: bd.app.App, id: ui.Id) -> str {
                 .Pull { tab, ev, .. } => if ev.kind is .Start { s.push("press $tab") }
                 .Close { tab } => s.push("close $tab")
                 .Terminal { tab } => s.push("terminal $tab")
+                .NewTerminal { tab } => s.push("new $tab")
+                .PickTerminal { tab, .. } => s.push("pick $tab")
+                .MoveTerminal { tab, .. } => s.push("move $tab")
+                .InTerminal { tab, ev, .. } => if ev.kind is .Down { .. } { s.push("in $tab") }
                 .Options { tab, sheet } => s.push("$sheet $tab")
                 .OnSeam { at, on } => if on { s.push("on $at") }
                 .PullSeam { at, ev } => if ev.kind is .Start { s.push("pull $at") }
@@ -593,4 +671,214 @@ priv fn hears(a: bd.app.App, id: ui.Id) -> str {
         })
     }
     said
+}
+
+/// Has the cursor go where the window wants it, once that is possible, and answers whether it got there.
+priv fn takes_keys(a: bd.app.App) -> bool {
+    let scene = opened(a)
+    if !a.can_focus(.Main) { return false }
+    let (held, sh) = (a.clone(), ui.FakeShell {})
+    ui.dispatch_with(mut scene, mut held, .Tick, paint, { mut b, move _m, move c => c.focus(prompt_id(b)); c })
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, paint)
+    !prompt_id(a).is_none() && scene.focused() == prompt_id(a)
+}
+
+test "a terminal that comes up gets the keyboard as soon as there is something of it to see" {
+    for (n, large) in [(1u32, false), (3, false), (3, true)] {
+        let a = with_shells(if n == 1 { with_tabs(1, 1_500.0) } else { joined(n, 1_500.0, .Columns) }, [1])
+        if n == 1 {
+            a.tabs[0].face = bd.viewer.Face { stage: .Live, host: "Mac", allow: bd.wire.ALLOW_ALL }
+            a.front = 1
+        }
+        a.height = 1_000.0
+        if large { a.enlarge(1) }
+        a.shelves[0].all[0].typing = true
+        for up in [0.0f32, 0.05, 0.13, 0.14, 0.2, 0.5, 1.0] {
+            a.shelves[0].up = up
+            // Alone in the window it has that from the start.
+            assert takes_keys(a) == (n == 1 || 300.0 * up >= bd.terminal.HEAD + 1.0)
+        }
+    }
+}
+
+/// What Return does there.
+priv fn returns(a: bd.app.App) -> str {
+    let (scene, said) = (opened(a), "")
+    scene.input_with(mut said, .Key { key: .Enter }, { _s, mut v => paint(a, mut v) }, { mut s, move m, move c =>
+        if m is .AnswerPaste { yes, .. } { s.push(if yes { "yes" } else { "no" }) }
+        c
+    })
+    said
+}
+
+test "Return only pastes what someone was asked about in full" {
+    let a = with_shells(joined(8, 1_500.0, .Rows), [1])
+    a.height = 1_800.0
+    a.shelves[0].all[0].typing = true
+    let _ = a.shelves[0].all[0].paste("one\ntwo\n", 1)
+    assert a.shelves[0].all[0].asks() && returns(a) == "yes"
+    for h in [1_000.0f32, 800.0, 600.0] {
+        a.height = h
+        assert returns(a) == ""
+    }
+    a.enlarge(1)
+    assert returns(a) == "yes"
+    a.shelves[0].up = 0.5
+    assert returns(a) == ""
+}
+
+test "a terminal never reaches over the card above while someone pulls the window lower" {
+    for a in [with_shells(joined(2, 1_500.0, .Rows), [2], 500.0), with_shells(joined(3, 1_500.0, .Rows), [2, 3], 300.0), with_shells(stacked_up([0.3, 0.45], 1_600.0), [2, 3], 400.0)] {
+        let a = a.clone()
+        a.height = 1_600.0
+        let (scene, held) = (opened(a), a.clone())
+        for s in a.shelves {
+            // All of it is there at first.
+            let (.Some(box), .Some(strip)) = (scene.rect_of(parts_of(s.tab).child("shelf").child("share")), scene.rect_of(in_card(s.tab))) else { assert false; return }
+            assert box.y <= strip.y + 0.1 && box.y + box.h + 0.5 >= strip.y + strip.h
+        }
+        for h in [1_500.0f32, 1_200.0, 900.0, 600.0, 2_000.0] {
+            pull_to(mut scene, mut held, 1_500.0, h)
+            for s in a.shelves {
+                let (.Some(box), .Some(head), .Some(strip)) = (scene.rect_of(parts_of(s.tab).child("shelf").child("share")), scene.rect_of(on_caption(s.tab)), scene.rect_of(in_card(s.tab))) else { assert false; return }
+                // While the window grows they move apart.
+                assert h > a.height || box.y + 1.5 >= head.y + head.h
+                assert (box.h < 1.0 || box.y + box.h + 1.0 >= strip.y + strip.h)
+                // In even rows nothing else is cut off.
+                assert a.joined[0].split.is_none() || box.y <= std.num.max(strip.y, head.y + head.h) + 1.0
+            }
+        }
+    }
+}
+
+test "the next letter is where the drawing has it while cards are on their way" {
+    let a = with_shells(joined(3, 1_500.0, .Columns), [3])
+    a.height = 1_000.0
+    a.front = 3
+    a.shelves[0].all[0].typing = true
+    a.glide(1_000_000)
+    a.enlarge(3)
+    for now in [1_010_000u64, 1_060_000, 1_150_000, 2_000_000] {
+        a.glide(now)
+        let pane = rect_in(a, in_card(3).child("under").child("pane"))
+        let (.Some(at), c) = (a.caret(.Main), a.shelves[0].all[0].caret()) else { assert false; return }
+        assert near(at.x, pane.x + c.x) && near(at.y, pane.y + c.y)
+    }
+    assert !a.gliding
+}
+
+test "every terminal in a narrow card has a tab there, and a very low one is no place to put one back" {
+    let a = joined(6, MIN_W, .Columns)
+    let s = bd.terminal.Shelf { tab: 2, height: 300.0 }
+    for n in 1..=bd.wire.TERMINALS_MAX.to_u32() { s.add(bd.terminal.Terminal.new(n, ui.Size.new(400.0, 200.0), ui.terminal.CellMetrics.default_mono())) }
+    a.shelves.push(move s)
+    let strip = rect_in(a, in_card(2))
+    for n in 1..=bd.wire.TERMINALS_MAX.to_u32() {
+        a.shelves[0].front = n.to_u64() - 1
+        let id = in_card(2).child("head").child("tabs").child("place$n").child("shell$n")
+        let r = rect_in(a, id)
+        assert r.w >= 4.0 && r.x >= strip.x && r.x + r.w <= strip.x + strip.w
+        // That is no place for a cross.
+        assert !w_has(a, id.child("End Terminal"))
+    }
+    let low = with_shells(joined(8, 1_500.0, .Rows), [2])
+    low.height = MIN_H
+    assert low.shell_home(1, 5).high == 0 && low.shell_home(1, 5).home == 5
+}
+
+test "nobody says yes to a paste with a button that had the cursor before the card got too small for the question" {
+    // Lower, and narrower.
+    for (split, w, h) in [(bd.app.Split.Rows, 1_500.0f32, 800.0f32), (.Columns, MIN_W, 1_800.0)] {
+        let a = with_shells(joined(8, 3_200.0, split), [1])
+        a.height = 1_800.0
+        a.shelves[0].all[0].typing = true
+        let _ = a.shelves[0].all[0].paste("one\ntwo\n", 1)
+        let yes = in_card(1).child("under").child("ask").child("place").child("panel").child("do").child("yes")
+        assert question_shows(a, a.shelves[0]) && w_has(a, yes)
+        let (scene, held, said, sh) = (opened(a), a.clone(), "", ui.FakeShell {})
+        ui.dispatch_with(mut scene, mut held, .Tick, paint, { mut _b, move _m, move c => c.focus(yes); c })
+        let _ = scene.step_with(held, mut sh, ui.OutlineText {}, paint)
+        assert scene.focused() == yes
+        held.width = w
+        held.height = h
+        scene.input_with(mut held, ui.Input.Resize { width: w, height: h }, paint, { mut _b, move _m, move c => c })
+        // The program hears of the size with its next tick, and draws anew.
+        ui.dispatch_with(mut scene, mut held, .Tick, paint, { mut _b, move _m, move c => c })
+        let _ = scene.step_with(held, mut sh, ui.OutlineText {}, paint)
+        assert scene.rect_of(yes).is_none()
+        for key in [ui.KeyIn.Enter, .Space] {
+            scene.input_with(mut said, .Key { key }, { _s, mut v => paint(held, mut v) }, { mut s, move m, move c =>
+                if m is .AnswerPaste { yes, .. } { s.push(if yes { "yes" } else { "no" }) }
+                c
+            })
+        }
+        assert !question_shows(held, held.shelves[0])
+        assert said == ""
+    }
+}
+
+test "the title of a question before a paste is there in full wherever someone can say yes" {
+    for text in ["one\ntwo\n", "one\ntwo\x1b[201~\nthree\n"] {
+        for w in [800.0f32, 1_000.0, 1_200.0, 1_500.0, 2_400.0] {
+            let a = with_shells(joined(4, w, .Columns), [1])
+            a.height = 1_000.0
+            a.shelves[0].all[0].typing = true
+            let _ = a.shelves[0].all[0].paste(text, 1)
+            if !question_shows(a, a.shelves[0]) { continue }
+            let panel = in_card(1).child("under").child("ask").child("place").child("panel")
+            let (title, yes) = (rect_in(a, panel.child("head").child("title")), rect_in(a, panel.child("do").child("yes")))
+            let .Some(q) = a.shelves[0].all[0].question else { assert false; return }
+            assert title.w >= ask_title(q).len().to_f32() * 7.5 && yes.w > 50.0
+        }
+    }
+}
+
+test "a card that only starts to unfold does not get the keyboard yet" {
+    let a = with_shells(joined(2, 1_500.0, .Columns), [1, 2])
+    a.height = 1_000.0
+    a.front = 2
+    a.shelves[1].all[0].typing = true
+    a.enlarge(1)
+    a.front = 2
+    a.glide(1_000_000)
+    a.glide(2_000_000)
+    // Now the other one gets all the room.
+    a.enlarge(2)
+    a.glide(3_000_000)
+    let (waited, got) = (false, false)
+    for i in 0..=40u64 {
+        a.glide(3_000_000 + i * 20_000)
+        if a.can_focus(.Main) { assert takes_keys(a); got = true } else { waited = true }
+    }
+    assert waited && got && !a.gliding
+}
+
+test "every terminal has a tab also in a card that got narrower than anyone can pull it" {
+    let a = joined(2, 2_400.0, .Columns)
+    a.joined[0].split = .None
+    a.joined[0].plan = .Two { down: false, part: 180.0 / 2_400.0, first: .One { tab: 1 }, second: .One { tab: 2 } }
+    a.width = MIN_W
+    let s = bd.terminal.Shelf { tab: 1, height: 300.0 }
+    for n in 1..=bd.wire.TERMINALS_MAX.to_u32() { s.add(bd.terminal.Terminal.new(n, ui.Size.new(400.0, 200.0), ui.terminal.CellMetrics.default_mono())) }
+    a.shelves.push(move s)
+    let (strip, before) = (rect_in(a, in_card(1)), 0.0f32)
+    assert strip.w < 60.0
+    for n in 1..=bd.wire.TERMINALS_MAX.to_u32() {
+        let id = in_card(1).child("head").child("tabs").child("place$n").child("shell$n")
+        let r = rect_in(a, id)
+        assert r.w >= 3.0 && r.x >= before && r.x + r.w <= strip.x + strip.w - SHELF_PAD + 0.1
+        assert hears(a, id).contains("1")
+        before = r.x + r.w
+    }
+}
+
+test "what is being composed stays in the card, however large the shell still is" {
+    let a = with_shells(joined(8, MIN_W, .Columns), [1])
+    a.height = 1_000.0
+    a.shelves[0].all[0].typing = true
+    let _ = a.shelves[0].all[0].show(std.bytes.of_str("12345678901234567890"), 1)
+    let (pane, c) = (rect_in(a, in_card(1).child("under").child("pane")), a.shelves[0].all[0].caret())
+    assert c.x > pane.w
+    let .Some(at) = a.caret(.Main) else { assert false; return }
+    assert at.x >= pane.x && at.x + at.w <= pane.x + pane.w + 0.1 && at.y >= pane.y && at.y + at.h <= pane.y + pane.h + 0.1
 }

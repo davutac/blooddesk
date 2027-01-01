@@ -58,8 +58,7 @@ pub fn cells_across(n: u64, w: f32, h: f32) -> u64 {
     best
 }
 
-/// Where the visits are that are in view together, under the band and over the terminal of the one in front. `late`:
-/// where the drawing on the screen has them.
+/// Where the visits are that are in view together, under the band. `late`: where the drawing on the screen has them.
 priv fn pane_cells(a: bd.app.App, late: bool = false) -> Vec<(u32, ui.Rect)> {
     let .Some(plan) = a.shown_plan() else { return [] }
     let room = a.split_room()
@@ -80,7 +79,17 @@ pub fn card_in(c: ui.Rect, room: ui.Size) -> ui.Rect {
     ui.Rect.new(left, top, std.num.max(right - left, 0.0), std.num.max(foot - top, 0.0))
 }
 
-/// Where their pictures go, in points of the window. What hangs from the mouse has none there yet. The native side cuts
+/// What a card has under its caption and between its lines, for the picture and the terminals under that. In a low window there
+/// may be no room for a picture, which has less than no height then: it gets some as soon as someone pulls the window higher.
+pub fn under_caption(cell: ui.Rect, room: ui.Size) -> ui.Rect {
+    let c = card_in(cell, room)
+    let foot = std.num.min(cell.y + cell.h - CARD_GAP * 0.5, room.h - CARD_GAP) - CARD_LINE
+    let y = c.y + CARD_LINE + CAPTION_H
+    ui.Rect.new(c.x + CARD_LINE, y, std.num.max(c.w - 2.0 * CARD_LINE, 1.0), foot - y)
+}
+
+/// Where their pictures go, in points of the window, over the terminals of each. That is as the drawing has it: someone may pull at
+/// the window while a terminal comes up, and both stay as they are for as long as that takes. What hangs from the mouse has none there yet. The native side cuts
 /// their lower corners round.
 pub fn pane_spots(a: bd.app.App) -> Vec<(u32, ui.Rect)> {
     let top = if a.full { 0.0 } else { BAND }
@@ -93,14 +102,29 @@ pub fn pane_spots(a: bd.app.App) -> Vec<(u32, ui.Rect)> {
         let c = card_in(cell, room)
         if is_folded(a, c) && id != a.front { continue }
         let low = c.w <= 2.0 * CARD_LINE || c.h <= CAPTION_H + 2.0 * CARD_LINE
-        // In a low window there may be no room for a picture, which has less than no height then: it gets some as soon as
-        // someone pulls the window higher.
-        let foot = std.num.min(cell.y + cell.h - CARD_GAP * 0.5, room.h - CARD_GAP) - CARD_LINE
-        let y = c.y + CARD_LINE + CAPTION_H
-        let r = ui.Rect.new(c.x + CARD_LINE, top + y, std.num.max(c.w - 2.0 * CARD_LINE, 1.0), foot - y)
+        let all = under_caption(cell, room)
+        let shelf: f32 = if a.seen_shelf(id) is .Some(k) { a.shelves[k].seen(all.h) } else { 0.0 }
+        let r = ui.Rect.new(all.x, top + all.y, all.w, all.h - shelf)
         out.push((id, if !low && a.landed is .Some(l) && l.tab == id { grown(r, l) } else { r }))
     }
     out
+}
+
+/// Where the drawing has the picture of a visit that is next to others, with the terminals under it. `App.nook` has where that
+/// will be once all of them have arrived.
+pub fn drawn_nook(a: bd.app.App, tab: u32) -> Option<ui.Rect> {
+    for p in pane_cells(a) {
+        if p.0 != tab { continue }
+        let r = under_caption(p.1, a.split_room())
+        return .Some(ui.Rect.new(r.x, (if a.full { 0.0 } else { BAND }) + r.y, r.w, std.num.max(r.h, 0.0)))
+    }
+    .None
+}
+
+/// Whether the card of a visit that is next to others is drawn with something between its lines.
+pub fn is_unfolded(a: bd.app.App, tab: u32) -> bool {
+    let room = a.split_room()
+    pane_cells(a).any { p => p.0 == tab && !is_folded(a, card_in(p.1, room)) && card_in(p.1, room).w > 2.0 * CARD_LINE + 1.0 }
 }
 
 /// Nothing of it is there to see, because another one has all the room or it is about to unfold.
@@ -224,7 +248,7 @@ priv fn draw_panes(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             let right = std.num.max(room.w - r.x - r.w, 0.0)
             v.grid("at$id", ui.Box { w: .Fill, h: .Fill }, [ui.GridTrack.Fr { n: r.x }, .Fr { n: r.w }, .Fr { n: right }]) { mut v =>
                 v.spacer("before", .Fill, .Fill)
-                v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_card(a, a.tabs[i], look, c.w, air, r, ends[k], room.h, mut v) }
+                v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_card(a, a.tabs[i], look, air, r, ends[k], room, mut v) }
             }
         }
         for s in a.seams() { draw_seam(a, s, mut v) }
@@ -244,8 +268,11 @@ priv struct Look { on: bool, clear: bool, lands: bool, large: bool }
 priv fn Look.line(l: Look) -> ui.Color { rgb(if l.on { BLOOD } else { EDGE }) }
 
 /// Its two ends, which keep their height and hang from its edges, and what is between them. `room` is how high all cards are
-/// together. What is too low for its ends goes on under the next card, which is drawn later.
-priv fn draw_card(a: bd.app.App, t: bd.app.Tab, look: Look, w: f32, air: ui.Insets, cell: ui.Rect, ends: Ends, room: f32, mut v: ui.View<bd.app.Msg>) {
+/// together. What is too low for its ends goes on under the next card, which is drawn later. The terminals stand on its lower
+/// edge, and it cuts their corners round.
+priv fn draw_card(a: bd.app.App, t: bd.app.Tab, look: Look, air: ui.Insets, cell: ui.Rect, ends: Ends, all: ui.Size, mut v: ui.View<bd.app.Msg>) {
+    let (room, w, under) = (all.h, card_in(cell, all).w, under_caption(cell, all))
+    let shelf: f32 = if a.seen_shelf(t.id) is .Some(k) { a.shelves[k].seen(under.h) } else { 0.0 }
     let cut = v.style(ui.Style { clip_children: true })
     let (top, low) = (ends.top, ends.low)
     // On the way to other places they are not drawn one after the other.
@@ -254,7 +281,13 @@ priv fn draw_card(a: bd.app.App, t: bd.app.Tab, look: Look, w: f32, air: ui.Inse
     v.stack("parts", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // It starts under the head and ends under the foot.
         draw_between(top + (if start_of(top, room) < cell.y { 1 } else { 0 }), low, 0, PARTS, look, air, mut v)
-        if look.clear && !t.face.stats.is_empty() { draw_numbers(t, air, cell, ends, room, mut v) }
+        if look.clear && !t.face.stats.is_empty() { draw_numbers(t, air, cell, ends, room, shelf, mut v) }
+        if shelf > 0.0 {
+            in_reach(cell, under.y, ends, room, mut v) { mut v =>
+                let pad = inset(air.left + CARD_LINE, 0.0, air.right + CARD_LINE, air.bottom + CARD_LINE)
+                v.col("own", ui.Box { w: .Fill, h: pt(shelf + air.bottom + CARD_LINE), pad }) { mut v => draw_terminal(a, t.id, ui.Size.new(under.w, under.h), mut v) }
+            }
+        }
         v.stack("top", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             at_edge(top, cell.y - start_of(top, room), false, mut v) { mut v =>
                 v.stack("head", ui.Box { style: cut, w: .Fill, h: pt(std.num.min(head, most)) }) { mut v => draw_end(look, air, mut v) { mut v => draw_caption(a, t, look.on, look.large, w, mut v) } }
@@ -268,6 +301,34 @@ priv fn draw_card(a: bd.app.App, t: bd.app.Tab, look: Look, w: f32, air: ui.Inse
                 }
             }
         }
+    }
+}
+
+/// Draws the terminals of a card on its lower edge. They keep their height while the window gets lower, and must not reach over
+/// the card above then. So they are cut off in a box that starts `from` there, under the caption. That gets its height as one of
+/// some equal shares, as in `draw_numbers`. If none moves just like the card, it is one that moves less.
+priv fn in_reach(cell: ui.Rect, from: f32, ends: Ends, room: f32, mut v: ui.View<bd.app.Msg>, inside: |mut ui.View<bd.app.Msg>| -> ()) {
+    let (top, low) = (start_of(ends.top, 1.0), start_of(ends.low, 1.0))
+    let (n, k, best): (u64, u64, f32) = (1, 0, 0.0)
+    for m in 2..=SHARES_MOST {
+        for j in 1..m {
+            let at = j.to_f32() / m.to_f32()
+            if at > top + 0.001 || (j + 1).to_f32() / m.to_f32() < low - 0.001 || at <= best + 0.0001 { continue }
+            n = m
+            k = j
+            best = at
+        }
+    }
+    let over = std.num.max((from - best * room) / (1.0 - best), 0.0)
+    let share = std.num.max(room - over, 1.0) / n.to_f32()
+    let part = part_at(low * n.to_f32() - k.to_f32(), 1.0)
+    v.col("shelf", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("head", .Fill, pt(over))
+        for j in 0..k { v.spacer("over$j", .Fill, .Fill) }
+        v.stack("share", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
+            at_edge(part, cell.y + cell.h - over - k.to_f32() * share - start_of(part, share), true, mut v, inside)
+        }
+        for j in k + 1..n { v.spacer("under$j", .Fill, .Fill) }
     }
 }
 
@@ -286,11 +347,12 @@ priv fn draw_between(from: u64, to: u64, start: u64, end: u64, look: Look, air: 
 
 /// The numbers over its picture. They must not reach into the next one, so they need a box that ends where the picture does,
 /// and that box has to get its height from the room as one of some equal shares. If none ends just there, it is the one that
-/// shows most of them while the window gets lower. That starts a little higher, or goes up faster.
-priv fn draw_numbers(t: bd.app.Tab, air: ui.Insets, cell: ui.Rect, ends: Ends, room: f32, mut v: ui.View<bd.app.Msg>) {
+/// shows most of them while the window gets lower. That starts a little higher, or goes up faster. `shelf`: how much of the card
+/// the terminals have.
+priv fn draw_numbers(t: bd.app.Tab, air: ui.Insets, cell: ui.Rect, ends: Ends, room: f32, shelf: f32, mut v: ui.View<bd.app.Msg>) {
     let cut = v.style(ui.Style { clip_children: true })
     let (top, low) = (start_of(ends.top, 1.0), start_of(ends.low, 1.0))
-    let foot = cell.y + cell.h - air.bottom - CARD_LINE
+    let foot = cell.y + cell.h - air.bottom - CARD_LINE - shelf
     let from = cell.y + air.top + CARD_LINE + CAPTION_H
     let high: f32 = 30.0
     for line in t.face.stats.lines() { high += if line.is_empty() { 8.0 } else { 18.0 } }
@@ -428,6 +490,21 @@ priv fn draw_seam(a: bd.app.App, s: bd.app.Seam, mut v: ui.View<bd.app.Msg>) {
     }
 }
 
+/// What the card of a visit consists of, and what is in `at_edge` there.
+priv fn parts_of(tab: u32) -> ui.Id { root_id().child("panes").child("at$tab").child("pane").child("parts") }
+
+priv fn edge_of(all: ui.Id) -> ui.Id {
+    let id = all
+    for _ in 0..=HALVINGS { id = id.child("in") }
+    id.child("off").child("at")
+}
+
+/// Where the terminals of a visit are, in its card or else in its window.
+priv fn shelf_id(a: bd.app.App, tab: u32) -> ui.Id {
+    let shares = a.panes().contains(tab) && a.tabs.any({ t => t.id == tab && t.own.is_none() })
+    (if shares { edge_of(parts_of(tab).child("shelf").child("share")).child("own") } else { root_id() }).child("terminal")
+}
+
 /// Whose picture is under it, and for how long. The mouse can pull it to another place by that. A click brings that to the
 /// front, as one into the picture does, and two give it all the room or take that back.
 priv fn draw_caption(a: bd.app.App, t: bd.app.Tab, on: bool, large: bool, w: f32, mut v: ui.View<bd.app.Msg>) {
@@ -536,7 +613,7 @@ priv fn draw_key(a: bd.app.App, t: bd.app.Tab, k: Key, on: bool, ink: u32, mut v
     let menu: Option<bd.app.Sheet> = if a.options is .Some(d) && d.tab == tab { .Some(d.sheet.menu()) } else { .None }
     match k {
         .Terminal => {
-            let shown = on && a.shown_shelf(tab).is_some()
+            let shown = a.shown_shelf(tab).is_some()
             menu_key("Terminal", .Prompt, shown, ink, .Terminal { tab }, mut v)
             v.describe(if shown { ui.SELECTED } else { 0 }, if shown { "Hide the terminal of ${t.title()}" } else { "Terminal of ${t.title()}" })
         }

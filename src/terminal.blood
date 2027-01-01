@@ -9,6 +9,8 @@ pub const GRIP: f32 = 9.0
 /// The least it is high with its strip, and the least it leaves of the picture.
 pub const LOW: f32 = 142.0
 pub const PICTURE: f32 = 160.0
+/// In a card that is narrower than this there is no use in having a shell start new lines there.
+const NARROW: f32 = 120.0
 /// How much of the room it takes at first.
 const SHARE: f32 = 0.4
 /// Lines that have left at the top and can be looked at again.
@@ -44,7 +46,7 @@ const LATE_US: u64 = 24_000
 
 const ON_MAC: bool = std.os.target() is .MacOs
 
-/// The terminals of one visit. They share the room under its picture, and one of them is in front. One that was taken out
+/// The terminals of one visit. They share the room under its picture, which is in its card where several share the view, and one of them is in front. One that was taken out
 /// of there is alone on a shelf that is a window.
 pub struct Shelf {
     /// The tab with the visit.
@@ -139,15 +141,19 @@ pub fn Shelf.high(s: Shelf, room: f32) -> f32 { fit(s.height, room) }
 
 /// How large its terminals should be where there is so much room for it and the picture. They have that from the start: a
 /// shell that hears of another size for each frame draws itself anew each time. Those that are hidden hear of it once they
-/// are back. A strip that only shows a place is nothing to them.
-pub fn Shelf.pane(s: Shelf, all: ui.Size) -> Option<ui.Size> { if s.shown && !s.done { .Some(ui.Size.new(all.w, s.high(all.h) - HEAD)) } else { .None } }
+/// are back. A strip that only shows a place is nothing to them. In a card that is too small for them they stay as they were.
+pub fn Shelf.pane(s: Shelf, all: ui.Size) -> Option<ui.Size> { if s.shown && !s.done && all.w >= NARROW && all.h >= LOW { .Some(s.first_pane(all)) } else { .None } }
 
-/// How much of that is there to see at the moment, in whole points, as the native side has them.
-pub fn Shelf.seen(s: Shelf, room: f32) -> f32 { std.f32.floor(s.high(room) * s.up) }
+/// The same for one that is about to start, which has to have some size.
+pub fn Shelf.first_pane(s: Shelf, all: ui.Size) -> ui.Size { ui.Size.new(std.num.max(all.w, NARROW), std.num.max(s.high(all.h), LOW) - HEAD) }
+
+/// How much of that is there to see at the moment, in whole points, as the native side has them. A card on its way to another
+/// place may have less room than it needs.
+pub fn Shelf.seen(s: Shelf, room: f32) -> f32 { std.f32.floor(std.num.min(s.high(room) * s.up, std.num.max(room, 0.0))) }
 
 /// How much the picture leaves free for it. On the way up that is a little less, or there would be a gap between the two
 /// until the drawing is there.
-pub fn Shelf.free(s: Shelf, room: f32) -> f32 { std.f32.floor(s.high(room) * s.sure) }
+pub fn Shelf.free(s: Shelf, room: f32) -> f32 { std.f32.floor(std.num.min(s.high(room) * s.sure, std.num.max(room, 0.0))) }
 
 /// There is something of it in the window, or will be.
 pub fn Shelf.is_there(s: Shelf) -> bool { s.shown || s.peeks || s.up > 0.0 }
@@ -208,7 +214,12 @@ pub fn Shelf.win(s: Shelf) -> Option<bd.app.Win> {
 /// How high a new one is there.
 pub fn first_high(room: f32) -> f32 { fit(room * SHARE, room) }
 
-priv fn fit(height: f32, room: f32) -> f32 { std.f32.floor(std.f32.clamp(height, LOW, std.num.max(room - PICTURE, LOW))) }
+/// In a low card the picture makes way, down to nothing: whoever has a terminal there wants to read it. Where there is not even
+/// room for the strip nobody sees any of it, and a shell must not hear of a size for that.
+priv fn fit(height: f32, room: f32) -> f32 {
+    let high = std.f32.clamp(height, LOW, std.num.max(room - PICTURE, LOW))
+    std.f32.floor(if room > HEAD { std.num.min(high, room) } else { high })
+}
 
 /// The mouse pulls the strip above it. Every way up makes it higher.
 pub fn Shelf.pull(mut s: Shelf, ev: ui.DragEvent, room: f32) {
@@ -221,8 +232,8 @@ pub fn Shelf.pull(mut s: Shelf, ev: ui.DragEvent, room: f32) {
 /// The mouse shows there that it can pull.
 pub fn Shelf.pulls(s: Shelf) -> bool { s.shown && (s.edge || s.held.is_some()) }
 
-/// The mouse pulls one of them along the strip, where they start at `from` and one is `step` after the other. In a window
-/// that is `wide` it can also leave the strip. Answers whether it was let go out there.
+/// The mouse pulls one of them along the strip, where they start at `from` and one is `step` after the other. Out of a strip
+/// that is `wide` it can also be taken. Answers whether it was let go out there.
 pub fn Shelf.carry(mut s: Shelf, number: u32, ev: ui.DragEvent, from: f32, step: f32, wide: Option<f32> = .None) -> bool {
     if ev.kind is .Start { s.hand = .Some(Hand { number, hold: ev.start_x - ev.rect.x, hold_y: ev.start_y - ev.rect.y, top: ev.rect.y, step }) }
     let .Some(h) = s.hand else { return false }
@@ -234,7 +245,8 @@ pub fn Shelf.carry(mut s: Shelf, number: u32, ev: ui.DragEvent, from: f32, step:
     if !h.moved && std.f32.abs(ev.dx) < SHAKE && std.f32.abs(ev.dy) < SHAKE || step <= 0.0 { return false }
     // At the edge it does not go back and forth.
     let far = if h.away { 0.0 } else { AWAY }
-    let away = if wide is .Some(w) { ev.y < h.top - far || ev.y > h.top + ev.rect.h + far || ev.x < -far || ev.x > w + far } else { false }
+    let edge = from - bd.face.SHELF_PAD
+    let away = if wide is .Some(w) { ev.y < h.top - far || ev.y > h.top + ev.rect.h + far || ev.x < edge - far || ev.x > edge + w + far } else { false }
     let left = std.f32.clamp(ev.x - h.hold - from, 0.0, (s.all.len() - 1).to_f32() * step)
     s.hand = .Some(Hand { left, moved: true, away, ..h })
     if !away { s.move_to(number, std.f32.floor(left / step + 0.5).to_u64()) }
