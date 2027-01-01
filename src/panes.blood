@@ -91,12 +91,102 @@ pub fn pane_spots(a: bd.app.App) -> Vec<(u32, ui.Rect)> {
         let (id, cell) = p
         if id == hangs { continue }
         let c = card_in(cell, room)
-        // Folded up. The one in front has to have a place, or it would get all of the window.
-        if (c.w <= 2.0 * CARD_LINE || c.h <= CAPTION_H + 2.0 * CARD_LINE) && id != a.front { continue }
-        let r = ui.Rect.new(c.x + CARD_LINE, top + c.y + CARD_LINE + CAPTION_H, std.num.max(c.w - 2.0 * CARD_LINE, 1.0), std.num.max(c.h - CAPTION_H - 2.0 * CARD_LINE, 1.0))
-        out.push((id, if a.landed is .Some(l) && l.tab == id { grown(r, l) } else { r }))
+        if is_folded(a, c) && id != a.front { continue }
+        let low = c.w <= 2.0 * CARD_LINE || c.h <= CAPTION_H + 2.0 * CARD_LINE
+        // In a low window there may be no room for a picture, which has less than no height then: it gets some as soon as
+        // someone pulls the window higher.
+        let foot = std.num.min(cell.y + cell.h - CARD_GAP * 0.5, room.h - CARD_GAP) - CARD_LINE
+        let y = c.y + CARD_LINE + CAPTION_H
+        let r = ui.Rect.new(c.x + CARD_LINE, top + y, std.num.max(c.w - 2.0 * CARD_LINE, 1.0), foot - y)
+        out.push((id, if !low && a.landed is .Some(l) && l.tab == id { grown(r, l) } else { r }))
     }
     out
+}
+
+/// Nothing of it is there to see, because another one has all the room or it is about to unfold.
+priv fn is_folded(a: bd.app.App, c: ui.Rect) -> bool { c.w < 1.0 || (c.h < 1.0 && (a.enlarged().is_some() || a.gliding)) }
+
+/// How much of what the window grows by each edge of a card moves, from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Ties {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub foot: f32 = 0.0
+    /// How high the room of all cards is. The window can take no more than that away from them.
+    pub room: f32 = 0.0
+}
+
+/// While someone pulls at the window, the system keeps this program waiting. All that moves then is what the toolkit can lay
+/// out again by itself, and the pictures, which the native side moves. So both have to know how a card follows the window.
+///
+/// Across, a card has its share of a grid. Downwards the toolkit can only give out equal shares, so the room is halved, and
+/// one half again, and so on. After `HALVINGS` of that there are `PARTS`, and each edge keeps its distance to one that starts
+/// close to it.
+const HALVINGS: u32 = 10
+const PARTS: u64 = 1_024
+
+/// The part with `y` in it, of a room that is `h` high.
+priv fn part_at(y: f32, h: f32) -> u64 { std.num.min(std.f32.floor(std.num.max(y / h, 0.0) * PARTS.to_f32()).to_u64(), PARTS) }
+
+priv fn start_of(part: u64, h: f32) -> f32 { part.to_f32() * h / PARTS.to_f32() }
+
+/// The parts where a card starts and ends.
+@derive(Copy)
+priv struct Ends { top: u64, low: u64 }
+
+/// For each of these cells. They are in whole points, and in a low window too much would get lost with what that leaves out.
+priv fn ends_of(a: bd.app.App, cells: [(u32, ui.Rect)], room: ui.Size) -> Vec<Ends> {
+    if !a.gliding && a.shown_plan() is .Some(plan) {
+        let fine: f32 = 1_048_576.0
+        return [Ends { top: part_at(p.1.y, fine), low: part_at(p.1.y + p.1.h, fine) } for p in plan.places(ui.Rect.new(0.0, 0.0, room.w, fine))]
+    }
+    [Ends { top: part_at(p.1.y, room.h), low: part_at(p.1.y + p.1.h, room.h) } for p in cells]
+}
+
+/// The same for the pictures of all in view.
+pub fn pane_ties(a: bd.app.App) -> Vec<(u32, Ties)> {
+    let room = a.split_room()
+    let cells = pane_cells(a, true)
+    let ends = ends_of(a, cells, room)
+    let of = PARTS.to_f32()
+    let out: Vec<(u32, Ties)> = []
+    for k in 0..cells.len() {
+        let (id, r) = cells[k]
+        out.push((id, Ties { left: r.x / room.w, right: (r.x + r.w) / room.w, top: ends[k].top.to_f32() / of, foot: ends[k].low.to_f32() / of, room: room.h }))
+    }
+    out
+}
+
+/// Draws something at the start of `part` and `more` points under that, or over it, wherever this is once the window has
+/// another height. It has no height of its own there: it hangs down from that edge, or with `up` stands on it. What is in it
+/// always has the same name, wherever the edge is, or the mouse would lose it on the way.
+priv fn at_edge(part: u64, more: f32, up: bool, mut v: ui.View<bd.app.Msg>, inside: |mut ui.View<bd.app.Msg>| -> ()) {
+    halved(std.num.min(part, PARTS - 1), part >= PARTS, HALVINGS, more, up, mut v, inside)
+}
+
+priv fn halved(part: u64, last: bool, level: u32, more: f32, up: bool, mut v: ui.View<bd.app.Msg>, inside: |mut ui.View<bd.app.Msg>| -> ()) {
+    v.col("in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if level == 0 {
+            if last { v.spacer("over", .Fill, .Fill) }
+            v.col("off", ui.Box { w: .Fill, h: pt(std.num.max(more, 0.0)), justify: .End }) { mut v =>
+                v.col("at", ui.Box { w: .Fill, h: pt(0.0), justify: if up { .End } else { .Start } }) { mut v => inside(mut v) }
+                if more < 0.0 { v.spacer("less", .Fill, pt(-more)) }
+            }
+        } else {
+            let lower = part >> (level - 1) & 1 != 0
+            if lower { v.spacer("over", .Fill, .Fill) }
+            halved(part, last, level - 1, more, up, mut v, inside)
+            if !lower { v.spacer("under", .Fill, .Fill) }
+        }
+    }
+}
+
+/// What lies around a card in its share of the room. Under it, that is the same for one that has no height yet.
+priv fn air_in(cell: ui.Rect, room: ui.Size) -> ui.Insets {
+    let c = card_in(cell, room)
+    let end = cell.y + cell.h
+    inset(c.x - cell.x, c.y - cell.y, std.num.max(cell.x + cell.w - c.x - c.w, 0.0), end - std.num.min(end - CARD_GAP * 0.5, room.h - CARD_GAP))
 }
 
 /// A picture on the way from the mouse to all of its place, which it never leaves.
@@ -115,17 +205,26 @@ priv fn draw_panes(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let room = a.split_room()
     v.stack("panes", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
         let held = false
-        for p in pane_cells(a) {
-            let (id, r) = p
+        let cells = pane_cells(a)
+        let ends = ends_of(a, cells, room)
+        for k in 0..cells.len() {
+            let (id, r) = cells[k]
             let .Some(i) = a.index_of(id) else { continue }
             let c = card_in(r, room)
-            if c.w < 1.0 || c.h < 1.0 { continue }
+            if is_folded(a, c) || (a.hanging() == .Some(id) && c.h < 1.0) { continue }
             held = held || a.hanging() == .Some(id)
-            let air = inset(c.x - r.x, c.y - r.y, std.num.max(r.x + r.w - c.x - c.w, 0.0), std.num.max(r.y + r.h - c.y - c.h, 0.0))
-            v.col("at$id", ui.Box { w: pt(r.x + r.w), h: pt(r.y + r.h), pad: inset(r.x, r.y, 0.0, 0.0) }) { mut v =>
-                v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    if a.hanging() == .Some(id) { draw_landing(a, a.tabs[i], c.w, air, mut v) } else { draw_card(a, a.tabs[i], id == a.front && a.hanging().is_none(), a.clear.contains(id), a.landed is .Some(l) && l.tab == id, a.enlarged() == .Some(id), c.w, air, mut v) }
+            let air = air_in(r, room)
+            if a.hanging() == .Some(id) {
+                v.col("at$id", ui.Box { w: pt(r.x + r.w), h: pt(r.y + r.h), pad: inset(r.x, r.y, 0.0, 0.0) }) { mut v =>
+                    v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_landing(a, a.tabs[i], c.w, air, mut v) }
                 }
+                continue
+            }
+            let look = Look { on: id == a.front && a.hanging().is_none(), clear: a.clear.contains(id), lands: a.landed is .Some(l) && l.tab == id, large: a.enlarged() == .Some(id) }
+            let right = std.num.max(room.w - r.x - r.w, 0.0)
+            v.grid("at$id", ui.Box { w: .Fill, h: .Fill }, [ui.GridTrack.Fr { n: r.x }, .Fr { n: r.w }, .Fr { n: right }]) { mut v =>
+                v.spacer("before", .Fill, .Fill)
+                v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_card(a, a.tabs[i], look, c.w, air, r, ends[k], room.h, mut v) }
             }
         }
         for s in a.seams() { draw_seam(a, s, mut v) }
@@ -139,30 +238,137 @@ priv fn draw_panes(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 }
 
 /// `lands`: its picture is still on the way there, and what will be under it looks as before.
-priv fn draw_card(a: bd.app.App, t: bd.app.Tab, on: bool, clear: bool, lands: bool, large: bool, w: f32, air: ui.Insets, mut v: ui.View<bd.app.Msg>) {
+@derive(Copy)
+priv struct Look { on: bool, clear: bool, lands: bool, large: bool }
+
+priv fn Look.line(l: Look) -> ui.Color { rgb(if l.on { BLOOD } else { EDGE }) }
+
+/// Its two ends, which keep their height and hang from its edges, and what is between them. `room` is how high all cards are
+/// together. What is too low for its ends goes on under the next card, which is drawn later.
+priv fn draw_card(a: bd.app.App, t: bd.app.Tab, look: Look, w: f32, air: ui.Insets, cell: ui.Rect, ends: Ends, room: f32, mut v: ui.View<bd.app.Msg>) {
+    let cut = v.style(ui.Style { clip_children: true })
+    let (top, low) = (ends.top, ends.low)
+    // On the way to other places they are not drawn one after the other.
+    let most = if a.gliding { cell.h } else { END_H }
+    let (head, foot) = (air.top + CARD_LINE + CAPTION_H, air.bottom + CARD_ROUND)
+    v.stack("parts", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // It starts under the head and ends under the foot.
+        draw_between(top + (if start_of(top, room) < cell.y { 1 } else { 0 }), low, 0, PARTS, look, air, mut v)
+        if look.clear && !t.face.stats.is_empty() { draw_numbers(t, air, cell, ends, room, mut v) }
+        v.stack("top", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            at_edge(top, cell.y - start_of(top, room), false, mut v) { mut v =>
+                v.stack("head", ui.Box { style: cut, w: .Fill, h: pt(std.num.min(head, most)) }) { mut v => draw_end(look, air, mut v) { mut v => draw_caption(a, t, look.on, look.large, w, mut v) } }
+            }
+        }
+        v.stack("low", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            at_edge(low, cell.y + cell.h - start_of(low, room), true, mut v) { mut v =>
+                v.col("foot", ui.Box { style: cut, w: .Fill, h: pt(std.num.min(foot, most)), justify: .End }) { mut v =>
+                    // The caption of a low card shows through.
+                    draw_end(Look { clear: true, ..look }, air, mut v) { mut _v => () }
+                }
+            }
+        }
+    }
+}
+
+/// What a card has between its ends, in the parts from `from` to `to`. This looks at those from `start` to `end`.
+priv fn draw_between(from: u64, to: u64, start: u64, end: u64, look: Look, air: ui.Insets, mut v: ui.View<bd.app.Msg>) {
+    if from >= to || end <= from || to <= start { v.spacer("none", .Fill, .Fill); return }
+    if from <= start && end <= to { draw_slice("all", look, air, .Fill, mut v); return }
+    let mid = (start + end) / 2
+    v.col("half$start", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_between(from, to, start, mid, look, air, mut v)
+        // The edge may lie within a pixel, and what is under it would shine through.
+        if from < mid && mid < to { v.col("over", ui.Box { w: .Fill, h: pt(0.0), justify: .Center }) { mut v => draw_slice("edge", look, air, pt(2.0), mut v) } }
+        draw_between(from, to, mid, end, look, air, mut v)
+    }
+}
+
+/// The numbers over its picture. They must not reach into the next one, so they need a box that ends where the picture does,
+/// and that box has to get its height from the room as one of some equal shares. If none ends just there, it is the one that
+/// shows most of them while the window gets lower. That starts a little higher, or goes up faster.
+priv fn draw_numbers(t: bd.app.Tab, air: ui.Insets, cell: ui.Rect, ends: Ends, room: f32, mut v: ui.View<bd.app.Msg>) {
+    let cut = v.style(ui.Style { clip_children: true })
+    let (top, low) = (start_of(ends.top, 1.0), start_of(ends.low, 1.0))
+    let foot = cell.y + cell.h - air.bottom - CARD_LINE
+    let from = cell.y + air.top + CARD_LINE + CAPTION_H
+    let high: f32 = 30.0
+    for line in t.face.stats.lines() { high += if line.is_empty() { 8.0 } else { 18.0 } }
+    let (n, k, most, off): (u64, u64, f32, f32) = (1, 0, -1.0, 1.0)
+    for m in 1..=SHARES_MOST {
+        for j in 0..m {
+            let to = (j + 1).to_f32() / m.to_f32()
+            if j.to_f32() / m.to_f32() > top + 0.001 || to <= top { continue }
+            let shown: f32 = 0.0
+            // What is there without anyone pulling counts most.
+            for (left, counts) in [(1.0f32, 4.0f32), (0.85, 1.0), (0.7, 1.0), (0.55, 1.0)] {
+                let less = (1.0 - left) * room
+                shown += counts * std.f32.clamp(foot - std.num.max(low - to, 0.0) * room - less * to - from + less * top, 0.0, high)
+            }
+            // Of those that show as much, the one that ends closest to the picture goes on for longest.
+            let far = std.f32.abs(to - low)
+            if shown > most + 0.5 || (shown > most - 0.5 && far < off - 0.0001) { n = m; k = j; most = shown; off = far }
+        }
+    }
+    let to = (k + 1).to_f32() / n.to_f32()
+    let end = std.num.max(foot - std.num.max(low - to, 0.0) * room, 0.0)
+    let share = end / (k + 1).to_f32()
+    let part = part_at(top * n.to_f32() - k.to_f32(), 1.0)
+    let more = from - k.to_f32() * share - start_of(part, share)
+    v.col("numbers", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for j in 0..k { v.spacer("over$j", .Fill, .Fill) }
+        v.stack("share", ui.Box { style: cut, w: .Fill, h: .Fill }) { mut v =>
+            at_edge(part, more, false, mut v) { mut v =>
+                // While the window grows such a box would end too low.
+                let h = if to > low + 0.002 { pt(std.num.max(foot - from, 0.0)) } else { ui.Sizing.Hug }
+                v.col("open", ui.Box { style: cut, w: .Fill, h, pad: inset(air.left + CARD_LINE + 12.0, 12.0, air.right + CARD_LINE + 12.0, 0.0) }) { mut v => draw_stats(t, mut v) }
+            }
+        }
+        for j in k + 1..n { v.spacer("under$j", .Fill, .Fill) }
+        v.spacer("rest", .Fill, pt(std.num.max(room - share * n.to_f32(), 0.0)))
+    }
+}
+
+const SHARES_MOST: u64 = 24
+
+/// A low card that is all there, of which only the upper or the lower end is to be seen.
+const END_H: f32 = 96.0
+
+priv fn draw_end(look: Look, air: ui.Insets, mut v: ui.View<bd.app.Msg>, inside: |mut ui.View<bd.app.Msg>| -> ()) {
     let ground = v.style(ui.Style { bg: .Some(rgb(GROUND)) })
-    // On Windows the picture lies under all this, with square corners. This covers them, and what lies around the card.
-    v.col("around", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.rect("top", ui.Box { style: ground, w: .Fill, h: pt(air.top + CARD_LINE + CAPTION_H) })
-        v.row("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.rect("left", ui.Box { style: ground, w: pt(air.left + CARD_LINE), h: .Fill })
-            if clear { v.spacer("open", .Fill, .Fill) } else { v.rect("dark", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(if lands { LANDING } else { 0x000000 })) }), w: .Fill, h: .Fill }) }
-            v.rect("right", ui.Box { style: ground, w: pt(air.right + CARD_LINE), h: .Fill })
+    v.stack("end", ui.Box { w: .Fill, h: pt(END_H) }) { mut v =>
+        // On Windows the picture lies under all this, with square corners. This covers them, and what lies around the card.
+        v.col("around", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.rect("top", ui.Box { style: ground, w: .Fill, h: pt(air.top + CARD_LINE + CAPTION_H) })
+            v.row("middle", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_sides(look, air, false, mut v) }
+            v.rect("foot", ui.Box { style: ground, w: .Fill, h: pt(air.bottom + CARD_LINE) })
         }
-        v.rect("foot", ui.Box { style: ground, w: .Fill, h: pt(air.bottom + CARD_LINE) })
-    }
-    let out = CARD_GAP * 0.5
-    v.col("corners", ui.Box { w: .Fill, h: .Fill, pad: inset(air.left - out, air.top - out, air.right - out, air.bottom - out) }) { mut v =>
-        v.rect("ring", ui.Box { style: v.style(ui.Style { radius: CARD_ROUND + out, border_w: out, border: .Some(rgb(GROUND)) }), w: .Fill, h: .Fill })
-    }
-    v.col("place", ui.Box { w: .Fill, h: .Fill, pad: air }) { mut v =>
-        // No transition, or the toolkit would also have the card follow its picture with a delay.
-        let line = ui.Style { radius: CARD_ROUND, border_w: CARD_LINE, border: .Some(rgb(if on { BLOOD } else { EDGE })), clip_children: true }
-        v.col("card", ui.Box { style: v.style(line), w: .Fill, h: .Fill }) { mut v =>
-            draw_caption(a, t, on, large, w, mut v)
-            if clear { v.col("open", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 12.0) }) { mut v => draw_stats(t, mut v) } }
+        let out = CARD_GAP * 0.5
+        v.col("corners", ui.Box { w: .Fill, h: .Fill, pad: inset(air.left - out, air.top - out, air.right - out, air.bottom - out) }) { mut v =>
+            v.rect("ring", ui.Box { style: v.style(ui.Style { radius: CARD_ROUND + out, border_w: out, border: .Some(rgb(GROUND)) }), w: .Fill, h: .Fill })
+        }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: air }) { mut v =>
+            // No transition, or the toolkit would also have the card follow its picture with a delay.
+            let line = ui.Style { radius: CARD_ROUND, border_w: CARD_LINE, border: .Some(look.line()), clip_children: true }
+            v.col("card", ui.Box { style: v.style(line), w: .Fill, h: .Fill }) { mut v => inside(mut v) }
         }
     }
+}
+
+/// What a card has between its ends, over that height.
+priv fn draw_slice(name: str, look: Look, air: ui.Insets, h: ui.Sizing, mut v: ui.View<bd.app.Msg>) {
+    v.row(name, ui.Box { w: .Fill, h }) { mut v => draw_sides(look, air, true, mut v) }
+}
+
+/// The picture shows through the middle, if it lies there.
+priv fn draw_sides(look: Look, air: ui.Insets, lined: bool, mut v: ui.View<bd.app.Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(GROUND)) })
+    let line = if lined { v.style(ui.Style { bg: .Some(look.line()) }) } else { ground }
+    v.rect("left", ui.Box { style: ground, w: pt(air.left), h: .Fill })
+    v.rect("line", ui.Box { style: line, w: pt(CARD_LINE), h: .Fill })
+    if look.clear { v.spacer("open", .Fill, .Fill) } else { v.rect("dark", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(if look.lands { LANDING } else { 0x000000 })) }), w: .Fill, h: .Fill }) }
+    v.rect("line2", ui.Box { style: line, w: pt(CARD_LINE), h: .Fill })
+    v.rect("right", ui.Box { style: ground, w: pt(air.right), h: .Fill })
 }
 
 /// The place that a visit gets when it is let go, just where its card will be.
@@ -177,10 +383,22 @@ priv fn draw_landing(a: bd.app.App, t: bd.app.Tab, w: f32, air: ui.Insets, mut v
     }
 }
 
-/// The caption that the mouse has pulled the visit away by. It is not there to see, but has to stay, or the mouse would lose it.
+/// The caption that the mouse has pulled the visit away by. It is not there to see, but has to stay, and under the same names
+/// as in `draw_card`, or the mouse would lose it.
 priv fn draw_hold(a: bd.app.App, t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
-    v.col("place", ui.Box { style: v.style(ui.Style { opacity: 0.0, clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
-        v.col("card", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_caption(a, t, false, false, 1.0, mut v) }
+    let all = ui.Box { w: .Fill, h: .Fill }
+    v.col("parts", ui.Box { style: v.style(ui.Style { opacity: 0.0, clip_children: true }), ..all }) { mut v =>
+        v.col("top", all) { mut v =>
+            at_edge(0, 0.0, false, mut v) { mut v =>
+                v.col("head", all) { mut v =>
+                    v.col("end", all) { mut v =>
+                        v.col("place", all) { mut v =>
+                            v.col("card", all) { mut v => draw_caption(a, t, false, false, 1.0, mut v) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -235,7 +453,9 @@ priv fn draw_caption(a: bd.app.App, t: bd.app.Tab, on: bool, large: bool, w: f32
             mark("dot", 4.0, 4.0, 6.0, 6.0, 3.0, rgb(light), mut v)
         }
         v.spacer("gap", pt(7.0), pt(1.0))
-        v.text_box("title", t.title(), if fits { .Hug } else { .Fill }, pt(18.0), v.style(ui.Style { font: face, color: .Some(rgb(if on { TEXT } else { SOFT })), text_trim: .Cap }))
+        // With nothing behind it, the name can give way to the buttons while the window gets narrower.
+        let alone = !noted && !watches(t)
+        v.text_box("title", t.title(), if fits && !alone { .Hug } else { .Fill }, pt(18.0), v.style(ui.Style { font: face, color: .Some(rgb(if on { TEXT } else { SOFT })), text_trim: .Cap }))
         if noted {
             v.spacer("gap2", pt(8.0), pt(1.0))
             v.text_box("note", note, .Hug, .Hug, label(12.0, if lost { AMBER } else if on { QUIET } else { DIM }, mut v))
@@ -244,7 +464,7 @@ priv fn draw_caption(a: bd.app.App, t: bd.app.Tab, on: bool, large: bool, w: f32
             v.spacer("gap3", pt(8.0), pt(1.0))
             icon("eye", .Eye, if on { QUIET } else { DIM }, mut v)
         }
-        if fits { v.spacer("air", .Fill, pt(1.0)) }
+        if fits && !alone { v.spacer("air", .Fill, pt(1.0)) }
         v.row("end", ui.Box { w: pt(all), h: pt(KEY) }) { mut v =>
             for k in 0..keys.len() {
                 if k > 0 { draw_key_gap(k, key_gap(keys, k, apart), mut v) }

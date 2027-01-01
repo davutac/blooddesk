@@ -572,6 +572,7 @@ typedef struct {
     uint32_t front;           // the view in front, or 0
     BdPane laid[BD_VIEWS];    // those that share it, with their places
     uint32_t laid_n;
+    double laid_w, laid_h;    // how large the inside of the window is that these are for
     uint32_t picked;          // the one that a click brought to the front, and nobody knows yet
     BOOL untouched;           // which has not been clicked since it came there
     BOOL covered;             // the toolkit shows something over it, and has the mouse and the keyboard
@@ -603,6 +604,8 @@ static Win *win_with(const Pane *p) {
 }
 
 static BOOL is_toolkits(const Win *w) { return w->covered || w->typing; }
+
+static void place(Win *w);
 
 // Another view of the same window has the mouse and the keyboard.
 static BOOL is_aside(const Pane *p) {
@@ -923,6 +926,12 @@ static NSColor *grey(uint32_t level, double alpha) { return color_of(level * 0x0
     sized = bd_clock_us();
     if (!moves) moves = YES, [self restLater];
     if (![self doesFor:[self surfaceIn:self.pixels]]) [self settle];
+}
+// While someone pulls at the window the program has to wait, and each of several goes to its place on its own.
+- (void)resizeWithOldSuperviewSize:(NSSize)old {
+    Win *w = win_with(pane);
+    if (w && is_laid(pane)) place(w);
+    else [super resizeWithOldSuperviewSize:old];
 }
 - (void)viewDidChangeBackingProperties { [self settle]; }
 - (void)showStats:(NSString *)text {
@@ -1262,20 +1271,18 @@ static void place(Win *w) {
         if (win_with(&panes[i]) != w) continue;
         NSRect at = r;
         BOOL found = NO;
-        NSAutoresizingMaskOptions grows = NSViewWidthSizable | NSViewHeightSizable;
         for (uint32_t j = 0; j < w->laid_n; j++) {
             const BdPane *l = &w->laid[j];
             if (l->view != i) continue;
             found = YES;
-            at = NSMakeRect(l->x, NSMaxY(w->window.contentView.bounds) - l->y - l->h, l->w, l->h);
-            // Until the program has new places for them, they all grow with the window.
-            grows |= NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin | NSViewMaxYMargin;
+            NSSize all = w->window.contentView.bounds.size;
+            BdRect p = bd_pane_in(l, all.width - w->laid_w, all.height - w->laid_h);
+            at = NSMakeRect(p.x, all.height - p.y - p.h, p.w, p.h);
         }
         // It has just come next to them, and bd_view_lay is about to say where. With all of the window until then, it would
         // be drawn for that, and jump.
         if (w->laid_n && !found) continue;
         BdCanvas *c = panes[i].canvas;
-        c.autoresizingMask = grows;
         if (!NSEqualRects(c.frame, at)) c.frame = at;
     }
 }
@@ -1472,11 +1479,11 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
     @autoreleasepool { return show(window, view > BD_VIEWS ? 0 : view, under); }
 }
 
-static uint32_t lay(uint32_t window, const BdPane *all, size_t n) {
+static uint32_t lay(uint32_t window, double width, double height, const BdPane *all, size_t n) {
     if (!settle_in(&wins[window])) return 0;
     Win *w = &wins[window];
     if (n > BD_VIEWS) n = BD_VIEWS;
-    if (n == w->laid_n && !memcmp(all, w->laid, n * sizeof *all)) return 0;
+    if (n == w->laid_n && width == w->laid_w && height == w->laid_h && !memcmp(all, w->laid, n * sizeof *all)) return 0;
     uint32_t some = 0;
     BOOL same = n == w->laid_n;
     for (size_t i = 0; i < n; i++) {
@@ -1484,7 +1491,7 @@ static uint32_t lay(uint32_t window, const BdPane *all, size_t n) {
         same = same && all[i].view == w->laid[i].view;
     }
     memcpy(w->laid, all, n * sizeof *all);
-    w->laid_n = (uint32_t)n;
+    w->laid_n = (uint32_t)n, w->laid_w = width, w->laid_h = height;
     // On their way, which is most of the calls, they only have other places.
     if (same) return place(w), 0;
     for (uint32_t i = 1; i <= BD_VIEWS; i++) {
@@ -1509,9 +1516,9 @@ static uint32_t lay(uint32_t window, const BdPane *all, size_t n) {
 }
 
 // Like the one in front, they lie above all that the toolkit draws.
-uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n) {
+uint32_t bd_view_lay(uint32_t window, float w, float h, const BdPane *all, size_t n) {
     if (window >= BD_WINDOWS) return 0;
-    @autoreleasepool { return lay(window, all, n); }
+    @autoreleasepool { return lay(window, w, h, all, n); }
 }
 
 uint32_t bd_view_picked(uint32_t window) {

@@ -1,5 +1,6 @@
 // Where the picture goes in the window, and where the pointer is in the picture.
 #pragma once
+#include "bd.h"
 #include <stdint.h>
 
 // Scale settings. Values of 10 and up are a percentage of the remote's own pixels.
@@ -32,4 +33,18 @@ static inline int bd_to_picture(BdRect r, double mx, double my, uint32_t *x, uin
     *x = (uint32_t)(fx * 65535 + 0.5);
     *y = (uint32_t)(fy * 65535 + 0.5);
     return inside;
+}
+
+// Where one of several views lies once the inside of its window is so much larger than its place was made for, in points.
+static inline BdRect bd_pane_in(const BdPane *p, double more_w, double more_h) {
+    // The toolkit says how large a window is in sixteenths.
+    if (more_w > -0.25 && more_w < 0.25) more_w = 0;
+    if (more_h > -0.25 && more_h < 0.25) more_h = 0;
+    if (more_h < -p->room) more_h = -p->room;
+    BdRect r = {p->x + more_w * p->left, p->y + more_h * p->top, p->w + more_w * (p->right - p->left), p->h + more_h * (p->foot - p->top)};
+    if (r.w < 1) r.w = 1;
+    // A card that is too low for a picture says by how much. Until it has room, that waits next to the window, where nobody
+    // can click into it instead of the caption.
+    if (r.h < 1) r.x = -r.w - 1, r.h = 1;
+    return r;
 }

@@ -59,6 +59,8 @@ typedef struct {
     double mouse_x, mouse_y;
     BOOL laid; // it shares the window with others, and lies at `spot`. Only the main thread changes these two
     Spot spot;
+    BdPane place; // what that comes from, in points, and how large the inside of the window is that it is for
+    double place_w, place_h;
     struct { UINT count; uint32_t ts, decoded; } sent[16]; // pictures on their way to the screen
     // Main thread.
     HCURSOR cursor;
@@ -193,7 +195,7 @@ static void draw_black(Pane *p) {
     ID3D11RenderTargetView *view = NULL;
     if (SUCCEEDED(IDXGISwapChain1_GetBuffer(p->chain, 0, &IID_ID3D11Texture2D, (void **)&back)) && SUCCEEDED(ID3D11Device_CreateRenderTargetView(p->gpu.device, (ID3D11Resource *)back, NULL, &view))) {
         ID3D11DeviceContext_ClearRenderTargetView(p->gpu.context, view, BLACK);
-        IDXGISwapChain1_Present(p->chain, 0, 0);
+        if (SUCCEEDED(IDXGISwapChain1_Present(p->chain, 0, 0))) p->drawn = TRUE;
     }
     DROP(view);
     DROP(back);
@@ -203,17 +205,24 @@ static void draw_black(Pane *p) {
 static void draw(Pane *p) {
     const Win *o = win_with(p);
     if (!p->chain || !o) return;
-    // There was one, and `bd_view_clear` took it.
-    if (!p->picture && p->drawn) draw_black(p);
-    if (!p->picture) return;
+    if (!p->picture && !p->drawn) return;
     Spot s = spot_of(o, p);
     LONG w = s.w, room = s.h;
-    if (w < 1 || room < 1) return;
     // Alone, its layer is as large as the window, which shows nothing else while that changes its size.
     LONG top = p->laid ? 0 : s.y;
-    if (!suit_chain(p, w, p->laid ? room : o->room_h)) return;
+    BOOL suits = w >= 1 && room >= 1 && suit_chain(p, w, p->laid ? room : o->room_h);
+    // There was one, and `bd_view_clear` took it. What is left must not lie over those next to it either.
+    if (!p->picture) {
+        draw_black(p);
+        return;
+    }
+    if (!suits) return;
     BdRect r = rect_in(p, w, room);
-    if (r.w < 1 || r.h < 1) return;
+    // Its chain already has the new size, and would go on showing what was there before.
+    if (r.w < 1 || r.h < 1) {
+        draw_black(p);
+        return;
+    }
     double x0 = fmax(r.x, 0), y0 = fmax(r.y, 0), x1 = fmin(r.x + r.w, w), y1 = fmin(r.y + r.h, room);
     double kx = p->picture_w / r.w, ky = p->picture_h / r.h;
     ID3D11Texture2D *back = NULL;
@@ -740,6 +749,8 @@ STDAPI DCompositionCreateDevice(IUnknown *device, REFIID iid, void **out);
 
 static Composer *composer; // one for all windows
 
+static double unit(const Win *o);
+
 static void close_layer(Win *o) {
     for (uint32_t i = 0; i <= BD_VIEWS; i++) DROP(o->parts[i].visual);
     DROP(o->visual);
@@ -816,9 +827,34 @@ static uint32_t bring_forward(Win *o) {
     return seen;
 }
 
-static void draw_all(const Win *o) {
+// Puts one of several where it belongs in the window as large as that is now. `bring_forward` draws it there.
+static void put_part(const Win *o, Pane *p) {
+    double k = unit(o);
+    // The toolkit gives a window whole points here, and the cards are drawn for that many.
+    BdRect r = bd_pane_in(&p->place, lroundf((float)o->room_w / (float)k) - p->place_w, lroundf((float)o->room_h / (float)k) - p->place_h);
+    LONG x = (LONG)lround(r.x * k), y = (LONG)lround(r.y * k);
+    Spot s = {x, y, (LONG)lround((r.x + r.w) * k) - x, (LONG)lround((r.y + r.h) * k) - y};
+    if (p->laid && !memcmp(&s, &p->spot, sizeof s)) return;
+    AcquireSRWLockExclusive(&p->lock);
+    p->laid = TRUE, p->spot = s;
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
+// The program has to wait while someone pulls at the window, so its pictures follow that here.
+static void follow_size(Win *o) {
+    BOOL some = FALSE;
+    for (uint32_t i = 1; i <= BD_VIEWS; i++) {
+        Pane *p = &panes[i];
+        if (win_with(p) != o) continue;
+        if (p->laid) put_part(o, p), some = TRUE;
+        else draw_again(p);
+    }
+    if (some) bring_forward(o);
+}
+
+static void draw_alone(const Win *o) {
     for (uint32_t i = 1; i <= BD_VIEWS; i++)
-        if (win_with(&panes[i]) == o) draw_again(&panes[i]);
+        if (win_with(&panes[i]) == o && !panes[i].laid) draw_again(&panes[i]);
 }
 
 // ---------------------------------------------------------------- keyboard and mouse
@@ -1614,7 +1650,7 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE: case WM_DPICHANGED: {
             LRESULT r = CallWindowProcW(theirs, w, msg, wp, lp);
             measure(o);
-            draw_all(o);
+            if (!IsIconic(w)) follow_size(o);
             return r;
         }
         case WM_WINDOWPOSCHANGED: {
@@ -1815,10 +1851,9 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
 }
 
 // Called again and again with the same places, which are others once the window is on a screen with another scale.
-uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n) {
+uint32_t bd_view_lay(uint32_t window, float w, float h, const BdPane *all, size_t n) {
     if (window >= BD_WINDOWS || !settle_in(&wins[window])) return 0;
     Win *o = &wins[window];
-    double k = unit(o);
     uint32_t some = 0;
     for (size_t i = 0; i < n; i++) {
         uint32_t view = all[i].view;
@@ -1827,13 +1862,8 @@ uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n) {
         take_in(o, view);
         Pane *p = &panes[view];
         InterlockedExchange(&p->aside, view != o->front);
-        LONG x = (LONG)lround(all[i].x * k), y = (LONG)lround(all[i].y * k);
-        Spot s = {x, y, (LONG)lround((all[i].x + all[i].w) * k) - x, (LONG)lround((all[i].y + all[i].h) * k) - y};
-        if (p->laid && !memcmp(&s, &p->spot, sizeof s)) continue;
-        AcquireSRWLockExclusive(&p->lock);
-        p->laid = TRUE, p->spot = s;
-        draw(p);
-        ReleaseSRWLockExclusive(&p->lock);
+        p->place = all[i], p->place_w = w, p->place_h = h;
+        put_part(o, p);
     }
     for (uint32_t i = 1; i <= BD_VIEWS; i++) {
         Pane *p = &panes[i];
@@ -1865,7 +1895,8 @@ int32_t bd_view_split(uint32_t window, uint32_t below, uint32_t typing) {
     if (o->below != below) {
         o->below = below;
         measure(o);
-        draw_all(o);
+        // Those that share the window are drawn once bd_view_lay gives them other places.
+        draw_alone(o);
     }
     // The click came first, and the program is only now told of it.
     BOOL now = typing && !o->taken_back;

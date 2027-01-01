@@ -293,6 +293,10 @@ int64_t bd_tray(uint32_t state, const uint8_t *words, size_t len, const uint32_t
 typedef struct {
     uint32_t view;
     int32_t x, y, w, h;
+    // How much of what the window grows by each edge moves, from 0 to 1. The system keeps the program waiting while someone
+    // pulls at the window, so until that is over the views find their places by themselves.
+    float left, top, right, foot;
+    float room; // how high the room of all of them is, and the window can take no more than that away from them
 } BdPane;
 
 // Viewer. Each view draws one remote screen inside a window of the program, below the band at its top.
@@ -325,8 +329,8 @@ int32_t bd_view_split(uint32_t window, uint32_t below, uint32_t typing);
 // Shows several views in a window at once, each in its own place, after bd_view_show said which of them is in front. None:
 // that one has all the room again. Only the one in front has the mouse, the keyboard, files and sound. A click into another
 // one brings that to the front, and does nothing else. Answers for which of them the program has to stay clear, view 1 in
-// the lowest bit.
-uint32_t bd_view_lay(uint32_t window, const BdPane *all, size_t n);
+// the lowest bit. `w` and `h` are the size of the inside of the window that the places are for, in points.
+uint32_t bd_view_lay(uint32_t window, float w, float h, const BdPane *all, size_t n);
 // The view that such a click has brought to the front. 0: there was none. Says it once.
 uint32_t bd_view_picked(uint32_t window);
 // What can be read from as soon as there was one, until bd_view_picked is asked. -1: there is no such thing here.

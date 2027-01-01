@@ -1416,14 +1416,23 @@ priv fn App.arrange(mut a: App, around: Around) needs { bd.native.Native, std.sy
 /// Says where the pictures of the visits go that are in view together. None: the one in front has all the room.
 priv fn App.lay(mut a: App, around: Around) needs { bd.native.Native } {
     let all: Vec<bd.native.Pane> = []
+    let ties = bd.face.pane_ties(a)
     for p in bd.face.pane_spots(a) {
         let (id, r) = p
+        let t = if ties.find_index({ t => t.0 == id }) is .Some(k) { ties[k].1 } else { bd.face.Ties {} }
         let .Some(i) = a.index_of(id) else { continue }
-        all.push(bd.native.Pane { view: around.seats[a.tabs[i].seat].side, x: r.x.to_i32(), y: r.y.to_i32(), w: r.w.to_i32(), h: r.h.to_i32() })
+        all.push(bd.native.Pane { view: around.seats[a.tabs[i].seat].side, x: r.x.to_i32(), y: r.y.to_i32(), w: r.w.to_i32(), h: r.h.to_i32(), left: t.left, top: t.top, right: t.right, foot: t.foot, room: t.room })
     }
-    let clear = bd.native.Native.view_lay(0, all)
+    let clear = bd.native.Native.view_lay(0, a.width, a.height, all)
     a.clear = [t.id for t in a.tabs if all.any({ p => p.view == around.seats[t.seat].side && clear >> (p.view - 1) & 1 != 0 })]
     if !all.is_empty() { a.under = a.clear.len() == all.len() }
+}
+
+/// The terminals have come up, gone down or changed their height, and what is over them has to follow.
+priv fn App.follow_terminal(mut a: App, around: Around) needs { bd.native.Native, std.sys.Clock } {
+    if a.split_room() == a.glided { return }
+    a.glide(bd.link.now_us())
+    a.lay(around)
 }
 
 /// Hears which of them was clicked. The native side has given it the mouse and the keyboard already, so this comes before
@@ -2549,6 +2558,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .Hover => {
             a.make_way(around)
             a.split(around)
+            a.follow_terminal(around)
             return
         }
         // `follow_click` has seen to it.
@@ -2654,6 +2664,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .PullTerminal { tab, ev } => {
             if a.shown_shelf(tab) is .Some(k) && a.index_of(tab) is .Some(i) { a.shelves[k].pull(ev, a.inside(i).h) }
             a.split(around)
+            a.follow_terminal(around)
             return
         }
         .InTerminal { tab, number, ev } => {
@@ -2670,6 +2681,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
                 }
             } else { a.serve(around, k, front, a.shelves[k].all[front].on(ev, bd.link.now_us()), true) }
             a.split(around)
+            a.follow_terminal(around)
             // The question before a paste takes the keyboard from it, and the answer gives it back.
             let asks = if a.terminal_at(tab, number) is .Some((k, j)) { a.shelves[k].all[j].asks() } else { false }
             if ev.kind is .Blur && !asks { a.back_to(win) }
@@ -2677,6 +2689,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         }
         .Beat => {
             a.attend(around)
+            a.follow_terminal(around)
             return
         }
         .Afloat => {

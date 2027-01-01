@@ -89,6 +89,31 @@ priv fn is_content(source: str, more: [str] = []) -> bool needs { std.sys.Host }
     code == 0
 }
 
+/// Ends with the line that found something wrong.
+priv const PLACES: str = """
+#include "bd_layout.h"
+#define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+static int is(BdRect r, double x, double y, double w, double h) { return r.x == x && r.y == y && r.w == w && r.h == h; }
+int main(void) {
+    BdPane p = {.view = 1, .x = 100, .y = 200, .w = 300, .h = 80, .left = 0.25, .top = 0.5, .right = 0.75, .foot = 1, .room = 100};
+    CHECK(is(bd_pane_in(&p, 0, 0), 100, 200, 300, 80));
+    CHECK(is(bd_pane_in(&p, 0.2, -0.2), 100, 200, 300, 80));
+    CHECK(is(bd_pane_in(&p, 40, 20), 110, 210, 320, 90));
+    CHECK(is(bd_pane_in(&p, 0, -100), 100, 150, 300, 30));
+    // There is no more room to take away.
+    CHECK(is(bd_pane_in(&p, 0, -140), 100, 150, 300, 30));
+    // No room yet, but soon.
+    p.h = -9;
+    CHECK(is(bd_pane_in(&p, 0, 0), -301, 200, 300, 1));
+    CHECK(is(bd_pane_in(&p, 0, 100), 100, 250, 300, 41));
+    return 0;
+}
+"""
+
+test "a picture goes where its card does while someone pulls at the window" {
+    provide { std.sys.Host } { assert is_content(PLACES)? }
+}
+
 /// Two tones with a beat, packed and unpacked. Ends with the line that found something wrong.
 priv const PACKING: str = """
 #include "bd.h"

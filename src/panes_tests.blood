@@ -68,6 +68,289 @@ test "the pictures of a joined view lie inside the window, under the band" {
     assert pane_spots(a).is_empty()
 }
 
+/// A window that someone pulls at, while the program waits to hear of that: nothing in it is drawn again.
+priv fn opened(a: bd.app.App) -> ui.Scene<bd.app.Msg> {
+    let scene = ui.Scene.open<bd.app.Msg>(4_096, a.width, a.height)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, paint)
+    scene
+}
+
+priv fn pull_to(mut scene: ui.Scene<bd.app.Msg>, mut a: bd.app.App, w: f32, h: f32) {
+    scene.input_with(mut a, ui.Input.Resize { width: w, height: h }, { _a, mut _v => () }, { mut _a, move _m, move c => c })
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}) { _a, mut _v => () }
+}
+
+/// Where the drawing has room for a picture: from under the caption to the lower line of its card.
+priv fn hole(scene: ui.Scene<bd.app.Msg>, id: u32) -> Option<ui.Rect> {
+    let caption = scene.rect_of(on_caption(id))?
+    let low = scene.rect_of(edge_of(parts_of(id).child("low")).child("foot").child("end").child("place").child("card"))?
+    let y = caption.y + caption.h
+    .Some(ui.Rect.new(low.x + CARD_LINE, y, low.w - 2.0 * CARD_LINE, low.y + low.h - CARD_LINE - y))
+}
+
+/// As `bd_pane_in` has it, without the least size.
+priv fn moved(r: ui.Rect, t: Ties, more_w: f32, more_h: f32) -> ui.Rect {
+    let more = std.num.max(more_h, -t.room)
+    ui.Rect.new(r.x + more_w * t.left, r.y + more * t.top, r.w + more_w * (t.right - t.left), r.h + more * (t.foot - t.top))
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.1 }
+
+/// Pulls the window to all of these sizes in turn. Each picture stays in its card, and both end up no more than `off` points
+/// from where the program has them next.
+priv fn follows(a: bd.app.App, sizes: [(f32, f32)], off: f32) {
+    let (ties, spots) = (pane_ties(a), pane_spots(a))
+    let held = a.clone()
+    let scene = opened(a)
+    for (w, h) in sizes {
+        pull_to(mut scene, mut held, w, h)
+        let b = a.clone()
+        b.width = w
+        b.height = h
+        let next = pane_spots(b)
+        for p in spots {
+            let (id, r) = p
+            let .Some(k) = ties.find_index({ t => t.0 == id }) else { assert false; return }
+            let m = moved(r, ties[k].1, w - a.width, h - a.height)
+            let .Some(c) = hole(scene, id) else { assert false; return }
+            assert near(c.x, m.x) && near(c.y, m.y) && near(c.w, m.w) && near(c.h, m.h)
+            for q in next { if q.0 == id { assert std.f32.abs(q.1.x - m.x) < 2.0 && std.f32.abs(q.1.y - m.y) < off && std.f32.abs(q.1.x + q.1.w - m.x - m.w) < 2.0 && std.f32.abs(q.1.y + q.1.h - m.y - m.h) < off } }
+        }
+    }
+}
+
+/// One above the other, with so much of what is left for each but the last one.
+priv fn stacked_up(shares: [f32], h: f32) -> bd.app.App {
+    let n = shares.len() + 1
+    let a = joined(n.to_u32(), 1_500.0, .Rows)
+    a.height = h
+    let plan = bd.app.Plan.One { tab: n.to_u32() }
+    for k in 0..shares.len() { plan = .Two { down: true, part: shares[shares.len() - 1 - k], first: .One { tab: (shares.len() - k).to_u32() }, second: plan } }
+    a.joined[0].split = .None
+    a.joined[0].plan = plan
+    a
+}
+
+test "cards and their pictures follow the window together while someone pulls at it" {
+    let all: Vec<bd.app.App> = [joined(2, 1_500.0, .Columns), joined(3, 1_500.0, .Rows), joined(8, 1_500.0, .Rows), joined(4, 1_500.0, .Grid), joined(3, 1_500.0, .Grid)]
+    // Shared by hand, one in another, in parts that are no simple fraction.
+    let own = joined(4, 1_500.0, .Grid)
+    own.joined[0].split = .None
+    let right = bd.app.Plan.Two { down: true, part: 0.62, first: .One { tab: 2 }, second: .Two { down: false, part: 0.45, first: .One { tab: 3 }, second: .One { tab: 4 } } }
+    own.joined[0].plan = .Two { down: false, part: 0.37, first: .One { tab: 1 }, second: right }
+    all.push(own)
+    // Over a terminal, which keeps its height.
+    for split in [bd.app.Split.Rows, .Columns] {
+        let over = joined(3, 1_500.0, split)
+        over.shelves.push(bd.terminal.Shelf { tab: 1, height: 300.0 })
+        all.push(over)
+    }
+    for a in mut all {
+        a.height = 1_000.0
+        follows(a, [(1_500.0, 1_000.0), (1_733.0, 1_000.0), (1_500.0, 1_211.0), (1_900.0, 1_300.0), (1_210.0, 815.0)], 8.0)
+    }
+}
+
+test "rows of uneven height do not jump once the window is let go" {
+    let a = stacked_up([132.0 / 548.0, 262.0 / 416.0], 600.0)
+    assert [c.1.h for c in pane_cells(a)] == [132.0, 262.0, 154.0]
+    follows(a, [(1_500.0, 900.0), (1_500.0, 1_500.0)], 6.0)
+    let over = stacked_up([236.0 / 717.0, 227.0 / 481.0], 600.0)
+    over.shelves.push(bd.terminal.Shelf { tab: 1, height: 388.0 })
+    follows(over, [(1_500.0, 1_000.0), (1_500.0, 1_500.0)], 6.0)
+}
+
+test "a low card stays in the window with its picture, however low that gets" {
+    let a = stacked_up([1_218.0 / 1_348.0], 1_400.0)
+    assert pane_cells(a)[1].1.h == bd.app.LEAST_H
+    follows(a, [(1_500.0, 1_000.0), (1_500.0, 700.0), (1_500.0, 600.0), (1_500.0, 480.0), (1_500.0, 1_400.0)], 1_000.0)
+    let scene = opened(a)
+    pull_to(mut scene, mut a, 1_500.0, 600.0)
+    let .Some(r) = hole(scene, 2) else { assert false; return }
+    assert r.y > BAND + CAPTION_H && near(r.y + r.h, 600.0 - CARD_GAP - CARD_LINE)
+}
+
+test "a picture that had no room comes back while someone pulls the window higher" {
+    let a = joined(4, 1_500.0, .Rows)
+    a.height = 600.0
+    a.shelves.push(bd.terminal.Shelf { tab: 1, height: 379.0 })
+    let spots = pane_spots(a)
+    assert spots.len() == 4 && spots.any({ p => p.1.h < 1.0 })
+    follows(a, [(1_500.0, 1_000.0)], 1_000.0)
+    let ties = pane_ties(a)
+    for p in spots { for t in ties { if t.0 == p.0 { assert moved(p.1, t.1, 0.0, 400.0).h > 50.0 } } }
+    // Nobody sees those behind one that is large.
+    a.enlarge(2)
+    assert [p.0 for p in pane_spots(a)] == [2]
+}
+
+test "the numbers over a picture lie on that one" {
+    let rows: Vec<bd.app.App> = [stacked_up([0.3, 0.45], 1_200.0), stacked_up([0.62], 1_200.0), stacked_up([0.2, 0.2, 0.5], 1_200.0)]
+    for split in SPLITS { rows.push(joined(3, 1_500.0, split)) }
+    for row in rows {
+        let a = row.clone()
+        a.height = 1_200.0
+        // As many as there ever are.
+        let all = ""
+        for k in 0..14 { all.push("Number $k\t12 ms\n") }
+        for t in mut a.tabs { t.face.stats = all.clone() }
+        a.clear = [t.id for t in a.tabs]
+        let scene = opened(a)
+        for (w, h) in [(1_500.0f32, 1_200.0f32), (1_700.0, 1_400.0), (1_400.0, 1_000.0), (1_400.0, 600.0), (1_500.0, 1_200.0)] {
+            pull_to(mut scene, mut a, w, h)
+            for t in a.tabs {
+                let share = parts_of(t.id).child("numbers").child("share")
+                let open = edge_of(share).child("open")
+                let (.Some(c), .Some(o), .Some(s), .Some(r)) = (scene.rect_of(share), scene.rect_of(open), scene.rect_of(open.child("stats")), hole(scene, t.id)) else { assert false; return }
+                assert near(s.x, r.x + 12.0) && std.f32.abs(s.y - r.y - 12.0) < 1.5
+                // Both cut off what is under them.
+                assert std.num.min(c.y + c.h, o.y + o.h) < r.y + r.h + 1.5
+            }
+        }
+        // Shares that are equal lose nothing of what would fit.
+        if a.joined[0].split is .Some(.Rows) {
+            for id in [1u32, 2, 3] {
+                let (.Some(c), .Some(r)) = (scene.rect_of(parts_of(id).child("numbers").child("share")), hole(scene, id)) else { assert false; return }
+                assert near(c.y + c.h, r.y + r.h)
+            }
+        }
+    }
+}
+
+test "the numbers stay for as long as there is room for them, also in rows that are nearly even" {
+    for part in [0.51f32, 0.56] {
+        let a = stacked_up([part], 1_200.0)
+        for t in mut a.tabs { t.face.stats = "Delay\t12 ms\nRate\t60\nLost\t0\nSound\t48 kHz" }
+        a.clear = [1, 2]
+        let scene = opened(a)
+        for h in [1_200.0f32, 800.0, 600.0] {
+            pull_to(mut scene, mut a, 1_500.0, h)
+            for id in [1u32, 2] {
+                let share = parts_of(id).child("numbers").child("share")
+                let (.Some(c), .Some(s)) = (scene.rect_of(share), scene.rect_of(edge_of(share).child("open").child("stats"))) else { assert false; return }
+                assert s.h >= 90.0 && s.y + s.h <= c.y + c.h
+            }
+        }
+    }
+}
+
+test "a short note over a picture stays there while the window gets much lower" {
+    for (lines, high) in [("One\nTwo", 1_200.0f32), ("One\nTwo\nThree\nFour", 1_600.0)] {
+        let a = stacked_up([0.56], high)
+        for t in mut a.tabs { t.face.stats = lines.clone() }
+        a.clear = [1, 2]
+        let scene = opened(a)
+        pull_to(mut scene, mut a, 1_500.0, 600.0)
+        for id in [1u32, 2] {
+            let share = parts_of(id).child("numbers").child("share")
+            let (.Some(c), .Some(s), .Some(r)) = (scene.rect_of(share), scene.rect_of(edge_of(share).child("open").child("stats")), hole(scene, id)) else { assert false; return }
+            assert s.h >= 36.0 && s.y + s.h <= c.y + c.h && c.y + c.h < r.y + r.h + 1.5
+        }
+    }
+}
+
+/// Where the last piece of what is between the ends of a card stops.
+priv fn stops(scene: ui.Scene<bd.app.Msg>, id: u32, low: u64) -> f32 {
+    let at = parts_of(id)
+    let (start, end) = (0u64, PARTS)
+    for _ in 0..=HALVINGS {
+        if scene.rect_of(at.child("all")) is .Some(r) && low >= end { return r.y + r.h }
+        at = at.child("half$start")
+        let mid = (start + end) / 2
+        if low > mid { start = mid } else { end = mid }
+        // Both halves may have a piece of that name only if they were one.
+        if scene.rect_of(at.child("all")) is .Some(r) && low == end { return r.y + r.h }
+    }
+    -1.0
+}
+
+test "the sides of a card reach down to its foot, however much higher the window gets" {
+    let eight = joined(8, 1_500.0, .Rows)
+    eight.height = 600.0
+    eight.shelves.push(bd.terminal.Shelf { tab: 1, height: 384.0 })
+    let thin = stacked_up([0.05, 0.4], 600.0)
+    thin.shelves.push(bd.terminal.Shelf { tab: 1, height: 388.0 })
+    for a in [eight, thin] {
+        let ends = ends_of(a, pane_cells(a), a.split_room())
+        follows(a, [(1_500.0, 1_700.0), (1_500.0, 2_100.0)], 1_000.0)
+        let scene = opened(a)
+        let held = a.clone()
+        pull_to(mut scene, mut held, 1_500.0, 2_100.0)
+        for k in 0..a.tabs.len() {
+            let id = a.tabs[k].id
+            let .Some(foot) = scene.rect_of(edge_of(parts_of(id).child("low")).child("foot")) else { assert false; return }
+            let y = stops(scene, id, ends[k].low)
+            assert y >= foot.y && y < foot.y + foot.h + 2.5
+        }
+    }
+}
+
+test "rows over a terminal stay in their order, under the tabs, however low the window gets" {
+    let eight = joined(8, 1_500.0, .Rows)
+    eight.height = 1_000.0
+    eight.shelves.push(bd.terminal.Shelf { tab: 1, height: 228.0 })
+    let uneven = stacked_up([0.3, 0.45], 1_000.0)
+    uneven.shelves.push(bd.terminal.Shelf { tab: 1, height: 228.0 })
+    for a in [eight, uneven] {
+        follows(a, [(1_500.0, 800.0), (1_500.0, 600.0), (1_500.0, 1_000.0)], 1_000.0)
+        let scene = opened(a)
+        let held = a.clone()
+        pull_to(mut scene, mut held, 1_500.0, 600.0)
+        let over = BAND
+        for id in 1..=a.tabs.len().to_u32() {
+            let (.Some(c), .Some(r)) = (scene.rect_of(on_caption(id)), hole(scene, id)) else { assert false; return }
+            assert c.y >= over && near(c.h, CARD_LINE + CAPTION_H)
+            over = r.y + r.h
+        }
+        assert over < 600.0 - 228.0
+    }
+}
+
+test "a card that is too low for its caption is all there again while the window grows" {
+    let eight = joined(8, 1_500.0, .Rows)
+    eight.height = 600.0
+    eight.shelves.push(bd.terminal.Shelf { tab: 1, height: 388.0 })
+    let thin = stacked_up([0.5, 0.15], 600.0)
+    thin.shelves.push(bd.terminal.Shelf { tab: 1, height: 388.0 })
+    for a in [eight, thin] {
+        assert pane_spots(a).len() == a.tabs.len()
+        follows(a, [(1_500.0, 1_000.0), (1_500.0, 1_400.0)], 1_000.0)
+        let scene = opened(a)
+        let held = a.clone()
+        pull_to(mut scene, mut held, 1_500.0, 1_400.0)
+        for t in a.tabs {
+            let (.Some(head), .Some(r)) = (scene.rect_of(edge_of(parts_of(t.id).child("top")).child("head")), hole(scene, t.id)) else { assert false; return }
+            assert head.h >= CARD_LINE + CAPTION_H + CARD_GAP * 0.5 && r.h > 20.0
+        }
+    }
+}
+
+test "pictures end over a terminal that is still on its way up" {
+    for (up, sure) in [(0.3f32, 0.1f32), (0.9, 0.7)] {
+        let a = joined(3, 1_500.0, .Rows)
+        a.height = 1_000.0
+        a.shelves.push(bd.terminal.Shelf { tab: 1, height: 380.0, up, sure })
+        follows(a, [(1_500.0, 1_000.0), (1_500.0, 1_300.0), (1_500.0, 700.0)], 8.0)
+        let .Some(strip) = opened(a).rect_of(root_id().child("terminal")) else { assert false; return }
+        for p in pane_spots(a) { assert p.1.y + p.1.h < strip.y }
+    }
+}
+
+test "a joined view ends where the terminal under it starts" {
+    for high in [200.0f32, 300.0] {
+        let a = joined(2, 1_500.0, .Columns)
+        a.height = 1_000.0
+        let whole = a.split_room().h
+        a.shelves.push(bd.terminal.Shelf { tab: 1, height: high })
+        assert a.split_room().h == whole - high
+        let .Some(strip) = opened(a).rect_of(root_id().child("terminal")) else { assert false; return }
+        for c in pane_cells(a) { assert near(BAND + c.1.y + c.1.h, strip.y) }
+    }
+}
+
 test "the button that joins visits is there for two, and always leaves something to drag the window by" {
     assert !joins(joined(1, WIDTH, .Grid)) && !joins(with_tabs(3, WIDTH))
     for own_buttons in [false, true] {
@@ -102,7 +385,7 @@ test "the menu joins visits and gives them their own tabs back" {
 
 test "a caption brings its visit to the front, and its button puts that into its own tab" {
     let a = joined(2, WIDTH, .Columns)
-    let caption = root_id().child("panes").child("at2").child("pane").child("place").child("card").child("caption")
+    let caption = on_caption(2)
     assert hears(a, caption) == "press 2" && hears(a, caption.child("end").child("Own tab")) == "part 2"
     // In full screen there is no band, but still these.
     a.full = true
@@ -117,7 +400,7 @@ test "those that share a view have one tab, and each caption can end its own vis
     assert hears(a, tab_id(1)) == "press 1"
     assert hears(a, tab_id(4)) == "press 4"
     assert !w_has(a, tab_id(2)) && !w_has(a, tab_id(3))
-    let caption = root_id().child("panes").child("at3").child("pane").child("place").child("card").child("caption")
+    let caption = on_caption(3)
     assert hears(a, caption.child("end").child("Close Mac 3")) == "close 3"
 }
 
@@ -135,11 +418,11 @@ test "the place where a visit lands is drawn just where it will be, and the tab 
     // Over the band, its caption is still there for the mouse.
     a.drag = .Some(bd.app.Drag { tab: 1, left: 0.0, hold_x: 20.0, hold_y: 6.0, moved: true, away: true, pane: true, under: 2, apart: true, land: .Band { slot: 1 } })
     a.front = 2
-    assert w_has(a, root_id().child("panes").child("at1").child("pane").child("place").child("card").child("caption")) && a.panes() == [2, 3]
+    assert w_has(a, on_caption(1)) && a.panes() == [2, 3]
 }
 
 test "the mouse keeps a visit that it pulls up to the tabs and back, at every moment of that" {
-    let caption = root_id().child("panes").child("at1").child("pane").child("place").child("card").child("caption")
+    let caption = on_caption(1)
     for split in SPLITS {
         let a = joined(3, WIDTH, split)
         let now: u64 = 1_000_000
@@ -184,7 +467,7 @@ test "a seam lies between two pictures and on neither of them, and two clicks ev
 
 test "a button on the caption enlarges a visit, and another one that is always there shrinks it back" {
     let a = joined(3, WIDTH, .Columns)
-    let caption = root_id().child("panes").child("at2").child("pane").child("place").child("card").child("caption")
+    let caption = on_caption(2)
     assert hears(a, caption.child("end").child("Enlarge Mac 2")) == "enlarge 2"
     a.enlarge(2)
     assert hears(a, caption.child("end").child("shrink")) == "enlarge 2"
@@ -193,7 +476,16 @@ test "a button on the caption enlarges a visit, and another one that is always t
     assert hears(a, ui.key("window").child("joining").child("place").child("panel").child("large")) == "enlarge 2"
 }
 
-priv fn on_caption(id: u32) -> ui.Id { root_id().child("panes").child("at$id").child("pane").child("place").child("card").child("caption") }
+priv fn on_caption(id: u32) -> ui.Id { edge_of(parts_of(id).child("top")).child("head").child("end").child("place").child("card").child("caption") }
+
+priv fn parts_of(id: u32) -> ui.Id { root_id().child("panes").child("at$id").child("pane").child("parts") }
+
+/// As `at_edge` names it.
+priv fn edge_of(all: ui.Id) -> ui.Id {
+    let id = all
+    for _ in 0..=HALVINGS { id = id.child("in") }
+    id.child("off").child("at")
+}
 
 test "each visit in view has the buttons that the end of the band has for one alone" {
     let a = joined(3, 1_500.0, .Columns)
