@@ -56,10 +56,10 @@ test "a cookie is good for one hello from one address, for a while" {
         let me = Identity.from_seed(random32()?)
         let (here, there) = (std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 41000), std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 41001))
         let o = offer()?
-        let other = offer()?
+        let other = Offer { client: o.client ^ 1, ..offer()? }
         assert !me.knows(here, o.packet, 0) && !me.knows(here, o.packet, 100)
         let cookie = me.ask_again(here, o.packet, 100)
-        assert cookie.len() < 32
+        assert cookie.len() == 21
         assert !other.take_cookie(cookie) && !o.take_cookie(cookie.view_range(0, 20))
         assert (try finish(o, cookie)).is_err()
         assert o.take_cookie(cookie)
