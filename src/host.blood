@@ -583,9 +583,10 @@ priv struct Keeper {
 priv struct Question {
     id: u32
     text: str
-    /// How long they had to answer when it came, and how much of that it showed last, of 1000.
+    /// How long they had to answer when it came, and how much of that it showed last, of 1000 and in words.
     all_us: u64
     share: u16
+    clock: str
     told_us: u64
 }
 
@@ -2492,12 +2493,12 @@ priv fn Server.ask_here(mut s: Server, name: str) needs { std.sys.Random, std.sy
     s.stop_asking()
     let id = (bd.crypt.random_u32() ?? 1) & (bd.native.KNOCKING - 1) | bd.native.KNOCKING
     let now = bd.link.now_us()
-    // Nobody sees the last two lines: they are for whoever has the screen read to them.
+    // Nobody sees what is on the buttons: that is for whoever has the screen read to them.
     let q = Question {
         id, text: "${name_of(name)}\nWants to connect with your code\nDecline\nAllow"
-        all_us: std.num.max(s.invitation.left(now, bd.p2p.now_s()), 1), share: 1_000, told_us: now
+        all_us: std.num.max(s.invitation.left(now, bd.p2p.now_s()), 1), share: 1_000, clock: s.clock(), told_us: now
     }
-    bd.native.Drags.card(id, bd.native.CARD_KNOCKS, q.share, q.text)
+    q.show()
     s.question = .Some(move q)
 }
 
@@ -2508,9 +2509,28 @@ priv fn Server.keep_asking(mut s: Server, now: u64) needs { std.sys.Clock, bd.na
     let left = s.invitation.left(now, bd.p2p.now_s())
     let .Some(q) = s.question.take() else { return }
     let share = std.num.min(left * 1_000 / q.all_us, 1_000).to_u16()
-    let tells = share != q.share && now >= q.told_us + QUESTION_US
-    if tells { bd.native.Drags.card(q.id, bd.native.CARD_KNOCKS, share, q.text) }
-    s.question = .Some(if tells { Question { share, told_us: now, ..q } } else { q })
+    let clock = s.clock()
+    // A second is over when it is over.
+    if clock != q.clock || share != q.share && now >= q.told_us + QUESTION_US {
+        q = Question { share, clock, told_us: now, ..q }
+        q.show()
+    }
+    s.question = .Some(move q)
+}
+
+priv fn Question.show(q: Question) needs { bd.native.Drags } { bd.native.Drags.card(q.id, bd.native.CARD_KNOCKS, q.share, "${q.text}\n${q.clock}") }
+
+/// How much time is left to answer, in the words that the owner's window has for it.
+priv fn Server.clock(s: Server) -> str needs { std.sys.Clock } {
+    if s.invitation.status is .Asking { expires, .. } { countdown(expires, bd.p2p.now_s()) } else { "" }
+}
+
+/// As in 4:32.
+pub fn countdown(until: u64, now: u64) -> str {
+    let n = std.num.max(until, now) - now
+    let seconds = n % 60
+    let zero = if seconds < 10 { "0" } else { "" }
+    "${n / 60}:$zero$seconds"
 }
 
 priv fn Server.stop_asking(mut s: Server) needs { bd.native.Drags } {

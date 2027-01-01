@@ -561,7 +561,7 @@ test "either side can end it before the visit, and hears when the other one does
                         if action == "decline" { desk.invite(.Cancel) }
                         if action == "click" {
                             let (card, text) = questions(bell)[0].clone()
-                            assert text == "Ann\nWants to connect with your code\nDecline\nAllow"
+                            assert text.starts_with("Ann\nWants to connect with your code\nDecline\nAllow\n4:5")
                             // A click on a card that was there before is not about this visitor.
                             reply_to(bell, card ^ 1, bd.native.PARCEL_ACCEPTED)
                             reply_to(bell, card ^ 1, bd.native.PARCEL_DECLINED)
@@ -569,6 +569,7 @@ test "either side can end it before the visit, and hears when the other one does
                             // Meanwhile it shows how the time runs out, of which there is a lot.
                             let share = std.sync.Shared.with_mutex<Doorbell, u16>(bell, |mut b: Doorbell| -> u16 { b.share })
                             assert share < 1_000 && share > 900
+                            assert within(1_500) { questions(bell)[0] != (card, text.clone()) } && questions(bell)[0].0 == card
                             reply_to(bell, card, bd.native.PARCEL_DECLINED)
                         }
                         if action == "leave" { seat.leave() }

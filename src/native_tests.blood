@@ -351,7 +351,7 @@ int main(void) {
     // Whoever wants to come in is let in by the button on the right, and by nothing else.
     BdCardPlan knock = bd_card_plan(BD_CARD_KNOCKS, (double[]){44, 32}, 2);
     CHECK(knock.count == 2 && knock.h == bd_card_plan(BD_CARD_ARRIVES, 0, 1).h && knock.buttons[1].x > knock.buttons[0].x + knock.buttons[0].w);
-    CHECK(knock.title.x + knock.title.w < knock.buttons[0].x && knock.buttons[1].x + knock.buttons[1].w == knock.w - BD_CARD_PAD);
+    CHECK(knock.title.x + knock.title.w < knock.percent.x && knock.percent.w > 0 && knock.percent.x + knock.percent.w < knock.buttons[0].x && knock.buttons[1].x + knock.buttons[1].w == knock.w - BD_CARD_PAD);
     CHECK(hit(BD_CARD_KNOCKS, &knock, 0) == 0 && hit(BD_CARD_KNOCKS, &knock, 1) == 1 && bd_card_hit(BD_CARD_KNOCKS, &knock, 60, 30) == -1);
     CHECK(bd_card_means(BD_CARD_KNOCKS, 0) == BD_PARCEL_DECLINED && bd_card_means(BD_CARD_KNOCKS, 1) == BD_PARCEL_ACCEPTED && bd_card_means(BD_CARD_KNOCKS, -1) == BD_PARCEL_DECLINED);
     // The buttons are round, and so is where they can be clicked.

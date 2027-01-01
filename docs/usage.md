@@ -149,7 +149,7 @@ their computer shows, so on their own these prove nothing.
 A code lasts five minutes and works for one visitor. **Cancel** ends it early, and **Decline**, or the cross on the card, turns the
 visitor away. Nothing of the screen is sent before you click Allow. The card comes whatever program is in front, also
 when BloodDesk shares in the background without a window, and stays until someone answers or the code runs
-out. The blood in it is the time that is left. While the computer is locked, it waits until someone unlocks it. Every visit needs a new code and someone to
+out. The blood in it is the time that is left, which also counts down next to the buttons. While the computer is locked, it waits until someone unlocks it. Every visit needs a new code and someone to
 allow it, so for unattended access use [Tailscale](#tailscale) or a direct address through another VPN.
 
 Capital letters, spaces and the dash don’t matter when typing a code. If a computer on your network has

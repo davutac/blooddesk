@@ -155,7 +155,7 @@ static NSAttributedString *styled(const char *text, double size, NSFontWeight we
     if (plan.percent.w > 0) {
         char text[8];
         bd_card_percent(text, news.share);
-        NSMutableAttributedString *much = [styled(text, BD_CARD_PERCENT_SIZE, NSFontWeightSemibold, NSLineBreakByClipping) mutableCopy];
+        NSMutableAttributedString *much = [styled(news.what == BD_CARD_KNOCKS ? news.lines[BD_CARD_LINES - 1] : text, BD_CARD_PERCENT_SIZE, NSFontWeightSemibold, NSLineBreakByClipping) mutableCopy];
         // So that it does not tremble as it counts.
         [much addAttribute:NSFontAttributeName value:[NSFont monospacedDigitSystemFontOfSize:BD_CARD_PERCENT_SIZE weight:NSFontWeightSemibold] range:NSMakeRange(0, much.length)];
         BdCardBox b = plan.percent;

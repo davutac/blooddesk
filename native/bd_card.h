@@ -20,6 +20,8 @@
 #define BD_CARD_BUTTON_H 28.0
 #define BD_CARD_BUTTON_PAD 13.0
 #define BD_CARD_CROSS 24.0
+#define BD_CARD_KNOCKS_W 408.0 // there is more on that one
+#define BD_CARD_CLOCK 40.0     // how much room its time has
 #define BD_CARD_ROUND_BUTTON 34.0 // the cross and the check mark of someone who wants to come in
 #define BD_CARD_PERCENT 48.0  // how much room it has, and how large it is
 #define BD_CARD_PERCENT_SIZE 15.0
@@ -45,7 +47,7 @@
 
 #define BD_CARD_OUT 0.22
 #define BD_CARD_BUTTONS 3
-#define BD_CARD_LINES 5       // of the text: what it is, how it goes, and the buttons
+#define BD_CARD_LINES 5       // of the text: what it is, how it goes, and the buttons. For KNOCKS the last one is the time that is left
 
 typedef struct {
     double x, y, w, h; // from the top left corner of the card
@@ -54,7 +56,7 @@ typedef struct {
 // Where everything is once the card has come to rest.
 typedef struct {
     double w, h;
-    BdCardBox title, line, percent, buttons[BD_CARD_BUTTONS]; // the percentage ends at the right edge of its box
+    BdCardBox title, line, percent, buttons[BD_CARD_BUTTONS]; // the percentage, or the time that is left, ends at the right edge of its box
     int count; // of the buttons. The only one of a card that shows how it goes is a cross, and its words are for those who cannot see it
 } BdCardPlan;
 
@@ -83,9 +85,10 @@ static inline BdCardPlan bd_card_plan(uint32_t what, const double *wide, int cou
         }
     }
     if (what == BD_CARD_KNOCKS) {
-        p.count = 2;
+        p.w = BD_CARD_KNOCKS_W, p.count = 2;
         for (int i = 0; i < 2; i++) p.buttons[i] = (BdCardBox){p.w - BD_CARD_PAD - (2 - i) * BD_CARD_ROUND_BUTTON - (1 - i) * 8, (p.h - BD_CARD_ROUND_BUTTON) / 2, BD_CARD_ROUND_BUTTON, BD_CARD_ROUND_BUTTON};
-        right = p.w - p.buttons[0].x + 12;
+        p.percent = (BdCardBox){p.buttons[0].x - 12 - BD_CARD_CLOCK, BD_CARD_TOP, BD_CARD_CLOCK, BD_CARD_TITLE_H + BD_CARD_LINE_H};
+        right = p.w - p.percent.x + 8;
     }
     if (what == BD_CARD_ARRIVES || what == BD_CARD_PAUSED) {
         p.count = 1;
@@ -474,7 +477,7 @@ static inline BdCardNews bd_card_news(uint32_t parcel, uint32_t what, uint32_t s
     return n;
 }
 
-// `text` has room for 8.
+// What is in the box of the percentage. `text` has room for 8.
 static inline void bd_card_percent(char *text, double share) {
     int n = (int)(clamp(share) * 100), i = 0;
     if (n >= 100) text[i++] = '1';

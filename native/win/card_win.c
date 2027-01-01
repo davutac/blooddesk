@@ -226,7 +226,7 @@ static BOOL dress(Card *c) {
         put(c, plain, lines[1], &c->plan.line, DT_END_ELLIPSIS);
         bd_card_percent(digits, c->news.share);
         for (int i = 0; digits[i]; i++) percent[i] = (WCHAR)digits[i];
-        if (c->plan.percent.w > 0) put(c, number, percent, &c->plan.percent, DT_RIGHT);
+        if (c->plan.percent.w > 0) put(c, number, c->news.what == BD_CARD_KNOCKS ? lines[BD_CARD_LINES - 1] : percent, &c->plan.percent, DT_RIGHT);
         for (int i = 0; c->news.what == BD_CARD_ASKS && i < c->plan.count; i++) put(c, i == c->plan.count - 1 ? strong : plain, lines[i + 2], &c->plan.buttons[i], DT_CENTER);
         GdiFlush();
         // For whoever has the screen read to them.

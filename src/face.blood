@@ -1134,12 +1134,7 @@ priv fn part_label(which: Icon, title: str, hint: str, mut v: ui.View<bd.app.Msg
     }
 }
 
-priv fn remaining(expires: u64, now: u64) -> str {
-    let n = std.num.max(expires, now) - now
-    let seconds = n % 60
-    let zero = if seconds < 10 { "0" } else { "" }
-    "${n / 60}:$zero$seconds left"
-}
+priv fn remaining(expires: u64, now: u64) -> str { "${bd.host.countdown(expires, now)} left" }
 
 /// The way in from another network: a code for the visitor, who types it into Connect, and then the
 /// question whether to let them in. The code looks like the password, and copies at the same place.
