@@ -880,7 +880,7 @@ test "the terminal lies right under the picture, and leaves room for it" {
             w.prefer(.Instant)
             let sh = ui.FakeShell {}
             let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-            let (.Some(all), .Some(pane)) = (w.rect_of(root_id().child("terminal")), w.rect_of(terminal_id())) else { assert false; return }
+            let (.Some(all), .Some(pane)) = (w.rect_of(root_id().child("terminal")), w.rect_of(terminal_id(a, 1))) else { assert false; return }
             // Where the native side ends the picture.
             assert all.h == a.shelves[0].high(a.inside(0).h) && all.y + all.h == height && all.w == width
             assert all.y >= BAND + bd.terminal.PICTURE && all.h >= bd.terminal.LOW
@@ -903,10 +903,10 @@ test "on its way up the terminal is as large as ever, and is not of use while it
         assert said(a, button).contains(if shown { "Hide" } else { "Terminal" })
         assert a.typing_in(0).is_some() == shown
         if !shown && up == 0.0 {
-            assert w.rect_of(terminal_id()).is_none()
+            assert w.rect_of(terminal_id(a, 1)).is_none()
             continue
         }
-        let (.Some(all), .Some(pane)) = (w.rect_of(root_id().child("terminal")), w.rect_of(terminal_id())) else { assert false; return }
+        let (.Some(all), .Some(pane)) = (w.rect_of(root_id().child("terminal")), w.rect_of(terminal_id(a, 1))) else { assert false; return }
         // The picture ends where it starts, and what is further down is below the window.
         assert all.h == std.f32.floor(high * up) && all.y == HEIGHT - all.h
         assert pane.y == all.y + bd.terminal.HEAD && pane.h == high - bd.terminal.HEAD
@@ -1182,7 +1182,7 @@ test "a terminal that has ended says why in the middle of its pane, however low 
                 w.prefer(.Instant)
                 let sh = ui.FakeShell {}
                 let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-                let (.Some(pane), .Some(card)) = (w.rect_of(terminal_id()), w.rect_of(panel)) else { assert false; return }
+                let (.Some(pane), .Some(card)) = (w.rect_of(terminal_id(a, 1)), w.rect_of(panel)) else { assert false; return }
                 assert card.y >= pane.y + NEAR && card.y + card.h <= pane.y + pane.h - NEAR && card.x >= NEAR && card.x + card.w <= width - NEAR
                 assert w.a11y.speak(panel.child("words").child("title")).contains(title) && w.a11y.speak(panel.child("words").child("text")).contains(text)
             }
@@ -1202,8 +1202,8 @@ test "a terminal that has ended says why in the middle of its pane, however low 
 test "whoever types while their terminal ends presses nothing with that, and closes it with the mouse" {
     let a = with_terminal(WIDTH, HEIGHT, 2)
     for t in mut a.shelves[0].all { t.end(.Denied, 1) }
-    assert a.typing_in(0) == .Some(0) && prompt_id(a) == terminal_id()
-    let pane = rect_in(a, terminal_id())
+    assert a.typing_in(0) == .Some(0) && prompt_id(a) == terminal_id(a, 1)
+    let pane = rect_in(a, terminal_id(a, 1))
     let button = rect_in(a, root_id().child("terminal").child("under").child("ended").child("place").child("panel").child("close"))
     let (x, y) = (pane.x + 20.0, pane.y + 20.0)
     let keys: Vec<ui.Input> = [.Move { x, y }, .Down { x, y }, .Up { x, y }, .Commit { text: "rm" }, .Key { key: .Space }, .Key { key: .Tab }, .Key { key: .Enter }, .Key { key: .Tab }, .Key { key: .Space }, .Key { key: .Escape }]
@@ -1250,7 +1250,7 @@ test "all terminals of a visit count, wherever they are" {
     a.shelves[0].done = true
     a.shelves[0].shown = false
     a.shelves[0].up = 0.5
-    assert w_has(a, root_id().child("terminal").child("head")) && !w_has(a, terminal_id()) && a.typing_in(0).is_none()
+    assert w_has(a, root_id().child("terminal").child("head")) && !w_has(a, terminal_id(a, 1)) && a.typing_in(0).is_none()
 }
 
 test "the edge above the terminals shows that it can be pulled, and can be, however many there are" {
@@ -1303,7 +1303,7 @@ test "the question before a paste fits into the pane, with whole lines, however 
                 w.prefer(.Instant)
                 let sh = ui.FakeShell {}
                 let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
-                let (.Some(pane), .Some(card), .Some(yes)) = (w.rect_of(terminal_id()), w.rect_of(panel), w.rect_of(panel.child("do").child("yes"))) else { assert false; return }
+                let (.Some(pane), .Some(card), .Some(yes)) = (w.rect_of(terminal_id(a, 1)), w.rect_of(panel), w.rect_of(panel.child("do").child("yes"))) else { assert false; return }
                 assert card.y >= pane.y + NEAR && card.y + card.h <= pane.y + pane.h - NEAR
                 assert yes.h == 32.0 && yes.y + yes.h <= card.y + card.h - UNDER
                 // Each line is there, or how many are not.
@@ -1330,7 +1330,7 @@ test "the question before a paste is answered with its buttons, or a click besid
 
 test "what is typed goes to the terminal, unless something lies over it" {
     let a = with_terminal(WIDTH, HEIGHT)
-    assert a.typing_in(0) == .Some(0) && prompt_id(a) == terminal_id()
+    assert a.typing_in(0) == .Some(0) && prompt_id(a) == terminal_id(a, 1)
     let (.Some(caret), true) = (a.caret(.Main), a.caret(.Visit { tab: 9 }).is_none()) else { assert false; return }
     assert caret.y > HEIGHT - a.shelves[0].high(a.inside(0).h) + bd.terminal.HEAD && caret.y < HEIGHT
     a.options = .Some(bd.app.Drawer { tab: 1 })

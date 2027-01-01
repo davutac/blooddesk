@@ -22,6 +22,8 @@ pub struct Joined {
     pub last: u32
     /// The one that has all the room for now. The plan is still that of all of them.
     pub large: Option<u32> = .None
+    /// It only has that for its terminals, and gives it back with them.
+    pub lent: bool = false
 }
 
 /// What becomes of a visit that is let go where the mouse has it now.
@@ -81,13 +83,33 @@ priv fn App.is_shown(a: App, tab: u32) -> bool { a.tabs.any { t => t.id == tab &
 /// Which view this one is in.
 pub fn App.view_of(a: App, tab: u32) -> Option<u64> { a.joined.find_index { j => j.plan.tabs().contains(tab) } }
 
-/// How much room the visit in front and those next to it have, under the band and over the terminal. That is as the drawing
-/// has it: someone may pull at the window while the terminal comes up, and both stay as they are for as long as that takes.
+/// How much room the visit in front and those next to it have, under the band. Each has its terminals in its own part of that.
 pub fn App.split_room(a: App) -> ui.Size {
     let .Some(i) = a.front_tab() else { return ui.Size.new(1.0, 1.0) }
     let all = a.inside(i)
-    let h = if a.seen_shelf(a.front) is .Some(k) { all.h - a.shelves[k].seen(all.h) } else { all.h }
-    ui.Size.new(std.num.max(all.w, 1.0), std.num.max(h, 1.0))
+    ui.Size.new(std.num.max(all.w, 1.0), std.num.max(all.h, 1.0))
+}
+
+/// Where the picture of tab `i` goes in its window, with the terminals under it: next to others that is what its card has for
+/// both, once it has arrived there.
+pub fn App.nook(a: App, i: u64) -> ui.Rect {
+    let (all, full) = (a.inside(i), if a.tabs[i].own is .Some(own) { own.full } else { a.full })
+    let top = if full { 0.0 } else { bd.face.BAND }
+    if a.tabs[i].own.is_none() && a.shown_plan() is .Some(plan) {
+        let room = a.split_room()
+        for p in plan.places(ui.Rect.new(0.0, 0.0, room.w, room.h)) {
+            if p.0 != a.tabs[i].id { continue }
+            let r = bd.face.under_caption(p.1, room)
+            return ui.Rect.new(r.x, top + r.y, r.w, std.num.max(r.h, 0.0))
+        }
+    }
+    ui.Rect.new(0.0, top, all.w, all.h)
+}
+
+/// Whether there is something of tab `i` to see: it is in front of its window, or next to the one that is.
+pub fn App.in_view(a: App, i: u64) -> bool {
+    let tab = a.tabs[i].id
+    a.tabs[i].own.is_some() || a.front == tab || a.enlarged().is_none() && a.panes().contains(tab)
 }
 
 priv fn Joined.laid(j: Joined, room: ui.Size) -> Plan { if j.split is .Some(how) { Plan.even(j.plan.tabs(), how, room) } else { j.plan.clone() } }
@@ -107,9 +129,27 @@ pub fn App.enlarged(a: App) -> Option<u32> {
 pub fn App.enlarge(mut a: App, tab: u32) {
     let .Some(k) = a.view_of(tab) else { return }
     a.joined[k].large = if a.joined[k].large == .Some(tab) { .None } else { .Some(tab) }
+    a.joined[k].lent = false
     a.haul = .None
     a.seam = .None
     a.front = tab
+}
+
+/// Gives this one all the room for as long as its terminals are there. One that is large already stays that afterwards.
+pub fn App.lend_room(mut a: App, tab: u32) {
+    let .Some(k) = a.view_of(tab) else { return }
+    if !a.is_shown(tab) { return }
+    if a.joined[k].large == .Some(tab) { return }
+    a.enlarge(tab)
+    a.joined[k].lent = true
+}
+
+/// Its terminals are gone, or hidden. A shell can end at any time, so this changes nothing about what is in front.
+pub fn App.return_room(mut a: App, tab: u32) {
+    let .Some(k) = a.view_of(tab) else { return }
+    if !a.joined[k].lent || a.joined[k].large != .Some(tab) { return }
+    a.joined[k].large = .None
+    a.joined[k].lent = false
 }
 
 /// The same as it will be once the visit that hangs from the mouse is let go: the others make way for it already.
@@ -180,7 +220,7 @@ pub fn App.part(mut a: App, tab: u32) {
     let .Some(k) = a.view_of(tab) else { return }
     let .Some(j) = a.joined.try_remove(k) else { return }
     let plan = j.laid(a.split_room()).without(tab)
-    if plan is .Some(p) && p is .Two { .. } { a.joined.insert(k, Joined { plan: p, split: j.split, last: j.last, large: if j.large == .Some(tab) { .None } else { j.large } }) catch { _ => {} } }
+    if plan is .Some(p) && p is .Two { .. } { a.joined.insert(k, Joined { plan: p, split: j.split, last: j.last, large: if j.large == .Some(tab) { .None } else { j.large }, lent: j.lent }) catch { _ => {} } }
 }
 
 /// Puts a visit next to another one, in its view or in a new one for the two.
@@ -231,7 +271,6 @@ pub fn App.landing(a: App, d: Drag, x: f32, y: f32) -> Land {
     let top = if a.full { 0.0 } else { bd.face.BAND }
     let room = a.split_room()
     let plan = a.plan_in_front() ?? Plan.One { tab: a.front }
-    // The terminal belongs to what is above it.
     let (left, down) = (std.f32.clamp(x, 0.0, room.w - 1.0), std.f32.clamp(y - top, 0.0, room.h - 1.0))
     for p in plan.places(ui.Rect.new(0.0, 0.0, room.w, room.h)) {
         let (tab, r) = p

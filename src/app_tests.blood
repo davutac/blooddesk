@@ -612,3 +612,342 @@ test "the password for a visit is covered up once something else comes to the fr
         assert !a.tabs[0].show_typed && a.tabs[0].typed.value.is_empty() && a.tabs[0].hidden.text == "swordfish"
     }
 }
+
+/// Three visits in one view, each with a seat. The first two allow terminals.
+priv fn together(mut a: App, around: Around) needs { bd.native.Native, std.sys.Clock } {
+    for id in 1..=3u32 {
+        a.tabs.push(visit(id, "c$id", "", .Live))
+        a.tabs[id.to_u64() - 1].seat = id.to_u64() - 1
+        a.tabs[id.to_u64() - 1].face.allow = if id < 3 { bd.wire.ALLOW_ALL } else { 0 }
+        let face = a.tabs[id.to_u64() - 1].face.clone()
+        around.seats[id.to_u64() - 1].face.with { mut f => f = face.clone() }
+    }
+    a.width = 1_500.0
+    a.height = 1_000.0
+    a.calm = true
+    a.front = 1
+    a.join(.Columns)
+    a.split(around)
+}
+
+test "opening a terminal enlarges its visit, and hiding or ending it gives the room back" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, bd.native.Native } {
+        let around = Around.new("x", .None, Start {})
+        defer around.close()
+        let a = App { name: "x" }
+        together(mut a, around)
+        let _ = a.take_up(2)
+        a.toggle_terminal(around, 2)
+        assert a.front == 2 && a.enlarged() == .Some(2) && a.shown_shelf(2).is_some() && a.typing_on(.Main).is_some()
+        // It has the size of the large one from the start.
+        a.split(around)
+        let wide = a.shelves[0].all[0].grid().0
+        assert wide > 100
+        a.toggle_terminal(around, 2)
+        assert a.enlarged().is_none() && a.shown_shelf(2).is_none() && a.shelf_of(2).is_some() && a.front == 2
+        // Those that were hidden come back with what runs in them, and the last one that ends gives the room back too.
+        a.toggle_terminal(around, 2)
+        assert a.enlarged() == .Some(2) && a.shelves[0].all.len() == 1 && a.shown_shelf(2).is_some()
+        a.new_terminal(around, 2)
+        a.end_terminal(around, 0, 1)
+        assert a.enlarged() == .Some(2)
+        a.end_terminal(around, 0, 0)
+        assert a.enlarged().is_none()
+        // One that may have no terminal stays as it is.
+        let _ = a.take_up(3)
+        a.toggle_terminal(around, 3)
+        assert a.enlarged().is_none() && a.shelf_of(3).is_none()
+    }
+}
+
+test "shrinking a visit hides its terminals, and what runs in them goes on" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, bd.native.Native } {
+        let around = Around.new("x", .None, Start {})
+        defer around.close()
+        let a = App { name: "x" }
+        together(mut a, around)
+        a.toggle_terminal(around, 1)
+        a.grow_or_shrink(around, 1)
+        assert a.enlarged().is_none() && a.shown_shelf(1).is_none() && a.shelves[0].all.len() == 1 && a.shelves[0].all[0].over.is_none()
+        assert !a.shelves[0].all[0].typing
+        // One that was large before stays so without its terminals.
+        a.grow_or_shrink(around, 1)
+        assert a.enlarged() == .Some(1) && a.shown_shelf(1).is_none()
+        a.toggle_terminal(around, 1)
+        a.toggle_terminal(around, 1)
+        assert a.enlarged() == .Some(1) && a.shown_shelf(1).is_none()
+        a.toggle_terminal(around, 1)
+        a.grow_or_shrink(around, 1)
+        assert a.enlarged().is_none() && a.shown_shelf(1).is_none()
+        // Alone in the window there is nothing to shrink.
+        a.unjoin()
+        a.toggle_terminal(around, 1)
+        a.grow_or_shrink(around, 1)
+        assert a.shown_shelf(1).is_some()
+    }
+}
+
+/// Another size counts once it has come to rest.
+priv fn settle(mut a: App) needs { std.sys.Clock } {
+    let now = bd.link.now_us()
+    for s in mut a.shelves { for i in 1..=20u64 { let _ = s.all[0].tick(now + i * 50_000) } }
+}
+
+test "of several terminals in view only one has the keyboard, and each is as wide as its card" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, bd.native.Native } {
+        let around = Around.new("x", .None, Start {})
+        defer around.close()
+        let a = App { name: "x" }
+        together(mut a, around)
+        // They were open before their visits came together.
+        a.unjoin()
+        for id in [1u32, 2] {
+            a.front = id
+            a.toggle_terminal(around, id)
+        }
+        a.split(around)
+        let alone = a.shelves[0].all[0].grid().0
+        assert a.shelves[0].typing() && a.shelves[1].typing()
+        a.join(.Grid)
+        a.split(around)
+        assert !a.shelves[0].typing() && a.shelves[1].typing() && a.front == 2
+        settle(mut a)
+        for s in a.shelves { assert s.all[0].grid().0 < alone / 2 + 1 }
+        // While one hangs from the mouse, the places that the others would get are nothing to the shells.
+        let before = a.shelves[0].all[0].grid()
+        a.drag = .Some(Drag { tab: 3, left: 0.0, hold_x: 0.0, hold_y: 0.0, moved: true, away: true, pane: true, under: 2, apart: true, land: .Nowhere })
+        a.split(around)
+        settle(mut a)
+        assert a.shelves[0].all[0].grid() == before
+    }
+}
+
+priv fn send(mut a: App, desk: bd.host.Desk, around: Around, move m: Msg) needs { bd.native.System } {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut a, desk, around, .None, move m, mut cmds)
+}
+
+/// Gives the terminal on shelf `k` a window of its own.
+priv fn take_out(mut a: App, k: u64) needs { std.sys.Clock } {
+    let .Some(t) = a.shelves[k].take(0) else { assert false; return }
+    a.shelves[k].done = true
+    a.shelves[k].sink(true, bd.link.now_us())
+    let size = ui.Size.new(bd.face.SHELL_W, bd.face.SHELL_H)
+    a.return_room(a.shelves[k].tab)
+    a.shelves.push(bd.terminal.Shelf.apart(a.shelves[k].tab, move t, Own { size, width: size.w, height: size.h, opened: true }, bd.native.VIEWS + 1))
+}
+
+test "a shell that ends gives the room back at once, and changes nothing about what is in front" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
+            defer desk.close()
+            let around = Around.new("One", .None, Start {})
+            defer around.close()
+            let a = App { name: "One" }
+            together(mut a, around)
+            for elsewhere in [false, true] {
+                a.toggle_terminal(around, 2)
+                a.calm = false
+                a.glide(bd.link.now_us())
+                a.glide(bd.link.now_us() + 2_000_000)
+                assert a.enlarged() == .Some(2) && a.front == 2
+                if elsewhere { a.front = 0 }
+                let .Some(k) = a.shelf_of(2) else { assert false; return }
+                a.shelves[k].all[0].over = .Some(.Finished)
+                send(mut a, desk, around, .Beat)
+                assert a.front == (if elsewhere { 0 } else { 2 }) && a.joined[0].large.is_none() && !a.joined[0].lent
+                // The others are on their way back already.
+                // Or there, if the person wants nothing to move: the tick asks the system.
+                assert elsewhere || a.gliding || a.calm
+                a.front = 2
+                a.calm = true
+                a.shelves.clear()
+            }
+        }
+    }
+}
+
+test "a terminal that is a window of its own leaves the view alone until it comes back there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
+            defer desk.close()
+            let around = Around.new("One", .None, Start {})
+            defer around.close()
+            let a = App { name: "One" }
+            together(mut a, around)
+            a.toggle_terminal(around, 2)
+            let number = a.shelves[0].all[0].number
+            take_out(mut a, 0)
+            a.split(around)
+            a.front = 1
+            a.enlarge(1)
+            // A click and an answer there are nothing to the others.
+            let down = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, rect: ui.Rect.new(0.0, 0.0, 400.0, 300.0), x: 20.0, y: 20.0, mods: ui.Mods {}, time_ns: 0 }
+            send(mut a, desk, around, .InTerminal { tab: 2, number, ev: down })
+            send(mut a, desk, around, .AnswerPaste { tab: 2, number, yes: false })
+            assert a.front == 1 && a.enlarged() == .Some(1)
+            // Back in its card it has all the room, and the size for that.
+            send(mut a, desk, around, .DockTerminal { tab: 2, number })
+            assert a.front == 2 && a.enlarged() == .Some(2) && a.joined[0].lent && a.shown_shelf(2).is_some()
+            settle(mut a)
+            let .Some(k) = a.shown_shelf(2) else { assert false; return }
+            assert a.shelves[k].all[0].grid().0 > 100
+        }
+    }
+}
+
+test "another terminal from a window of its own is as large as the room it gets" {
+    for home in [false, true] {
+        provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+            provide { std.sys.MemFs } {
+                let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
+                defer desk.close()
+                let around = Around.new("One", .None, Start {})
+                defer around.close()
+                let a = App { name: "One" }
+                together(mut a, around)
+                a.toggle_terminal(around, 2)
+                take_out(mut a, 0)
+                a.split(around)
+                if home { a.front = 0 } else { a.front = 1; a.enlarge(1) }
+                send(mut a, desk, around, .NewTerminal { tab: 2 })
+                assert a.front == 2 && a.enlarged() == .Some(2)
+                let .Some(k) = a.shown_shelf(2) else { assert false; return }
+                assert a.shelves[k].all.len() == 1 && a.shelves[k].all[0].grid().0 > 100
+            }
+        }
+    }
+}
+
+test "a card that is too small for a shell leaves that as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let around = Around.new("One", .None, Start {})
+            defer around.close()
+            let a = App { name: "One" }
+            together(mut a, around)
+            a.unjoin()
+            a.front = 1
+            a.toggle_terminal(around, 1)
+            a.split(around)
+            settle(mut a)
+            let before = a.shelves[0].all[0].grid()
+            assert before.1 > 4
+            for id in 4..=8u32 { a.tabs.push(visit(id, "c$id", "", .Live)) }
+            for (split, w, h) in [(Split.Rows, 1_500.0f32, 1_000.0f32), (.Rows, 1_500.0, 760.0), (.Rows, 1_500.0, 600.0), (.Columns, 756.0, 800.0)] {
+                a.width = w
+                a.height = h
+                a.join(split)
+                a.split(around)
+                settle(mut a)
+                assert a.shelves[0].all[0].grid() == before
+            }
+            // A new one there has some size too.
+            let (cols, rows) = bd.terminal.Terminal.new(9, a.shelves[0].first_pane(ui.Size.new(1.0, 20.0)), ui.terminal.CellMetrics.default_mono()).grid()
+            assert cols > 8 && rows >= 4
+        }
+    }
+}
+
+priv fn heard(move kind: ui.InputKind) -> ui.InputEvent { ui.InputEvent { kind, rect: ui.Rect.new(0.0, 0.0, 400.0, 300.0), x: 20.0, y: 20.0, mods: ui.Mods {}, time_ns: 0 } }
+
+/// What was typed for a terminal and has not left yet.
+priv fn typed(around: Around, seat: u64, number: u32) -> str {
+    let out = ""
+    around.seats[seat].pipes.with { mut p => p.at(number) { mut x => out = std.text.from_utf8_slice(x.typed) catch { _ => "?" } } }
+    out
+}
+
+test "what is typed goes to the terminal that comes up, also while another pane still has the cursor" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
+            defer desk.close()
+            let around = Around.new("One", .None, Start {})
+            defer around.close()
+            let a = App { name: "One" }
+            together(mut a, around)
+            a.unjoin()
+            a.toggle_terminal(around, 1)
+            a.join(.Columns)
+            a.split(around)
+            let one = a.shelves[0].all[0].number
+            send(mut a, desk, around, .InTerminal { tab: 1, number: one, ev: heard(.Text { text: "a" }) })
+            assert typed(around, 0, one) == "a"
+            a.new_terminal(around, 2)
+            let .Some(k) = a.shown_shelf(2) else { assert false; return }
+            let two = a.shelves[k].all[0].number
+            send(mut a, desk, around, .InTerminal { tab: 1, number: one, ev: heard(.Text { text: "bc" }) })
+            assert typed(around, 0, one) == "a" && typed(around, 1, two) == "bc"
+            // A question takes no letters, whichever pane heard them.
+            let _ = a.shelves[k].all[0].paste("x\ny\n", 1)
+            send(mut a, desk, around, .InTerminal { tab: 1, number: one, ev: heard(.Text { text: "d" }) })
+            send(mut a, desk, around, .InTerminal { tab: 1, number: one, ev: heard(.Key { key: .Enter, repeat: false }) })
+            assert typed(around, 0, one) == "a" && typed(around, 1, two) == "bc" && a.shelves[k].all[0].asks()
+            // With the keyboard in the picture in front, they are for none of them.
+            a.front = 3
+            send(mut a, desk, around, .InTerminal { tab: 1, number: one, ev: heard(.Text { text: "e" }) })
+            assert typed(around, 0, one) == "a" && typed(around, 1, two) == "bc"
+        }
+    }
+}
+
+test "another terminal in a card that is too low for one enlarges that" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
+            defer desk.close()
+            let around = Around.new("One", .None, Start {})
+            defer around.close()
+            let a = App { name: "One" }
+            together(mut a, around)
+            a.unjoin()
+            a.toggle_terminal(around, 1)
+            for id in 4..=8u32 { a.tabs.push(visit(id, "c$id", "", .Live)) }
+            a.height = 740.0
+            a.join(.Rows)
+            assert !a.can_focus(.Main) && a.enlarged().is_none()
+            // Until the card is drawn anew its button is there, and a yes there counts for nothing.
+            let first = a.shelves[0].all[0].number
+            let _ = a.shelves[0].all[0].paste("x\ny\n", 1)
+            send(mut a, desk, around, .AnswerPaste { tab: 1, number: first, yes: true })
+            assert a.shelves[0].all[0].asks() && typed(around, 0, first).is_empty()
+            send(mut a, desk, around, .AnswerPaste { tab: 1, number: first, yes: false })
+            assert !a.shelves[0].all[0].asks() && typed(around, 0, first).is_empty()
+            a.new_terminal(around, 1)
+            // The tick above has asked the system whether things may move.
+            a.glide(bd.link.now_us())
+            a.glide(bd.link.now_us() + 2_000_000)
+            assert a.enlarged() == .Some(1) && a.shelves[0].all.len() == 2 && a.can_focus(.Main)
+            // Hiding them gives the room back, as ever.
+            a.toggle_terminal(around, 1)
+            assert a.enlarged().is_none()
+        }
+    }
+}
+
+test "the key for another terminal brings the cursor there from a window of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            for large in [false, true] {
+                let desk = bd.host.Desk.new(bd.config.HostConfig { seed: "ab" }, "One")
+                defer desk.close()
+                let around = Around.new("One", .None, Start {})
+                defer around.close()
+                let a = App { name: "One" }
+                together(mut a, around)
+                if large { a.enlarge(2) } else { a.unjoin(); a.front = 2 }
+                a.toggle_terminal(around, 2)
+                let number = a.shelves[0].all[0].number
+                take_out(mut a, 0)
+                a.split(around)
+                a.wants.clear()
+                let ev = ui.InputEvent { mods: bd.terminal.wish_mods(), ..heard(.Key { key: .Char { ch: 't' }, repeat: false }) }
+                send(mut a, desk, around, .InTerminal { tab: 2, number, ev })
+                assert a.shown_shelf(2).is_some() && a.wants.contains(.Main)
+            }
+        }
+    }
+}

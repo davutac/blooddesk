@@ -215,6 +215,8 @@ pub struct Pane {
     pub foot: f32 = 0.0
     /// How high the room of all of them is. The window can take no more than that away from them.
     pub room: f32 = 0.0
+    /// Its terminals lie right under it, so its lower corners are not round.
+    pub square: u32 = 0
 }
 
 /// A tab, in points: its place in the band of the window with the tabs, if it has any, and where the mouse has it.
@@ -236,7 +238,8 @@ pub struct TabAt {
 /// Where a window may be let go to become a tab again, in points: in window `home`, from `top` on, so many points `high`,
 /// or nowhere with 0. The first place for a tab is there at `x` and `y`, and there are so many `tabs` already, each
 /// `step` after the one before. Where there is no strip for them yet, one comes up so many points: `rise`. So much of one
-/// is `there` at the moment, on its way up or down. The rest is as in `TabAt`.
+/// is `there` at the moment, on its way up or down. All that is from `left` on and so `wide`, or as wide as the window with 0.
+/// The rest is as in `TabAt`.
 @repr(C) @derive(Copy, Eq, Show, abi.C)
 pub struct Home {
     pub home: u32 = 0
@@ -252,6 +255,8 @@ pub struct Home {
     pub live: u32 = 0
     pub minutes: i32 = -1
     pub shell: u32 = 0
+    pub left: i32 = 0
+    pub wide: u32 = 0
 }
 
 @repr(C) @derive(Copy, Eq, Show, abi.C)

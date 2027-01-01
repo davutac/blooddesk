@@ -1278,6 +1278,8 @@ static void place(Win *w) {
             NSSize all = w->window.contentView.bounds.size;
             BdRect p = bd_pane_in(l, all.width - w->laid_w, all.height - w->laid_h);
             at = NSMakeRect(p.x, all.height - p.y - p.h, p.w, p.h);
+            double round = l->square ? 0 : BD_PANE_ROUND;
+            if (panes[i].canvas.layer.cornerRadius != round) panes[i].canvas.layer.cornerRadius = round;
         }
         // It has just come next to them, and bd_view_lay is about to say where. With all of the window until then, it would
         // be drawn for that, and jump.
@@ -1506,8 +1508,8 @@ static uint32_t lay(uint32_t window, double width, double height, const BdPane *
         __atomic_store_n(&panes[i].aside, i != w->front, __ATOMIC_RELEASE);
         // The numbers over a small picture must not lie on the next one too.
         panes[i].canvas.clipsToBounds = here;
-        // Its card has round corners, and a caption at the top. The canvas counts from the top.
-        panes[i].canvas.layer.cornerRadius = here ? BD_PANE_ROUND : 0;
+        // Its card has round corners, and a caption at the top. The canvas counts from the top. `place` says how round.
+        if (!here) panes[i].canvas.layer.cornerRadius = 0;
         panes[i].canvas.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     }
     w->picked = 0;
@@ -1655,7 +1657,9 @@ static double over_tabs(const Win *w) {
     NSRect all = tabs.frame;
     double top = NSMaxY(all) - w->home.top;
     if (!w->home.high || !tabs.visible || tabs.miniaturized || at.x < NSMinX(all) || at.x > NSMaxX(all) || at.y > top || at.y < top - w->home.high) return -1;
-    return [NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:moving.windowNumber] == tabs.windowNumber ? at.x - NSMinX(all) : -1;
+    double x = at.x - NSMinX(all);
+    if (w->home.wide && (x < w->home.left || x >= w->home.left + (double)w->home.wide)) return -1;
+    return [NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:moving.windowNumber] == tabs.windowNumber ? x : -1;
 }
 
 // AppKit moves the window and says nothing when it is let go. Over the tabs it lets them shine through, and a picture

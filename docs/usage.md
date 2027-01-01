@@ -59,6 +59,8 @@ Visits that share a view have one tab with their names, and there can be several
 - Terminal, Actions and Options are on the bar over each picture while several share the view, and not at the top right. Using one
   of them picks that computer, too. The bar of a small picture has fewer buttons: enlarge it to have all of them. What they open
   can reach past the edges of the window.
+- A [terminal](#terminal) opens below the picture of its own computer, and enlarges that one. "Shrink" puts everything back and hides
+  the terminal, and hiding the terminal shrinks the picture again, unless you had enlarged it yourself.
 - The arrow on that bar that points up puts the visit back into its own tab, and the cross ends it.
 - The button next to Home, which is there with two or more computers connected, does it all at once. "Combine" puts all of
   them into a grid, also those in windows of their own. "Split horizontally" puts those in view one above the other, and
@@ -546,9 +548,10 @@ you trust with that.
 
 ### Terminal
 
-"Terminal" in the title bar opens a terminal of the other computer below its picture. It is only there where that
-computer allows it: "Terminal" is a permission of its own, needs no Control, and is off until its owner turns it
-on. Both computers need a version that knows about terminals.
+"Terminal" in the title bar opens a terminal of the other computer below its picture. While several computers share
+the view, it is on the bar over each picture instead. It is only there where that computer allows it: "Terminal" is
+a permission of its own, needs no Control, and is off until its owner turns it on. Both computers need a version that
+knows about terminals.
 
 It runs the shell of whoever shares the computer: the one they use on a Mac, and Windows PowerShell on Windows.
 Every visitor gets terminals of their own, up to eight, which nobody at that computer sees.

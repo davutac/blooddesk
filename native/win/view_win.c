@@ -1413,11 +1413,12 @@ static LONG over_tabs(const Win *moving) {
     if (!moving->home.high || !tabs->window || !is_seen(tabs->window) || !GetCursorPos(&at)) return -1;
     in = at;
     ScreenToClient(tabs->window, &in);
-    double y = in.y / unit(tabs) - moving->home.top;
+    double x = in.x / unit(tabs), y = in.y / unit(tabs) - moving->home.top;
     if (in.x < 0 || in.x >= tabs->room_w || y < 0 || y >= moving->home.high) return -1;
+    if (moving->home.wide && (x < moving->home.left || x >= moving->home.left + (double)moving->home.wide)) return -1;
     for (HWND w = GetTopWindow(NULL); w; w = GetWindow(w, GW_HWNDNEXT)) {
         if (w == moving->window || !is_seen(w) || !GetWindowRect(w, &r) || !PtInRect(&r, at)) continue;
-        return w == tabs->window ? (LONG)lround(in.x / unit(tabs)) : -1;
+        return w == tabs->window ? (LONG)lround(x) : -1;
     }
     return -1;
 }

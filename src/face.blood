@@ -199,7 +199,7 @@ priv fn draw_own(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.View<b
             if open {
                 v.col("open", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 12.0) }) { mut v => draw_stats(t, mut v) }
             } else { draw_tab_page(t, 1.0, a.now_s, mut v) }
-            draw_terminal(a, t.id, mut v)
+            if a.index_of(t.id) is .Some(i) { draw_terminal(a, t.id, a.inside(i), mut v) }
         }
         draw_loss(t, own.width, own.height, !own.full, mut v)
         let win = bd.app.Win.Visit { tab: t.id }
@@ -233,7 +233,7 @@ priv fn draw_shell(a: bd.app.App, visit: bd.app.Tab, k: u64, own: bd.app.Own, mu
                 draw_edge(a, own.full, .Shell { tab, number }, mut v)
             }
             v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(LINE)) }), w: .Fill, h: pt(1.0) })
-            draw_pane(a, k, own.height - BAND, mut v)
+            draw_pane(a, k, own.width, own.height - BAND, mut v)
         }
     }
 }
@@ -266,7 +266,8 @@ priv fn draw_main(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             } else {
                 draw_home(a, mut v)
             }
-            if a.front != 0 { draw_terminal(a, a.front, mut v) }
+            // Next to others they are in the card of their visit.
+            if !together && a.front_tab() is .Some(i) { draw_terminal(a, a.front, a.inside(i), mut v) }
         }
         if a.front_tab() is .Some(i) {
             if !together { draw_loss(a.tabs[i], a.width, a.height, !a.full, mut v) }
@@ -294,8 +295,8 @@ pub fn address_id() -> ui.Id {
     others_id().child("go").child("to")
 }
 
-/// What the keyboard and the mouse do things in, in the window with that terminal.
-priv fn terminal_id() -> ui.Id { root_id().child("terminal").child("under").child("pane") }
+/// What the keyboard and the mouse do things in, for the terminals under the picture of a visit.
+priv fn terminal_id(a: bd.app.App, tab: u32) -> ui.Id { shelf_id(a, tab).child("under").child("pane") }
 
 /// The same in a window that is a terminal.
 priv fn shell_id() -> ui.Id { root_id().child("under").child("pane") }
@@ -306,7 +307,7 @@ pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
     if win is .Shell { .. } { return if a.typing_on(win).is_some() { shell_id() } else { ui.Id.none() } }
     if (if win is .Visit { tab } { a.index_of(tab) } else { a.front_tab() }) is .Some(i) {
         let t = a.tabs[i]
-        if a.typing_in(i).is_some() { return terminal_id() }
+        if a.typing_in(i).is_some() { return terminal_id(a, t.id) }
         let page = root_id().child("page${t.id}").child("words")
         if t.face.stage is .Ended { .. } { return page.child("do").child("again") }
         if t.face.stage is .Asking { .. } { return page.child("password").child(if t.show_typed { "typed" } else { "hidden" }) }
@@ -1843,15 +1844,14 @@ priv fn draw_stats(t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
 }
 
 /// The terminals of a visit, if they are there to see: a strip with a tab for each, which the mouse pulls to make them
-/// higher, and under that what the shell in front says. On its way up or down it is as large as ever, and the window cuts
-/// off the rest.
-priv fn draw_terminal(a: bd.app.App, tab: u32, mut v: ui.View<bd.app.Msg>) {
+/// higher, and under that what the shell in front says. `room` is for them and the picture. On its way up or down it is as
+/// large as ever. The window cuts off the rest, or the card: see `App.can_focus`.
+priv fn draw_terminal(a: bd.app.App, tab: u32, room: ui.Size, mut v: ui.View<bd.app.Msg>) {
     let (.Some(k), .Some(i)) = (a.seen_shelf(tab), a.index_of(tab)) else { return }
     let s: view bd.terminal.Shelf = a.shelves[k]
     // The last one may just have got a window of its own.
     let some = s.front < s.all.len()
-    let room = a.inside(i)
-    v.col("terminal", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)) }), w: .Fill, h: pt(s.seen(room.h)) }) { mut v =>
+    v.col("terminal", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)), clip_children: a.panes().contains(tab) }), w: .Fill, h: pt(s.seen(room.h)) }) { mut v =>
         let bar = v.style(ui.Style { bg: .Some(rgb(SIDE)) })
         v.col("grip", ui.Box { style: bar, w: .Fill, h: pt(bd.terminal.GRIP), align: .Center, gap: 3.0 }) { mut v =>
             v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(if s.pulls() { QUIET } else { EDGE })) }), w: .Fill, h: pt(1.0) })
@@ -1871,9 +1871,12 @@ priv fn draw_terminal(a: bd.app.App, tab: u32, mut v: ui.View<bd.app.Msg>) {
             // One that is held there will be in front, and this is not about that one.
             let say = if some && free.is_none() { s.all[s.front].note.clone() } else { "" }
             let said = if say.is_empty() { 0.0 } else { v.measure_text(say, font(12.0, ui.FACE_REGULAR)) + 2.0 * SHELF_PAD }
-            let w = shelf_tab_w(s.all.len() + if free.is_some() { 1 } else { 0 }, room.w - said)
-            draw_shelf_tabs(s, w, free, mut v)
-            if a.has_room(tab) && a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL != 0 { icon_button("New terminal", .Plus, SHELF_TAB_H, SOFT, HOVER, .NewTerminal { tab }, mut v) }
+            let n = s.all.len() + if free.is_some() { 1 } else { 0 }
+            // The tabs come first.
+            if shelf_gap(n, room.w - said) == 0.0 { say = ""; said = 0.0 }
+            let (w, gap) = (shelf_tab_w(n, room.w - said), shelf_gap(n, room.w - said))
+            draw_shelf_tabs(s, w, gap, free, mut v)
+            if gap > 0.0 && a.has_room(tab) && a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL != 0 { icon_button("New terminal", .Plus, SHELF_TAB_H, SOFT, HOVER, .NewTerminal { tab }, mut v) }
             v.spacer("air", .Fill, pt(1.0))
             if !say.is_empty() {
                 v.row("say", ui.Box { w: .Hug, h: pt(SHELF_TAB_H), align: .Center }) { mut v => v.text_box("text", say, .Hug, .Hug, label(12.0, AMBER, mut v)) }
@@ -1882,12 +1885,12 @@ priv fn draw_terminal(a: bd.app.App, tab: u32, mut v: ui.View<bd.app.Msg>) {
         // Where there is no tab, too.
         v.on_drag { ev => .Some(bd.app.Msg.PullTerminal { tab, ev }) }
         v.describe(0, "Terminals")
-        if some { draw_pane(a, k, s.high(room.h) - bd.terminal.HEAD, mut v) }
+        if some { draw_pane(a, k, room.w, s.high(room.h) - bd.terminal.HEAD, mut v) }
     }
 }
 
-/// What the terminal in front of shelf `k` shows, `h` high, and what it asks or why it ended.
-priv fn draw_pane(a: bd.app.App, k: u64, h: f32, mut v: ui.View<bd.app.Msg>) {
+/// What the terminal in front of shelf `k` shows, `w` wide and `h` high, and what it asks or why it ended.
+priv fn draw_pane(a: bd.app.App, k: u64, w: f32, h: f32, mut v: ui.View<bd.app.Msg>) {
     let s: view bd.terminal.Shelf = a.shelves[k]
     let t: view bd.terminal.Terminal = s.all[s.front]
     let (tab, number) = (s.tab, t.number)
@@ -1907,11 +1910,13 @@ priv fn draw_pane(a: bd.app.App, k: u64, h: f32, mut v: ui.View<bd.app.Msg>) {
         }
         let ask = way("ask$number", t.asks(), mut v)
         if ask.shows() {
-            if t.question is .Some(q) { draw_question(tab, number, q, h, ask, mut v) } else if t.asked is .Some(q) { draw_question(tab, number, q, h, ask, mut v) }
+            // One that was answered only leaves.
+            let whole = t.question.is_none() || question_shows(a, s)
+            if t.question is .Some(q) { draw_question(tab, number, q, w, h, whole, ask, mut v) } else if t.asked is .Some(q) { draw_question(tab, number, q, w, h, whole, ask, mut v) }
         }
         // It never leaves by itself: the pane goes with it.
         let ended = way("ended$number", !t.trouble().is_empty(), mut v)
-        if ended.open && a.index_of(tab) is .Some(i) { draw_ended(t, tab, a.tabs[i].title(), s.fellows(number).len() > 1, ended, mut v) }
+        if ended.open && a.index_of(tab) is .Some(i) { draw_ended(t, tab, a.tabs[i].title(), s.fellows(number).len() > 1, w, ended, mut v) }
     }
 }
 
@@ -1920,12 +1925,12 @@ const ENDED_W: f32 = 372.0
 /// Says why there is nothing to type in any more, over what the shell said last. That can still be read, scrolled and
 /// copied, so all but the button is for the pane. No key presses it: the person may be in the middle of a command.
 /// `more`: others ended with it, and go with it.
-priv fn draw_ended(t: bd.terminal.Terminal, tab: u32, host: str, more: bool, way: Way, mut v: ui.View<bd.app.Msg>) {
+priv fn draw_ended(t: bd.terminal.Terminal, tab: u32, host: str, more: bool, w: f32, way: Way, mut v: ui.View<bd.app.Msg>) {
     v.stack("ended", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Fill, h: .Fill }) { mut v =>
         v.rect("shade", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.5 * way.at)) }), w: .Fill, h: .Fill })
         v.decorative()
         v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: inset(0.0, 0.0, 0.0, 2.0 * way.above()) }) { mut v =>
-            v.row("panel", ui.Box { style: v.style(panel_style(way)), w: pt(ENDED_W), h: .Hug, align: .Center, gap: UNDER, pad: inset(BETWEEN, UNDER, UNDER, UNDER) }) { mut v =>
+            v.row("panel", ui.Box { style: v.style(panel_style(way)), w: pt(std.num.min(ENDED_W, w - 2.0 * NEAR)), h: .Hug, align: .Center, gap: UNDER, pad: inset(BETWEEN, UNDER, UNDER, UNDER) }) { mut v =>
                 icon("icon", .Prompt, AMBER, mut v)
                 v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                     v.text_box("title", t.trouble(), .Fill, pt(TITLE_H), v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }))
@@ -1952,20 +1957,18 @@ priv fn peek(n: u64, h: f32, pad: f32) -> (u64, bool) {
 
 const TITLE_H: f32 = 18.0
 
-/// Asks before something goes to the shell that is more than one line, in a pane that is `h` high. A click beside it
-/// is a no.
-priv fn draw_question(tab: u32, number: u32, q: bd.terminal.Question, h: f32, way: Way, mut v: ui.View<bd.app.Msg>) {
+/// Asks before something goes to the shell that is more than one line, in a pane that is `w` wide and `h` high. A click beside it
+/// is a no. `whole`: all of it is there to see, or nobody can say yes.
+priv fn draw_question(tab: u32, number: u32, q: bd.terminal.Question, w: f32, h: f32, whole: bool, way: Way, mut v: ui.View<bd.app.Msg>) {
     let pad = if h < 150.0 { UNDER } else { BETWEEN }
     let (shown, more) = peek(q.lines, h, pad)
-    let what = if q.lines == 1 { "1 line" } else { "${q.lines} lines" }
     v.stack("ask", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open, bg: .Some(ui.Color.from_rgb(GROUND, 0.7 * way.at)) }), w: .Fill, h: .Fill }) { mut v =>
         if way.open { beside(.AnswerPaste { tab, number, yes: false }, mut v) } else { let_go(mut v) }
         v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: inset(0.0, 0.0, 0.0, 2.0 * way.above()) }) { mut v =>
-            v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(ASK_W), h: .Hug, pad: ui.Insets.all(pad), gap: UNDER }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(panel_style(way)), w: pt(std.num.min(ASK_W, w - 2.0 * NEAR)), h: .Hug, pad: ui.Insets.all(pad), gap: UNDER }) { mut v =>
                 v.row("head", ui.Box { w: .Fill, h: pt(TITLE_H), align: .Center, gap: NEAR }) { mut v =>
                     icon("icon", if q.risky { .Warning } else { .Clip }, if q.risky { AMBER } else { SOFT }, mut v)
-                    let title = if q.risky { "Paste $what with control characters?" } else { "Paste $what?" }
-                    v.text_box("title", title, .Fill, .Hug, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)), text_trim: .Cap }))
+                    v.text_box("title", ask_title(q), .Fill, .Hug, v.style(ui.Style { font: font(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)), text_trim: .Cap }))
                 }
                 if shown > 0 {
                     v.col("lines", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)), radius: 8.0, clip_children: true }), w: .Fill, h: .Hug, pad: ui.Insets.xy(UNDER, NEAR) }) { mut v =>
@@ -1979,7 +1982,11 @@ priv fn draw_question(tab: u32, number: u32, q: bd.terminal.Question, h: f32, wa
                 }
                 v.row("do", ui.Box { w: .Fill, gap: NEAR }) { mut v =>
                     soft_button("no", "Cancel", .AnswerPaste { tab, number, yes: false }, mut v, true)
-                    main_button("yes", "Paste", 0.0, 32.0, true, .AnswerPaste { tab, number, yes: true }, mut v, true)
+                    if whole { main_button("yes", "Paste", 0.0, 32.0, true, .AnswerPaste { tab, number, yes: true }, mut v, true) } else {
+                        // One that had the cursor would still hear Return, whatever it looks like.
+                        v.text_box("not yet", "Paste", .Fill, pt(32.0), v.style(main_style(ui.Id.none(), 32.0, false)))
+                        v.describe(ui.DISABLED, "")
+                    }
                 }
             }
             v.describe_dialog()
@@ -1990,23 +1997,31 @@ priv fn draw_question(tab: u32, number: u32, q: bd.terminal.Question, h: f32, wa
 pub const SHELF_PAD: f32 = 6.0
 pub const SHELF_TAB_H: f32 = 25.0
 const SHELF_TAB_MAX: f32 = 168.0
+const SHELF_TAB_LEAST: f32 = 4.0
 /// A tab that is less wide than this has no icon, and a cross only in front.
 const SHELF_TAB_SNUG: f32 = 104.0
 
-/// How wide each of `n` tabs is in a strip with so much room for them and the plus.
+/// How wide each of `n` tabs is in a strip with so much room for them and the plus. In a narrow card that is not much, but the
+/// mouse finds each of them.
 pub fn shelf_tab_w(n: u64, room: f32) -> f32 {
-    let each = (room - 2.0 * SHELF_PAD - SHELF_TAB_H) / std.num.max(n, 1).to_f32() - TAB_GAP
-    std.f32.floor(std.f32.clamp(each, SHELF_TAB_H, SHELF_TAB_MAX))
+    let (all, gap) = (std.num.max(n, 1).to_f32(), shelf_gap(n, room))
+    let each = (room - 2.0 * SHELF_PAD - if gap > 0.0 { SHELF_TAB_H } else { 0.0 }) / all - gap
+    std.f32.floor(std.f32.clamp(each, 1.0, SHELF_TAB_MAX))
+}
+
+/// What is between two of them. In the narrowest cards there is nothing, and no plus either.
+pub fn shelf_gap(n: u64, room: f32) -> f32 {
+    if (room - 2.0 * SHELF_PAD - SHELF_TAB_H) / std.num.max(n, 1).to_f32() - TAB_GAP < SHELF_TAB_LEAST { 0.0 } else { TAB_GAP }
 }
 
 /// Each goes to its place by itself when the order changes, and one that is being pulled follows the mouse, over the
 /// others. Out of the strip the native side shows it, and the others close the gap. `free`: the place they keep for a
 /// window that is held over them.
-priv fn draw_shelf_tabs(s: bd.terminal.Shelf, w: f32, free: Option<u64>, mut v: ui.View<bd.app.Msg>) {
-    let (n, step) = (s.all.len(), w + TAB_GAP)
+priv fn draw_shelf_tabs(s: bd.terminal.Shelf, w: f32, gap_w: f32, free: Option<u64>, mut v: ui.View<bd.app.Msg>) {
+    let (n, step) = (s.all.len(), w + gap_w)
     let places = n + if free.is_some() { 1 } else { 0 }
     let pulled: Option<bd.terminal.Hand> = if s.hand is .Some(h) && h.moved { .Some(h) } else { .None }
-    v.stack("tabs", ui.Box { w: pt(places.to_f32() * step - TAB_GAP), h: pt(SHELF_TAB_H) }) { mut v =>
+    v.stack("tabs", ui.Box { w: pt(places.to_f32() * step - gap_w), h: pt(SHELF_TAB_H) }) { mut v =>
         let slot: f32 = 0.0
         let gap = if free is .Some(at) { at.to_f32() } else { -1.0 }
         for j in 0..n {
@@ -2044,11 +2059,32 @@ priv fn shelf_keys(a: bd.app.App, k: Option<u64>, mut v: ui.View<bd.app.Msg>) ->
     v.key(.Char { ch: 'w' }, bd.terminal.wish_mods(), .EndTerminal { tab: s.tab, number: t.number })
     v.key(.Char { ch: 't' }, bd.terminal.wish_mods(), .NewTerminal { tab: s.tab })
     // Nobody answers what they cannot see.
-    if t.asks() && (if s.win() is .Some(win) { a.typing_on(win).is_some() } else { a.index_of(s.tab) is .Some(i) && a.typing_in(i).is_some() }) {
+    if t.asks() && question_shows(a, s) && (if s.win() is .Some(win) { a.typing_on(win).is_some() } else { a.index_of(s.tab) is .Some(i) && a.typing_in(i).is_some() }) {
         v.key(.Enter, ui.Mods {}, .AnswerPaste { tab: s.tab, number: t.number, yes: true })
         v.key(.Escape, ui.Mods {}, .AnswerPaste { tab: s.tab, number: t.number, yes: false })
     }
     true
+}
+
+/// How high a pane is at least that has room for a question and its buttons.
+const ASK_LEAST: f32 = 2.0 * UNDER + TITLE_H + UNDER + 32.0
+/// No letter of the title is wider than this on average.
+const ASK_LETTER: f32 = 8.0
+
+priv fn ask_title(q: bd.terminal.Question) -> str {
+    let what = if q.lines == 1 { "1 line" } else { "${q.lines} lines" }
+    if q.risky { "Paste $what with control characters?" } else { "Paste $what?" }
+}
+
+/// Whether all of the question before a paste is there to see. In a low or narrow card some of it may be cut off, or everything.
+pub fn question_shows(a: bd.app.App, s: bd.terminal.Shelf) -> bool {
+    if s.own.is_some() { return true }
+    let .Some(i) = a.index_of(s.tab) else { return false }
+    let (r, t) = (drawn_nook(a, s.tab) ?? a.nook(i), s.all.get_view(s.front))
+    let .Some(front) = t else { return false }
+    let .Some(q) = front.question else { return false }
+    let wide = ask_title(q).len().to_f32() * ASK_LETTER + ICON + NEAR + 2.0 * (BETWEEN + NEAR)
+    r.w >= wide && s.seen(r.h) + 1.0 >= s.high(r.h) && s.high(r.h) - bd.terminal.HEAD >= ASK_LEAST
 }
 
 /// One of them. The cross is there in front, and on the others while the mouse is on them.
@@ -2056,7 +2092,8 @@ priv fn draw_shelf_tab(tab: u32, t: bd.terminal.Terminal, on: bool, w: f32, mut 
     let (key, name, close) = ("shell${t.number}", t.name(), 18.0f32)
     let snug = w < SHELF_TAB_SNUG
     let ink = if t.over.is_some() { DIM } else if on { TEXT } else { SOFT }
-    let closes = on || !snug && v.hover_within(v.scope_id().child(key))
+    // Whoever clicks a very narrow one does not want to end it.
+    let closes = on && w >= SHELF_TAB_H || !snug && v.hover_within(v.scope_id().child(key))
     let style = v.style(ui.Style {
         radius: 7.0, focus_for: v.scope_id().child(key), clip_children: true
         bg: .Some(if on { rgb(PICKED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(if on { PICKED } else { HOVER })), pressed_bg: .Some(rgb(PICKED))

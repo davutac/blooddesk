@@ -173,7 +173,7 @@ static struct {
     double up_at;            // as above
     HWND strip;              // what comes up under it where there is none
     Canvas bar;
-    double bar_k;            // pixels in a point of that
+    double bar_k, bar_wide;  // pixels in a point of that, and how wide it is in points
 } hint;
 
 // The program draws its own, but not while the system moves a window. As much of it is there as the tab has come up.
@@ -182,11 +182,12 @@ static void show_strip(void) {
     HWND w = bd_window_at(h->home);
     double up = fmax(0, fmin(h->rise - hint.move.y, h->rise)), x, y, k;
     RECT r;
-    if (!h->rise || !hint.strip || !w || !GetClientRect(w, &r) || !find_place(h->home, 0, h->top + h->high - up, &x, &y, &k)) return;
-    if (!hint.bar.bits || hint.bar_k != k || hint.bar.w != r.right) {
-        if (!open_canvas(&hint.bar, r.right / k, h->rise, k)) return;
+    if (!h->rise || !hint.strip || !w || !GetClientRect(w, &r) || !find_place(h->home, h->left, h->top + h->high - up, &x, &y, &k)) return;
+    double wide = h->wide ? h->wide : r.right / k;
+    if (!hint.bar.bits || hint.bar_k != k || hint.bar_wide != wide) {
+        if (!open_canvas(&hint.bar, wide, h->rise, k)) return;
         bd_strip_paint(hint.bar.bits, hint.bar.w, hint.bar.h, k);
-        hint.bar_k = k;
+        hint.bar_k = k, hint.bar_wide = wide;
     }
     BLENDFUNCTION how = {.BlendOp = AC_SRC_OVER, .SourceConstantAlpha = (BYTE)lround(255 * (hint.goes ? bd_tab_seen(&hint.move) : 1)), .AlphaFormat = AC_SRC_ALPHA};
     SIZE size = {hint.bar.w, (LONG)fmax(1, fmin(lround(up * k), hint.bar.h))};
