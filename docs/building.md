@@ -7,10 +7,10 @@
 | macOS 15+, Apple silicon | `scripts/package-mac.sh` | `dist/BloodDesk.app` |
 | Windows 10 or 11, x64 | `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` | `dist\BloodDesk.exe` |
 
-Both need Blood 0.0.28 and Clang 16 or newer. Windows also needs `lld-link`, the MSVC C++ Build Tools
-and a Windows SDK. Run `blood pkg fetch` once before the first build. It also gets AWS-LC and Argon2, already built,
-and checks them against the SHA-256 in `package.blood`. The Windows version has been tried
-on Windows 11 with an NVIDIA card, in both directions with a Mac.
+Both need Blood 0.0.30. The Mac needs Apple Clang 17 or Clang 18, or newer. Windows needs Clang 16 or newer,
+`lld-link`, the MSVC C++ Build Tools and a Windows SDK. Run `blood pkg fetch` once before the first build.
+It also gets AWS-LC and Argon2, already built, and checks them against the SHA-256 in `package.blood`.
+The Windows version has been tried on Windows 11 with an NVIDIA card, in both directions with a Mac.
 
 With `--release` on macOS and `-Release` on Windows, the scripts also make the files of a release. On
 Windows that needs Inno Setup 6.
