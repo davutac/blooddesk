@@ -108,6 +108,18 @@ typedef struct {
     uint32_t shell;         // it is a terminal, and not a visit
 } BdTabAt;
 
+// Where a window may be let go to become a tab again, in points, and how that tab looks.
+typedef struct {
+    uint32_t home, top, high; // in which window, from there on, so many points high. 0: nowhere
+    int32_t x, y, w, step;    // the first place for a tab there, as in BdTabAt, and how far it is to the next
+    uint32_t tabs;            // how many there are already
+    uint32_t rise;            // there is no strip for them yet. One comes up from the bottom of the window, so many points
+    uint32_t there;           // and so much of one is there at the moment, on its way up or down
+    uint32_t live;            // the rest is as in BdTabAt
+    int32_t minutes;
+    uint32_t shell;
+} BdHome;
+
 // How much sound from the other side waits to be played, 0 while nothing plays, and how often it has run out so far.
 typedef struct {
     uint32_t held_us, gaps;
@@ -304,9 +316,11 @@ int32_t bd_band(uint32_t window, uint32_t height, uint32_t from, uint32_t to);
 uint32_t bd_rooms(BdPlace *out, size_t max);          // what each screen leaves for windows, the main one first
 void bd_window_put(const BdPlace *at, uint32_t zoomed); // where the window with the tabs goes when it opens. No width: anywhere
 void bd_window_new(uint32_t window, uint32_t at_mouse); // the next window to open is this one. It goes under the mouse, or next to the tabs
-// Where a window may be let go to become a tab again: in window `home`, from `top` on, so many points high. 0: nowhere.
-void bd_window_home(uint32_t window, uint32_t home, uint32_t top, uint32_t high);
-// Where its owner let go of a window there, in points from the left. -1: elsewhere. Says it once.
+// While its owner holds a window over its home, a picture of the tab shows which place it would get.
+void bd_window_home(uint32_t window, const BdHome *at, const uint8_t *name, size_t len);
+// Which place that is, counted from 0. -1: the window is not over its home. -2: nobody moves it either.
+int32_t bd_window_over(uint32_t window);
+// The place its owner let go of it at. -1: nobody did. Says it once.
 int32_t bd_window_dropped(uint32_t window);
 // The picture of a tab outside the band, over everything: what becomes of it, one of BD_TAB_*. Again and again while
 // it is pulled, also inside the band, so that it is known where it leaves from. 0: it hangs from the mouse, but the

@@ -39,7 +39,8 @@ Windows both work with Ctrl. Drag a tab along the band to put it somewhere else.
 **Windows.** Drag a tab out of the band and it hangs from the mouse, also outside the window. Let go to give
 that visit a window of its own, or go back over the band to keep it there. "Own window" under Options does
 the same. The window has its own options, full screen and statistics. "Attach" puts the
-visit back among the tabs, and so does dragging its window by the band onto the tabs. Closing the window, or
+visit back among the tabs, and so does dragging its window by the band onto the tabs. While you hold it there,
+a picture of the tab shows the place it will get. Closing the window, or
 Command-W in it, ends the visit. Closing the window with the tabs closes the others too.
 
 **Connecting.** Hover over a computer on Home and click Connect, double-click the computer, or select it
@@ -532,7 +533,9 @@ Every visitor gets terminals of their own, up to eight, which nobody at that com
 - **Tabs.** The plus in the strip opens another one, and pulling a tab sideways puts it in another place. A tab is
   called what the program in it calls itself.
 - **Windows of their own.** Pull a tab out of the strip and let go to give that terminal a window. Drop the window
-  on the strip, or press "Attach" in its title bar, to make it a tab again. Closing the window ends the terminal.
+  on the strip, where a picture of the tab shows the place it will get, or press "Attach" in its title bar, to make
+  it a tab again. Without a strip, hold it at the bottom of the picture and one comes up. Closing the window ends the
+  terminal.
   Up to seven can have one at a time. In full screen the tabs stay in the strip.
 - **Size.** Pull the edge between the picture and the terminals up or down.
 - **Hiding.** "Terminal" in the title bar hides them and shows them again, and so does the one under Options. What

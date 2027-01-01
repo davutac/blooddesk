@@ -1,5 +1,6 @@
 // What the macOS files share.
 #pragma once
+#include "../bd.h"
 #include <ApplicationServices/ApplicationServices.h>
 
 // A picture as bd_ink.h has them, that starts at the top. What it holds is freed along with it.
@@ -11,7 +12,7 @@ static inline CGContextRef open_picture(double w, double h, double k) {
     return c;
 }
 
-@class NSWindow, NSPasteboard, NSData;
+@class NSWindow, NSPasteboard, NSData, NSString;
 
 // In view_mac.m: one of BD_WINDOWS, if it is there.
 NSWindow *bd_window_at(uint32_t window);
@@ -20,6 +21,10 @@ NSWindow *bd_window_at(uint32_t window);
 // becomes that.
 void bd_tab_unfold(NSWindow *w);
 void bd_tab_fold(NSWindow *w);
+// Also there: shows which place a window would get that is held `x` points from the left over its home, and answers
+// which one that is. It stays until bd_tab_unhint, or until nobody holds anything any more.
+int32_t bd_tab_hint(const BdHome *home, NSString *title, double x);
+void bd_tab_unhint(void);
 
 // Only an app may ask for the pointer's shape. Whether this program is one by now; asking makes it one.
 int bd_be_app(void);

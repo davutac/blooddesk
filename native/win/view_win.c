@@ -101,10 +101,11 @@ typedef struct {
     double corner_k, corner_seen;  // pixels in a point, and how visible it is, from 0 to 1
     BOOL corner_shows, corner_over, corner_down, had_corner;
     ULONGLONG corner_at, corner_until;
-    BOOL moved;                    // by its owner, just now
+    BOOL moves, moved;             // its owner has it by the band, and has moved it
     RECT moved_from;
-    uint32_t home, home_top, home_high; // where it may be let go to become a tab again: in which window, and there, in points
-    LONG dropped;                  // where that was, and one more
+    BdHome home;                   // where it may be let go to become a tab again,
+    WCHAR called[BD_TITLE_MAX];    // and what that is called
+    LONG over, dropped;            // the place there that it is held over, and was let go at, and one more
 } Win;
 
 static Win wins[BD_WINDOWS]; // the first has the tabs
@@ -1240,21 +1241,26 @@ static BOOL is_seen(HWND w) {
     return IsWindowVisible(w) && !IsIconic(w) && !cloaked && !(GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT);
 }
 
-void bd_window_home(uint32_t window, uint32_t home, uint32_t top, uint32_t high) {
-    if (window < BD_WINDOWS && home < BD_WINDOWS) wins[window].home = home, wins[window].home_top = top, wins[window].home_high = high;
+void bd_window_home(uint32_t window, const BdHome *at, const uint8_t *name, size_t len) {
+    if (window >= BD_WINDOWS || at->home >= BD_WINDOWS) return;
+    Win *o = &wins[window];
+    o->home = *at;
+    memset(o->called, 0, sizeof o->called);
+    // One that is too long for this is too long for the tab as well.
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)name, (int)(len < BD_TITLE_MAX - 1 ? len : BD_TITLE_MAX - 1), o->called, BD_TITLE_MAX - 1);
 }
 
 // Where the mouse is among the tabs that `moving` belongs to, in points, unless another window lies over them there.
 // -1: elsewhere.
 static LONG over_tabs(const Win *moving) {
-    const Win *tabs = &wins[moving->home];
+    const Win *tabs = &wins[moving->home.home];
     POINT at, in;
     RECT r;
-    if (!moving->home_high || !tabs->window || !is_seen(tabs->window) || !GetCursorPos(&at)) return -1;
+    if (!moving->home.high || !tabs->window || !is_seen(tabs->window) || !GetCursorPos(&at)) return -1;
     in = at;
     ScreenToClient(tabs->window, &in);
-    double y = in.y / unit(tabs) - moving->home_top;
-    if (in.x < 0 || in.x >= tabs->room_w || y < 0 || y >= moving->home_high) return -1;
+    double y = in.y / unit(tabs) - moving->home.top;
+    if (in.x < 0 || in.x >= tabs->room_w || y < 0 || y >= moving->home.high) return -1;
     for (HWND w = GetTopWindow(NULL); w; w = GetWindow(w, GW_HWNDNEXT)) {
         if (w == moving->window || !is_seen(w) || !GetWindowRect(w, &r) || !PtInRect(&r, at)) continue;
         return w == tabs->window ? (LONG)lround(in.x / unit(tabs)) : -1;
@@ -1262,24 +1268,49 @@ static LONG over_tabs(const Win *moving) {
     return -1;
 }
 
+// Shows which place it would get there. The program stands still while the system moves a window, so it cannot.
+static void hold_over(Win *o) {
+    LONG x = o == wins ? -1 : over_tabs(o);
+    if (x >= 0) o->over = bd_tab_hint(&o->home, o->called, x) + 1;
+    else if (o->over) {
+        o->over = 0;
+        bd_tab_unhint();
+    }
+}
+
 static void put_down(Win *o) {
     RECT now;
-    if (o == wins || !o->moved || !GetWindowRect(o->window, &now)) return;
+    if (o == wins || !o->moved) return;
     // Escape brings it back to where it was.
-    if (now.left != o->moved_from.left || now.top != o->moved_from.top) o->dropped = over_tabs(o) + 1;
+    if (GetWindowRect(o->window, &now) && (now.left != o->moved_from.left || now.top != o->moved_from.top)) {
+        hold_over(o);
+        o->dropped = o->over;
+    } else if (o->over) {
+        o->over = 0;
+        bd_tab_unhint();
+    }
+}
+
+int32_t bd_window_over(uint32_t window) {
+    if (window >= BD_WINDOWS || (!wins[window].over && !wins[window].moves)) return -2;
+    return (int32_t)wins[window].over - 1;
 }
 
 int32_t bd_window_dropped(uint32_t window) {
     if (window >= BD_WINDOWS) return -1;
     int32_t at = (int32_t)wins[window].dropped - 1;
     wins[window].dropped = 0;
+    if (at >= 0) wins[window].over = 0;
     return at;
 }
 
 HWND bd_window_at(uint32_t window) { return window < BD_WINDOWS ? wins[window].window : NULL; }
 
 // The system shows how a window closes by itself.
-void bd_window_fold(uint32_t window) { (void)window; }
+void bd_window_fold(uint32_t window) {
+    (void)window;
+    bd_tab_unhint();
+}
 
 // ---------------------------------------------------------------- the windows
 
@@ -1299,6 +1330,7 @@ static void forget(Win *o) {
     put_away(o->front);
     close_layer(o);
     if (corner) DestroyWindow(corner);
+    if (o->over) bd_tab_unhint();
     *o = (Win){0};
 }
 
@@ -1345,11 +1377,17 @@ static LRESULT CALLBACK ours(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (o == wins) bd_push(&bd_queues[BD_HOST], (BdEvent){.kind = BD_DISPLAYS}, NULL, 0);
             break;
         case WM_ENTERSIZEMOVE:
-            o->moved = FALSE;
+            o->moves = TRUE, o->moved = FALSE;
             GetWindowRect(w, &o->moved_from);
             break;
-        case WM_MOVING: o->moved = TRUE; break;
-        case WM_EXITSIZEMOVE: put_down(o); break;
+        case WM_MOVING:
+            o->moved = TRUE;
+            hold_over(o);
+            break;
+        case WM_EXITSIZEMOVE:
+            put_down(o);
+            o->moves = FALSE;
+            break;
         case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP:
             if (is_full_key(msg, wp)) {
                 if (!(lp & 1 << 30)) toggle_full(o);

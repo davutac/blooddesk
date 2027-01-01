@@ -707,17 +707,23 @@ priv fn terminal_w(a: bd.app.App, i: u64) -> f32 {
     if room < a.docked().len().to_f32() * (TAB_MIN + TAB_GAP) { 0.0 } else { ACTIONS_W }
 }
 
+/// How many places for tabs the band has, with the one it keeps free for a window that is held over it.
+priv fn places(a: bd.app.App) -> u64 { a.docked().len() + if a.free_slot().is_some() { 1 } else { 0 } }
+
+/// How wide each of them is. Those that make way already are as wide as they will be, if what the band has now leaves room
+/// for that.
 priv fn tab_w(a: bd.app.App) -> f32 {
-    let n = a.docked().len()
+    let n = places(a)
     if n == 0 { return TAB_MAX }
     let free = a.width - band_left(a) - HOME_W - plus_w(a) - right_w(a) - GRIP_MIN
-    std.f32.floor(std.f32.clamp(free / n.to_f32() - TAB_GAP, TAB_MIN, TAB_MAX))
+    let w = std.f32.floor(std.f32.clamp(free / n.to_f32() - TAB_GAP, TAB_MIN, TAB_MAX))
+    if a.coming is .Some(c) && !c.shell { std.num.min(w, c.w) } else { w }
 }
 
 /// The part of the band with nothing in it, as distances from the window's left and right edges.
 pub fn free_strip(a: bd.app.App) -> (f32, f32) {
     let (from, step) = tab_steps(a)
-    (from + a.docked().len().to_f32() * step + plus_w(a) + 4.0, right_w(a))
+    (from + places(a).to_f32() * step + plus_w(a) + 4.0, right_w(a))
 }
 
 /// Where the first tab after home starts, and how far it is from each to the next.
@@ -774,7 +780,7 @@ priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     v.row("band", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(GROUND)) }), h: pt(BAND - 1.0), align: .Center, gap: TAB_GAP, pad: inset(band_left(a), 1.0, edge, 0.0) }) { mut v =>
         draw_home_tab(a, mut v)
         // What comes after the tabs makes way for a new one, and moves up after one that has left.
-        let room = v.spring("room", a.docked().len().to_f32() * (w + TAB_GAP), even(0.2))
+        let room = v.spring("room", places(a).to_f32() * (w + TAB_GAP), even(0.2))
         if room > TAB_GAP { draw_tabs(a, w, room - TAB_GAP, mut v) }
         if plus_w(a) > 0.0 { icon_button("New tab", .Plus, TAB_H, SOFT, HOVER, .NewTab, mut v) }
         v.spacer("free", .Fill, pt(1.0))
@@ -796,14 +802,17 @@ priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 }
 
 /// The visits in the band. Each goes to its place by itself when the order changes. One that is being pulled
-/// follows the mouse, over the others. Out of the band the native side shows it, and the others close the gap.
+/// follows the mouse, over the others. Out of the band the native side shows it, and the others close the gap. They
+/// open one for a window that is held over them, where the native side shows what would become of it.
 priv fn draw_tabs(a: bd.app.App, w: f32, room: f32, mut v: ui.View<bd.app.Msg>) {
     let step = w + TAB_GAP
     let ids = a.docked()
     let pulled: Option<bd.app.Drag> = if a.drag is .Some(d) && d.moved { .Some(d) } else { .None }
     v.stack("tabs", ui.Box { w: pt(room), h: pt(TAB_H) }) { mut v =>
         let slot: f32 = 0.0
+        let free = if a.free_slot() is .Some(n) { n.to_f32() } else { -1.0 }
         for id in ids {
+            if slot == free { slot += 1.0 }
             if pulled is .Some(d) && d.tab == id {
                 if !d.away { slot += 1.0 }
                 continue
@@ -1808,10 +1817,12 @@ priv fn draw_terminal(a: bd.app.App, tab: u32, mut v: ui.View<bd.app.Msg>) {
         }
         v.describe(0, "Edge of the terminals, pull to change their height")
         v.row("head", ui.Box { style: bar, w: .Fill, h: pt(bd.terminal.HEAD - bd.terminal.GRIP), align: .Start, gap: TAB_GAP, pad: ui.Insets.xy(SHELF_PAD, 0.0) }) { mut v =>
-            let say = if some { s.all[s.front].note.clone() } else { "" }
+            let free = a.free_shell_slot(tab)
+            // One that is held there will be in front, and this is not about that one.
+            let say = if some && free.is_none() { s.all[s.front].note.clone() } else { "" }
             let said = if say.is_empty() { 0.0 } else { v.measure_text(say, font(12.0, ui.FACE_REGULAR)) + 2.0 * SHELF_PAD }
-            let w = shelf_tab_w(s.all.len(), room.w - said)
-            draw_shelf_tabs(s, w, mut v)
+            let w = shelf_tab_w(s.all.len() + if free.is_some() { 1 } else { 0 }, room.w - said)
+            draw_shelf_tabs(s, w, free, mut v)
             if a.has_room(tab) && a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL != 0 { icon_button("New terminal", .Plus, SHELF_TAB_H, SOFT, HOVER, .NewTerminal { tab }, mut v) }
             v.spacer("air", .Fill, pt(1.0))
             if !say.is_empty() {
@@ -1939,13 +1950,17 @@ pub fn shelf_tab_w(n: u64, room: f32) -> f32 {
 }
 
 /// Each goes to its place by itself when the order changes, and one that is being pulled follows the mouse, over the
-/// others. Out of the strip the native side shows it, and the others close the gap.
-priv fn draw_shelf_tabs(s: bd.terminal.Shelf, w: f32, mut v: ui.View<bd.app.Msg>) {
+/// others. Out of the strip the native side shows it, and the others close the gap. `free`: the place they keep for a
+/// window that is held over them.
+priv fn draw_shelf_tabs(s: bd.terminal.Shelf, w: f32, free: Option<u64>, mut v: ui.View<bd.app.Msg>) {
     let (n, step) = (s.all.len(), w + TAB_GAP)
+    let places = n + if free.is_some() { 1 } else { 0 }
     let pulled: Option<bd.terminal.Hand> = if s.hand is .Some(h) && h.moved { .Some(h) } else { .None }
-    v.stack("tabs", ui.Box { w: pt(n.to_f32() * step - TAB_GAP), h: pt(SHELF_TAB_H) }) { mut v =>
+    v.stack("tabs", ui.Box { w: pt(places.to_f32() * step - TAB_GAP), h: pt(SHELF_TAB_H) }) { mut v =>
         let slot: f32 = 0.0
+        let gap = if free is .Some(at) { at.to_f32() } else { -1.0 }
         for j in 0..n {
+            if slot == gap { slot += 1.0 }
             let number = s.all[j].number
             if pulled is .Some(h) && h.number == number {
                 if !h.away { slot += 1.0 }

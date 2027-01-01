@@ -62,6 +62,8 @@ pub struct Shelf {
     pub shown: bool = true
     /// Its last terminal has ended. It is only there until it has left.
     pub done: bool = false
+    /// Only its strip has come up, because a terminal is held there that could go on it.
+    pub peeks: bool = false
     /// How much of it has come up from below the window, from 0 to 1.
     pub up: f32 = 1.0
     /// And how much of it the screen has shown at least since the last drawing.
@@ -135,6 +137,11 @@ pub enum Wish { New, Close, Next, Back }
 /// How high it is where there is so much room for it and the picture. In whole points: the picture ends where it starts.
 pub fn Shelf.high(s: Shelf, room: f32) -> f32 { fit(s.height, room) }
 
+/// How large its terminals should be where there is so much room for it and the picture. They have that from the start: a
+/// shell that hears of another size for each frame draws itself anew each time. Those that are hidden hear of it once they
+/// are back. A strip that only shows a place is nothing to them.
+pub fn Shelf.pane(s: Shelf, all: ui.Size) -> Option<ui.Size> { if s.shown && !s.done { .Some(ui.Size.new(all.w, s.high(all.h) - HEAD)) } else { .None } }
+
 /// How much of that is there to see at the moment, in whole points, as the native side has them.
 pub fn Shelf.seen(s: Shelf, room: f32) -> f32 { std.f32.floor(s.high(room) * s.up) }
 
@@ -143,21 +150,35 @@ pub fn Shelf.seen(s: Shelf, room: f32) -> f32 { std.f32.floor(s.high(room) * s.u
 pub fn Shelf.free(s: Shelf, room: f32) -> f32 { std.f32.floor(s.high(room) * s.sure) }
 
 /// There is something of it in the window, or will be.
-pub fn Shelf.is_there(s: Shelf) -> bool { s.shown || s.up > 0.0 }
+pub fn Shelf.is_there(s: Shelf) -> bool { s.shown || s.peeks || s.up > 0.0 }
 
 /// Has it come up from below the window, from wherever it is. With `still` it is there at once.
 pub fn Shelf.rise(mut s: Shelf, still: bool, now_us: u64) {
     s.shown = true
+    s.peeks = false
     s.head_for(1.0, if still { 0.0 } else { RISE_S }, now_us)
 }
 
 /// Has it go back there. With `still` it is gone at once.
 pub fn Shelf.sink(mut s: Shelf, still: bool, now_us: u64) {
     s.shown = false
+    s.peeks = false
     s.held = .None
     s.hand = .None
     s.edge = false
     s.head_for(0.0, if still { 0.0 } else { SINK_S }, now_us)
+}
+
+/// Has only its strip come up, in a window with so much room for it. With `still` it is there at once. `sink` has it go
+/// back.
+pub fn Shelf.peek(mut s: Shelf, room: f32, still: bool, now_us: u64) {
+    // In whole points that is all of the strip. The window may become higher or lower in the meantime.
+    let up = (HEAD + 0.5) / s.high(room)
+    if s.peeks && s.way.target() == up { return }
+    // What was leaving with it is not there any more.
+    if s.done { s.all.clear(); s.front = 0 }
+    s.peeks = true
+    s.head_for(up, if still { 0.0 } else { RISE_S }, now_us)
 }
 
 priv fn Shelf.head_for(mut s: Shelf, up: f32, takes: f32, now_us: u64) {

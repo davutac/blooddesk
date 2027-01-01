@@ -446,13 +446,14 @@ test "a tab goes to another place in the band, and those that left it do not cou
 priv fn own() -> Own { Own { size: ui.Size.new(960.0, 640.0), width: 960.0, height: 640.0 } }
 
 test "a window of its own comes back as the tab in front, where it was let go" {
-    let cases: [(Option<f32>, [u32; 3]); 3] = [(.None, [1, 2, 3]), (.Some(0.0), [2, 1, 3]), (.Some(9_000.0), [1, 3, 2])]
-    for (x, order) in cases {
+    let cases: [(Option<u64>, [u32; 3]); 3] = [(.None, [1, 2, 3]), (.Some(0), [2, 1, 3]), (.Some(2), [1, 3, 2])]
+    for (slot, order) in cases {
         let a = App { name: "x", front: 3, tabs: [visit(1, "a", "", .Live), visit(2, "b", "", .Live), visit(3, "c", "", .Live)] }
         a.tabs[1].own = .Some(own())
         a.options = .Some(Drawer { tab: 2 })
-        a.attach(2, x)
-        assert a.docked() == order && a.front == 2 && a.options.is_none() && a.raise == .Some(0)
+        a.coming = .Some(Coming { tab: 2, slot: 0 })
+        a.attach(2, slot)
+        assert a.docked() == order && a.front == 2 && a.coming.is_none() && a.options.is_none() && a.raise == .Some(0)
     }
 }
 

@@ -216,6 +216,27 @@ pub struct TabAt {
     pub shell: u32 = 0
 }
 
+/// Where a window may be let go to become a tab again, in points: in window `home`, from `top` on, so many points `high`,
+/// or nowhere with 0. The first place for a tab is there at `x` and `y`, and there are so many `tabs` already, each
+/// `step` after the one before. Where there is no strip for them yet, one comes up so many points: `rise`. So much of one
+/// is `there` at the moment, on its way up or down. The rest is as in `TabAt`.
+@repr(C) @derive(Copy, Eq, Show, abi.C)
+pub struct Home {
+    pub home: u32 = 0
+    pub top: u32 = 0
+    pub high: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub step: i32 = 0
+    pub tabs: u32 = 0
+    pub rise: u32 = 0
+    pub there: u32 = 0
+    pub live: u32 = 0
+    pub minutes: i32 = -1
+    pub shell: u32 = 0
+}
+
 @repr(C) @derive(Copy, Eq, Show, abi.C)
 pub struct Capture {
     pub display: u32
@@ -468,9 +489,12 @@ pub shareable extern service Native {
     fn window(window: u32, what: u32) = "bd_window";
     /// The next window to open is this one: under the mouse, or next to the tabs.
     fn window_new(window: u32, at_mouse: u32) = "bd_window_new";
-    /// Where it may be let go to become a tab again: in window `home`, from `top` on, so many points high. 0: nowhere.
-    fn window_home(window: u32, home: u32, top: u32, high: u32) = "bd_window_home";
-    /// Where it was let go there, in points from the left, or -1. Says it once.
+    /// Where it may be let go to become a tab again. While it is held there, a picture of the tab with that name shows
+    /// which place it would get.
+    fn window_home(window: u32, at: Home, name: [u8]) = "bd_window_home";
+    /// Which place that is, counted from 0. -1: it is not held there. -2: nobody moves it either.
+    fn window_over(window: u32) -> i32 = "bd_window_over";
+    /// The place it was let go at, or -1. Says it once.
     fn window_dropped(window: u32) -> i32 = "bd_window_dropped";
     /// What becomes of the picture of a tab outside the band: one of `TAB_*`. 0: it hangs from the mouse, but the
     /// button came up long ago.
