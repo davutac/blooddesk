@@ -420,6 +420,8 @@ static BOOL keep_copy(Pane *p, IMFSample *s) {
     if (ok) {
         fill_edges(data, p->copy_w, p->copy_h, p->stream_w, p->stream_h);
         ID3D11DeviceContext_UpdateSubresource(p->gpu.context, (ID3D11Resource *)p->copy, 0, NULL, data, p->copy_w, 0);
+        // Every upload keeps its own copy of the frame until the chip is sent its work. Only drawing would send it otherwise.
+        ID3D11DeviceContext_Flush(p->gpu.context);
         ID3D11Texture2D_AddRef(p->copy);
         set_picture(p, p->copy, 0, s);
     }
