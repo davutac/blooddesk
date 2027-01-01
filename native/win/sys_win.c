@@ -8,6 +8,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wchar.h>
+#include <wincred.h>
 #include <initguid.h> // the GUIDs of the next one are defined, not just declared
 #include <wincodec.h>
 #ifndef SIO_UDP_CONNRESET
@@ -930,4 +931,38 @@ uint32_t bd_clipboard_private(uint64_t revision, const uint8_t *text, size_t len
     if (flag) GlobalFree(flag);
     if (mem) GlobalFree(mem);
     return n && !mem;
+}
+
+static BOOL secret_name(const uint8_t *name, size_t len, WCHAR *out, size_t room) {
+    static const WCHAR ours[] = L"BloodDesk:";
+    size_t at = ARRAYSIZE(ours) - 1;
+    if (!len || len >= room - at) return FALSE;
+    memcpy(out, ours, sizeof ours);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)name, (int)len, out + at, (int)(room - at - 1));
+    if (n > 0) out[at + (size_t)n] = 0;
+    return n > 0;
+}
+
+int32_t bd_secret_keep(const uint8_t *name, size_t name_len, const uint8_t *secret, size_t len) {
+    WCHAR which[256], who[] = L"BloodDesk";
+    if (len > CRED_MAX_CREDENTIAL_BLOB_SIZE || !secret_name(name, name_len, which, ARRAYSIZE(which))) return 0;
+    // Only for this account on this computer. It does not roam.
+    CREDENTIALW new = {.Type = CRED_TYPE_GENERIC, .TargetName = which, .UserName = who, .CredentialBlob = (BYTE *)secret, .CredentialBlobSize = (DWORD)len, .Persist = CRED_PERSIST_LOCAL_MACHINE};
+    return CredWriteW(&new, 0) != 0;
+}
+
+int32_t bd_secret_find(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) {
+    WCHAR which[256];
+    CREDENTIALW *found = NULL;
+    if (!secret_name(name, name_len, which, ARRAYSIZE(which)) || !CredReadW(which, CRED_TYPE_GENERIC, 0, &found)) return 0;
+    BOOL fits = found->CredentialBlobSize == out_len;
+    if (fits) memcpy(out, found->CredentialBlob, out_len);
+    SecureZeroMemory(found->CredentialBlob, found->CredentialBlobSize);
+    CredFree(found);
+    return fits;
+}
+
+int32_t bd_secret_forget(const uint8_t *name, size_t name_len) {
+    WCHAR which[256];
+    return secret_name(name, name_len, which, ARRAYSIZE(which)) && CredDeleteW(which, CRED_TYPE_GENERIC, 0);
 }

@@ -42,12 +42,18 @@ priv fn both_lost(desk: bd.host.Desk, seat: Seat) -> bool needs { std.tasks.Task
 }
 
 /// Has Ann, whom the computer does not know, visit it, and goes on once she is in. `go` answers what went
-/// wrong, if anything did: a task cannot fail a test.
-priv fn visiting(move config: bd.config.HostConfig, given: Option<str>, at: u16, go: (bd.host.Desk, Seat) -> str, move program: Option<bd.shell.Program> = .None) needs { bd.native.System, std.sys.Dns } {
+/// wrong, if anything did: a task cannot fail a test. With `saved` she has saved the password the owner chose.
+priv fn visiting(move config: bd.config.HostConfig, given: Option<str>, at: u16, go: (bd.host.Desk, Seat) -> str, move program: Option<bd.shell.Program> = .None, saved: bool = false) needs { bd.native.System, std.sys.Dns } {
+    let prefs = bd.config.ViewerConfig {}
+    if saved && config.chosen is .Some(c) {
+        let whom = std.enc.hex_str(bd.crypt.Identity.from_seed(bd.config.bytes32(config.seed) ?? [0; 32]).public)
+        prefs.known.push(bd.config.Known { addr: "", identity: whom.clone(), name: "Attic", saved: c.salt.clone() })
+        assert bd.native.Safe.keep(whom, bd.config.bytes32(c.key) ?? [0; 32])
+    }
     let desk = bd.host.Desk.new(move config, "Attic", move program)
     defer desk.close()
     let ann = bd.crypt.Identity.from_seed([7; 32])
-    let book = Book.new("Ann", .Some(ann), bd.config.ViewerConfig {}, .Some("home"))
+    let book = Book.new("Ann", .Some(ann), move prefs, .Some("home"))
     defer book.close()
     let seat = Seat.new(1)
     defer seat.close()
@@ -60,7 +66,7 @@ priv fn visiting(move config: bd.config.HostConfig, given: Option<str>, at: u16,
         defer desk.stop.store(true, .Release)
         assert within(8_000) { desk.status.with { st => st.port != 0 } }
         let (port, password) = desk.status.with { st => (st.port, st.password.clone()) }
-        seat.begin(Order { to: "127.0.0.1:$port", password: .Some((given ?? password).clone()), hidden: true, measure: true })
+        seat.begin(Order { to: "127.0.0.1:$port", password: if saved { .None } else { .Some((given ?? password).clone()) }, hidden: true, measure: true })
         let visit = fork { seat.serve(book) }
         defer visit.join_ok()
         defer seat.leave()
@@ -94,7 +100,7 @@ test "a visit goes on after the connection was lost, as often as that happens, t
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(settings()?, .None, 0) { desk, seat =>
                 let visit = first(desk)
@@ -128,7 +134,7 @@ test "a new password from the owner also keeps out whoever lost the connection" 
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(settings()?, .None, 0) { desk, seat =>
                 if !lose(cut, desk, seat) { return "nobody noticed" }
@@ -146,7 +152,7 @@ test "a new password counts even before the computer notices that someone lost t
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(settings()?, .None, 0) { desk, seat =>
                 pull(cut, .All)
@@ -166,7 +172,7 @@ test "whoever is sent away while the connection is lost stays away, though the p
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(choosing()?, .Some("correct horse"), 0) { desk, seat =>
                 pull(cut, .All)
@@ -184,7 +190,7 @@ test "whoever is sent away just after the connection was lost stays away, though
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { open_lan: true, ..settings()? }, .None, 0) { desk, seat =>
                 let visit = first(desk)
@@ -203,7 +209,7 @@ test "where nobody needs a password a visit goes on by itself too" {
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { open_lan: true, ..settings()? }, .None, 0) { desk, seat =>
                 if !lose(cut, desk, seat) { return "nobody noticed" }
@@ -220,7 +226,7 @@ test "whoever loses only one direction never visits twice, and leaves at once" {
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(choosing()?, .Some("correct horse"), HOST_PORT) { desk, seat =>
                 let visit = first(desk)
@@ -262,7 +268,7 @@ test "another computer at that address is a question, and hears nothing of what 
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             let barn = bd.host.Desk.new(bd.config.HostConfig { open_lan: true, ..settings()? }, "Barn")
             defer barn.close()
@@ -319,7 +325,7 @@ test "the tries to go on last until the five minutes are over" {
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let (handle, clock) = (cut.share(), routers.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), Later(move clock), std.sys.MemFs } {
             visiting(settings()?, .None, 0) { desk, seat =>
                 pull(cut, .All)
@@ -342,7 +348,7 @@ test "the tries to go on get further apart, but not much" {
 
 @tag("video")
 test "whether clicks show a pointer stays with the computer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { std.sys.MemFs } {
             visiting(settings()?, .None, 0) { _desk, seat =>
                 if !(within(3_000) { seat.options().can_point }) { return "that computer shows none" }
@@ -358,7 +364,7 @@ test "whether clicks show a pointer stays with the computer" {
 
 @tag("video")
 test "how loud a computer is played stays with it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { std.sys.MemFs } {
             visiting(settings()?, .None, 0) { _desk, seat =>
                 if seat.options().volume != 80 { return "it starts at ${seat.options().volume}%" }
@@ -366,6 +372,155 @@ test "how loud a computer is played stays with it" {
                 if !(within(3_000) { seat.options().volume == 35 }) { return "it did not change" }
                 let kept = within(3_000) { bd.config.load_viewer("home").known.any({ k => k.volume == 35 }) }
                 if kept { "" } else { "nobody remembers it" }
+            }
+        }
+    }
+}
+
+/// Keeps keys for a test, by whose they are, and counts how often someone asks for one.
+priv struct Drawer {
+    keys: Vec<(str, [u8; 32])> = []
+    asked: u64 = 0
+}
+
+priv layer Pocket(move all: std.sync.Shared<std.sync.Mutex<Drawer>>): bd.native.Safe {
+    fn keep(whom: str, key: [u8; 32]) -> bool {
+        std.sync.Shared.with_mutex<Drawer, ()>(all, |mut d: Drawer| {
+            d.keys.retain { k => k.0 != whom }
+            d.keys.push((whom.clone(), key))
+        })
+        true
+    }
+    fn find(whom: str) -> Option<[u8; 32]> {
+        std.sync.Shared.with_mutex<Drawer, Option<[u8; 32]>>(all, |mut d: Drawer| -> Option<[u8; 32]> {
+            d.asked += 1
+            for k in d.keys { if k.0 == whom { return .Some(k.1) } }
+            .None
+        })
+    }
+    fn forget(whom: str) { std.sync.Shared.with_mutex<Drawer, ()>(all, |mut d: Drawer| { d.keys.retain { k => k.0 != whom } }) }
+}
+
+priv fn inside(all: std.sync.Shared<std.sync.Mutex<Drawer>>) -> Vec<(str, [u8; 32])> {
+    std.sync.Shared.with_mutex<Drawer, Vec<(str, [u8; 32])>>(all, |mut d: Drawer| -> Vec<(str, [u8; 32])> { d.keys.clone() })
+}
+
+/// Visits once. Answers the question for the password if there is one, which gives its note, with `say`. Without that
+/// the visit ends there.
+priv fn once(book: Book, seat: Seat, port: u16, say: Option<(str, bool)>) -> (bool, Option<str>) needs { bd.native.System, std.sys.Dns } {
+    seat.begin(Order { to: "127.0.0.1:$port", measure: true })
+    let (live, asked) = (false, Option<str>.None)
+    scope {
+        let visit = fork { seat.serve(book) }
+        defer visit.join_ok()
+        defer seat.leave()
+        let _ = within(8_000) { seat.look().stage is .Asking { .. } | .Live | .Ended { .. } }
+        if seat.look().stage is .Asking { note, .. } {
+            asked = .Some(note.clone())
+            if say is .Some((text, keep)) {
+                seat.reply(text, keep)
+                let _ = within(8_000) { seat.look().stage is .Live | .Ended { .. } }
+            }
+        }
+        live = seat.look().stage is .Live
+    }
+    (live, asked)
+}
+
+@tag("video")
+test "a password that its owner chose is asked for once when it is saved, and again after they change it" {
+    let all = std.sync.Shared.new_mutex<Drawer>(Drawer {})
+    defer std.sync.Shared.release_mutex<Drawer>(move all)
+    let pocket = all.share()
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, Pocket(move pocket), pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { std.sys.MemFs } {
+            let desk = bd.host.Desk.new(choosing()?, "Attic")
+            defer desk.close()
+            let book = Book.new("Ann", .Some(bd.crypt.Identity.from_seed([7; 32])), bd.config.ViewerConfig {}, .Some("home"))
+            defer book.close()
+            let seat = Seat.new(1)
+            defer seat.close()
+            let other = bd.host.choose("battery staple")?
+            scope {
+                let served = fork {
+                    let r: Option<()> = try bd.host.run(desk, bd.host.Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                    r.is_some()
+                }
+                defer { let _ = served.join_ok() }
+                defer desk.stop.store(true, .Release)
+                assert within(8_000) { desk.status.with { st => st.port != 0 } }
+                let port = desk.status.with { st => st.port }
+                let right: Option<(str, bool)> = .Some(("correct horse", true))
+
+                // A wrong one is not saved, and neither is one that nobody wants saved.
+                assert once(book, seat, port, .Some(("wrong horse", true))).0 == false && inside(all).is_empty()
+                assert once(book, seat, port, .Some(("correct horse", false))) == (true, .Some("")) && inside(all).is_empty()
+                assert once(book, seat, port, right) == (true, .Some(""))
+                let kept = bd.config.load_viewer("home")
+                assert inside(all).len() == 1 && kept.with_saved() == [inside(all)[0].0.clone()]
+                // The password itself is nowhere, and what was made of it only where the system keeps it.
+                let text = std.sys.Fs.read_text("home/viewer.json")?
+                assert !text.contains("correct") && !text.contains(std.enc.hex_str(inside(all)[0].1))
+                assert once(book, seat, port, .None) == (true, .None)
+
+                // Another password, and nobody guesses with the old one.
+                desk.config.with { mut c => c.chosen = .Some(other.clone()) }
+                let before = std.sync.Shared.with_mutex<Drawer, u64>(all, |mut d: Drawer| -> u64 { d.asked })
+                assert once(book, seat, port, .None) == (false, .Some(ASK_NEW))
+                assert std.sync.Shared.with_mutex<Drawer, u64>(all, |mut d: Drawer| -> u64 { d.asked }) == before
+                assert once(book, seat, port, .Some(("battery staple", true))) == (true, .Some(ASK_NEW))
+                assert once(book, seat, port, .None) == (true, .None) && inside(all).len() == 1
+
+                // What is saved is no good for another reason. That is found out once.
+                std.sync.Shared.with_mutex<Drawer, ()>(all, |mut d: Drawer| { d.keys[0].1 = [0; 32] })
+                assert once(book, seat, port, .None) == (false, .Some(ASK_ANYWAY)) && inside(all).is_empty()
+                assert once(book, seat, port, .Some(("battery staple", true))) == (true, .Some(""))
+
+                // The rotating one is asked for, and never saved.
+                desk.config.with { mut c => c.use_chosen = false }
+                let rotating = desk.status.with { st => st.password.clone() }
+                let saved = inside(all)
+                assert once(book, seat, port, .Some((rotating, true))) == (true, .Some("")) && inside(all) == saved
+
+                desk.config.with { mut c => c.use_chosen = true }
+                book.forget_all()
+                assert inside(all).is_empty() && bd.config.load_viewer("home").with_saved().is_empty()
+                assert once(book, seat, port, .None) == (false, .Some(""))
+            }
+        }
+    }
+}
+
+@tag("video")
+test "a saved password does not take up a visit that the other computer forgot by itself" {
+    let cut = std.sync.Shared.new_mutex<Cut>(.No)
+    defer std.sync.Shared.release_mutex<Cut>(move cut)
+    let all = std.sync.Shared.new_mutex<Drawer>(Drawer {})
+    defer std.sync.Shared.release_mutex<Drawer>(move all)
+    let (handle, pocket) = (cut.share(), all.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, Pocket(move pocket), pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Cable(move handle), std.sys.MemFs } {
+            let config = choosing()?
+            let again = bd.host.Desk.new(config.clone(), "Attic")
+            defer again.close()
+            scope {
+                let later = Atomic.new(0u32)
+                let served = fork { take_over(again, later) }
+                defer served.join_ok()
+                defer later.store(1, .Release)
+                defer again.stop.store(true, .Release)
+                visiting(move config, .None, 0, { desk, seat =>
+                    let port = desk.status.with { st => st.port }
+                    if !lose(cut, desk, seat) { return "nobody noticed" }
+                    desk.stop.store(true, .Release)
+                    if !(within(3_000) { desk.status.with { st => st.port == 0 } }) { return "the first one is still there" }
+                    later.store(port.to_u32(), .Release)
+                    if !(within(8_000) { again.status.with { st => st.port != 0 } }) { return "it is not back" }
+                    pull(cut, .No)
+                    // Starting over is for her to decide, and she can without typing anything.
+                    if !kept_out(again, seat, "The connection to Attic was lost") { return "she was not told" }
+                    if inside(all).len() == 1 { "" } else { "her password is gone" }
+                }, .None, true)
             }
         }
     }

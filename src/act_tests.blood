@@ -55,7 +55,7 @@ test "a visitor has the other computer do what its owner allows, and nothing aft
     let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
     defer std.sync.Shared.release_mutex<Deeds>(move deeds)
     let handle = deeds.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pretend(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..settings()? }, .None, 0) { desk, seat =>
                 // Its password changes with a restart, so it does not say that one can come back.
@@ -107,7 +107,7 @@ test "an error gives the people there their mouse back too" {
     let dry = std.sync.Shared.new_mutex<bool>(false)
     defer std.sync.Shared.release_mutex<bool>(move dry)
     let (handle, tap) = (deeds.share(), dry.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pretend(move handle), Well(move tap), std.sys.MemFs } {
             visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..settings()? }, .None, 0) { desk, seat =>
                 if !(within(3_000) { seat.look().can != 0 }) { return "it offers nothing" }
@@ -128,7 +128,7 @@ test "whoever leaves gives the people there their mouse back" {
     let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
     defer std.sync.Shared.release_mutex<Deeds>(move deeds)
     let handle = deeds.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pretend(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..settings()? }, .None, 0) { desk, seat =>
                 if !(within(3_000) { seat.look().can != 0 }) { return "it offers nothing" }
@@ -143,7 +143,7 @@ test "whoever leaves gives the people there their mouse back" {
 
 /// A visit to a computer that the visitor has restart, and that is there again a moment later, without any memory
 /// of the visit.
-priv fn restarted(move config: bd.config.HostConfig, given: Option<str>, deeds: std.sync.Shared<std.sync.Mutex<Deeds>>) needs { bd.native.System, std.sys.Dns } {
+priv fn restarted(move config: bd.config.HostConfig, given: Option<str>, deeds: std.sync.Shared<std.sync.Mutex<Deeds>>, saved: bool = false) needs { bd.native.System, std.sys.Dns } {
     let again = bd.host.Desk.new(config.clone(), "Attic")
     defer again.close()
     scope {
@@ -152,7 +152,7 @@ priv fn restarted(move config: bd.config.HostConfig, given: Option<str>, deeds: 
         defer served.join_ok()
         defer port.store(1, .Release)
         defer again.stop.store(true, .Release)
-        visiting(move config, given, 0) { desk, seat =>
+        visiting(move config, given, 0, { desk, seat =>
             let at = desk.status.with { st => st.port }
             if !(within(3_000) { seat.look().can & bd.wire.ACT_RETURNS != 0 }) { return "it would not come back" }
             bd.native.Native.view_pick(seat.side, bd.native.MENU_ACT, bd.wire.ACT_RESTART.to_u32())
@@ -167,7 +167,7 @@ priv fn restarted(move config: bd.config.HostConfig, given: Option<str>, deeds: 
             if given.is_some() { return if kept_out(again, seat, "Attic needs a password") { "" } else { "her password was not asked for" } }
             if !(within(20_000) { seat.look().stage is .Live && names(again) == ["Ann"] }) { return "she did not come back" }
             if seat.look().restarting { "it is still restarting" } else { "" }
-        }
+        }, .None, saved)
     }
 }
 
@@ -176,9 +176,23 @@ test "whoever restarts a computer with a password of its own is asked for that o
     let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
     defer std.sync.Shared.release_mutex<Deeds>(move deeds)
     let handle = deeds.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pretend(move handle), std.sys.MemFs } {
             restarted(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..choosing()? }, .Some("correct horse"), deeds)
+        }
+    }
+}
+
+@tag("video")
+test "whoever saved the password of a computer that they restart is back in it when it is" {
+    let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
+    defer std.sync.Shared.release_mutex<Deeds>(move deeds)
+    let all = std.sync.Shared.new_mutex<Drawer>(Drawer {})
+    defer std.sync.Shared.release_mutex<Drawer>(move all)
+    let (handle, pocket) = (deeds.share(), all.share())
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, Pocket(move pocket), pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        provide { Pretend(move handle), std.sys.MemFs } {
+            restarted(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..choosing()? }, .None, deeds, true)
         }
     }
 }
@@ -188,7 +202,7 @@ test "whoever restarts a computer where nobody needs a password is back in it wh
     let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
     defer std.sync.Shared.release_mutex<Deeds>(move deeds)
     let handle = deeds.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pretend(move handle), std.sys.MemFs } {
             restarted(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, open_lan: true, ..settings()? }, .None, deeds)
         }
@@ -200,7 +214,7 @@ test "an owner who ends the visit instead of a restart is not asked again" {
     let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
     defer std.sync.Shared.release_mutex<Deeds>(move deeds)
     let handle = deeds.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pretend(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..settings()? }, .None, 0) { desk, seat =>
                 if !(within(3_000) { seat.look().can != 0 }) { return "it offers nothing" }
@@ -220,7 +234,7 @@ test "a restart that the owner refused is not waited for" {
     let deeds = std.sync.Shared.new_mutex<Deeds>(Deeds {})
     defer std.sync.Shared.release_mutex<Deeds>(move deeds)
     let handle = deeds.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pretend(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_CONTROL, ..settings()? }, .None, 0) { desk, seat =>
                 if !(within(3_000) { seat.look().can != 0 }) { return "it offers nothing" }
@@ -254,7 +268,7 @@ test "blocking shows at once, and only that" {
 }
 
 test "a new picture is asked for until one comes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let o = bd.crypt.offer()?
         let a = bd.crypt.Answer {
             session: 1, identity: [0; 32], salt: [9; 16], mem_kib: bd.crypt.KDF_MEM_KIB, iterations: bd.crypt.KDF_ITERATIONS, lock: .Open, name: "Attic"

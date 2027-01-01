@@ -176,7 +176,7 @@ const HERE: Options = Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthet
 
 @tag("video")
 test "what one visitor may do is nothing to the others" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let (home, ann) = (bd.crypt.random32()?, bd.crypt.Identity.from_seed(bd.crypt.random32()?))
         let known = std.enc.hex_str(ann.known_to(bd.crypt.Identity.from_seed(home).public))
         let config = bd.config.HostConfig { seed: std.enc.hex_str(home), allow: bd.wire.ALLOW_KEYBOARD }
@@ -232,7 +232,7 @@ test "what one visitor may do is nothing to the others" {
 
 @tag("video")
 test "only who sees the picture has a say in its codec" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let (new, old) = (bd.wire.CODEC_HEVC | bd.wire.CODECS_H264, bd.wire.CODECS_H264)
         let both = bd.native.Native.encoders() & bd.native.Native.decoders()
         // Nothing to choose from here.
@@ -288,7 +288,7 @@ test "only who sees the picture has a say in its codec" {
 
 @tag("video")
 test "what a visitor does not want stays off, also the next time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let home = std.test.TempDir.with_prefix("blooddesk")?
         defer home.close_quiet()
         let me = bd.crypt.Identity.from_seed(bd.crypt.random32()?)
@@ -395,7 +395,7 @@ priv fn come_late(desk: Desk, port: u16, password: str, meanwhile: () -> bool, i
 }
 
 test "a password is good for nothing once there is a new one, also for someone who has said hello" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
         defer desk.close()
         scope {
@@ -468,7 +468,7 @@ test "only those on the tailnet whom the owner means get in without a password" 
     let state = std.sync.Shared.new_mutex<bd.tailnet.Pretense>(bd.tailnet.Pretense { said: bd.tailnet.status("Running", there) })
     defer std.sync.Shared.release_mutex<bd.tailnet.Pretense>(move state)
     let (tunnel, joined, program) = (state.share(), state.share(), state.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { bd.tailnet.Tunnel(move tunnel), bd.tailnet.Program(move program) } {
             let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
             defer desk.close()
@@ -566,7 +566,7 @@ test "while the computer names no monitor, nobody gets more than they had" {
 
 @tag("video")
 test "nobody is in before it is known who they are, and then they see what the owner last wrote down for them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let dir = std.r#test.TempDir.with_prefix("blooddesk")?
         defer dir.close_quiet()
         let home = dir.path()
@@ -658,7 +658,7 @@ test "whoever comes to a monitor that is not for them hears nothing of how thing
     let private = bd.wire.AWAY_PRIVATE
     // What Ann may see, what Bob may, and what he hears of it while a program in front keeps input out.
     let cases: [([u32], [u32], [u8]); 3] = [([101], [102], [private]), ([101], [101], [2]), ([101, 102], [102], [private, 2])]
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         for (hers, his, reasons) in cases {
             let seed = bd.crypt.random32()?
             let me = bd.crypt.Identity.from_seed(seed)
@@ -714,7 +714,7 @@ test "whoever comes to a monitor that is not for them hears nothing of how thing
 }
 
 test "whoever goes on with a visit by code has to prove that it was theirs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
         defer desk.close()
         let me = bd.crypt.Identity.from_seed([7; 32])
@@ -784,5 +784,82 @@ test "several who lost the connection take turns at a relay, and each relay has 
             assert s.turns[0].visit == turn
         }
         assert order == [4, 1, 2, 4, 1]
+    }
+}
+
+test "too many wrong passwords ban an address until the owner lets it go, also after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let dir = std.r#test.TempDir.with_prefix("blooddesk")?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let chosen = choose("correct horse")?
+        let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), chosen: .Some(chosen), use_chosen: true }, "Attic")
+        defer desk.close()
+        let here = "127.0.0.1"
+        for round in 0..2u64 {
+            desk.stop.store(false, .Release)
+            scope {
+                let served = fork {
+                    let r: Option<()> = try run(desk, Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true, record: .Some(home.clone()) })
+                    r.is_some()
+                }
+                defer { let _ = served.join_ok() }
+                defer desk.stop.store(true, .Release)
+                assert soon() { desk.status.with { st => st.port != 0 && st.bans.is_some() } }
+                let port = desk.status.with { st => st.port }
+                if round == 0 {
+                    assert desk.status.with { st => st.bans == .Some([]) }
+                    for left in [4u8, 3, 2, 1, 0] {
+                        assert come_late(desk, port, "wrong horse") { true }? == .Some(.Refused { why: .WrongPassword, tries_left: left })
+                    }
+                }
+                // The right one is of no use either.
+                assert come_late(desk, port, "correct horse") { true }? is .Some(.Refused { why: .LockedOut, .. })
+                let now = bd.p2p.now_s()
+                assert soon() { desk.status.with { st => st.bans is .Some(all) && all.len() == 1 && all[0].ip == here && all[0].until > now + 200 && all[0].until <= now + 300 } }
+                if round == 1 {
+                    desk.unban(here)
+                    assert desk.status.with { st => st.bans == .Some([]) }
+                    assert soon() { bd.config.load_bans(home).banned.is_empty() }
+                    // Turned away for the lack of a codec, so the password was right.
+                    assert come_late(desk, port, "correct horse") { true }? is .Some(.Refused { why: .NoCodec, .. })
+                }
+            }
+        }
+    }
+}
+
+test "after many wrong passwords the next ones have to wait for their turn, and the right one still gets in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+        let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), chosen: .Some(choose("correct horse")?), use_chosen: true }, "Attic")
+        defer desk.close()
+        scope {
+            let served = fork {
+                let r: Option<()> = try run(desk, Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthetic: true, quiet: true })
+                r.is_some()
+            }
+            defer { let _ = served.join_ok() }
+            defer desk.stop.store(true, .Release)
+            assert soon() { desk.status.with { st => st.port != 0 } }
+            let port = desk.status.with { st => st.port }
+            // As if they came from several addresses: the ban of the first does not help against the next.
+            for i in 0..12u64 {
+                assert come_late(desk, port, "wrong horse") { true }? is .Some(.Refused { why: .WrongPassword, .. })
+                if i % 5 == 4 {
+                    desk.unban("127.0.0.1")
+                    assert soon() { desk.status.with { st => st.bans == .Some([]) } }
+                }
+            }
+            let asked = bd.link.now_us()
+            // Turned away for the lack of a codec, so the password was right.
+            assert come_late(desk, port, "correct horse") { true }? is .Some(.Refused { why: .NoCodec, .. })
+            let took = bd.link.now_us() - asked
+            assert took > 1_000_000
+            // Whoever needs no password does not wait.
+            desk.config.with { mut c => c.open_lan = true }
+            let open = bd.link.now_us()
+            assert come_late(desk, port, "") { true }? is .Some(.Refused { why: .NoCodec, .. })
+            assert bd.link.now_us() - open < 1_000_000
+        }
     }
 }

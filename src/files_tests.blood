@@ -192,7 +192,7 @@ test "a file that is dropped on the picture is where it was let go, and is the s
     let scene = std.sync.Shared.new_mutex<Scene>(Scene {})
     defer std.sync.Shared.release_mutex<Scene>(move scene)
     let handle = scene.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/home")?
             std.sys.Fs.make_dir_all("/desk")?
@@ -220,7 +220,7 @@ test "without the mouse the people there are asked, and either side can stop it"
     let scene = std.sync.Shared.new_mutex<Scene>(Scene {})
     defer std.sync.Shared.release_mutex<Scene>(move scene)
     let handle = scene.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/home")?
             std.sys.Fs.make_dir_all("/downloads")?
@@ -258,7 +258,7 @@ test "a file goes on where it was after the connection was lost, and is the same
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let (handle, cable) = (scene.share(), cut.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), Cable(move cable), std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/home")?
             std.sys.Fs.make_dir_all("/desk")?
@@ -302,7 +302,7 @@ test "a computer whose owner allows no files takes none, whatever a visitor send
     let scene = std.sync.Shared.new_mutex<Scene>(Scene {})
     defer std.sync.Shared.release_mutex<Scene>(move scene)
     let handle = scene.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_USUAL, ..settings()? }, .None, 0) { _, seat =>
                 if !(within(3_000) { seat.look().allow == bd.wire.ALLOW_USUAL }) { return "she may do ${seat.look().allow}" }
@@ -327,7 +327,7 @@ test "files that were copied here can be pasted there like any others, and only 
     defer std.sync.Shared.release_mutex<Scene>(move mine)
     defer std.sync.Shared.release_mutex<Scene>(move theirs)
     let (handle, hands) = (mine.share(), theirs.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), Typing(move hands), std.sys.MemFs } {
             for f in ["/home", "/desk", "/menu", "/downloads"] { std.sys.Fs.make_dir_all(f)? }
             let data = large()
@@ -392,7 +392,7 @@ test "files that were copied there can be pasted here, as long as they are what 
     defer std.sync.Shared.release_mutex<Scene>(move mine)
     defer std.sync.Shared.release_mutex<Scene>(move theirs)
     let handle = mine.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), std.sys.MemFs } {
             for f in ["/attic", "/desk", "/other"] { std.sys.Fs.make_dir_all(f)? }
             let data = large()
@@ -465,7 +465,7 @@ test "whoever has no permission for files gets none, whatever they ask for" {
     defer std.sync.Shared.release_mutex<Scene>(move mine)
     defer std.sync.Shared.release_mutex<Scene>(move theirs)
     let handle = mine.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), std.sys.MemFs } {
             for f in ["/attic", "/desk"] { std.sys.Fs.make_dir_all(f)? }
             std.sys.Fs.write("/attic/small.bin", [1, 2, 3])?
@@ -495,7 +495,7 @@ test "files from there go on after the connection was lost, and either side can 
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let (handle, cable) = (mine.share(), cut.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), Cable(move cable), std.sys.MemFs } {
             for f in ["/attic", "/desk"] { std.sys.Fs.make_dir_all(f)? }
             // More than goes out before anyone says that it arrived.
@@ -547,7 +547,7 @@ test "what was pasted is what comes, whatever is copied right after that" {
     defer std.sync.Shared.release_mutex<Scene>(move mine)
     defer std.sync.Shared.release_mutex<Scene>(move theirs)
     let (handle, hands) = (mine.share(), theirs.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), Typing(move hands), std.sys.MemFs } {
             for f in ["/home", "/attic", "/desk", "/one", "/two"] { std.sys.Fs.make_dir_all(f)? }
             for f in ["/home/a", "/home/b", "/attic/c", "/attic/d"] { std.sys.write_text(f, f)? }
@@ -592,7 +592,7 @@ test "when both copy files at once one of them can be pasted on both sides, and 
     defer std.sync.Shared.release_mutex<Scene>(move mine)
     defer std.sync.Shared.release_mutex<Scene>(move theirs)
     let handle = mine.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), std.sys.MemFs } {
             apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { _, seat =>
                 if !may_all(seat) { return "it takes no files" }
@@ -617,7 +617,7 @@ test "a visited computer that says it has newer files does not get those that we
     defer std.sync.Shared.release_mutex<Scene>(move mine)
     defer std.sync.Shared.release_mutex<Scene>(move theirs)
     let handle = mine.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), std.sys.MemFs } {
             apart(bd.config.HostConfig { allow: BOTH_WAYS, ..settings()? }, theirs) { desk, seat =>
                 if !may_all(seat) { return "it takes no files" }
@@ -650,7 +650,7 @@ test "what waits to go out does not go out any more once the owner takes the per
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let (handle, cable) = (mine.share(), cut.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), Cable(move cable), std.sys.MemFs } {
             for f in ["/attic", "/desk"] { std.sys.Fs.make_dir_all(f)? }
             let data: Vec<u8> = []
@@ -692,7 +692,7 @@ test "what was pasted while the connection was about to be lost comes once it is
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let (handle, cable) = (mine.share(), cut.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), Cable(move cable), std.sys.MemFs } {
             for f in ["/home", "/attic", "/desk"] { std.sys.Fs.make_dir_all(f)? }
             for f in ["/home/a", "/attic/c"] { std.sys.write_text(f, f)? }
@@ -729,7 +729,7 @@ test "nobody gets files from someone who does not share their clipboard, whateve
     defer std.sync.Shared.release_mutex<Scene>(move mine)
     defer std.sync.Shared.release_mutex<Scene>(move theirs)
     let handle = mine.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Pulling(move handle), std.sys.MemFs } {
             for f in ["/home", "/desk"] { std.sys.Fs.make_dir_all(f)? }
             for f in ["/home/a", "/home/b"] { std.sys.write_text(f, f)? }

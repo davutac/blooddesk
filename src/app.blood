@@ -184,6 +184,8 @@ pub struct Tab {
     pub show_typed: bool = false
     /// The same password in the open, while that is on show.
     pub typed: ui.TextField = ui.TextField {}
+    /// To save it, if it is one that the owner over there chose.
+    pub keep: bool = false
     /// It has left the band.
     pub own: Option<Own> = .None
 }
@@ -390,6 +392,10 @@ pub struct App {
     /// Here now, and visited before but not here now.
     pub spots: Vec<Spot> = []
     pub recent: Vec<Spot> = []
+    /// As in `bd.host.Status`.
+    pub bans: Option<Vec<bd.wire.Ban>> = .None
+    /// For how many computers a password is saved here.
+    pub saved: u64 = 0
     pub waking: Vec<Waking> = []
     /// Who is signed in to Tailscale here, as `bd.tailnet.There.account`.
     pub account: i64 = 0
@@ -487,6 +493,8 @@ pub enum Msg {
     /// Opens the menu with the monitors for a visitor, or for everyone new, or closes it. `at` is where its button is.
     Monitors { who: Option<u32>, at: Option<ui.Rect>, keys: bool }
     Dismiss { session: u32 }
+    /// Lets that address try passwords again.
+    Unban { ip: str }
     /// Stops the files that are on their way to the other computer.
     StopFiles { tab: u32, number: u32 }
     ToggleSharing
@@ -507,6 +515,10 @@ pub enum Msg {
     RevealDraft
     /// Shows the password being typed for a visit, or covers it up.
     RevealPassword { tab: u32 }
+    /// Saves that password once it has worked, or does not.
+    KeepPassword { tab: u32 }
+    /// Forgets all that were saved.
+    ForgetPasswords
     SaveOwn
     ChangeServer
     SaveServer
@@ -949,6 +961,7 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.take_invitation(st.invitation, now)
     a.viewers = st.viewers.clone()
     a.sights = st.sights.clone()
+    a.bans = st.bans.clone()
     a.watched = st.watched
     a.keeps_monitors = !st.background || st.keeps_monitors
     if (a.page is .Settings || !a.viewers.is_empty()) && (a.screens_us == 0 || now > a.screens_us + SCREENS_EVERY_US) {
@@ -1004,6 +1017,7 @@ priv fn App.tick(mut a: App, desk: bd.host.Desk, around: Around) needs { bd.nati
     a.account = around.account.load(.Acquire)
     let known = around.book.prefs.with { p => p.known.clone() }
     a.recent = recent(known, a.spots)
+    a.saved = known.count { k => !k.saved.is_empty() }
     for t in mut a.tabs {
         t.take(around.seats[t.seat].look(), now)
         if t.is_over() && (t.show_typed || !t.hidden.text.is_empty()) { t.forget_password() }
@@ -2014,6 +2028,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         }
         .Focus(id) => cmds.focus(id)
         .Dismiss { session } => desk.dismiss(session)
+        .Unban { ip } => desk.unban(ip)
         .StopFiles { tab, number } => if a.index_of(tab) is .Some(i) { around.seats[a.tabs[i].seat].stop_files(number) }
         .ToggleSharing => {
             if a.choices.sharing { a.code_wish = .None; desk.invite(.Cancel) }
@@ -2072,6 +2087,11 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
             }
         }
         .RevealPassword { tab } => { if a.index_of(tab) is .Some(i) && a.tabs[i].face.stage is .Asking { .. } { a.tabs[i].reveal_password() } }
+        .KeepPassword { tab } => { if a.index_of(tab) is .Some(i) { a.tabs[i].keep = !a.tabs[i].keep } }
+        .ForgetPasswords => {
+            around.book.forget_all()
+            a.saved = 0
+        }
         .SaveOwn => a.save_own(desk, home)
         .ChangeServer => {
             a.cancel_draft()
@@ -2296,7 +2316,7 @@ priv fn App.answer(mut a: App, around: Around, i: u64) needs { bd.native.Native 
         .Asking { chosen, .. } => {
             let text = a.tabs[i].password(chosen)
             if text.is_empty() { return }
-            around.seats[at].reply(text)
+            around.seats[at].reply(text, chosen && a.tabs[i].keep)
             a.tabs[i].forget_password()
         }
         .Ended { .. } => {

@@ -46,7 +46,7 @@ test "a visitor works in terminals for as long as the owner allows it, also acro
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             // It keeps something in mind, so that the same one is known by it.
             let windows = std.os.target() is .Windows
@@ -91,7 +91,7 @@ test "what happens to a terminal while the connection is lost is known on both s
     let cut = std.sync.Shared.new_mutex<Cut>(.No)
     defer std.sync.Shared.release_mutex<Cut>(move cut)
     let handle = cut.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { Cable(move handle), std.sys.MemFs } {
             visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_TERMINAL, ..settings()? }, .None, 0, { desk, seat =>
                 let visit = first(desk)
@@ -126,7 +126,7 @@ test "what happens to a terminal while the connection is lost is known on both s
 
 @tag("video")
 test "a computer that has no shell for visitors offers none, whatever its owner allows" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { std.sys.MemFs } {
             visiting(bd.config.HostConfig { allow: bd.wire.ALLOW_TERMINAL, ..settings()? }, .None, 0) { _desk, seat =>
                 if (within(300) { seat.look().allow != 0 }) { return "it offers one" }

@@ -528,6 +528,9 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .ChangeOwn => s.push("change")
                 .RevealDraft => s.push("reveal")
                 .RevealPassword { tab } => s.push("reveal $tab")
+                .KeepPassword { tab } => s.push("keep $tab")
+                .ForgetPasswords => s.push("forget")
+                .Unban { ip } => s.push("unban $ip")
                 .OpenTailnet { account, whole } => s.push("open tailnet to $account${if whole { " and everyone" } else { "" }}")
                 .ChangeServer => s.push("change server")
                 .SaveServer => s.push("save server")
@@ -1509,6 +1512,50 @@ test "the password for a visit is dots until the eye shows it" {
         assert prompt_id(a) == row.child("typed") && w_has(a, row.child("typed")) && !w_has(a, row.child("hidden"))
         assert press(a, row.child("show"), .None, .None) == "reveal 1"
     }
+}
+
+test "only a password that stays the same can be saved, and the settings forget those that were" {
+    for chosen in [true, false] {
+        for narrow in [true, false] {
+            let a = with_tabs(1, if narrow { MIN_W } else { WIDTH })
+            a.front = 1
+            a.tabs[0].face.stage = .Asking { chosen, note: "", fingerprint: "" }
+            let keep = root_id().child("page1").child("words").child("under").child("keep")
+            assert w_has(a, keep) == chosen
+            assert press(a, keep, .None, .None) == if chosen { "keep 1" } else { "" }
+        }
+    }
+    // All of the longest page is there in the smallest window.
+    let c = with_tabs(1, MIN_W)
+    c.height = MIN_H
+    c.front = 1
+    c.tabs[0].face.stage = .Asking { chosen: true, note: "The connection was lost, and going on takes the password there is now.", fingerprint: "K7QF-2MPA-9XTR" }
+    let w = ui.Scene.open<bd.app.Msg>(2_048, c.width, c.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, paint)
+    let words = root_id().child("page1").child("words")
+    let (.Some(field), .Some(keep), .Some(identity)) = (w.rect_of(words.child("password")), w.rect_of(words.child("under").child("keep")), w.rect_of(words.child("identity"))) else { assert false; return }
+    assert field.y > BAND && keep.y >= field.y + field.h && identity.y >= keep.y + keep.h && identity.y + identity.h <= c.height
+    assert keep.x >= field.x && keep.x + keep.w <= field.x + field.w
+    let b = bd.app.App { name: "Study", page: .Settings, width: MIN_W, height: 1_200.0 }
+    let forget = cards_id().child("saved").child("passwords").child("forget")
+    assert !w_has(b, forget)
+    b.saved = 2
+    assert press(b, forget, .None, .None) == "forget"
+}
+
+test "the settings show who is banned, for how long, and end it" {
+    let a = bd.app.App { name: "Study", page: .Settings, width: MIN_W, height: 1_600.0, now_s: 1_000 }
+    let list = cards_id().child("bans")
+    // An older version in the background does not say.
+    assert !w_has(a, list)
+    a.bans = .Some([])
+    assert w_has(a, list.child("head"))
+    a.bans = .Some([bd.wire.Ban { ip: "10.0.0.9", until: 5_000 }, bd.wire.Ban { ip: "10.0.0.8", until: 1_299 }])
+    for ip in ["10.0.0.9", "10.0.0.8"] { assert press(a, list.child(ip).child("unban"), .None, .None) == "unban $ip" }
+    assert ban_left(1_299, 1_000) == "4:59 left" && ban_left(900, 1_000) == "0:00 left"
+    assert ban_left(4_600, 1_000) == "1 h left" && ban_left(5_000, 1_000) == "1 h 7 min left" && ban_left(87_400, 1_000) == "24 h left"
 }
 
 test "the server for codes can be changed, but not to something that is none" {

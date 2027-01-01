@@ -291,3 +291,16 @@ test "someone whose rule is only about monitors may do what everyone new may, al
     let .Some(i) = c.visitors.find_index({ r => r.id == "ann" }) else { assert false; return }
     assert c.visitors[i].usual && c.visitors[i].allow == 0
 }
+
+test "a saved password goes with the computer it is for" {
+    let c = ViewerConfig {}
+    c.pin("10.0.0.2", "aa", "Attic", 2)
+    c.pin("10.0.0.3", "bb", "Barn", 2)
+    assert c.with_saved().is_empty()
+    c.note("aa") { mut k => k.saved = "0102" }
+    c.pin("10.0.0.4", "aa", "Attic", 2)
+    assert c.with_saved() == ["aa"] && c.about("bb").saved.is_empty()
+    // Another computer at that address does not get it.
+    c.pin("10.0.0.4", "cc", "Cellar", 2)
+    assert c.with_saved().is_empty() && c.about("cc").saved.is_empty()
+}

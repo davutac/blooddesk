@@ -127,7 +127,7 @@ priv fn names(desk: bd.host.Desk) -> Vec<str> { desk.status.with { st => st.view
 
 @tag("video")
 test "a visitor remembers how to wake the computer, also after the first visit" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let folder = std.r#test.TempDir.with_prefix("bd-wake")?
         defer { std.r#test.TempDir.close_quiet(move folder) }
         let home = folder.join("ann")?
@@ -160,7 +160,7 @@ test "a visitor remembers how to wake the computer, also after the first visit" 
 }
 
 test "only a computer that was visited by name says how to wake it, and only once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let book = Book.new("Ann", .None, bd.config.ViewerConfig {}, .None)
         defer book.close()
         let seat = Seat.new(1)
@@ -188,7 +188,7 @@ test "only a computer that was visited by name says how to wake it, and only onc
 
 @tag("video")
 test "whoever waits for a display holds up nobody, and gets in once it is there" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
         let desk = bd.host.Desk.new(move config, "Attic")
         defer desk.close()
@@ -238,7 +238,7 @@ test "whoever waits for a display holds up nobody, and gets in once it is there"
 
 @tag("video")
 test "whoever waits for a display that never comes, or while they stop being welcome, does not get in" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         for what in ["nothing", "password", "sharing"] {
             let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }
             let desk = bd.host.Desk.new(move config, "Attic")
@@ -275,7 +275,7 @@ test "whoever waits for a display that never comes, or while they stop being wel
 
 @tag("video")
 test "two people see the same computer at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         // A test must leave this computer's clipboard alone. Without the mouse they could not choose a display.
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE }
         let desk = bd.host.Desk.new(move config, "Attic")
@@ -356,7 +356,7 @@ test "a visit over a tailnet asks Tailscale for the way only while someone looks
     let state = std.sync.Shared.new_mutex<bd.tailnet.Pretense>(bd.tailnet.Pretense {})
     defer std.sync.Shared.release_mutex<bd.tailnet.Pretense>(move state)
     let (tunnel, joined, program) = (state.share(), state.share(), state.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { bd.tailnet.Tunnel(move tunnel), bd.tailnet.Program(move program) } {
             let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE }, "Attic")
             defer desk.close()
@@ -415,7 +415,7 @@ priv fn is_dark(seat: Seat) -> bool needs { std.tasks.Tasks } {
 
 @tag("video")
 test "a monitor that is kept from a visitor never reaches them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, bd.native.LocalSafe, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         // The test picture stands for the monitors 101 to 103. Without the clipboard, which is this computer's.
         let screens = bd.config.Screens { hidden: [101], shown: [102, 103] }
         let config = bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: bd.wire.ALLOW_MOUSE, screens }

@@ -1,5 +1,5 @@
 /// What BloodDesk remembers: `host.json` for sharing this computer, `viewer.json` for visiting others,
-/// `window.json` for where its window was, `update.json` for newer versions.
+/// `window.json` for where its window was, `update.json` for newer versions, `bans.json` for who guessed passwords here.
 namespace bd.config
 
 /// Computers remembered, the latest visited first.
@@ -125,6 +125,9 @@ pub struct Known {
     pub point: bool = true
     /// What wakes it, as `bd.wake.read` takes it. Empty while it has not said.
     pub cards: str = ""
+    /// The salt of the password its owner chose, while what Argon2id made of the two is in `bd.native.Safe`. Another
+    /// password has another salt. Empty when none is saved.
+    pub saved: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -154,6 +157,22 @@ pub struct WindowConfig {
 pub struct UpdateConfig {
     /// Look for newer versions without being asked.
     pub looks: bool = true
+}
+
+/// An address that too many wrong passwords came from.
+@derive(std.Json, Eq, Show)
+pub struct Banned {
+    pub ip: str
+    /// How often it was banned by now. That decides how long it is the next time.
+    pub rounds: u32
+    /// In seconds since 1970. It may be over.
+    pub until: u64
+}
+
+/// Only whoever shares this computer writes it.
+@derive(std.Json, Eq, Show)
+pub struct BanConfig {
+    pub banned: Vec<Banned> = []
 }
 
 /// Where the files live. `BLOODDESK_HOME` overrides it. The rest of the program is handed the answer:
@@ -204,11 +223,13 @@ priv fn joined(allow: u8) -> u8 {
 
 pub fn load_window(home: str) -> WindowConfig needs { std.sys.Fs } { load(home, "window.json", WindowConfig {}) }
 pub fn load_update(home: str) -> UpdateConfig needs { std.sys.Fs } { load(home, "update.json", UpdateConfig {}) }
+pub fn load_bans(home: str) -> BanConfig needs { std.sys.Fs } { load(home, "bans.json", BanConfig {}) }
 
 pub fn save_host(home: str, c: HostConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "host.json", c)? }
 pub fn save_viewer(home: str, c: ViewerConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "viewer.json", c)? }
 pub fn save_window(home: str, c: WindowConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "window.json", c)? }
 pub fn save_update(home: str, c: UpdateConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "update.json", c)? }
+pub fn save_bans(home: str, c: BanConfig) needs { std.sys.Fs } fails { std.sys.IoError } { save(home, "bans.json", c)? }
 
 /// 32 bytes written as hex, or nothing when they are not.
 pub fn bytes32(hex: str) -> Option<[u8; 32]> {
@@ -269,6 +290,9 @@ pub fn ViewerConfig.about(c: ViewerConfig, identity: str) -> Known {
     }
     Known { addr: "", identity: identity.clone(), name: "" }
 }
+
+/// The computers whose password is saved, by their identity.
+pub fn ViewerConfig.with_saved(c: ViewerConfig) -> Vec<str> { [k.identity.clone() for k in c.known if !k.saved.is_empty()] }
 
 /// What the person here wants to use on that computer.
 pub fn ViewerConfig.uses_of(c: ViewerConfig, identity: str) -> u8 {

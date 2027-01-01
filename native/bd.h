@@ -316,6 +316,13 @@ void bd_window_fold(uint32_t window);                 // this one closes now, an
 int32_t bd_window_where(BdPlace *out);                // where the one with the tabs is, or was before it filled the screen. 2: it is maximised
 void bd_window(uint32_t window, uint32_t what);       // BD_MINIMIZE, BD_ZOOM, which also leaves full screen, BD_FILL, which goes there, or BD_RAISE
 
+// Secrets that this system keeps for whoever is signed in: in the Keychain of macOS, or the Credential Manager of Windows.
+// Any thread may use it, and may have to wait there for the person to allow it. 1: done. 0: it did not work, or there is
+// none of that name with this length.
+int32_t bd_secret_keep(const uint8_t *name, size_t name_len, const uint8_t *secret, size_t len); // in place of the one before
+int32_t bd_secret_find(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len);
+int32_t bd_secret_forget(const uint8_t *name, size_t name_len);
+
 // The cryptography. Any thread may use it. 1: done, or right. 0: the lengths are wrong or it is not genuine, and `out`
 // is all zeros. HMAC, HKDF and Ed25519 are the ones with SHA-256, SHA-256 and SHA-512.
 int32_t bd_sha256(const uint8_t *data, size_t len, uint8_t *out, size_t out_len);

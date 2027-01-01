@@ -268,6 +268,14 @@ pub struct Sight {
     pub screens: bd.config.Screens
 }
 
+/// An address that may not try any passwords, as the owner's window sees it.
+@derive(Eq, Show, bind.Pack)
+pub struct Ban {
+    pub ip: str
+    /// In seconds since 1970.
+    pub until: u64
+}
+
 /// A message on the reliable, ordered channel. New ones go to the end: whoever does not know them yet
 /// passes over them.
 @derive(Eq, Show, bind.Pack)
@@ -388,6 +396,10 @@ pub enum Msg {
     PasteFiles { paste: u32, copied: u32 }
     // The answer to that if none come.
     PasteOver { paste: u32, why: ParcelEnd }
+    // The BloodDesk in the background to the owner's window: who is banned. An older one never says so.
+    Bans(Vec<Ban>)
+    // Back: this address no longer is.
+    Unban(str)
 }
 
 /// Switches `bit`, which may be several that belong together. It counts as on when all of them are.

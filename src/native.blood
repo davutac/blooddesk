@@ -477,6 +477,10 @@ pub shareable extern service Native {
     fn tab(what: u32, at: TabAt, name: [u8]) -> u32 = "bd_tab";
     /// This one closes now, and becomes the tab that `tab` was last told about.
     fn window_fold(window: u32) = "bd_window_fold";
+    // What the system keeps for whoever is signed in. For `LocalSafe`.
+    fn secret_keep(name: [u8], secret: [u8]) -> i32 = "bd_secret_keep";
+    fn secret_find(name: [u8], mut out: [u8]) -> i32 = "bd_secret_find";
+    fn secret_forget(name: [u8]) -> i32 = "bd_secret_forget";
     // The cryptography, for `bd.awslc`, which has the lengths right.
     fn sha256(data: [u8], mut out: [u8]) -> i32 = "bd_sha256";
     fn hmac(key: [u8], data: [u8], mut out: [u8]) -> i32 = "bd_hmac";
@@ -528,6 +532,25 @@ pub layer LocalHands: Hands needs { Native } {
     fn act(what: u32, on: u32) { Native.act(what, on) }
     fn input(kind: u32, a: i32, b: i32, c: i32, d: i32) { Native.input(kind, a, b, c, d) }
     fn mouse_idle() -> u32 { Native.mouse_idle() }
+}
+
+/// Where the keys to other computers are, by the identity of the computer: in the Keychain of macOS, or the Credential
+/// Manager of Windows. Tests can substitute one that leaves those alone. The system may ask the person first, so only
+/// `forget` is for the main thread.
+pub shareable service Safe {
+    /// Answers whether it is there now.
+    fn keep(whom: str, key: [u8; 32]) -> bool;
+    fn find(whom: str) -> Option<[u8; 32]>;
+    fn forget(whom: str);
+}
+
+pub layer LocalSafe: Safe needs { Native } {
+    fn keep(whom: str, key: [u8; 32]) -> bool { Native.secret_keep(whom, key) != 0 }
+    fn find(whom: str) -> Option<[u8; 32]> {
+        let key: [u8; 32] = [0; 32]
+        if Native.secret_find(whom, mut key) != 0 { .Some(key) } else { .None }
+    }
+    fn forget(whom: str) { let _ = Native.secret_forget(whom) }
 }
 
 /// The paths of all files that anyone copies at once are shorter than this together.
@@ -612,7 +635,7 @@ pub layer LocalDrags: Drags needs { Native } {
 
 /// Everything a session needs from this computer.
 pub bundle System = {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, Hands, Drags, bd.code.Exchange
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Native, Routes, Hands, Drags, Safe, bd.code.Exchange
     // For the shells of visitors.
     pty.PtySys, std.os.Libc
     // To ask Tailscale.

@@ -2570,6 +2570,8 @@ priv fn draw_tab_page(t: bd.app.Tab, arrive: f32, now: u64, mut v: ui.View<bd.ap
                     let where = if chosen { "Enter the password set by the owner." } else { "Find the password on the other computer’s Home tab." }
                     say("Password for $name", if note.is_empty() { where } else { note }, mut v)
                     draw_password(t, chosen, mut v)
+                    // The other kind is good for one visit only.
+                    if chosen { draw_keep(t, mut v) }
                     if !fingerprint.is_empty() {
                         identity_note(fingerprint, false, mut v)
                     }
@@ -2686,6 +2688,22 @@ priv fn draw_password(t: bd.app.Tab, chosen: bool, mut v: ui.View<bd.app.Msg>) {
     }
 }
 
+/// Whether to save the password that is being typed.
+priv fn draw_keep(t: bd.app.Tab, mut v: ui.View<bd.app.Msg>) {
+    v.row("under", ui.Box { w: pt(PROMPT_W), align: .Center }) { mut v =>
+        let style = row_style_on(PICKED, v.scope_id().child("keep"), mut v)
+        v.row("keep", ui.Box { style, w: .Hug, h: pt(32.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let look = if t.keep { ui.Style { bg: .Some(rgb(BLOOD)), radius: 5.0 } } else { ui.Style { radius: 5.0, border_w: 1.0, border: .Some(rgb(DIM)) } }
+            v.col("box", ui.Box { style: v.style(look), w: pt(18.0), h: pt(18.0), align: .Center, justify: .Center }) { mut v =>
+                if t.keep { icon("check", .Check, TEXT, mut v) }
+            }
+            v.text_box("label", "Save password", .Hug, .Hug, label(13.0, if t.keep { TEXT } else { SOFT }, mut v))
+        }
+        v.on_click(.KeepPassword { tab: t.id })
+        v.describe_switch(t.keep)
+    }
+}
+
 /// Turns inside the small screen while its computer is being reached.
 priv fn draw_spinner(mut v: ui.View<bd.app.Msg>) {
     v.col("wait", ui.Box { w: pt(SCREEN_W), h: pt(SCREEN_H - STAND_H), align: .Center, justify: .Center }) { mut v =>
@@ -2779,8 +2797,16 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             draw_switch("monitor", .Screen, "Virtual monitor", note, on, .ToggleExtra { which: .Monitor }, mut v)
         }
     }
+    if a.bans is .Some(bans) {
+        v.spacer("gap6", pt(1.0), pt(INSIDE))
+        v.col("bans", card) { mut v => draw_bans(bans, a.now_s, mut v) }
+    }
     v.spacer("gap2", pt(1.0), pt(INSIDE))
     v.col("files", card) { mut v => draw_place(a, mut v) }
+    if a.saved > 0 {
+        v.spacer("gap5", pt(1.0), pt(INSIDE))
+        v.col("saved", card) { mut v => draw_saved(a, mut v) }
+    }
     v.spacer("gap4", pt(1.0), pt(INSIDE))
     v.col("online", card) { mut v => draw_server(a, mut v) }
     if a.can_update || !a.fingerprint.is_empty() {
@@ -2973,6 +2999,50 @@ priv fn draw_kind(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     } else if a.choices.own {
         v.row("change", ui.Box { h: pt(32.0), pad: inset(28.0, 0.0, 0.0, 0.0) }) { mut v => soft_button("change", "Change my password", .ChangeOwn, mut v) }
         v.spacer("air", pt(1.0), pt(12.0))
+    }
+}
+
+/// How much of a ban is left.
+pub fn ban_left(until: u64, now: u64) -> str {
+    let n = std.num.max(until, now) - now
+    if n < 3_600 { return remaining(until, now) }
+    // A minute that has begun counts.
+    let minutes = (n + 59) / 60
+    if minutes % 60 == 0 { "${minutes / 60} h left" } else { "${minutes / 60} h ${minutes % 60} min left" }
+}
+
+/// Who may not try any passwords here for now.
+priv fn draw_bans(bans: [bd.wire.Ban], now: u64, mut v: ui.View<bd.app.Msg>) {
+    v.row("head", ui.Box { pad: inset(0.0, 14.0, 0.0, if bans.is_empty() { 14.0 } else { 12.0 }), align: .Center, gap: 12.0 }) { mut v =>
+        icon("icon", .Block, QUIET, mut v)
+        let rule = "${bd.password.TRIES} wrong passwords ban an address, for longer each time."
+        draw_words("Banned addresses", if bans.is_empty() { "None right now. $rule" } else { rule }, mut v)
+    }
+    for b in bans {
+        // Like the permissions of a visitor above.
+        let tile = v.style(ui.Style { radius: 10.0, bg: .Some(rgb(PICKED)) })
+        v.row(b.ip, ui.Box { style: tile, h: pt(44.0), align: .Center, gap: 8.0, pad: inset(12.0, 0.0, 7.0, 0.0) }) { mut v =>
+            icon("icon", .Screen, SOFT, mut v)
+            v.text_box("ip", b.ip, .Fill, .Hug, label(13.0, TEXT, mut v))
+            v.text_box("left", ban_left(b.until, now), .Hug, .Hug, label(12.0, QUIET, mut v))
+            v.spacer("air", pt(2.0), pt(1.0))
+            // One step lighter than the other buttons, as what it lies on is.
+            let style = ui.Style { bg: .Some(rgb(EDGE)), hover_bg: .Some(rgb(FRAME)), pressed_bg: .Some(rgb(LIT)), radius: 7.0, ..soft_style(v.scope_id().child("unban")) }
+            v.button_box("unban", "Unban", .Hug, pt(30.0), v.style(style), .Unban { ip: b.ip.clone() })
+            v.describe(0, "Unban ${b.ip}")
+        }
+        v.spacer("under ${b.ip}", pt(1.0), pt(8.0))
+    }
+    if !bans.is_empty() { v.spacer("air", pt(1.0), pt(8.0)) }
+}
+
+/// The passwords of other computers that are saved on this one.
+priv fn draw_saved(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    v.row("passwords", setting_row()) { mut v =>
+        icon("icon", .Lock, QUIET, mut v)
+        let place = if a.own_buttons { "Windows Credential Manager" } else { "the macOS Keychain" }
+        draw_words("Saved passwords", "For ${a.saved} ${if a.saved == 1 { "computer" } else { "computers" }} that you visit, in $place.", mut v)
+        soft_button("forget", if a.saved == 1 { "Forget" } else { "Forget all" }, .ForgetPasswords, mut v)
     }
 }
 
