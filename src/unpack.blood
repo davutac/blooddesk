@@ -1,0 +1,176 @@
+/// Puts what a visitor sends where the people here, or the system, want it. Nothing that is there already is touched.
+namespace bd.unpack
+
+/// So much is written at once. Whoever looks through every file that was written, as Windows does, has less to do then.
+priv const WRITE: u64 = 1_048_576
+/// How many names are tried for something whose name is taken.
+priv const NAMES_MAX: u64 = 1_000
+
+/// The clock of whatever keeps the files may be off by so much from one look to the next. Memory sticks count in steps of two
+/// seconds.
+priv const STEP_NS: u64 = 2_000_000_000
+
+/// Why something cannot be put there.
+@derive(Copy, Eq, Show)
+pub enum Bad { Unwritable }
+
+/// What a file was after something was last put into it. Whatever is something else now is not only the visitor's any more.
+@derive(Copy)
+priv struct Trace {
+    dev: u64
+    low: u64
+    high: u64
+    len: u64
+    modified_ns: i64
+}
+
+/// Something that was made.
+priv struct Made {
+    path: str
+    folder: bool
+    trace: Option<Trace> = .None
+    /// All of it is there.
+    whole: bool = false
+}
+
+pub struct Unpack {
+    /// What they are called here, unless that is taken.
+    pub names: Vec<str>
+    /// Where each of them is, as far as that is known.
+    paths: Vec<str>
+    windows: bool
+    /// What was made, in that order.
+    made: Vec<Made> = []
+    /// The one that is being written exists, has this much in it, and gets this next.
+    open: bool = false
+    written: u64 = 0
+    waiting: Vec<u8> = []
+}
+
+pub fn Unpack.new(items: [bd.wire.Item], windows: bool) -> Unpack {
+    Unpack { names: bd.parcel.names_for(items, windows), paths: Vec.filled(items.len(), ""), windows }
+}
+
+/// Whether the system can pull them over the desktop.
+pub fn Unpack.hangs(u: Unpack, items: [bd.wire.Item]) -> bool { !u.windows || bd.parcel.hangs_on_windows(items, u.names) }
+
+/// What something is called here.
+pub fn Unpack.name(u: Unpack, item: u64) -> str { u.names[item].clone() }
+
+/// Says where one of those goes that were picked up. What is in it goes there, too.
+pub fn Unpack.place(mut u: Unpack, item: u64, move path: str) { u.paths[item] = path }
+
+/// Makes the item that comes next, with nothing in it yet, and answers where it is. None if that was done before.
+pub fn Unpack.begin(mut u: Unpack, items: [bd.wire.Item], item: u64) -> Option<str> needs { std.sys.Fs } fails { Bad } {
+    if u.open { return .None }
+    let x: view bd.wire.Item = items[item]
+    if x.up > 0 {
+        let up = u.paths[x.up.to_u64() - 1].clone()
+        // The folder it belongs in did not come, or is somewhere else by now.
+        if up.is_empty() || !u.is_still_there(items, x.up) { fail .Unwritable }
+        let path = std.path.join(up, u.names[item])
+        u.paths[item] = path
+    }
+    if u.paths[item].is_empty() { fail .Unwritable }
+    let path = make(u.paths[item], x.kind, u.windows)?
+    u.made.push(Made { path: path.clone(), folder: x.kind is .Folder })
+    u.note()
+    u.paths[item] = path.clone()
+    u.open = true
+    u.written = 0
+    u.waiting.clear()
+    .Some(path)
+}
+
+/// Whether the folder with this number, and every one that it is in, is still a folder. Where others may write as well, someone could
+/// have put a link in its place, and the rest would go where that leads.
+priv fn Unpack.is_still_there(u: Unpack, items: [bd.wire.Item], up: u32) -> bool needs { std.sys.Fs } {
+    loop (at: u32 = up) {
+        if at == 0 { break true }
+        let i = at.to_u64() - 1
+        let about = std.sys.Fs.stat(u.paths[i]) catch { _ => break false }
+        if !(about.kind is .Dir) { break false }
+        continue(items[i].up)
+    }
+}
+
+/// Takes what came of an item, in the order of `bd.parcel.Order`. Answers where it is once all of it is there.
+pub fn Unpack.put(mut u: Unpack, items: [bd.wire.Item], item: u64, data: [u8], last: bool) -> Option<str> needs { std.sys.Fs } fails { Bad } {
+    let _ = u.begin(items, item)?
+    u.waiting.push_bytes(data)
+    if !u.waiting.is_empty() && (last || u.waiting.len() >= WRITE) {
+        write(u.paths[item], u.written, u.waiting)?
+        u.written += u.waiting.len()
+        u.waiting.clear()
+        u.note()
+    }
+    if !last { return .None }
+    u.open = false
+    u.made[u.made.len() - 1].whole = true
+    .Some(u.paths[item].clone())
+}
+
+/// Takes note of what the last one that was made is like now.
+priv fn Unpack.note(mut u: Unpack) needs { std.sys.Fs } {
+    let i = u.made.len() - 1
+    u.made[i].trace = trace_of(u.made[i].path)
+}
+
+/// Removes what was made. A folder that someone put something into in the meantime stays, and so does a file that someone changed.
+pub fn Unpack.undo(mut u: Unpack) needs { std.sys.Fs } {
+    while !u.made.is_empty() {
+        let i = u.made.len() - 1
+        if u.made[i].folder || u.made[i].is_untouched() { let _ = try std.sys.Fs.remove(u.made[i].path) }
+        u.made.truncate(i)
+    }
+    u.open = false
+    u.waiting.clear()
+}
+
+priv fn trace_of(path: str) -> Option<Trace> needs { std.sys.Fs } {
+    let about = std.sys.Fs.stat(path) catch { _ => return .None }
+    if !(about.kind is .File) { return .None }
+    .Some(Trace { dev: about.dev, low: about.inode, high: about.inode_hi, len: about.len, modified_ns: about.modified.ns })
+}
+
+/// Whether nobody did anything to it. Of a piece of a file the time does not matter: it is of no use to anyone.
+priv fn Made.is_untouched(m: Made) -> bool needs { std.sys.Fs } {
+    let (.Some(then), .Some(now)) = (m.trace, trace_of(m.path)) else { return false }
+    let same = now.dev == then.dev && now.low == then.low && now.high == then.high && now.len == then.len
+    same && (!m.whole || now.modified_ns.saturating_sub(then.modified_ns).unsigned_abs() <= STEP_NS)
+}
+
+/// Makes something new there, under another name if that one is taken, and answers where it is.
+priv fn make(path: str, kind: bd.wire.ItemKind, windows: bool) -> str needs { std.sys.Fs } fails { Bad } {
+    let name = bd.parcel.last_name(path, windows)
+    let folder = path[..path.len() - name.len()].clone()
+    for n in 1..=NAMES_MAX {
+        let there = if n == 1 { path.clone() } else { "$folder${bd.parcel.numbered(name, n, kind is .Folder)}" }
+        match try make_at(there, kind) {
+            .Ok(_) => return there
+            .Err(e) => if !(e.kind is .Exists) { fail .Unwritable }
+        }
+    }
+    fail .Unwritable
+}
+
+priv fn make_at(path: str, kind: bd.wire.ItemKind) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind is .Folder { return std.sys.Fs.create_dir_mode(path, 493)? }
+    let mode: u32 = if kind is .Program { 493 } else { 420 }
+    std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?)?
+}
+
+/// Not through a link that someone put there in the meantime, and not into something that has another length than it was left with.
+priv fn write(path: str, at: u64, data: [u8]) needs { std.sys.Fs } fails { Bad } {
+    let about = std.sys.Fs.stat(path) catch { _ => fail Bad.Unwritable }
+    if !(about.kind is .File) || about.len != at { fail .Unwritable }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) catch { _ => fail Bad.Unwritable }
+    let done: u64 = 0
+    while done < data.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, data[done..]) catch { _ => 0 }
+        if n == 0 { break }
+        done += n
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if done < data.len() || closed.is_err() { fail .Unwritable }
+}

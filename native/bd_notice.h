@@ -34,6 +34,7 @@
 
 #define BD_NOTICE_MAX 5        // at once
 #define BD_NOTICE_STEP 50.0    // from one to the next
+#define BD_NOTICE_ROOM 360.0   // they go up no further than this for the cards of bd_card.h, which are below them
 #define BD_NOTICE_APART 0.22   // so long after one the next may come
 
 typedef struct {
@@ -92,7 +93,7 @@ static inline BdNoticeLook bd_notice_look(double age, double gone, int calm) {
 // The oldest is the first one, and the first one to leave. So the others never have to come down again.
 typedef struct {
     double came, left; // when. `left` 0: it stays for now
-    double up, speed;  // how far above the place of the newest it is
+    double up, speed;  // how far above the lowest place it is
     double at;         // when that was
 } BdNoticeTime;
 
@@ -104,9 +105,10 @@ static inline double bd_notice_end(const BdNoticeTime *t, int crowded) { return 
 // Its picture no longer changes.
 static inline int bd_notice_rests(const BdNoticeTime *t, double now) { return !t->left && now >= t->came + BD_NOTICE_IN; }
 
-// Moves it on, with that many `newer` ones below it. 0: it is gone. 1: it is where it belongs, and rests.
-static inline int bd_notice_step(BdNoticeTime *t, double now, int newer, int crowded, int calm) {
-    const double most = 1 / 480.0, quick = 17, to = newer * BD_NOTICE_STEP;
+// Moves it on, with that many `newer` ones below it, and `room` for cards below those. 0: it is gone. 1: it is where it
+// belongs, and rests.
+static inline int bd_notice_step(BdNoticeTime *t, double now, int newer, double room, int crowded, int calm) {
+    const double most = 1 / 480.0, quick = 17, to = room + newer * BD_NOTICE_STEP;
     if (!t->left && now >= bd_notice_end(t, crowded)) t->left = now;
     // After a pause the time since then counts for nothing.
     for (double rest = fmin(now - t->at, 0.05); rest > 0; rest -= most) {

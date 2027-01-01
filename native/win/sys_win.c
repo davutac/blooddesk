@@ -7,6 +7,7 @@
 #include <mstcpip.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wchar.h>
 #include <initguid.h> // the GUIDs of the next one are defined, not just declared
 #include <wincodec.h>
 #ifndef SIO_UDP_CONNRESET
@@ -21,7 +22,11 @@ __attribute__((constructor)) static void find_terminal(void) {
 
 // Windows lets any program see the screen and use the mouse.
 uint32_t bd_access(void) { return BD_CAN_CAPTURE | BD_CAN_CONTROL | bd_wall(); }
-void bd_leave(uint32_t status) { ExitProcess(status); }
+
+void bd_leave(uint32_t status) {
+    bd_carry(0, NULL);
+    ExitProcess(status);
+}
 
 int bd_is_admin(void) {
     HANDLE t = NULL;
@@ -63,6 +68,17 @@ void bd_open_link(const uint8_t *url, size_t len) {
 uint32_t bd_name(uint8_t *buf, size_t len) {
     (void)buf, (void)len;
     return 0;
+}
+
+uint32_t bd_compose(const uint8_t *text, size_t len, uint8_t *out, size_t room) {
+    wchar_t was[2048], is[4096];
+    if (!len || len > 2048) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)len, was, 2048);
+    if (n <= 0) return 0;
+    int m = NormalizeString(NormalizationC, was, n, is, 4096);
+    if (m <= 0 || (m == n && !memcmp(was, is, (size_t)n * sizeof *was))) return 0;
+    int k = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, is, m, (char *)out, room < 65536 ? (int)room : 65536, NULL, NULL);
+    return k > 0 ? (uint32_t)k : 0;
 }
 
 int32_t bd_is_calm(void) {
@@ -657,6 +673,234 @@ uint32_t bd_clipboard_text(uint8_t *out, size_t room) {
     if (text && len <= room) memcpy(out, text, len);
     free(text);
     return (uint32_t)len;
+}
+
+// DragQueryFile would look for each of them from the first one on, which takes seconds once there are many.
+char *bd_file_paths(HGLOBAL drop, size_t *len) {
+    size_t size = GlobalSize(drop), units = 0, at = 0;
+    const DROPFILES *files = size > sizeof *files ? GlobalLock(drop) : NULL;
+    const char *list = files && files->pFiles < size ? (const char *)files + files->pFiles : NULL;
+    WCHAR *wide = calloc(size + 2, sizeof *wide);
+    char *all = NULL;
+    // Very old programs still write them in the characters of their country.
+    if (list && wide && files->fWide) memcpy(wide, list, units = (size - files->pFiles) / 2 * 2), units /= 2;
+    else if (list && wide) units = (size_t)MultiByteToWideChar(CP_ACP, 0, list, (int)(size - files->pFiles), wide, (int)size);
+    // An empty one is the end of the list.
+    while (at < units && wide[at]) at += wcslen(wide + at) + 1;
+    // With a name among them that is no UTF-16 there is no list: something else would be sent in its place.
+    int n = at ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)at, NULL, 0, NULL, NULL) : 0;
+    if (n > 0 && (all = malloc((size_t)n))) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)at, all, n, NULL, NULL);
+    *len = all ? (size_t)n : 0;
+    free(wide);
+    if (files) GlobalUnlock(drop);
+    return all;
+}
+
+static UINT stands_in(void) { return RegisterClipboardFormatW(L"BloodDesk Stand-in"); } // marks what is no file of anyone here
+
+// The window of this program and the one that shares this computer in the background are not the same. Without the mark, two
+// computers that visit each other would copy the same files back and forth forever.
+uint32_t bd_clipboard_has_files(void) { return IsClipboardFormatAvailable(CF_HDROP) && !IsClipboardFormatAvailable(stands_in()); }
+
+uint32_t bd_clipboard_files(uint8_t *out, size_t room) {
+    char *paths = NULL;
+    size_t len = 0;
+    AcquireSRWLockExclusive(&clip_lock);
+    if (open_clipboard(NULL)) {
+        HANDLE h = GetClipboardData(CF_HDROP);
+        if (h) paths = bd_file_paths(h, &len);
+        CloseClipboard();
+    }
+    ReleaseSRWLockExclusive(&clip_lock);
+    if (paths && len <= room) memcpy(out, paths, len);
+    free(paths);
+    return (uint32_t)len;
+}
+
+// ---------------------------------------------------------------- files that were copied on the other computer
+
+#define PATH_UNITS 32768u // no path is longer
+#define LINGER_MS 5000u   // what was pasted just before something else was copied
+#define STANDS_MAX 16     // that many stand in at once, with those before the last one. Whoever copies that often does it to do harm
+#define BLIND_MS 1500u    // Explorer overlooks what turns up in a folder for about a second after something was pasted there
+
+// A file that stands in for them has a thread, whose window put it on the clipboard. Windows tells that window of each new
+// file in a folder, and also once something else was copied.
+typedef struct {
+    uint32_t side, whose, which, turn;
+    WCHAR path[MAX_PATH], found[PATH_UNITS];
+} Stand;
+
+static LONG stands; // how many threads there are for that
+
+// All guarded by clip_lock: which of them is wanted, which one got onto the clipboard last, and the clipboard that has it, or 0.
+static uint32_t stand_turn, stand_ready;
+static DWORD stand_is;
+static CONDITION_VARIABLE stand_news = CONDITION_VARIABLE_INIT;
+
+static void make_empty(const WCHAR *path) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+}
+
+// Has Explorer look at a folder again once it overlooks nothing there any more.
+static DWORD WINAPI look_again(void *folder) {
+    Sleep(BLIND_MS);
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, folder, NULL);
+    free(folder);
+    return 0;
+}
+
+// Something turned up at `at`. Only the name of ours means something here, which no other file has.
+static void find_landed(Stand *s, WCHAR *at) {
+    const WCHAR *mine = wcsrchr(s->path, '\\');
+    WCHAR *last = wcsrchr(at, '\\');
+    // It is told more than once, also after it has gone.
+    if (!mine || !last || _wcsicmp(last, mine) || !_wcsicmp(at, s->path) || GetFileAttributesW(at) == INVALID_FILE_ATTRIBUTES) return;
+    // A drive keeps what is behind its colon.
+    int units = (int)(last - at) + (last == at + 2 && at[1] == ':');
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, at, units, NULL, 0, NULL, NULL);
+    char *folder = n > 0 ? malloc((size_t)n) : NULL;
+    if (folder) {
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, at, units, folder, n, NULL, NULL);
+        bd_push(&bd_queues[s->side], (BdEvent){.kind = BD_PARCEL, .a = s->whose, .b = BD_PARCEL_LANDED, .c = s->which}, folder, (size_t)n);
+        free(folder);
+    }
+    // Whoever looks for viruses may have it open.
+    for (int i = 0; i < 10 && !DeleteFileW(at) && GetLastError() != ERROR_FILE_NOT_FOUND; i++) Sleep(20);
+    // Explorer shows it for good otherwise, as it only gets to know the file once that is gone.
+    SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, at, NULL);
+    // The first of the files that come in its place may be there before that, and would never be shown.
+    at[units] = 0;
+    WCHAR *again = _wcsdup(at);
+    HANDLE thread = again ? CreateThread(NULL, 0, look_again, again, 0, NULL) : NULL;
+    if (thread) CloseHandle(thread);
+    else free(again);
+    // It can also have been moved there. It can be pasted again all the same.
+    make_empty(s->path);
+}
+
+static LRESULT CALLBACK on_stand(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    Stand *s = (Stand *)GetWindowLongPtrW(w, GWLP_USERDATA);
+    if (msg == WM_APP && s) {
+        PIDLIST_ABSOLUTE *ids = NULL;
+        LONG what = 0;
+        HANDLE news = SHChangeNotification_Lock((HANDLE)wp, (DWORD)lp, &ids, &what);
+        PCIDLIST_ABSOLUTE id = news ? ids[what == SHCNE_RENAMEITEM] : NULL;
+        BOOL known = id && SHGetPathFromIDListEx(id, s->found, PATH_UNITS, GPFIDL_DEFAULT);
+        if (news) SHChangeNotification_Unlock(news);
+        if (known) find_landed(s, s->found);
+        return 0;
+    }
+    // Whoever copies something waits for the answer to this one. No lock is safe in here: this program may be the one.
+    if (msg == WM_DESTROYCLIPBOARD) SetTimer(w, 1, LINGER_MS, NULL);
+    if (msg == WM_TIMER) PostQuitMessage(0);
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+// The clipboard is open, and takes it over.
+static BOOL give(UINT format, HGLOBAL mem) {
+    if (mem && SetClipboardData(format, mem)) return TRUE;
+    if (mem) GlobalFree(mem);
+    return FALSE;
+}
+
+static BOOL put_stand_in(HWND w, const WCHAR *path) {
+    struct {
+        DROPFILES head;
+        WCHAR list[MAX_PATH + 1]; // an empty one is the end of it
+    } files = {.head = {.pFiles = sizeof files.head, .fWide = TRUE}};
+    static const DWORD copies = DROPEFFECT_COPY; // it would be moved otherwise if someone cut something before
+    memcpy(files.list, path, wcslen(path) * sizeof *path);
+    if (!open_clipboard(w)) return FALSE;
+    // First the mark: from then on nobody takes it for a file of someone here.
+    BOOL ok = EmptyClipboard() && give(stands_in(), global_of(&copies, sizeof copies)) && give(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), global_of(&copies, sizeof copies))
+        && give(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT), global_of(&copies, sizeof copies)) && give(CF_HDROP, global_of(&files, sizeof files));
+    if (!ok) EmptyClipboard();
+    CloseClipboard();
+    return ok;
+}
+
+// A name that nobody else has, in a folder for temporary files as Explorer calls it.
+static BOOL name_stand_in(WCHAR *path) {
+    WCHAR folder[MAX_PATH];
+    LARGE_INTEGER now;
+    DWORD n = GetTempPathW(MAX_PATH, folder);
+    if (!n || n >= MAX_PATH || !(n = GetLongPathNameW(folder, folder, MAX_PATH)) || n >= MAX_PATH - 32) return FALSE;
+    memcpy(folder + n, L"BloodDesk", sizeof L"BloodDesk");
+    CreateDirectoryW(folder, NULL);
+    QueryPerformanceCounter(&now);
+    return swprintf(path, MAX_PATH, L"%ls\\BloodDesk %08lx", folder, now.LowPart ^ GetCurrentProcessId() << 16) > 0;
+}
+
+static DWORD WINAPI stand(void *its) {
+    static const ITEMIDLIST desktop; // that one is empty, and everything is in there
+    Stand *s = its;
+    HRESULT begun = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    HWND w = name_stand_in(s->path) ? CreateWindowExW(0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL) : NULL;
+    ULONG hears = 0;
+    if (w) {
+        SHChangeNotifyEntry all = {&desktop, TRUE};
+        SetWindowLongPtrW(w, GWLP_USERDATA, (LONG_PTR)s);
+        SetWindowLongPtrW(w, GWLP_WNDPROC, (LONG_PTR)on_stand);
+        hears = SHChangeNotifyRegister(w, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_CREATE | SHCNE_RENAMEITEM, WM_APP, 1, &all);
+        make_empty(s->path);
+    }
+    AcquireSRWLockExclusive(&clip_lock);
+    // By now another one may be wanted, or none. Without a file there is nothing to paste.
+    BOOL ok = hears && stand_turn == s->turn && GetFileAttributesW(s->path) != INVALID_FILE_ATTRIBUTES && put_stand_in(w, s->path);
+    if (ok) stand_is = seen[BD_HOST] = GetClipboardSequenceNumber(), stand_ready = s->turn;
+    else if (stand_turn == s->turn) stand_turn++; // nobody has to wait for it
+    ReleaseSRWLockExclusive(&clip_lock);
+    WakeAllConditionVariable(&stand_news);
+    for (MSG m; ok && GetMessageW(&m, NULL, 0, 0) > 0;) DispatchMessageW(&m);
+    if (hears) SHChangeNotifyDeregister(hears);
+    if (w) DestroyWindow(w), DeleteFileW(s->path);
+    if (SUCCEEDED(begun)) CoUninitialize();
+    free(s);
+    InterlockedDecrement(&stands);
+    return 0;
+}
+
+uint64_t bd_clipboard_offer(uint32_t side, uint32_t whose, uint32_t which) {
+    // The system itself could write anywhere, also where whoever pastes it may not.
+    Stand *s = bd_is_person() && (side == BD_FETCH || bd_is_shared()) ? calloc(1, sizeof *s) : NULL;
+    if (!s) return 0;
+    if (InterlockedIncrement(&stands) > STANDS_MAX) {
+        InterlockedDecrement(&stands);
+        free(s);
+        bd_clipboard_withdraw(); // whatever is there is not what was copied last
+        return 0;
+    }
+    AcquireSRWLockExclusive(&clip_lock);
+    uint32_t turn = ++stand_turn;
+    s->side = side, s->whose = whose, s->which = which, s->turn = turn; // the one before is still there, and can be withdrawn, until this one takes its place
+    HANDLE thread = CreateThread(NULL, 0, stand, s, 0, NULL);
+    if (thread) CloseHandle(thread);
+    else InterlockedDecrement(&stands), free(s);
+    // Explorer has a part in it, and may hang.
+    while (thread && stand_turn == turn && stand_ready != turn && SleepConditionVariableSRW(&stand_news, &clip_lock, 2000, 0)) {}
+    DWORD now = stand_turn == turn && stand_ready == turn ? stand_is : 0;
+    if (!now && stand_turn == turn) stand_turn++; // too late from now on
+    ReleaseSRWLockExclusive(&clip_lock);
+    return now;
+}
+
+void bd_clipboard_withdraw(void) {
+    AcquireSRWLockExclusive(&clip_lock);
+    stand_turn++;
+    if (stand_is && open_clipboard(NULL)) {
+        if (GetClipboardSequenceNumber() == stand_is) EmptyClipboard();
+        CloseClipboard();
+    }
+    stand_is = 0;
+    ReleaseSRWLockExclusive(&clip_lock);
+}
+
+uint32_t bd_files_in_front(void) {
+    WCHAR name[32];
+    HWND w = GetForegroundWindow();
+    return w && GetClassNameW(w, name, ARRAYSIZE(name)) && (!wcscmp(name, L"CabinetWClass") || !wcscmp(name, L"Progman") || !wcscmp(name, L"WorkerW"));
 }
 
 uint64_t bd_clipboard_revision(void) { return GetClipboardSequenceNumber(); }

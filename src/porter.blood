@@ -1,0 +1,725 @@
+/// Takes in what visitors drop on the picture or paste here. `bd.parcel.next` says what is to be done, and this does it: it
+/// has the system pull the files over the desktop, asks the people here, writes what arrives,
+/// and shows them how that goes. The one of `Porter.fetching` takes in files that were copied on computers that someone here
+/// visits, and that they pasted here. Read "visitor" as such a computer then.
+///
+/// All of it is in the hands of one task, `bd.host.carry` or `bd.viewer.fetch`. What the others say about their files gets there
+/// by way of `Dock`.
+namespace bd.porter
+
+/// So much may wait in `Dock`, and so many parcels of one visitor may be here at a time. Nobody who follows the rules
+/// gets there.
+priv const DOCK_MAX: u64 = 67_108_864
+priv const PARCELS_MAX: u64 = 8
+/// How many ends are remembered for those who may not have heard of them.
+priv const ENDS_MAX: u64 = 64
+/// The visitor hears how much was put away after this much of it or this time.
+priv const TELL_EVERY: u64 = 262_144
+priv const TELL_US: u64 = 100_000
+/// Between changes of a card.
+priv const CARD_US: u64 = 100_000
+/// How long a card stays that says how it ended.
+priv const DONE_US: u64 = 3_000_000
+priv const FAILED_US: u64 = 6_000_000
+/// Whatever takes several files one after the other has all that it wants once it asked for none this long, after the
+/// last one was there.
+priv const QUIET_US: u64 = 3_000_000
+/// How long the visitor may take to send files that were pasted here. After that nobody expects them there any more. Their
+/// computer may have to ask first whether this program may look into that folder.
+priv const LANDED_US: u64 = 120_000_000
+/// How long nobody here is asked about files of a visitor after the second no in a row. It doubles with each one after that.
+priv const HUSH_US: u64 = 5_000_000
+priv const HUSH_MAX_US: u64 = 60_000_000
+/// Between looks around: when nothing happens, while there is a parcel, and while whatever takes one has no room.
+priv const IDLE_MS: u32 = 250
+priv const BUSY_MS: u32 = 50
+priv const FULL_MS: u32 = 5
+
+/// What a visitor says about one of their parcels.
+pub enum News {
+    /// They have it over the picture, or pasted it: `paste` is as in `bd.wire.Msg.Parcel`. `name` is what to call them.
+    Offer { items: Vec<bd.wire.Item>, name: str, paste: u32 }
+    /// They let go of it there, as in `bd.wire.Msg.ParcelDrop`. None: they have no mouse here right now.
+    Drop(Option<(u16, u16)>)
+    Bytes { item: u32, data: Vec<u8>, last: bool }
+    Over(bd.wire.ParcelEnd)
+    /// None come for what was pasted here. The number is that of the paste, and `name` is what to call them.
+    Nothing { why: bd.wire.ParcelEnd, name: str }
+    /// They lost the connection, are back, and still have these. This is about all of theirs, whatever number comes with it.
+    Back(Vec<u32>)
+}
+
+/// Whose it is, on which of their connections they said it, the number of the parcel, and what about it.
+pub struct Slip {
+    pub visit: u32
+    pub session: u32
+    pub number: u32
+    pub news: News
+}
+
+/// Where `bd.host.serve` leaves that.
+pub struct Dock {
+    slips: Vec<Slip> = []
+    size: u64 = 0
+}
+
+/// Answers whether the porter has to be woken for that.
+pub fn Dock.leave(mut d: Dock, move s: Slip) -> bool {
+    let size: u64 = 64
+    match s.news {
+        .Offer { items, .. } => for x in items { size += 64 + x.name.len() }
+        .Bytes { data, .. } => size += data.len()
+        .Back(numbers) => size += 4 * numbers.len()
+        _ => {}
+    }
+    // What is missing now shows as soon as the next piece comes.
+    if d.size + size > DOCK_MAX { return false }
+    d.size += size
+    d.slips.push(move s)
+    d.slips.len() == 1
+}
+
+pub fn Dock.take(mut d: Dock) -> Vec<Slip> {
+    d.size = 0
+    std.mem.take(mut d.slips)
+}
+
+/// A visitor, and what they may do right now, as `bd.link.Link.gets`. `session` is none while their connection is lost and
+/// they may still come back. Then `visit` stays the same.
+@derive(Copy)
+pub struct Way {
+    pub visit: u32
+    pub session: Option<u32>
+    pub gets: u8
+}
+
+/// What the people here see of it.
+@derive(Eq)
+priv struct Card {
+    what: u32
+    share: u16 = 0
+    text: str
+}
+
+priv struct Parcel {
+    /// What the system knows it by. No other one ever had that number.
+    id: u32
+    /// Whose it is, and what they call it.
+    visit: u32
+    number: u32
+    /// Their connection, for as long as both sides have the same idea of this parcel. After that they have to say first
+    /// that they still have it.
+    session: Option<u32>
+    name: str
+    /// That is a computer that someone here visits, and not a visitor.
+    fetched: bool
+    items: Vec<bd.wire.Item>
+    /// What the cards call all of it, and what the people here should know as well before they say yes.
+    title: str
+    warning: str
+    state: bd.parcel.State
+    since_us: u64
+    /// It is only in the visitor's hand, and not pulled here, because something was in the way.
+    barred: bool = false
+    /// The system can pull it at all.
+    hangs: bool
+    /// Where they let go of it.
+    x: u16 = 0
+    y: u16 = 0
+    /// Those that were taken, and that the visitor was not asked for yet: which one, and how many with it.
+    taken: Vec<(u64, u64)> = []
+    /// How many of those that were picked up are not taken yet.
+    left: u64
+    /// Those that were taken one by one, each with the one after the last that belongs to it. The system waits for them.
+    awaited: Vec<(u64, u64)> = []
+    /// Whatever took it gets the bytes itself, and says when it has all of them.
+    pulls: bool = false
+    order: bd.parcel.Order = bd.parcel.Order {}
+    disk: bd.unpack.Unpack
+    /// What arrived and there was no room for.
+    waiting: Vec<(u32, Vec<u8>, bool)> = []
+    /// How much was put away, and how much of that the visitor knows, since when.
+    stored: u64 = 0
+    told: u64 = 0
+    told_us: u64 = 0
+    pace: bd.parcel.Pace = bd.parcel.Pace {}
+    /// The folder that people here chose, or that it was pasted into.
+    folder: str = ""
+    card: Option<Card> = .None
+    card_us: u64 = 0
+    /// Someone here has seen enough of the card.
+    waved: bool = false
+}
+
+/// What stood in for the files of a visitor was pasted into this folder. The parcel with that number goes there, and it is about
+/// the files of the copy with the number `copied`. It is there from the paste to the parcel, or to the word that none comes.
+priv struct Landing {
+    visit: u32
+    number: u32
+    copied: u32
+    folder: str
+    /// On which of their connections they were asked for the files. Without one they have yet to be asked.
+    session: Option<u32> = .None
+    /// While the connection is lost, nobody is waited for.
+    since_us: u64
+}
+
+/// The people here said no to a visitor: how often in a row, and until when nobody is asked about theirs.
+@derive(Copy)
+priv struct Rebuff {
+    visit: u32
+    times: u32 = 0
+    until_us: u64 = 0
+}
+
+/// Something to say about files that never became a parcel. It has a card all the same.
+@derive(Copy)
+priv struct Note {
+    id: u32
+    since_us: u64
+}
+
+pub struct Porter {
+    parcels: Vec<Parcel> = []
+    notes: Vec<Note> = []
+    rebuffs: Vec<Rebuff> = []
+    /// The last number that the system got for one of these.
+    last: u32 = 0
+    /// These come from computers that someone here visits, and only when they pasted something here. Nobody is asked.
+    fetches: bool = false
+    landings: Vec<Landing> = []
+    last_paste: u32 = bd.wire.PASTE_ASKS
+    /// What to tell visitors.
+    out: Vec<(u32, bd.wire.Msg)> = []
+    /// How the last ones ended, by visit and number. Whoever loses the connection may not have heard of it.
+    ends: Vec<(u32, u32, bd.wire.ParcelEnd)> = []
+    /// Which names this computer takes.
+    windows: bool = on_windows()
+}
+
+/// The one for files from computers that someone here visits.
+pub fn Porter.fetching() -> Porter { Porter { last: bd.native.FETCHED, fetches: true } }
+
+priv fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// How long to wait for the next thing that happens, in ms.
+pub fn Porter.pause(p: Porter) -> u32 {
+    if p.parcels.is_empty() { return IDLE_MS }
+    if p.parcels.any({ x => !x.waiting.is_empty() }) { FULL_MS } else { BUSY_MS }
+}
+
+/// Goes on with everything, after what the system and the visitors said and some time. Answers what to tell visitors.
+/// `ways` are as they were after the last of the `slips` was left.
+pub fn Porter.step(mut p: Porter, now: u64, fate: Option<bd.native.Fate>, move slips: Vec<Slip>, ways: [Way]) -> Vec<(u32, bd.wire.Msg)>
+    needs { bd.native.Drags, std.sys.Fs } {
+    p.ends.retain { x => way_of(ways, x.0).is_some() }
+    p.rebuffs.retain { x => way_of(ways, x.visit).is_some() }
+    for i in 0..p.parcels.len() { p.follow(now, ways, i) }
+    if fate is .Some(f) { if f.what == bd.native.PARCEL_LANDED { p.land(now, ways, f) } else { p.on_fate(now, f) } }
+    p.seek(now, ways)
+    for s in move slips {
+        // What someone said on a connection that is lost by now is not what they say on the next one.
+        if way_of(ways, s.visit) is .Some(w) && w.session == .Some(s.session) { p.on_slip(now, w, move s) }
+    }
+    for i in 0..p.parcels.len() { p.look(now, ways, i) }
+    for x in p.notes { if now > x.since_us + FAILED_US { bd.native.Drags.card(x.id, bd.native.CARD_GONE, 0, "") } }
+    p.notes.retain { x => now <= x.since_us + FAILED_US }
+    p.parcels.retain { x => !(x.state.is_over() && x.card.is_none()) }
+    std.mem.take(mut p.out)
+}
+
+/// Leaves nothing behind.
+pub fn Porter.close(mut p: Porter) needs { bd.native.Drags, std.sys.Fs } {
+    for i in 0..p.parcels.len() {
+        p.on(0, i, .Gone)
+        if p.parcels[i].state is .Settling { bd.native.Drags.abort(p.parcels[i].id) }
+        if p.parcels[i].card.is_some() { bd.native.Drags.card(p.parcels[i].id, bd.native.CARD_GONE, 0, "") }
+    }
+    p.parcels.clear()
+    for x in p.notes { bd.native.Drags.card(x.id, bd.native.CARD_GONE, 0, "") }
+    p.notes.clear()
+}
+
+pub fn way_of(ways: [Way], visit: u32) -> Option<Way> {
+    for w in ways { if w.visit == visit { return .Some(w) } }
+    .None
+}
+
+/// There is one pointer, so only one parcel can hang from it.
+priv fn Porter.is_pulling(p: Porter) -> bool { p.parcels.any { x => x.state is .Lifting | .Early | .Carried | .Landing } }
+
+/// Tells whoever parcel `i` belongs to, if they are there and know of it.
+priv fn Porter.tell(mut p: Porter, i: u64, m: bd.wire.Msg) { if p.parcels[i].session is .Some(session) { p.out.push((session, m.clone())) } }
+
+/// Takes note when a visitor is not on the connection any more on which they had parcel `i`.
+priv fn Porter.follow(mut p: Porter, now: u64, ways: [Way], i: u64) needs { bd.native.Drags, std.sys.Fs } {
+    if p.parcels[i].session.is_none() { return }
+    if way_of(ways, p.parcels[i].visit) is .Some(w) && w.session == p.parcels[i].session { return }
+    p.parcels[i].session = .None
+    p.on(now, i, .Lost)
+}
+
+/// A visitor is back, and still has these parcels.
+priv fn Porter.back(mut p: Porter, now: u64, w: Way, session: u32, numbers: [u32]) needs { bd.native.Drags, std.sys.Fs } {
+    for i in 0..p.parcels.len() {
+        if p.parcels[i].visit != w.visit || p.parcels[i].state.is_over() { continue }
+        p.parcels[i].session = .Some(session)
+        p.on(now, i, if numbers.any({ n => n == p.parcels[i].number }) { .Back } else { .Withdrawn })
+    }
+    for number in numbers {
+        if p.parcels.any({ x => x.visit == w.visit && x.number == number && !x.state.is_over() }) { continue }
+        // It ended in the meantime, or they let go of it and nobody here heard of that.
+        let why = bd.wire.ParcelEnd.Lost
+        for x in p.ends { if x.0 == w.visit && x.1 == number { why = x.2 } }
+        p.out.push((session, .ParcelOver { number, why }))
+    }
+}
+
+fn Porter.on_slip(mut p: Porter, now: u64, w: Way, move s: Slip) needs { bd.native.Drags, std.sys.Fs } {
+    let Slip { visit, session, number, news } = move s
+    let at = p.parcels.find_index { x => x.visit == visit && x.number == number && x.session == .Some(session) }
+    match move news {
+        .Back(numbers) => p.back(now, w, session, numbers)
+        .Offer { items, name, paste } => if at.is_none() { p.offer(now, w, session, number, move items, move name, paste) }
+        .Drop(place) => if at is .Some(i) {
+            // Without the mouse it lands nowhere, also where nobody took note of that yet.
+            if place is .Some((x, y)) {
+                p.parcels[i].x = x
+                p.parcels[i].y = y
+            } else { p.on(now, i, .Barred) }
+            p.on(now, i, .Dropped)
+        }
+        .Bytes { item, data, last } => if at is .Some(i) && p.parcels[i].state is .Arriving {
+            let len = data.len()
+            if p.parcels[i].expects(item, len, last) {
+                p.parcels[i].waiting.push((item, move data, last))
+            } else {
+                // Something is missing, or this is not what was asked for. The visitor thinks that all is well.
+                p.on(now, i, .Failed)
+            }
+        }
+        .Over(why) => if at is .Some(i) { p.on(now, i, match why { .Unread => .Spoiled, .Denied => .Revoked, _ => .Withdrawn }) }
+        .Nothing { why, name } => p.miss(now, w, number, why, name)
+    }
+}
+
+/// Files that someone here pasted do not come. Whoever visits that computer has to hear why. At the host it was the visitor who
+/// pasted them, and they know.
+priv fn Porter.miss(mut p: Porter, now: u64, w: Way, paste: u32, why: bd.wire.ParcelEnd, name: str) needs { bd.native.Drags } {
+    let before = p.landings.len()
+    p.landings.retain { x => x.visit != w.visit || x.number != paste }
+    if p.landings.len() == before { return }
+    p.regret(now, match why {
+        .Refused => "That is more than can be sent at once"
+        .Unread => "It could not be read on $name"
+        .Denied => "You may not take files from $name"
+        _ => "Something else was copied on $name since then"
+    })
+}
+
+/// Says why nothing comes of something that someone here pasted, unless a visitor did that.
+priv fn Porter.regret(mut p: Porter, now: u64, line: str) needs { bd.native.Drags } {
+    if !p.fetches { return }
+    p.last += 1
+    p.notes.push(Note { id: p.last, since_us: now })
+    bd.native.Drags.card(p.last, bd.native.CARD_FAILED, 1_000, "Nothing was pasted\n$line")
+}
+
+priv fn Porter.offer(mut p: Porter, now: u64, w: Way, session: u32, number: u32, move items: Vec<bd.wire.Item>, move name: str, paste: u32) needs { bd.native.Drags, std.sys.Fs } {
+    // Nobody has two in their hand. They may have let go of the other one without this computer hearing of it. What was pasted is
+    // in nobody's hand.
+    for i in 0..p.parcels.len() {
+        if paste == 0 && p.parcels[i].visit == w.visit && p.parcels[i].state.is_held() { p.on(now, i, .Withdrawn) }
+    }
+    let theirs: u64 = 0
+    for z in p.parcels { if z.visit == w.visit && !z.state.is_over() { theirs += 1 } }
+    if theirs >= PARCELS_MAX {
+        p.out.push((session, .ParcelOver { number, why: .Refused }))
+        return
+    }
+    // However many they take back at once, those do not pile up here until the next look around.
+    p.parcels.retain { x => !(x.state.is_over() && x.card.is_none() && x.look_like(now).is_none()) }
+    p.last += 1
+    for x in mut items { x.name = whole(x.name) }
+    let disk = bd.unpack.Unpack.new(items, p.windows)
+    let title = "${bd.parcel.title(items)}${bd.parcel.hidden_text(items, disk.names, p.windows)}"
+    let warning = bd.parcel.programs_text(items, disk.names, p.windows)
+    let hangs = disk.hangs(items)
+    let free = hangs && w.gets & bd.wire.ALLOW_MOUSE != 0 && !p.is_pulling()
+    let folder: Option<str> = .None
+    if p.landings.find_index({ x => x.visit == w.visit && x.number == paste }) is .Some(at) { folder = .Some(p.landings[at].folder.clone()) }
+    p.landings.retain { x => x.visit != w.visit || x.number != paste }
+    if p.fetches && folder.is_none() {
+        // Nobody here asked for that, whatever they say.
+        p.out.push((session, .ParcelOver { number, why: .Refused }))
+        return
+    }
+    let first = if paste != 0 { bd.parcel.start_pasted(folder.is_some()) } else { bd.parcel.start(free) }
+    let left: u64 = 0
+    for z in items { if z.up == 0 { left += 1 } }
+    p.parcels.push(Parcel { id: p.last, visit: w.visit, session: .Some(session), number, name, fetched: p.fetches, items, title, warning, state: first.to, since_us: now, barred: !free, hangs, left, disk })
+    let i = p.parcels.len() - 1
+    if folder is .Some(f) { p.accept(i, f) }
+    for d in first.deeds { p.act(now, i, d) }
+}
+
+/// What stands in for files of a visitor was pasted into a folder. They know whether it was them.
+priv fn Porter.land(mut p: Porter, now: u64, ways: [Way], f: bd.native.Fate) {
+    let .Some(w) = way_of(ways, f.parcel) else { return }
+    if w.gets & bd.wire.ALLOW_FILES == 0 { return }
+    p.last_paste += 1
+    p.landings.push(Landing { visit: w.visit, number: p.last_paste, copied: f.item, folder: f.path.clone(), since_us: now })
+}
+
+/// Asks for what was pasted here, and once more on every new connection until there is an answer: neither side can tell what of
+/// that got lost with the last one.
+priv fn Porter.seek(mut p: Porter, now: u64, ways: [Way]) needs { bd.native.Drags } {
+    let i: u64 = 0
+    while i < p.landings.len() {
+        let way = way_of(ways, p.landings[i].visit)
+        if way.is_none() || now > p.landings[i].since_us + LANDED_US {
+            let _ = p.landings.try_remove(i)
+            p.regret(now, if way.is_none() { "The visit ended before that" } else { "The other computer did not answer" })
+            continue
+        }
+        let session: Option<u32> = if way is .Some(w) { w.session } else { .None }
+        if session.is_none() { p.landings[i].since_us = now }
+        if session is .Some(s) && p.landings[i].session != session {
+            p.landings[i].since_us = now
+            p.out.push((s, .PasteFiles { paste: p.landings[i].number, copied: p.landings[i].copied }))
+        }
+        p.landings[i].session = session
+        i += 1
+    }
+}
+
+priv fn Porter.on_fate(mut p: Porter, now: u64, f: bd.native.Fate) needs { bd.native.Drags, std.sys.Fs } {
+    if p.notes.any({ x => x.id == f.parcel }) {
+        p.notes.retain { x => x.id != f.parcel }
+        bd.native.Drags.card(f.parcel, bd.native.CARD_GONE, 0, "")
+        return
+    }
+    let .Some(i) = p.parcels.find_index({ x => x.id == f.parcel }) else { return }
+    let e: bd.parcel.Event = match f.what {
+        bd.native.PARCEL_LIFTED => .Lifted
+        bd.native.PARCEL_STUCK => .Stuck
+        bd.native.PARCEL_TAKEN => {
+            // Not before the visitor let go of it: whatever wants it earlier does not get it. Without a connection it waits.
+            if p.parcels[i].state is .Landing | .Arriving | .Paused | .Settling { if !p.take(i, f) { return } }
+            .Taken
+        }
+        bd.native.PARCEL_SPURNED => .Spurned
+        bd.native.PARCEL_FETCHED => if f.item == 0 { .Fetched } else if f.item.to_u64() < p.parcels[i].files() { .Picked } else { .Unwanted }
+        bd.native.PARCEL_ACCEPTED => {
+            if p.parcels[i].state is .Asking {
+                p.accept(i, f.path)
+                let visit = p.parcels[i].visit
+                p.rebuffs.retain { x => x.visit != visit }
+            }
+            .Accepted
+        }
+        bd.native.PARCEL_DECLINED => {
+            if p.parcels[i].state is .Asking { p.rebuff(now, p.parcels[i].visit) }
+            .Declined
+        }
+        bd.native.PARCEL_CANCELLED => {
+            p.parcels[i].waved = p.parcels[i].state.is_over()
+            .Cancelled
+        }
+        _ => return
+    }
+    p.on(now, i, e)
+}
+
+/// Someone here said no to this visitor. Once may be about these files. Whoever goes on after that does not get to fill the
+/// screen with questions.
+priv fn Porter.rebuff(mut p: Porter, now: u64, visit: u32) {
+    let times: u32 = 1
+    for x in p.rebuffs { if x.visit == visit { times = x.times + 1 } }
+    p.rebuffs.retain { x => x.visit != visit }
+    let hush = if times < 2 { 0 } else { std.num.min(HUSH_US << std.num.min(times - 2, 8).to_u64(), HUSH_MAX_US) }
+    p.rebuffs.push(Rebuff { visit, times, until_us: now + hush })
+}
+
+/// Whether the people here are left alone with files of this visitor for now.
+priv fn Porter.is_hushed(p: Porter, now: u64, visit: u32) -> bool { p.rebuffs.any { x => x.visit == visit && now < x.until_us } }
+
+/// A name in which no letter is in pieces.
+priv fn whole(name: str) -> str needs { bd.native.Drags } {
+    let (out, run) = ("", "")
+    for c in name.chars() {
+        if !bd.parcel.stays_whole(c) {
+            run.push_char(c)
+            continue
+        }
+        out.push(bd.native.Drags.compose(run))
+        out.push_char(c)
+        run = ""
+    }
+    out.push(bd.native.Drags.compose(run))
+    out
+}
+
+/// Something took it: one of those that were picked up, for its own path, or all of it. Answers false if there is
+/// nothing like that to take.
+priv fn Porter.take(mut p: Porter, i: u64, f: bd.native.Fate) -> bool needs { bd.native.Drags } {
+    let z: view Parcel = p.parcels[i]
+    let item = f.item.to_u64()
+    if f.path.is_empty() {
+        if z.pulls { return false }
+        p.parcels[i].taken.push((0, z.items.len()))
+        p.parcels[i].pulls = true
+        p.parcels[i].left = 0
+        return true
+    }
+    if item >= z.items.len() || z.items[item].up > 0 || z.left == 0 {
+        bd.native.Drags.done(z.id, f.item, false)
+        return false
+    }
+    let count = bd.parcel.count_from(z.items, item)
+    p.parcels[i].disk.place(item, f.path.clone())
+    p.parcels[i].taken.push((item, count))
+    p.parcels[i].awaited.push((item, item + count))
+    p.parcels[i].left -= 1
+    true
+}
+
+/// The people here want all of it in this folder, or it was pasted there.
+priv fn Porter.accept(mut p: Porter, i: u64, folder: str) {
+    let all = p.parcels[i].items.len()
+    for k in 0..all {
+        if p.parcels[i].items[k].up > 0 { continue }
+        let path = std.path.join(folder, p.parcels[i].disk.name(k))
+        p.parcels[i].disk.place(k, path)
+    }
+    p.parcels[i].taken.push((0, all))
+    p.parcels[i].left = 0
+    p.parcels[i].folder = folder.clone()
+}
+
+/// Something happened to parcel `i`.
+priv fn Porter.on(mut p: Porter, now: u64, i: u64, e: bd.parcel.Event) needs { bd.native.Drags, std.sys.Fs } {
+    let was = p.parcels[i].state
+    let .Some(step) = bd.parcel.next(was, e) else { return }
+    if step.to != was {
+        p.parcels[i].state = step.to
+        p.parcels[i].since_us = now
+    }
+    // It gets another try only if there was nothing wrong with the first one.
+    if step.to is .Held { p.parcels[i].barred = e is .Barred }
+    if step.to is .Over(why) {
+        p.ends.push((p.parcels[i].visit, p.parcels[i].number, why))
+        if p.ends.len() > ENDS_MAX { let _ = p.ends.try_remove(0) }
+    }
+    for d in step.deeds { p.act(now, i, d) }
+}
+
+priv fn Porter.act(mut p: Porter, now: u64, i: u64, d: bd.parcel.Deed) needs { bd.native.Drags, std.sys.Fs } {
+    let (id, number) = (p.parcels[i].id, p.parcels[i].number)
+    match d {
+        .Lift => bd.native.Drags.lift(id, list(p.parcels[i].items, p.parcels[i].disk))
+        .LetGo => bd.native.Drags.let_go(id, p.parcels[i].x, p.parcels[i].y)
+        .PutAway => bd.native.Drags.abort(id)
+        // One that is on the screen already stays there.
+        .Ask => if p.parcels[i].card.is_none() && p.is_hushed(now, p.parcels[i].visit) { p.on(now, i, .Declined) } else { p.tell(i, .ParcelAsks(number)) }
+        .Fetch => {
+            for (first, count) in std.mem.take(mut p.parcels[i].taken) {
+                p.parcels[i].want(first, count)
+                p.tell(i, .ParcelWants { number, first: first.to_u32(), count: count.to_u32() })
+            }
+            if p.parcels[i].told_us == 0 { p.parcels[i].told_us = now }
+        }
+        .Resume => {
+            let (part, ranges) = p.parcels[i].order.rest()
+            p.tell(i, .ParcelGoOn { number, bytes: p.parcels[i].order.came, part, seen: p.parcels[i].stored })
+            for (first, count) in ranges { p.tell(i, .ParcelWants { number, first: first.to_u32(), count: count.to_u32() }) }
+            p.parcels[i].told = p.parcels[i].stored
+            // How fast it was says nothing about this connection.
+            p.parcels[i].pace = bd.parcel.Pace {}
+        }
+        .Undo => {
+            p.parcels[i].disk.undo()
+            p.parcels[i].waiting.clear()
+        }
+        .Tell => if p.parcels[i].state is .Over(why) { p.tell(i, .ParcelOver { number, why }) }
+    }
+}
+
+/// What `Native.parcel_lift` gets to see: a line for each item, in their order, because it goes by their numbers.
+priv fn list(items: [bd.wire.Item], disk: bd.unpack.Unpack) -> str {
+    let out = ""
+    let paths: Vec<str> = []
+    for i in 0..items.len() {
+        let x: view bd.wire.Item = items[i]
+        let name = disk.name(i)
+        let path = if x.up == 0 { name } else { "${paths[x.up.to_u64() - 1]}/$name" }
+        let what = match x.kind {
+            .File => "F"
+            .Folder => "D"
+            .Program => "P"
+        }
+        out.push("$what ${x.size} $path\n")
+        paths.push(path)
+    }
+    out
+}
+
+/// What has to do with time, with what the visitor may do, and with what arrived.
+priv fn Porter.look(mut p: Porter, now: u64, ways: [Way], i: u64) needs { bd.native.Drags, std.sys.Fs } {
+    let state = p.parcels[i].state
+    if !state.is_over() {
+        match way_of(ways, p.parcels[i].visit) {
+            .None => p.on(now, i, .Gone)
+            .Some(w) => {
+                let may = w.gets
+                let mouse = may & bd.wire.ALLOW_MOUSE != 0
+                if may & bd.wire.ALLOW_FILES == 0 { p.on(now, i, .Denied) } else if !mouse { p.on(now, i, .Barred) }
+                if mouse && p.parcels[i].state is .Held && p.parcels[i].barred && p.parcels[i].hangs && !p.is_pulling() { p.on(now, i, .Freed) }
+            }
+        }
+        if p.parcels[i].state.patience_us() is .Some(patience) && now > p.parcels[i].since_us + patience { p.on(now, i, .Late) }
+        if p.parcels[i].session.is_none() { p.on(now, i, .Lost) }
+        if p.parcels[i].state is .Arriving | .Paused { p.store(now, i) }
+        if p.parcels[i].state is .Settling && !p.parcels[i].pulls {
+            // It asks for the next one when it has the last, however long that took.
+            if p.parcels[i].left == 0 { p.on(now, i, .Fetched) } else if now > p.parcels[i].since_us + QUIET_US { p.on(now, i, .Picked) }
+        }
+    }
+    p.show(now, i)
+}
+
+/// How many have something in them.
+priv fn Parcel.files(z: Parcel) -> u64 {
+    let n: u64 = 0
+    for x in z.items { if x.size > 0 { n += 1 } }
+    n
+}
+
+priv fn Parcel.want(mut z: Parcel, first: u64, count: u64) { z.order.want(z.items, first, count) }
+
+/// Whether that is what comes next, and not more than may wait here.
+priv fn Parcel.expects(mut z: Parcel, item: u32, len: u64, last: bool) -> bool {
+    z.order.came - z.stored <= bd.wire.PARCEL_AHEAD && z.order.take(z.items, item.to_u64(), len, last)
+}
+
+priv fn Parcel.begin(mut z: Parcel, item: u64) -> Option<str> needs { std.sys.Fs } fails { bd.unpack.Bad } { z.disk.begin(z.items, item)? }
+
+priv fn Parcel.write(mut z: Parcel, item: u64, data: [u8], last: bool) -> Option<str> needs { std.sys.Fs } fails { bd.unpack.Bad } {
+    z.disk.put(z.items, item, data, last)?
+}
+
+/// Puts away what arrived, as far as there is room for it, and tells the visitor so.
+priv fn Porter.store(mut p: Porter, now: u64, i: u64) needs { bd.native.Drags, std.sys.Fs } {
+    let pieces = std.mem.take(mut p.parcels[i].waiting)
+    let n: u64 = 0
+    while n < pieces.len() {
+        let (item, size, last) = (pieces[n].0, pieces[n].1.len(), pieces[n].2)
+        if p.parcels[i].pulls {
+            if !bd.native.Drags.put(p.parcels[i].id, item, pieces[n].1, last) { break }
+        } else {
+            match try p.parcels[i].begin(item.to_u64()) {
+                // Before there is anything in it: whoever opens it too early hears where it is from, too. On a Mac a program is a
+                // folder.
+                .Ok(.Some(path)) => if !p.windows || !(p.parcels[i].items[item.to_u64()].kind is .Folder) { bd.native.Drags.mark(path) }
+                .Ok(.None) => {}
+                .Err(_) => {
+                    p.on(now, i, .Failed)
+                    return
+                }
+            }
+            if (try p.parcels[i].write(item.to_u64(), pieces[n].1, last)).is_err() {
+                p.on(now, i, .Failed)
+                return
+            }
+            if last { p.deliver(i, item.to_u64()) }
+        }
+        p.parcels[i].stored += size
+        n += 1
+    }
+    p.parcels[i].waiting = move pieces
+    for _k in 0..n { let _ = p.parcels[i].waiting.try_remove(0) }
+    let stored = p.parcels[i].stored
+    p.parcels[i].pace.look(now, stored)
+    let all = p.parcels[i].order.is_filled() && p.parcels[i].waiting.is_empty()
+    let told = p.parcels[i].told
+    if stored > told && (all || stored >= told + TELL_EVERY || now > p.parcels[i].told_us + TELL_US) {
+        p.tell(i, .ParcelSeen { number: p.parcels[i].number, bytes: stored })
+        p.parcels[i].told = stored
+        p.parcels[i].told_us = now
+    }
+    if all { p.on(now, i, .Arrived) }
+}
+
+/// The system hears of each that it waits for once everything in it is there.
+priv fn Porter.deliver(mut p: Porter, i: u64, item: u64) needs { bd.native.Drags } {
+    let .Some(k) = p.parcels[i].awaited.find_index({ x => x.1 == item + 1 }) else { return }
+    bd.native.Drags.done(p.parcels[i].id, p.parcels[i].awaited[k].0.to_u32(), true)
+    let _ = p.parcels[i].awaited.try_remove(k)
+}
+
+/// Shows the people here how it goes, if that is new to them.
+priv fn Porter.show(mut p: Porter, now: u64, i: u64) needs { bd.native.Drags } {
+    let z: view Parcel = p.parcels[i]
+    let next = z.look_like(now)
+    if next == z.card { return }
+    let same = if next is .Some(a) && z.card is .Some(b) { a.what == b.what } else { false }
+    if same && now < z.card_us + CARD_US { return }
+    match next {
+        .Some(c) => bd.native.Drags.card(z.id, c.what, c.share, c.text)
+        .None => bd.native.Drags.card(z.id, bd.native.CARD_GONE, 0, "")
+    }
+    p.parcels[i].card = move next
+    p.parcels[i].card_us = now
+}
+
+/// What to show, or nothing: while it is pulled one sees that already.
+priv fn Parcel.look_like(z: Parcel, now: u64) -> Option<Card> {
+    let title: view str = z.title
+    // Of all there is, whatever was asked for by now: some take one file after the other, and the last one ends it.
+    let total = bd.parcel.size_of(z.items)
+    match z.state {
+        .Asking => {
+            let size = bd.parcel.size_text(total)
+            .Some(Card { what: bd.native.CARD_ASKS, text: "$title${z.warning}\n${z.name} wants to send you this · $size\nDecline\nChoose Folder…\nSave to Downloads" })
+        }
+        .Paused => {
+            let line = "Waiting for ${z.name} to come back · ${bd.parcel.share_text(z.stored, total)}"
+            .Some(Card { what: bd.native.CARD_PAUSED, share: bd.parcel.permille(z.stored, total), text: "$title\n$line\nCancel" })
+        }
+        .Arriving | .Settling if z.stored < total || z.state is .Arriving => {
+            let line = "From ${z.name} · ${bd.parcel.share_text(z.stored, total)}"
+            if z.pace.left_s(total) is .Some(s) { line.push(" · ${bd.parcel.left_text(s)}") }
+            .Some(Card { what: bd.native.CARD_ARRIVES, share: bd.parcel.permille(z.stored, total), text: "$title\n$line\nCancel" })
+        }
+        .Settling => .Some(Card { what: bd.native.CARD_ARRIVES, share: 1_000, text: "$title\nFrom ${z.name} · Finishing\nCancel" })
+        .Over(why) => {
+            // Whoever stopped it here knows, and what never started to arrive is nobody's business.
+            if z.waved || why is .Stopped | .Declined || z.told_us == 0 { return .None }
+            let done = why is .Done | .Partly
+            if now > z.since_us + if done { DONE_US } else { FAILED_US } { return .None }
+            let line = end_text(why, z.name, z.folder, z.fetched)
+            .Some(Card { what: if done { bd.native.CARD_DONE } else { bd.native.CARD_FAILED }, share: 1_000, text: "$title\n$line" })
+        }
+        _ => .None
+    }
+}
+
+/// How it ended, for the people here.
+priv fn end_text(why: bd.wire.ParcelEnd, name: str, folder: str, fetched: bool) -> str {
+    match why {
+        .Done => if folder.is_empty() { "Received from $name" } else { "Saved to ${place(folder)}" }
+        .Partly => "Received in part from $name"
+        .Withdrawn => if fetched { "Cancelled on $name" } else { "$name cancelled the transfer" }
+        .Lost => if fetched { "The visit to $name ended" } else { "The connection to $name was lost" }
+        .Unread => if fetched { "It could not be read on $name" } else { "$name’s computer could not read it" }
+        .Unwritten => "It could not be saved there"
+        .Denied => if fetched { "You may not take files from $name any more" } else { "$name may not send files any more" }
+        _ => "The transfer was cancelled"
+    }
+}
+
+/// What people call that folder.
+priv fn place(folder: str) -> str {
+    let name = bd.parcel.last_name(folder, on_windows())
+    if name.is_empty() { folder.clone() } else { name }
+}

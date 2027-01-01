@@ -718,6 +718,7 @@ static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
 static CGEventSourceRef source;
 static BOOL keys_down[256];
 static uint32_t buttons_down;
+static BOOL carries; // the left one is, for the files that hang from the pointer. Nobody else may let go of it
 static CGEventFlags mods;
 static CGPoint pointer;
 static int clicks[5];
@@ -810,14 +811,46 @@ static void move_to(CGPoint p) {
     post(e);
 }
 
+static void open_source(void) {
+    if (source) return;
+    source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    // Remote input should not make the local keyboard and mouse stutter.
+    if (source) CGEventSourceSetLocalEventsSuppressionInterval(source, 0);
+}
+
+// Someone at this computer may have moved it since.
+static void find_pointer(void) {
+    CGEventRef e = CGEventCreate(NULL);
+    if (!e) return;
+    pointer = CGEventGetLocation(e);
+    CFRelease(e);
+}
+
+static void drop_all(void) { bd_carry(0, NULL); }
+
+int bd_carry(int on, const CGPoint *at) {
+    if (on && (want.synthetic || !AXIsProcessTrusted())) return 0;
+    static dispatch_once_t once;
+    // Else the button would stay down after this program is gone.
+    dispatch_once(&once, ^{ atexit(drop_all); });
+    pthread_mutex_lock(&input_lock);
+    open_source();
+    int done = on ? !(buttons_down & 1) : carries;
+    if (done) {
+        find_pointer();
+        // In one go: whoever moves the pointer has to wait for this.
+        if (at && (at->x != pointer.x || at->y != pointer.y)) move_to(*at);
+        press_button(0, on != 0);
+        carries = on != 0;
+    }
+    pthread_mutex_unlock(&input_lock);
+    return done;
+}
+
 void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
     if (want.synthetic) return; // measuring must not touch the real machine
     pthread_mutex_lock(&input_lock);
-    if (!source) {
-        source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-        // Remote input should not make the local keyboard and mouse stutter.
-        if (source) CGEventSourceSetLocalEventsSuppressionInterval(source, 0);
-    }
+    open_source();
     if (kind == BD_KEY) press_key((uint32_t)a & 0xFF, b != 0);
     if (kind == BD_TYPED) type((uint32_t)a);
     CGPoint p;
@@ -827,7 +860,7 @@ void bd_input(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
     if (kind == BD_BUTTON) {
         if (there && (p.x != pointer.x || p.y != pointer.y)) move_to(p);
         // Without that display there is nothing to click on, but a button still has to come up.
-        if (there || !b) press_button((uint32_t)a, b != 0);
+        if ((there || !b) && !(carries && !a)) press_button((uint32_t)a, b != 0);
     }
     if (kind == BD_WHEEL) {
         wheel_x += a / 10.0, wheel_y += b / 10.0;
@@ -844,13 +877,9 @@ void bd_input_release(uint32_t what) {
         if (keys_down[k]) press_key(k, NO);
     if (what & 1 && buttons_down) {
         // Wherever the pointer is by now, it stays there.
-        CGEventRef e = CGEventCreate(NULL);
-        if (e) {
-            pointer = CGEventGetLocation(e);
-            CFRelease(e);
-        }
+        find_pointer();
         for (uint32_t b = 0; b < 5; b++)
-            if (buttons_down & 1u << b) press_button(b, NO);
+            if (buttons_down & 1u << b && !(carries && !b)) press_button(b, NO);
     }
     pthread_mutex_unlock(&input_lock);
 }

@@ -39,6 +39,10 @@ pub const F_PONG: u8 = 9
 pub const F_CLOCK: u8 = 10
 /// Comes with that answer: a `Made`. A viewer from before this existed passes over it.
 pub const F_MADE: u8 = 11
+/// As `F_SEGMENT` and `F_ACK`, for `Msg.ParcelBytes` only: files are large, and no click waits behind them. The second one
+/// says of more segments whether they arrived.
+pub const F_BULK: u8 = 12
+pub const F_BULK_ACK: u8 = 13
 
 // What the host lets a viewer do. The host enforces these; the viewer only displays them.
 pub const ALLOW_MOUSE: u8 = 1
@@ -47,9 +51,13 @@ pub const ALLOW_CLIPBOARD: u8 = 4
 pub const ALLOW_AUDIO: u8 = 8
 /// A shell, as whoever shares the computer. It is not among what `Msg.Uses` leaves out: whoever wants none opens none.
 pub const ALLOW_TERMINAL: u8 = 128
-pub const ALLOW_ALL: u8 = 143
+/// Files that the visitor drops on the picture or pastes, and those that were copied there and that they paste on their own
+/// computer. `Msg.Uses` does not leave these out either: whoever wants none drops and pastes none. Never in `Msg.Allowed`,
+/// where that bit is `CAN_RETURN`: `Msg.TakesFiles` says it.
+pub const ALLOW_FILES: u8 = 64
+pub const ALLOW_ALL: u8 = 207
 /// What someone new may do until the owner decides. Not the terminal: a command can do more than one sees, and what it
-/// did stays after the visit.
+/// did stays after the visit. So does a file.
 pub const ALLOW_USUAL: u8 = 15
 /// People switch these two as one, and what `Msg.Act` and `Msg.Type` ask for comes along. They stay two bits,
 /// because older versions know them as such, and because the mouse alone can be taken.
@@ -122,6 +130,14 @@ pub const TERMINAL_AHEAD: u64 = 131_072
 /// How many terminals one visitor can have at a time.
 pub const TERMINALS_MAX: u64 = 8
 
+/// The number of a paste that nobody saw land in a folder, so that the people at the host are asked. Others come after it.
+pub const PASTE_ASKS: u32 = 1
+/// Files in one parcel, with the folders. More would take long to list on both sides, before anything happens.
+pub const PARCEL_MAX: u64 = 10_000
+/// How much of them goes out before the host has put the first of it away, and how much goes in one message.
+pub const PARCEL_AHEAD: u64 = 8_388_608
+pub const PARCEL_CHUNK: u64 = 32_768
+
 /// Longest text the clipboard sync carries.
 pub const CLIP_MAX: u64 = 4_194_304
 /// Longest reliable message either side accepts.
@@ -178,6 +194,52 @@ pub enum TerminalEnd {
     Failed
     /// Nobody there knows of it, as after a restart.
     Gone
+}
+
+/// What one of the files in a parcel is.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ItemKind {
+    File
+    Folder
+    /// A file that a Mac may start as a program.
+    Program
+}
+
+/// One of them. A folder comes before what is in it.
+@derive(Eq, Show, bind.Pack)
+pub struct Item {
+    /// Only its own name, without where it was.
+    pub name: str
+    /// One more than the place of the folder it is in, or 0 for what was picked up or copied itself.
+    pub up: u32 = 0
+    pub kind: ItemKind = .File
+    pub size: u64 = 0
+}
+
+/// How a parcel ended, or why.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ParcelEnd {
+    /// All of it is there.
+    Done
+    /// Whoever sends it took it away again, or does not want it to go on.
+    Withdrawn
+    /// Whoever gets it does not want it to go on.
+    Stopped
+    /// Whatever is where it was let go does not take files.
+    Refused
+    /// The people there were asked, and said no, or nothing.
+    Declined
+    Unanswered
+    /// The owner does not allow it.
+    Denied
+    /// It cannot be written where it goes.
+    Unwritten
+    /// It cannot be read where it is, or is not what it was any more.
+    Unread
+    /// The connection was lost.
+    Lost
+    /// Whatever took it left some of it out. The rest is there.
+    Partly
 }
 
 /// Of a display, in pixels. Without a width it stands for the display's own size.
@@ -283,6 +345,49 @@ pub enum Msg {
     TerminalOver { number: u32, why: TerminalEnd }
     // Host to viewer: what wakes this computer when it sleeps, as `bd.wake` has it. An older host never says so.
     Cards(Vec<u8>)
+    // Host to viewer: whether files may go from one of the two to the other, in either direction. An older host never says so.
+    TakesFiles(bool)
+    // From here on one of the two sends files and the other one gets them. Each of them can do both at once, and each counts
+    // the parcels that it sends, so none of these is said by both about the same parcel.
+    //
+    // From whoever sends: these are the files. The number is higher than that of any before. From a viewer, and with a `paste`
+    // of 0, they are being pulled over the picture. They are where the pointer is, and `Move`s take them along. Otherwise they
+    // were pasted, and are in nobody's hand: then `paste` is what `PasteFiles` said.
+    Parcel { number: u32, items: Vec<Item>, paste: u32 }
+    // Viewer to host: they were let go there. `seq` is as in `Button`.
+    ParcelDrop { number: u32, x: u16, y: u16, seq: u32 }
+    // Host to viewer: the people there are asked whether they want them.
+    ParcelAsks(u32)
+    // From whoever gets them: send so many of them, from this one on. It may say so several times.
+    ParcelWants { number: u32, first: u32, count: u32 }
+    // From whoever sends, and only in `F_BULK`: what is in one of them. Each ends with `last`, also an empty one.
+    ParcelBytes { number: u32, item: u32, data: Vec<u8>, last: bool }
+    // From whoever gets them: how much of all that it has put away, counted from the start.
+    ParcelSeen { number: u32, bytes: u64 }
+    // From whoever gets them: how it ended. The other one does not answer.
+    ParcelOver { number: u32, why: ParcelEnd }
+    // From whoever sends: there is nothing more to come, because of this. The other one does not have to answer.
+    ParcelGone { number: u32, why: ParcelEnd }
+    // From whoever sends, first after the connection was lost and is there again: these parcels were let go or pasted and are
+    // not over. Whatever else the other one has of theirs is. It answers each with `ParcelAsks`, `ParcelGoOn` or `ParcelOver`.
+    ParcelsBack(Vec<u32>)
+    // From whoever gets them: so many bytes of it arrived in all, the last `part` of them in the first item that it asks for
+    // next, and so many are put away. It forgets what it asked for before, and asks for the rest anew.
+    ParcelGoOn { number: u32, bytes: u64, part: u64, seen: u64 }
+    // Both ways, once `TakesFiles` was said: files were copied on the computer of whoever says this, though not which, or
+    // something else was after them, and then `number` is 0. The other one puts something on its own clipboard that stands in
+    // for them. Each counts its copies, also over lost connections, and `after` is the last one of the other's that it had heard
+    // of by then. If neither had heard of the other's, those of the viewer are the ones that count.
+    Copied { number: u32, after: u32 }
+    // Viewer to host: the last of the keys for pasting went down there, and there are files to paste. The host presses that
+    // key, unless nothing would come of it although these files were copied last: then it answers with `PasteFiles`.
+    Paste
+    // Both ways: someone pasted what stands in for the files of the copy with the number `copied`, and nobody wants others. They
+    // come as a `Parcel` with the number `paste`, which is never 0. A viewer sends them only if it was the person there who did
+    // that. `PASTE_ASKS`, from a host: it is not known where they go. It is said again after a lost connection if no `Parcel` came.
+    PasteFiles { paste: u32, copied: u32 }
+    // The answer to that if none come.
+    PasteOver { paste: u32, why: ParcelEnd }
 }
 
 /// Switches `bit`, which may be several that belong together. It counts as on when all of them are.

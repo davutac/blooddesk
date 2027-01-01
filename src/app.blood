@@ -74,12 +74,13 @@ pub struct Choices {
     pub own: bool = false
     /// The owner chose a password at some point.
     pub has_own: bool = false
+    pub cards_at: u32 = bd.native.CARDS_BOTTOM
 }
 
 pub fn Choices.of(c: bd.config.HostConfig) -> Choices {
     Choices {
         sharing: c.sharing, open_lan: c.open_lan, own_account: c.own_account, whole_tailnet: c.whole_tailnet, allow: c.allow
-        own: c.use_chosen && c.chosen.is_some(), has_own: c.chosen.is_some()
+        own: c.use_chosen && c.chosen.is_some(), has_own: c.chosen.is_some(), cards_at: c.cards_at
     }
 }
 
@@ -486,12 +487,16 @@ pub enum Msg {
     /// Opens the menu with the monitors for a visitor, or for everyone new, or closes it. `at` is where its button is.
     Monitors { who: Option<u32>, at: Option<ui.Rect>, keys: bool }
     Dismiss { session: u32 }
+    /// Stops the files that are on their way to the other computer.
+    StopFiles { tab: u32, number: u32 }
     ToggleSharing
     ToggleOpenLan
     /// Lets the devices of this account in without a password, or of none. With `whole`, everyone in its tailnet.
     OpenTailnet { account: i64, whole: bool }
     ToggleExtra { which: Extra }
     ToggleLooks
+    /// Has the cards about files be there on this screen, as `bd.native.CARDS_*`.
+    PlaceCards { at: u32 }
     Look
     /// Shows what an update would end, or hides that.
     Offer
@@ -687,6 +692,8 @@ pub fn run(desk: bd.host.Desk, start: Start) -> Outcome needs { bd.native.System
         defer visits.join_ok()
         let fitter = fork { fit_extras(around, start.home) }
         defer fitter.join_ok()
+        let fetcher = fork { bd.viewer.fetch(around.book) }
+        defer fetcher.join_ok()
         let updater = fork { keep_current(around) }
         defer updater.join_ok()
         defer around.end()
@@ -779,8 +786,9 @@ priv fn share(desk: bd.host.Desk, around: Around, o: bd.host.Options) needs { bd
 }
 
 /// Asks every visit to end, and the workers to go home after that.
-priv fn Around.end(around: Around) needs { bd.native.Native } {
+priv fn Around.end(around: Around) needs { bd.native.Native, bd.native.Drags } {
     for i in 0..around.seats.len() { around.seats[i].leave() }
+    around.book.end()
     around.jobs.close()
     around.fits.close()
     around.chores.close()
@@ -2006,6 +2014,7 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         }
         .Focus(id) => cmds.focus(id)
         .Dismiss { session } => desk.dismiss(session)
+        .StopFiles { tab, number } => if a.index_of(tab) is .Some(i) { around.seats[a.tabs[i].seat].stop_files(number) }
         .ToggleSharing => {
             if a.choices.sharing { a.code_wish = .None; desk.invite(.Cancel) }
             a.change(desk, home) { mut c => c.sharing = !c.sharing }
@@ -2026,6 +2035,10 @@ pub fn on(mut a: App, desk: bd.host.Desk, around: Around, home: Option<str>, mov
         .ToggleLooks => {
             a.looks = !a.looks
             if home is .Some(dir) { bd.config.save_update(dir, bd.config.UpdateConfig { looks: a.looks }) catch { _ => a.trouble = LOST } }
+        }
+        .PlaceCards { at } => {
+            a.change(desk, home) { mut c => c.cards_at = at }
+            desk.place_cards()
         }
         .Look => a.look(around, bd.link.now_us())
         .Offer => a.offer = !a.offer

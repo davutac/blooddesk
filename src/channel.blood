@@ -4,6 +4,8 @@ namespace bd.channel
 
 /// Segments allowed in flight.
 const WINDOW: u64 = 256
+/// The same for files, at most. `Flow` says how many it is right now.
+pub const BULK_WINDOW: u64 = 2_048
 const FIN: u8 = 1
 
 priv struct Segment {
@@ -20,7 +22,20 @@ pub struct Outbox {
     head: u64 = 0
     /// Sequence number of `segs[head]`.
     base: u32 = 0
+    /// The first byte of its frames.
+    frame: u8 = bd.wire.F_SEGMENT
+    /// How many segments may be on their way.
+    pub window: u64 = WINDOW
+    /// How many went out so far, and how many of those not for the first time.
+    pub sent: u64 = 0
+    pub again: u64 = 0
 }
+
+/// The one for files.
+pub fn Outbox.bulk() -> Outbox { Outbox { frame: bd.wire.F_BULK, window: SLOW } }
+
+/// How many segments wait to be sent, or for the other side to say that they arrived.
+pub fn Outbox.waiting(o: Outbox) -> u64 { o.segs.len() - o.head }
 
 pub fn Outbox.push(mut o: Outbox, msg: [u8]) {
     let at: u64 = 0
@@ -34,24 +49,34 @@ pub fn Outbox.push(mut o: Outbox, msg: [u8]) {
 
 pub fn Outbox.is_idle(o: Outbox) -> bool { o.head == o.segs.len() }
 
+/// The other side may not have what is in here any more. The numbers go out all the same, with nothing in them: without those it
+/// would wait for them forever, and get nothing that comes after that.
+pub fn Outbox.blank(mut o: Outbox) { for i in o.head..o.segs.len() { o.segs[i].data = [] } }
+
 /// How long to wait for an acknowledgement before sending again.
 priv fn patience(rtt_us: u64, tries: u32) -> u64 {
     let once = std.num.max(rtt_us * 3 / 2 + 8_000, 15_000)
     std.num.min(once << std.num.min(tries, 6).to_u64() >> 1, 1_000_000)
 }
 
-/// Hands every segment that is due to `send`, as a frame body.
-pub fn Outbox.flush(mut o: Outbox, now_us: u64, rtt_us: u64, mut scratch: std.bytes.Bytes, send: [u8] -> ()) {
-    let end = std.num.min(o.segs.len(), o.head + WINDOW)
+/// Hands every segment that is due to `send`, as a frame body, but no more than `most`.
+pub fn Outbox.flush(mut o: Outbox, now_us: u64, rtt_us: u64, mut scratch: std.bytes.Bytes, most: u64 = std.u64.MAX, send: [u8] -> ()) {
+    let end = std.num.min(o.segs.len(), o.head + o.window)
+    let left = most
     for i in o.head..end {
+        if left == 0 { break }
         let s: view Segment = o.segs[i]
         if s.acked { continue }
         if s.tries > 0 && now_us < s.sent_us + patience(rtt_us, s.tries) { continue }
         scratch.clear()
-        scratch.push_byte(bd.wire.F_SEGMENT)
+        scratch.push_byte(o.frame)
         scratch.push_u32_le(o.base.wrapping_add((i - o.head).to_u32()))
         scratch.push_byte(if s.fin { FIN } else { 0 })
         scratch.push_bytes(s.data)
+        // Also one that `on_bits` gave up on, which counts its tries from the start.
+        if o.segs[i].sent_us != 0 { o.again += 1 }
+        o.sent += 1
+        left -= 1
         o.segs[i].sent_us = now_us
         o.segs[i].tries += 1
         send(scratch)
@@ -61,6 +86,13 @@ pub fn Outbox.flush(mut o: Outbox, now_us: u64, rtt_us: u64, mut scratch: std.by
 /// Takes in an acknowledgement: everything before `next` arrived, and bit `i` of `more` says that
 /// `next + 1 + i` did too.
 pub fn Outbox.on_ack(mut o: Outbox, next: u32, more: u64, now_us: u64, rtt_us: u64) {
+    let bits = std.bytes.Bytes.new()
+    bits.push_u64_le(more)
+    o.on_bits(next, bits, now_us, rtt_us)
+}
+
+/// The same with any number of those bits, the first eight in the first byte.
+pub fn Outbox.on_bits(mut o: Outbox, next: u32, more: [u8], now_us: u64, rtt_us: u64) {
     let waiting = o.segs.len() - o.head
     let done = next.wrapping_sub(o.base).to_u64()
     // Older than what we already know, or made up.
@@ -68,11 +100,15 @@ pub fn Outbox.on_ack(mut o: Outbox, next: u32, more: u64, now_us: u64, rtt_us: u
     o.head += done
     o.base = next
     let highest: u64 = 0
-    for bit in 0..64u64 {
-        let i = o.head + 1 + bit
-        if (more >> bit) & 1 == 1 && i < o.segs.len() {
-            o.segs[i].acked = true
-            highest = i
+    for k in 0..more.len() {
+        if more[k] == 0 { continue }
+        for bit in 0..8u64 {
+            let i = o.head + 1 + k * 8 + bit
+            // Nobody has what was never sent, whatever they say.
+            if (more[k].to_u64() >> bit) & 1 == 1 && i < o.segs.len() && o.segs[i].sent_us != 0 {
+                o.segs[i].acked = true
+                highest = i
+            }
         }
     }
     // Later segments overtook these, so they are lost rather than late.
@@ -97,6 +133,49 @@ pub fn Outbox.on_ack(mut o: Outbox, next: u32, more: u64, now_us: u64, rtt_us: u
     }
 }
 
+/// How many segments of files may be on their way. The connection also carries clicks, and their answers: when packets
+/// begin to queue up, or get lost, fewer files go out.
+@derive(Copy)
+pub struct Flow {
+    pub window: u64 = SLOW
+    /// It has found the limit once, and now grows more slowly.
+    settled: bool = false
+    /// Of the outbox, at the last look.
+    sent: u64 = 0
+    again: u64 = 0
+    /// When the window last changed.
+    turned_us: u64 = 0
+}
+
+/// What it starts with, and never goes below.
+const SLOW: u64 = 16
+/// The longest that files may make everything else wait.
+const QUEUE_US: u32 = 25_000
+/// The pulse goes by the last three round trips, and one is measured every 50 ms. So for this long after the first one
+/// that knows of a change, it may still go by one that does not.
+const SENSE_US: u64 = 100_000
+
+/// Called for every round trip that was measured, and not more often. `queue_us` is as in `bd.rate.Pulse`.
+pub fn Flow.look(mut f: Flow, o: Outbox, queue_us: u32, now_us: u64, rtt_us: u64) {
+    // What the last change did does not show yet. Until then, another one would be a guess.
+    if now_us < f.turned_us + rtt_us + SENSE_US { return }
+    let (sent, again) = (o.sent - f.sent, o.again - f.again)
+    let full = o.waiting() >= f.window
+    // A few get lost on any radio link. Wait until there is enough to tell.
+    let lossy = sent >= 32 && again * 25 > sent
+    if queue_us <= QUEUE_US && !lossy && sent < 32 && !full { return }
+    f.sent = o.sent
+    f.again = o.again
+    f.turned_us = now_us
+    if queue_us > QUEUE_US || lossy {
+        f.window = std.num.max(f.window * (if queue_us > 4 * QUEUE_US { 50 } else { 80 }) / 100, SLOW)
+        f.settled = true
+    } else if full {
+        // What was not used says nothing about how much would fit.
+        f.window = std.num.min(if f.settled { f.window + f.window / 16 + 4 } else { f.window * 2 }, BULK_WINDOW)
+    }
+}
+
 pub struct Inbox {
     next: u32 = 0
     held: Map<u32, (bool, Vec<u8>)> = Map.new()
@@ -107,7 +186,13 @@ pub struct Inbox {
     pub limit: u64 = bd.wire.MSG_MAX
     /// The peer sent a longer one.
     pub broken: bool = false
+    /// How far ahead a segment may be, and the first byte of its acknowledgements.
+    window: u64 = WINDOW
+    frame: u8 = bd.wire.F_ACK
 }
+
+/// The one for files.
+pub fn Inbox.bulk() -> Inbox { Inbox { limit: bd.wire.PARCEL_CHUNK + 64, window: BULK_WINDOW, frame: bd.wire.F_BULK_ACK } }
 
 /// Takes in the body of an `F_SEGMENT` frame, after its type byte. Completed messages go to `ready`.
 pub fn Inbox.on_segment(mut b: Inbox, body: [u8], mut ready: Vec<Vec<u8>>) {
@@ -116,7 +201,7 @@ pub fn Inbox.on_segment(mut b: Inbox, body: [u8], mut ready: Vec<Vec<u8>>) {
     let fin = body[4] == FIN
     b.owes_ack = true
     let ahead = seq.wrapping_sub(b.next)
-    if ahead.to_u64() >= WINDOW { return }
+    if ahead.to_u64() >= b.window { return }
     if ahead > 0 {
         if !b.held.contains(seq) { b.held.insert(seq, (fin, body[5..].to_vec())) }
         return
@@ -139,13 +224,21 @@ priv fn Inbox.take(mut b: Inbox, fin: bool, data: [u8], mut ready: Vec<Vec<u8>>)
 
 /// Writes the acknowledgement this side owes.
 pub fn Inbox.write_ack(mut b: Inbox, mut out: std.bytes.Bytes) {
-    let more: u64 = 0
-    for i in 0..64u32 {
-        if b.held.contains(b.next.wrapping_add(1 + i)) { more |= 1u64 << i }
-    }
     out.clear()
-    out.push_byte(bd.wire.F_ACK)
+    out.push_byte(b.frame)
     out.push_u32_le(b.next)
-    out.push_u64_le(more)
+    // Always eight bytes for the first kind, and for the other as many as there is something to say.
+    let left = if b.window > WINDOW { b.held.len() } else { std.u64.MAX }
+    for k in 0..if b.window > WINDOW { b.window / 8 } else { 8 } {
+        if left == 0 { break }
+        let bits: u8 = 0
+        for bit in 0..8u64 {
+            if b.held.contains(b.next.wrapping_add((1 + k * 8 + bit).to_u32())) {
+                bits |= (1u64 << bit).to_u8()
+                left = left.saturating_sub(1)
+            }
+        }
+        out.push_byte(bits)
+    }
     b.owes_ack = false
 }

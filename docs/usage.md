@@ -228,10 +228,10 @@ keyboard, and only fade when the system asks for less motion. While the computer
 someone unlocks it.
 
 **Permissions.** The computer being visited decides whether a visitor may control it, share the clipboard,
-hear its sound and open a [terminal](#terminal) on it. Control is the mouse, the keyboard and the
-[actions](#actions) together. Settings has the four switches for everyone new. Terminal is off there until you
-turn it on, also after an update. While someone is connected, Home has the same four just for them, and
-BloodDesk remembers that for their next visit. A visitor can switch the first three off for themselves under
+hear its sound, [exchange files](#files) with it and open a [terminal](#terminal) on it. Control is the mouse, the keyboard
+and the [actions](#actions) together. Settings has the five switches for everyone new. File transfer and Terminal are
+off there until you turn them on, also after an update. While someone is connected, Home has the same five just for
+them, and BloodDesk remembers that for their next visit. A visitor can switch the first three off for themselves under
 Options, which is remembered for each computer, but nobody gets more than the other computer allows. An eye in
 the tab of a visit means that you can only watch. Whoever sits at that computer comes first: while they use
 their mouse, and for a second after, the visitor's mouse does nothing there.
@@ -426,6 +426,72 @@ Windows computer with "Share in the background" on, visited by name or address, 
 chose or none at all. Otherwise someone has to be there before you can connect again. A visit with a code always
 takes a new one.
 
+### Files
+
+**To the other computer.** Drag files or folders from your computer onto the picture. The other computer then has them at its own pointer, with
+the icon and the name of what you hold, as if someone there had picked them up. Folders open and windows take them
+as they do for any other file. Let go, and they land exactly there. Leave the picture with them, and nothing happens.
+
+Or copy them on your computer and paste them in the picture, as if they had been copied over there: right-click into a folder
+or on one and choose Paste, take it from the menu, or press Ctrl+V or Command-V. They land in the folder that you paste into.
+If you switched off under Options that these keys are swapped between a Mac and Windows, it takes those of the other computer.
+
+**From the other computer.** Copy files or folders in the picture, and paste them in a folder or on the desktop of your own
+computer, with the menu or the keys. They cannot be dragged out of the picture.
+
+Both are only there where that computer allows it: "File transfer" is a permission of its own for both ways, and is off until
+its owner turns it on. Copying and pasting needs the Clipboard permission as well. Both computers need a version that knows
+about files.
+
+- **How it goes.** A card on the screen fills from left to right. It says what is coming from whom, how much of it
+  is there and how long the rest takes. When it is done, it says so and goes. What you send you also see in the title bar, and
+  what you take from the other computer has a card on both screens, so that the people there see it as well. Several cards
+  are a stack with the newest in front, or whichever asks something. Move the mouse over it, and it opens into a list.
+- **Where the cards are.** Each computer has its own place for them, under Transfer pop-ups in its Settings: a corner of the
+  screen, or the middle of its upper or lower edge, which is where they are until you choose. Cards that are there already slide
+  to the new place.
+- **What is pasted** is what was copied last, on either computer. If someone copies something over there after you copied your
+  files, that is pasted, as always. On your own computer your files stay until you clicked or pressed a key in the picture after you
+  copied them, so nobody over there can put others in their place before that. Each computer learns that files were copied on the other one, but not which, until they are
+  pasted. An empty file stands in for them on its clipboard, and is gone again as soon as it was pasted somewhere. If something
+  else is copied in the moment between that and the first file, nothing comes, and BloodDesk says so. If both of you copy files
+  at the same moment, those of the visitor count.
+- **Who can paste.** What you copied is sent only after you clicked or pressed a key in the picture, and after you copied it. For ten
+  seconds from then on the other computer can have it, whatever the click or the key was for, as yours cannot tell what it did
+  there. So copy files only while you visit computers that may have them, or switch off Clipboard for yourself under Options. The
+  other way, you can paste whatever is copied over there during your visit, also by the people there, and nothing that was copied
+  before it. Programs on your computer can, too. Each time, a card over there shows it.
+- **Where to paste.** Anywhere that Explorer or Finder pastes files. With another program in front, such as a mail, Ctrl+V in the
+  picture has the people over there asked where to save them, and so it does where you may not use the clipboard or the keyboard.
+  The menu of such a program only gets the empty file, and on your own computer so do the keys. With Clipboard switched off for
+  yourself under Options, only dragging works.
+- **Cancel** on either card stops it, and so does the cross in the visitor's title bar. What came until then is removed, except
+  for files that someone changed in the meantime. Only in a folder on Windows, files that Explorer has finished by then stay.
+- **Without Control** a visitor cannot put anything anywhere over there. The people at the other computer are asked instead, and
+  can decline, choose a folder or save it to Downloads. They have two minutes. The same happens where a program does
+  not let BloodDesk drag anything over it. The question says how many programs are among the files, also within folders. Whoever
+  was told no twice in a row has to wait before the people there are asked again, longer each time, up to a minute.
+- **A bad connection** does not end it. It waits as long as [the visit does](#passwords-and-permissions), and then goes on
+  where it was. What was pasted just before it was lost comes, too. Both can cancel while it waits.
+- **Changed files** end it. When someone saves a file after it was picked up and before the last of it was read, what arrives would be
+  part old and part new, so it does not go on. Drop or paste it again to send it as it is now. A file that is saved
+  after that, but before the card says that all is done, arrives as it was before.
+- **Names.** What has a name that is taken gets a number, and nothing is replaced. Only when files are dropped, not
+  pasted, into a folder on Windows, Explorer asks over there whether to replace what is there already. Characters that the other
+  system does not take in names, such as `?` and `:` on Windows, become `_`, and names that Windows keeps for itself,
+  such as `con`, get one in front. Characters that nobody sees are left out where they could make a file look like
+  another one. Of several files that go to a Mac, the card says how many are hidden there, as their names start with a dot. On Windows, folders whose paths are too long to be dragged, 260 characters or more, are asked about as without Control.
+- **Care.** What arrives is marked as coming from another computer before there is anything in it, so the system checks programs before it runs them, as it
+  does with downloads.
+- **On a Mac**, the system may ask once whether BloodDesk may use the desktop, Documents, Downloads or another disk, when the
+  first file goes there or comes from there. The file waits for the answer.
+
+Up to 10,000 files and folders go at once. Links within a folder are left out, and so are dates and notes about who may read a
+file.
+
+Whoever has this together with Control can take every file that the person who shares the computer can open. Give it to people
+you trust with that.
+
 ### Terminal
 
 "Terminal" in the title bar opens a terminal of the other computer below its picture. It is only there where that
@@ -471,8 +537,8 @@ began then, until all visitors have left once.
   [Visits with a code](#over-the-internet) can also use IPv6 and use separate UDP ports.
 - Desktop traffic and password proofs are encrypted, with the cryptography of AWS-LC and Argon2. How BloodDesk
   uses them and the way codes work **have not been independently audited**.
-- The clipboard carries text up to 4 MB and pictures up to 16 MB as PNG, but no files. When something copied is
-  both, such as cells of a table, only the text goes along. Versions up to 0.6.2 only exchange text.
+- The clipboard carries text up to 4 MB and pictures up to 16 MB as PNG, and [files](#files) of any size. When
+  something copied is both, such as cells of a table, only the text goes along. Versions up to 0.6.2 only exchange text.
 - What you decide for one visitor is a convenience, not a lock. BloodDesk knows them again by their
   settings, so after deleting those they count as new. Keep someone out with the password, and switch a monitor
   that has to stay private off for everyone new.

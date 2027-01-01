@@ -52,6 +52,10 @@ test "messages survive a round trip" {
         .Reveal { session: 7, screens: bd.config.Screens { hidden: [5] } }, .Away(AWAY_PRIVATE),
         .Terminal { number: 3, cols: 120, rows: 30, opens: true }, .TerminalBytes { number: 3, data: [27, 91, 65] }, .TerminalSeen { number: 3, bytes: 5_000_000_000 },
         .TerminalOver { number: 3, why: .Gone }, .Cards([2, 0, 0, 0, 0, 1]),
+        .TakesFiles(true), .Parcel { number: 4, items: [Item { name: "Pläne", kind: .Folder }, Item { name: "a.pdf", up: 1, size: 5_000_000_000 }], paste: 3 },
+        .ParcelDrop { number: 4, x: 9, y: 8, seq: 7 }, .ParcelAsks(4), .ParcelWants { number: 4, first: 0, count: 2 },
+        .ParcelBytes { number: 4, item: 1, data: [1, 2, 3], last: true }, .ParcelSeen { number: 4, bytes: 5_000_000_000 }, .ParcelOver { number: 4, why: .Refused }, .ParcelGone { number: 4, why: .Denied },
+        .ParcelsBack([4, 9]), .ParcelGoOn { number: 4, bytes: 5_000_000_000, part: 7, seen: 6 }, .Copied { number: 5, after: 2 }, .Paste, .PasteFiles { paste: 3, copied: 5 }, .PasteOver { paste: 3, why: .Unread },
     ]
     for m in all {
         assert decode(encode(m))? == m
@@ -59,10 +63,29 @@ test "messages survive a round trip" {
 }
 
 test "a switch for several things is on only with all of them" {
-    assert flip(ALLOW_ALL, ALLOW_CONTROL) == ALLOW_CLIPBOARD | ALLOW_AUDIO | ALLOW_TERMINAL
+    assert flip(ALLOW_ALL, ALLOW_CONTROL) == ALLOW_CLIPBOARD | ALLOW_AUDIO | ALLOW_TERMINAL | ALLOW_FILES
     assert flip(ALLOW_AUDIO, ALLOW_CONTROL) == ALLOW_CONTROL | ALLOW_AUDIO
     assert flip(ALLOW_KEYBOARD, ALLOW_CONTROL) == ALLOW_CONTROL
     assert flip(ALLOW_CONTROL, ALLOW_CLIPBOARD) == ALLOW_CONTROL | ALLOW_CLIPBOARD
+}
+
+test "nobody new may do what stays after the visit, and every right has a bit of its own" {
+    let all = [ALLOW_MOUSE, ALLOW_KEYBOARD, ALLOW_CLIPBOARD, ALLOW_AUDIO, ALLOW_TERMINAL, ALLOW_FILES]
+    let sum: u8 = 0
+    for one in all {
+        assert sum & one == 0
+        sum |= one
+    }
+    // What the host says about the mouse is no right, and lies in the same set on the other side.
+    assert sum == ALLOW_ALL && sum & MOUSE_TAKEN == 0 && ALLOW_USUAL & (ALLOW_TERMINAL | ALLOW_FILES) == 0
+}
+
+test "the longest list of files fits in a message" {
+    let name = ""
+    for _i in 0..255u64 { name.push("a") }
+    let items = [Item { name: name.clone(), up: 10_000, size: std.u64.MAX } for _i in 0..PARCEL_MAX]
+    assert encode(.Parcel { number: 1, items, paste: std.u32.MAX }).len() < MSG_MAX
+    assert encode(.ParcelBytes { number: std.u32.MAX, item: std.u32.MAX, data: Vec.filled(PARCEL_CHUNK, 0), last: true }).len() < PARCEL_CHUNK + 64
 }
 
 test "garbage is refused, not trusted" {

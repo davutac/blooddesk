@@ -18,8 +18,10 @@
 #import <signal.h>
 #import <sys/file.h>
 #import <sys/ioctl.h>
+#import <sys/mount.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
+#import <sys/xattr.h>
 
 uint32_t bd_access(void) {
     return (CGPreflightScreenCaptureAccess() ? BD_CAN_CAPTURE : 0) | (CGPreflightPostEventAccess() ? BD_CAN_CONTROL : 0);
@@ -593,6 +595,196 @@ uint32_t bd_clipboard_text(uint8_t *out, size_t room) {
         pthread_mutex_unlock(&clip_lock);
         if (text.length <= room) [text getBytes:out length:room];
         return (uint32_t)MIN(text.length, UINT32_MAX);
+    }
+}
+
+NSData *bd_file_paths(NSPasteboard *of) {
+    NSMutableData *all = [NSMutableData new];
+    for (NSURL *u in [of readObjectsForClasses:@[ NSURL.class ] options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}]) {
+        const char *path = u.path.fileSystemRepresentation;
+        if (path) [all appendBytes:path length:strlen(path) + 1];
+    }
+    return all;
+}
+
+#define STANDS_IN @"app.blooddesk.stands-in" // marks what is no file of anyone here
+
+// Only the kinds of what is there. macOS says nothing to anyone about that.
+uint32_t bd_clipboard_has_files(void) {
+    @autoreleasepool {
+        pthread_mutex_lock(&clip_lock);
+        NSArray *types = NSPasteboard.generalPasteboard.types;
+        pthread_mutex_unlock(&clip_lock);
+        // The window of this program and the one that shares this computer in the background are not the same. Without the mark,
+        // two computers that visit each other would copy the same files back and forth forever.
+        return [types containsObject:NSPasteboardTypeFileURL] && ![types containsObject:STANDS_IN];
+    }
+}
+
+uint32_t bd_clipboard_files(uint8_t *out, size_t room) {
+    @autoreleasepool {
+        pthread_mutex_lock(&clip_lock);
+        NSData *paths = bd_file_paths(NSPasteboard.generalPasteboard);
+        pthread_mutex_unlock(&clip_lock);
+        if (paths.length <= room) [paths getBytes:out length:room];
+        return (uint32_t)MIN(paths.length, UINT32_MAX);
+    }
+}
+
+// ---------------------------------------------------------------- files that were copied on the other computer
+
+// A file that stands in for them, and whoever hears of new files.
+typedef struct {
+    uint32_t side, whose, which;
+    char path[PATH_MAX];
+    FSEventStreamRef hears;
+} Stand;
+
+#define LINGER 3.0    // what was pasted just before something else was copied
+#define STANDS_MAX 16 // that many of them at once. Whoever copies that often does it to do harm
+
+// All guarded by clip_lock: the one that is on the clipboard, which one that is, and how many there are with those before it.
+static Stand *stand;
+static NSInteger stand_is;
+static int stands;
+static dispatch_queue_t landing_turn; // where it is heard
+
+// Nobody can paste it from now on. What was pasted a moment ago is still heard of.
+static void drop_stand_in(void) {
+    Stand *old = stand;
+    stand = NULL;
+    if (!old) return;
+    unlink(old->path);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(LINGER * NSEC_PER_SEC)), landing_turn, ^{
+        FSEventStreamStop(old->hears);
+        FSEventStreamInvalidate(old->hears);
+        FSEventStreamRelease(old->hears);
+        free(old);
+        pthread_mutex_lock(&clip_lock);
+        stands--;
+        pthread_mutex_unlock(&clip_lock);
+    });
+}
+
+// Nobody is to see the empty file where it was pasted, before the real ones are there. A dot in front hides it on every disk, but
+// not where Finder shows hidden files. It never shows a name that starts with "._", which some network disks refuse.
+static const char *unseen(void) {
+    CFPreferencesAppSynchronize(CFSTR("com.apple.finder"));
+    return CFPreferencesGetAppBooleanValue(CFSTR("AppleShowAllFiles"), CFSTR("com.apple.finder"), NULL) ? "._" : ".";
+}
+
+// The mark that hides it is needed for the name, too: on memory sticks, Finder refuses to paste one with "._" that has no mark.
+static int make_unseen(const char *path, int how) {
+    int f = open(path, O_CREAT | O_WRONLY | O_CLOEXEC | how, 0600);
+    const uint8_t hidden[32] = {[8] = 0x40}; // kIsInvisible of FinderInfo
+    if (f >= 0) fsetxattr(f, XATTR_FINDERINFO_NAME, hidden, sizeof hidden, 0, 0);
+    return f;
+}
+
+// Whether someone else who uses this computer put it there, as whoever knows the name could have the files come to them. Finder
+// can also do it as the administrator. Other computers have their own idea of who is who.
+static BOOL is_of_others(const char *path, const struct stat *about) {
+    struct statfs on;
+    return about->st_uid && about->st_uid != getuid() && !statfs(path, &on) && on.f_flags & MNT_LOCAL;
+}
+
+// macOS names every file on this computer that changes, whoever does that. Only the name of ours means something here, which
+// no other file has.
+static void on_changes(ConstFSEventStreamRef stream, void *its, size_t n, void *paths, const FSEventStreamEventFlags *what, const FSEventStreamEventId *ids) {
+    (void)stream, (void)ids;
+    char *const *all = paths;
+    const Stand *s = its;
+    const char *name = strrchr(s->path, '/');
+    BOOL landed = NO;
+    if (!name) return;
+    for (size_t i = 0; i < n; i++) {
+        const char *last = strrchr(all[i], '/');
+        if (!last || strcmp(last, name) || !strcmp(all[i], s->path) || !(what[i] & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed))) continue;
+        struct stat about;
+        if (lstat(all[i], &about)) continue; // it is told several times, also that it has gone
+        if (is_of_others(all[i], &about)) continue;
+        size_t len = (size_t)(last - all[i]);
+        // First this, as macOS may ask the owner whether that file can be removed.
+        bd_push(&bd_queues[s->side], (BdEvent){.kind = BD_PARCEL, .a = s->whose, .b = BD_PARCEL_LANDED, .c = s->which}, len ? all[i] : "/", len ? len : 1);
+        unlink(all[i]);
+        landed = YES;
+    }
+    pthread_mutex_lock(&clip_lock);
+    // Something else was copied. Nobody pastes this one any more.
+    if (s == stand && NSPasteboard.generalPasteboard.changeCount != stand_is) drop_stand_in();
+    // Finder can also move it there. It can be pasted again all the same.
+    int f = landed && s == stand ? make_unseen(s->path, 0) : -1;
+    if (f >= 0) close(f);
+    pthread_mutex_unlock(&clip_lock);
+}
+
+// One that hears of new files, and is not on any clipboard yet. With the lock held.
+static Stand *new_stand_in(uint32_t side, uint32_t whose, uint32_t which) {
+    Stand *s = stands < STANDS_MAX ? calloc(1, sizeof *s) : NULL;
+    if (!s) return NULL;
+    s->side = side, s->whose = whose, s->which = which;
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:@"BloodDesk"];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+    // As macOS names it when it changes.
+    char real[PATH_MAX];
+    int f = realpath(folder.fileSystemRepresentation, real) && snprintf(s->path, sizeof s->path, "%s/%sBloodDesk %08x", real, unseen(), arc4random()) < (int)sizeof s->path ? make_unseen(s->path, O_EXCL) : -1;
+    if (f >= 0) {
+        close(f);
+        FSEventStreamContext about = {.info = s};
+        s->hears = FSEventStreamCreate(NULL, on_changes, &about, (__bridge CFArrayRef)@[ @"/" ], kFSEventStreamEventIdSinceNow, 0.1, kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+        if (s->hears) {
+            FSEventStreamSetDispatchQueue(s->hears, landing_turn);
+            if (FSEventStreamStart(s->hears)) return s;
+            FSEventStreamInvalidate(s->hears);
+            FSEventStreamRelease(s->hears);
+        }
+        unlink(s->path);
+    }
+    free(s);
+    return NULL;
+}
+
+uint64_t bd_clipboard_offer(uint32_t side, uint32_t whose, uint32_t which) {
+    if (side != BD_FETCH && !bd_is_shared()) return 0;
+    @autoreleasepool {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ landing_turn = dispatch_queue_create("app.blooddesk.landings", DISPATCH_QUEUE_SERIAL); });
+        pthread_mutex_lock(&clip_lock);
+        BOOL was = stand && NSPasteboard.generalPasteboard.changeCount == stand_is;
+        drop_stand_in();
+        uint64_t now = 0;
+        if ((stand = new_stand_in(side, whose, which))) {
+            stands++;
+            NSPasteboardItem *item = [NSPasteboardItem new];
+            [item setString:[NSURL fileURLWithPath:@(stand->path)].absoluteString forType:NSPasteboardTypeFileURL];
+            [item setString:@"" forType:STANDS_IN];
+            [item setString:@"" forType:@"org.nspasteboard.TransientType"]; // for programs that keep what was copied
+            NSPasteboard *p = NSPasteboard.generalPasteboard;
+            [p prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+            BOOL ok = [p writeObjects:@[ item ]];
+            stand_is = p.changeCount;
+            if (ok) now = (uint64_t)(seen[BD_HOST] = stand_is);
+            else drop_stand_in();
+        } else if (was) [NSPasteboard.generalPasteboard clearContents]; // what is there is not what was copied last
+        pthread_mutex_unlock(&clip_lock);
+        return now;
+    }
+}
+
+void bd_clipboard_withdraw(void) {
+    @autoreleasepool {
+        pthread_mutex_lock(&clip_lock);
+        NSPasteboard *p = NSPasteboard.generalPasteboard;
+        if (stand && p.changeCount == stand_is) [p clearContents];
+        drop_stand_in();
+        pthread_mutex_unlock(&clip_lock);
+    }
+}
+
+uint32_t bd_files_in_front(void) {
+    if (!bd_be_app()) return 0; // only an app hears which one is in front
+    @autoreleasepool {
+        return [NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqualToString:@"com.apple.finder"];
     }
 }
 

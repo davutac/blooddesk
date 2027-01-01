@@ -115,6 +115,87 @@ test "every visitor has switches of their own, and a screen reader says whose" {
     assert w.a11y.speak(barn.child("Sound").child("switch")) == "Sound for Barn, switch"
 }
 
+test "all switches of a visitor fit beside the button that ends the visit" {
+    let a = with_monitors(.Connect)
+    let w = ui.Scene.open<bd.app.Msg>(2_048, a.width, a.height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    let row = me_id().child("guests").child("guest").index(7).child("do")
+    let last: f32 = 0.0
+    for name in ["Control", "Clipboard", "Sound", "File transfer", "Terminal", "Monitors"] {
+        let .Some(r) = w.rect_of(row.child("may").child(name).child("switch")) else { assert false; return }
+        assert r.x >= last && r.w == GRANT
+        last = r.x + r.w
+    }
+    let (.Some(all), .Some(end)) = (w.rect_of(row), w.rect_of(row.child("act"))) else { assert false; return }
+    assert end.x >= last + 2.0 && end.x + end.w <= all.x + all.w
+    assert press(a, row.child("may").child("File transfer").child("switch"), .None, .None) == "grant 7 ${bd.wire.ALLOW_FILES}"
+}
+
+test "files are off for someone new until the owner says otherwise" {
+    let a = bd.app.App { name: "x", page: .Settings, width: WIDTH, height: 2_000.0 }
+    let row = cards_id().child("visitors").child("new").child("three").child("File transfer")
+    assert said(a, row).starts_with("File transfer") && said(a, row).ends_with(", switch")
+    assert press(a, row, .None, .None) == "allow ${bd.wire.ALLOW_FILES}"
+}
+
+/// A visit with files on their way.
+priv fn with_files(n: u32, width: f32, move stage: bd.viewer.Stage, goes: bool) -> bd.app.App {
+    let a = with_tabs(n, width)
+    a.front = 1
+    let chip = bd.courier.Chip { number: 5, name: "holiday.mov", text: "45 % · 12 s left", short: "45 %", share: 450, goes }
+    a.tabs[0].face = bd.viewer.Face { stage: move stage, allow: bd.wire.ALLOW_ALL, files: .Some(chip) }
+    a
+}
+
+test "files on their way say how far they are, and can be stopped there, also while the connection is lost" {
+    let chip = root_id().child("band").child("files")
+    let stages: Vec<bd.viewer.Stage> = [.Live, .Reconnecting]
+    for stage in stages {
+        for (n, width, own_buttons) in [(1u32, WIDTH, false), (4, WIDTH, false), (1, MIN_W, false), (4, MIN_W, false), (8, MIN_W, false), (6, MIN_W, true), (8, MIN_W, true)] {
+            let a = with_files(n, width, stage.clone(), true)
+            a.own_buttons = own_buttons
+            let w = ui.Scene.open<bd.app.Msg>(2_048, width, HEIGHT)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+            let (.Some(all), .Some(blood)) = (w.rect_of(chip), w.rect_of(chip.child("blood"))) else { assert false; return }
+            assert blood.x == all.x && blood.h == all.h && std.f32.abs(blood.w - all.w * 0.45) < 1.0
+            assert press(a, chip.child("over").child("Cancel holiday.mov"), .None, .None) == "stop 1 5"
+            // One cannot pull the window by it.
+            let (from, to) = free_strip(a)
+            assert from <= all.x && all.x >= width - to && width - from - to >= 24.0
+        }
+    }
+    let done = with_files(1, WIDTH, .Live, false)
+    assert w_has(done, chip) && !w_has(done, chip.child("over").child("Cancel holiday.mov"))
+}
+
+test "however many tabs there are, files on their way leave all of them, and something to drag the window by" {
+    for own_buttons in [false, true] {
+        for n in 1..=8u32 {
+            for width in [MIN_W, WIDTH, 2_400.0] {
+                let a = with_files(n, width, .Live, true)
+                a.own_buttons = own_buttons
+                let (from, to) = free_strip(a)
+                assert width - from - to >= 24.0 && tab_w(a) >= TAB_MIN && files_w(a, 0) >= FILES_LEAST
+                assert width < 2_400.0 || files_w(a, 0) == FILES_W
+            }
+        }
+        // A window of its own is never too small for them.
+        let a = with_files(2, WIDTH, .Live, true)
+        a.own_buttons = own_buttons
+        a.front = 2
+        for width in [OWN_MIN_W, WIDTH] {
+            let own = bd.app.Own { size: ui.Size.new(width, OWN_MIN_H), width, height: OWN_MIN_H }
+            a.tabs[0].own = .Some(own)
+            let (from, to) = own_strip(a, 0, own)
+            assert files_w(a, 0) >= FILES_SNUG && width - from - to >= NAME_LEAST
+        }
+    }
+}
+
 test "what the person here does not want to use counts as a limit too" {
     let a = with_tabs(1, WIDTH)
     a.tabs[0].face = bd.viewer.Face { stage: .Live, allow: bd.wire.ALLOW_ALL }
@@ -461,6 +542,10 @@ priv fn press(a: bd.app.App, id: ui.Id, at: Option<(f32, f32)>, key: Option<ui.K
                 .Detach { tab } => s.push("detach $tab")
                 .Attach { tab } => s.push("attach $tab")
                 .Close { tab } => s.push("end $tab")
+                .StopFiles { tab, number } => s.push("stop $tab $number")
+                .Grant { session, bit } => s.push("grant $session $bit")
+                .ToggleAllow { bit } => s.push("allow $bit")
+                .PlaceCards { at: place } => s.push("cards $place")
                 _ => s.push("else")
             }
             c
@@ -546,6 +631,14 @@ test "what the other computer does not allow cannot be switched on" {
     assert press(a, sound_id().child("switch"), .None, .None) != "" && press(a, control.child("Clipboard"), .None, .None) != ""
     let quiet = with_options(bd.viewer.Options { may: bd.wire.ALLOW_ALL & ~bd.wire.ALLOW_AUDIO }, HEIGHT)
     assert press(quiet, sound_id().child("switch"), .None, .None) == "" && said(quiet, sound_id().child("switch")).contains("not allowed there")
+}
+
+test "the options say that files can be dragged and pasted, where the other computer allows that" {
+    let row = list_id().child("control").child("files")
+    let a = with_options(bd.viewer.Options {}, HEIGHT)
+    assert press(a, row, .None, .None) == "" && said(a, row.child("about")).contains("Drag, or copy and paste")
+    let older = with_options(bd.viewer.Options { may: bd.wire.ALLOW_USUAL }, HEIGHT)
+    assert said(older, row.child("about")).contains("Not allowed there")
 }
 
 test "the keys can only be swapped where the keyboard is used" {
@@ -1188,7 +1281,7 @@ test "copy controls stay separate at the smallest window size" {
     a.page = .Settings
     a.fingerprint = "K7QF-2MPA-9XTR"
     let card = cards_id().child("card")
-    a.height = 960.0
+    a.height = 1_100.0
     assert press(a, card.child("identity").child("Copy fingerprint"), .None, .None) == "fingerprint"
 }
 
@@ -1292,11 +1385,68 @@ test "the settings are one column in the middle, however wide the window is" {
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
         let under: f32 = 0.0
-        for name in ["sharing", "visitors", "online", "card"] {
+        for name in ["sharing", "visitors", "files", "online", "card"] {
             let .Some(card) = w.rect_of(cards_id().child(name)) else { assert false; return }
             assert card.w == LIST_W && card.x == (width - LIST_W) / 2.0
             if under > 0.0 { assert card.y - under == INSIDE }
             under = card.y + card.h
+        }
+    }
+}
+
+test "each place of the cards about files has a small screen with a card there, and the settings say which one it is" {
+    let place = cards_id().child("files").child("place")
+    for own_buttons in [false, true] {
+        for at in 0u32..6 {
+            let a = bd.app.App { name: "Study", page: .Settings, sharing: .On, width: MIN_W, height: 1_400.0, own_buttons }
+            a.choices.cards_at = at
+            let w = ui.Scene.open<bd.app.Msg>(2_048, MIN_W, 1_400.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+            let .Some(head) = w.rect_of(place.child("head")) else { assert false; return }
+            let end = head.x - NEAR
+            for i in 0u32..6 {
+                let id = place.child("places").child(PLACES[i.to_u64()])
+                let .Some(r) = w.rect_of(id) else { assert false; return }
+                // Next to each other, all in one row that is as wide as what is above it.
+                assert std.f32.abs(r.x - end - NEAR) < 0.01
+                end = r.x + r.w
+                let .Some(screen) = w.rect_of(id.child("screen")) else { assert false; return }
+                let .Some(card) = w.rect_of(id.child("screen").child("card").child("m")) else { assert false; return }
+                assert card.x > screen.x && card.y > screen.y && card.x + card.w < screen.x + screen.w && card.y + card.h < screen.y + screen.h
+                let (column, line) = ((card.x + card.w / 2.0 - screen.x) / screen.w * 3.0, (card.y + card.h / 2.0 - screen.y) / screen.h * 2.0)
+                assert column.to_u32() == i % 3 && line.to_u32() == i / 3
+                let words = w.a11y.speak(id)
+                assert words.contains(std.text.ascii_lower_str(PLACES[i.to_u64()])) && words.ends_with(", selected") == (i == at)
+                assert press(a, id, .None, .None) == "cards $i"
+            }
+            assert std.f32.abs(head.x + head.w - end) < 0.01
+        }
+    }
+}
+
+test "the mouse lights the small screen of the place that it is on, and no other" {
+    let places = cards_id().child("files").child("place").child("places")
+    let a = bd.app.App { name: "Study", page: .Settings, sharing: .On, width: MIN_W, height: 1_400.0 }
+    let w = ui.Scene.open<bd.app.Msg>(2_048, MIN_W, 1_400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+    for on in PLACES {
+        let .Some(r) = w.rect_of(places.child(on)) else { assert false; return }
+        // On its name, under the screen.
+        let said = ""
+        w.input_with(mut said, .Move { x: r.x + r.w / 2.0, y: r.y + r.h - 2.0 }, { _s, mut v => paint(a, mut v) }, { mut s, move _m, move c =>
+            s.push("said")
+            c
+        })
+        assert said == ""
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, paint)
+        assert w.hovered() == places.child(on)
+        for name in PLACES {
+            let .Some(i) = w.slab.shown.find(places.child(name).child("screen")) else { assert false; return }
+            assert (w.slab.shown.state[i] & ui.engine.HOVER != 0) == (name == on)
         }
     }
 }

@@ -1,0 +1,234 @@
+/// From one computer to another without anything between them: what `Pack` reads, `bd.unpack` writes.
+namespace bd.pack
+
+priv fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "?" } }
+
+/// Two files, and a folder with a file, a link, an empty folder and what a Mac leaves everywhere.
+priv fn prepare() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/Photos/Old")?
+    std.sys.Fs.make_dir_all("/desk")?
+    std.sys.write_text("/home/a.txt", "hello")?
+    std.sys.write_text("/home/empty", "")?
+    std.sys.write_text("/home/Photos/1.jpg", "one")?
+    std.sys.write_text("/home/Photos/.DS_Store", "x")?
+    std.sys.Fs.symlink("/home/a.txt", "/home/Photos/link")?
+}
+
+/// Sends all that was asked for, and answers how many pieces that took.
+priv fn carry(mut r: Reader, p: Pack, mut o: bd.parcel.Order, mut u: bd.unpack.Unpack) -> u64 needs { std.sys.Fs } fails { Bad, bd.unpack.Bad } {
+    let n: u64 = 0
+    while r.next(p, 1)? is .Some(m) {
+        let .ParcelBytes { item, data, last, .. } = m else { return 0 }
+        if !o.take(p.items, item.to_u64(), data.len(), last) { return 0 }
+        let _ = u.put(p.items, item.to_u64(), data, last)?
+        n += 1
+    }
+    n
+}
+
+test "what was picked up is listed with all that is in it" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let p = collect(["/home/a.txt", "/home/Photos/", "/home/empty"])?
+        let names: Vec<str> = [x.name.clone() for x in p.items]
+        let all: Vec<str> = ["a.txt", "Photos", "Old", "1.jpg", "empty"]
+        assert names == all
+        assert p.items[0].size == 5 && p.items[1].kind is .Folder && p.items[2].up == 2 && p.items[3].up == 2 && p.items[4].up == 0
+        // A link that was picked up itself is what it leads to.
+        assert collect(["/home/Photos/link"])?.items[0].size == 5
+        assert (try collect(["/home/gone"])) == .Err(Bad.Unreadable)
+        let none: Vec<str> = []
+        assert (try collect(none)) == .Err(Bad.Unreadable)
+    }
+}
+
+test "what only the Finder has a use for stays behind" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/Work")?
+        for name in ["a.txt", ".DS_Store", "Icon\r"] { std.sys.write_text("/home/Work/$name", "x")? }
+        let names: Vec<str> = [x.name.clone() for x in collect(["/home/Work"])?.items]
+        let all: Vec<str> = ["Work", "a.txt"]
+        assert names == all
+    }
+}
+
+test "more than anyone wants to wait for is not listed at all" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/many")?
+        for i in 0..bd.wire.PARCEL_MAX { std.sys.write_text("/many/$i", "")? }
+        assert (try collect(["/many"])) == .Err(Bad.TooMany)
+        let deep = "/deep"
+        for _i in 0..80u64 { deep.push("/x") }
+        std.sys.Fs.make_dir_all(deep)?
+        assert (try collect(["/deep"])) == .Err(Bad.TooMany)
+    }
+}
+
+test "names that make a list too long for a message are not sent, as they would end the visit" {
+    provide { std.sys.MemFs } {
+        // As long as a name can be, in letters that take three bytes each.
+        let long = ""
+        for _i in 0..250u64 { long.push("画") }
+        std.sys.Fs.make_dir_all("/many")?
+        for i in 0..6_000u64 { std.sys.write_text("/many/$long$i", "")? }
+        assert (try collect(["/many"])) == .Err(Bad.TooLong)
+        for i in 0..1_000u64 { std.sys.Fs.remove("/many/$long$i")? }
+        assert bd.wire.encode(.Parcel { number: 1, items: collect(["/many"])?.items, paste: std.u32.MAX }).len() <= bd.wire.MSG_MAX
+    }
+}
+
+test "everything gets there as it was, next to what is there already" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let large: Vec<u8> = Vec.filled(READ * 2 + 7, 'x')
+        std.sys.Fs.write("/home/large", large)?
+        std.sys.write_text("/desk/a.txt", "mine")?
+        std.sys.Fs.make_dir_all("/desk/Photos")?
+        let p = collect(["/home/a.txt", "/home/Photos", "/home/empty", "/home/large"])?
+        let (r, o, u) = (Reader {}, bd.parcel.Order {}, bd.unpack.Unpack.new(p.items, std.os.target() is .Windows))
+        for i in [0u64, 1, 4, 5] { u.place(i, "/desk/${u.name(i)}") }
+        assert r.want(p, 0, 6) && !r.want(p, 0, 0) && !r.want(p, 5, 2) && !r.want(p, std.u32.MAX, std.u32.MAX)
+        o.want(p.items, 0, 6)
+        assert carry(mut r, p, mut o, mut u)? == 5 + 2 * READ / bd.wire.PARCEL_CHUNK + 1
+        assert r.is_done() && o.is_filled() && r.sent == o.total && o.came == o.total
+        assert text("/desk/a.txt") == "mine" && text("/desk/a 2.txt") == "hello" && text("/desk/Photos 2/1.jpg") == "one"
+        assert std.sys.Fs.exists("/desk/Photos 2/Old")? && text("/desk/empty") == "" && std.sys.Fs.read("/desk/large")? == large
+        // What is taken back leaves no trace, and nothing else goes with it.
+        std.sys.write_text("/desk/Photos 2/mine", "new")?
+        u.undo()
+        assert text("/desk/a.txt") == "mine" && !std.sys.Fs.exists("/desk/a 2.txt")? && !std.sys.Fs.exists("/desk/large")?
+        assert text("/desk/Photos 2/mine") == "new" && !std.sys.Fs.exists("/desk/Photos 2/1.jpg")? && std.sys.Fs.exists("/desk/Photos")?
+    }
+}
+
+test "only so much is on its way at a time" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/large", Vec.filled<u8>(bd.wire.PARCEL_AHEAD + 10, 'x'))?
+        let p = collect(["/large"])?
+        let r = Reader {}
+        assert !r.may_go_on() && r.want(p, 0, 1)
+        while r.may_go_on() { assert r.next(p, 1)?.is_some() }
+        assert r.sent == bd.wire.PARCEL_AHEAD && !r.is_done()
+        // Nobody can have what was not sent.
+        r.reach(std.u64.MAX)
+        assert r.seen == r.sent && r.may_go_on()
+        r.reach(3)
+        assert r.seen == r.sent
+        assert r.next(p, 1)?.is_some() && r.is_done() && !r.may_go_on()
+    }
+}
+
+test "nobody can want more often than there is something to want" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a", "12345")?
+        std.sys.write_text("/b", "678")?
+        let p = collect(["/a", "/b"])?
+        let r = Reader {}
+        assert r.want(p, 0, 1) && r.want(p, 0, 2) && !r.want(p, 0, 1) && !r.want(p, 1, 1)
+        // Once some of it is on its way there is room again.
+        assert r.next(p, 1)?.is_some() && r.want(p, 1, 1)
+    }
+}
+
+test "a file that someone changes is not passed off as one that never was" {
+    provide { std.sys.MemFs } {
+        for now in ["1234567", "123", ""] {
+            std.sys.write_text("/a", "12345")?
+            std.sys.write_text("/b", "")?
+            let p = collect(["/a", "/b"])?
+            let r = Reader {}
+            assert r.want(p, 0, 2)
+            std.sys.write_text("/a", now)?
+            assert (try r.next(p, 9)) == .Err(Bad.Changed)
+        }
+        // One with nothing in it, too.
+        std.sys.write_text("/a", "12345")?
+        let p = collect(["/a", "/b"])?
+        let r = Reader {}
+        assert r.want(p, 0, 2) && r.next(p, 9)?.is_some()
+        std.sys.write_text("/b", "1")?
+        assert (try r.next(p, 9)) == .Err(Bad.Changed)
+        // And while it is on its way: what was read by then is from before.
+        std.sys.Fs.write("/large", Vec.filled<u8>(READ + 5, 'x'))?
+        let q = collect(["/large"])?
+        r = Reader {}
+        assert r.want(q, 0, 1)
+        for _i in 0..READ / bd.wire.PARCEL_CHUNK {
+            assert r.next(q, 9)?.is_some()
+            std.sys.Fs.write("/large", Vec.filled<u8>(READ + 6, 'y'))?
+        }
+        assert (try r.next(q, 9)) == .Err(Bad.Changed)
+    }
+}
+
+test "a file of the same length that is not the same one is noticed as well" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a", "12345")?
+        let p = collect(["/a"])?
+        // It was picked up a moment before the one that is there now was written.
+        p.times[0] = std.time.Timestamp { ns: p.times[0].ns - 1 }
+        let r = Reader {}
+        assert r.want(p, 0, 1) && (try r.next(p, 1)) == .Err(Bad.Changed)
+    }
+}
+
+test "after a pause it goes on in the middle, but only with the same file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a", "12345")?
+        std.sys.write_text("/b", "678")?
+        let p = collect(["/a", "/b"])?
+        let r = Reader {}
+        assert r.want(p, 0, 2) && r.next(p, 1)?.is_some() && r.next(p, 1)?.is_some()
+        // The other computer says these numbers, and may say anything.
+        assert !r.again(p, 9, 0, 0) && !r.again(p, 3, 4, 0) && !r.again(p, 3, 3, 4)
+        assert r.again(p, 8, 8, 0) && !r.want(p, 0, 2)
+        assert r.again(p, 3, 3, 1) && r.want(p, 0, 2) && r.sent == 3 && r.seen == 1
+        assert r.next(p, 1)? == .Some(.ParcelBytes { number: 1, item: 0, data: std.bytes.of_str("45"), last: true })
+        assert r.next(p, 1)?.is_some() && r.is_done() && r.sent == bd.parcel.size_of(p.items)
+        assert r.again(p, 3, 3, 3) && r.want(p, 0, 1)
+        std.sys.write_text("/a", "123456")?
+        assert (try r.next(p, 1)).is_err()
+    }
+}
+
+test "nothing is written where nobody said that it goes" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let p = collect(["/home/Photos", "/home/a.txt"])?
+        let u = bd.unpack.Unpack.new(p.items, std.os.target() is .Windows)
+        let data: Vec<u8> = std.bytes.of_str("one")
+        assert (try u.put(p.items, 0, [], true)).is_err() && (try u.put(p.items, 1, data, true)).is_err()
+        u.place(3, "/nowhere/a.txt")
+        assert (try u.put(p.items, 3, data, true)).is_err()
+        u.place(3, "/desk/a.txt")
+        assert u.put(p.items, 3, data, true)? == .Some("/desk/a.txt")
+    }
+}
+
+test "the disk of this computer takes every name, and has it as it is" {
+    provide { std.sys.Host } {
+        let there = std.r#test.TempDir.with_prefix("blooddesk-names")?
+        defer { std.r#test.TempDir.close_quiet(move there) }
+        let parts: Vec<str> = ["", ".", "..", "/", "\\", ":", " ", "con", "NUL", "aux.", "COM¹", "{1}", "a", "A", "ü", "É", "\0", "\n", "\u{202E}", "*", "\"", "<", "?", "|", "🎉", "x.txt", "\u{FA19}"]
+        let items: Vec<bd.wire.Item> = [bd.wire.Item { name: "all", kind: .Folder }]
+        let (root, one): (str, Vec<u8>) = (there.path(), [7])
+        for a in parts { for b in parts { if !"$a$b".is_empty() { items.push(bd.wire.Item { name: "$a$b", up: 1, size: 1 }) } } }
+        items.push(bd.wire.Item { name: "ü".repeat(400), up: 1, size: 1 })
+        let u = bd.unpack.Unpack.new(items, std.os.target() is .Windows)
+        u.place(0, std.path.join(root, "all"))
+        let wanted: Vec<str> = []
+        for i in 0..items.len() {
+            let path = u.put(items, i, one[..items[i].size], true)?
+            if i > 0 { wanted.push(u.name(i)) }
+            assert path == .Some(if i == 0 { std.path.join(root, "all") } else { std.path.join(std.path.join(root, "all"), u.name(i)) })
+        }
+        let found: Vec<str> = [x.name.clone() for x in std.sys.Fs.list(std.path.join(root, "all"))?]
+        wanted.sort()
+        found.sort()
+        assert found == wanted && found.len() == items.len() - 1
+        // Nothing else came of it, anywhere.
+        assert std.sys.Fs.list(root)?.len() == 1
+        u.undo()
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}

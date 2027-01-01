@@ -1,0 +1,297 @@
+/// Sends what someone here drops on the picture or pastes over there, or at the host what was copied there and a visitor
+/// pastes on their own computer. `bd.parcel.follow` says where each parcel is, and this does what comes of that: it lists the
+/// files, reads what the other computer asks for, and says how it goes.
+namespace bd.courier
+
+/// How long it says that all went well, or what did not.
+priv const DONE_US: u64 = 3_000_000
+priv const FAILED_US: u64 = 6_000_000
+priv const NOT_SENT: str = "Not sent"
+/// So many may be on their way at once, and so many are remembered with those that ended a moment ago. Nobody means to have more,
+/// but a computer may ask for them.
+priv const ERRANDS_MAX: u64 = 8
+priv const KEPT_MAX: u64 = 32
+
+/// What the hand here does, and what the other computer says.
+pub enum News {
+    /// Files appeared over the picture.
+    Hovers(Vec<str>)
+    /// They were let go there. `seq` is as in `bd.wire.Msg.ParcelDrop`.
+    Falls { x: u16, y: u16, seq: u32 }
+    /// They left it again.
+    Leaves
+    /// These were pasted, and the other computer wants them: see `bd.paste`. `paste` is as in `bd.wire.Msg.Parcel`. None: something
+    /// else was copied here since.
+    Pastes { paths: Vec<str>, paste: u32 }
+    /// The person here does not want this one to go on.
+    Stop(u32)
+    /// The owner of this computer does not let the other one have any more.
+    Barred
+    Asks(u32)
+    /// So much of it got there before the connection was lost, as in `bd.wire.Msg.ParcelGoOn`.
+    GoesOn { number: u32, bytes: u64, part: u64, seen: u64 }
+    Wants { number: u32, first: u32, count: u32 }
+    Seen { number: u32, bytes: u64 }
+    Ends { number: u32, why: bd.wire.ParcelEnd }
+}
+
+/// What the window says about it.
+@derive(Eq, Show)
+pub struct Chip {
+    /// Which one it is about, for `News.Stop`.
+    pub number: u32 = 0
+    /// What it is about. Empty where `text` says all there is to say.
+    pub name: str = ""
+    pub text: str
+    /// The same in a word, for where there is no room.
+    pub short: str
+    /// How much is there, of a thousand.
+    pub share: u16 = 0
+    /// It can still be stopped.
+    pub goes: bool = false
+    /// It only goes on once the connection is there again.
+    pub waits: bool = false
+}
+
+priv struct Errand {
+    number: u32
+    /// As in `bd.wire.Msg.Parcel`.
+    paste: u32
+    title: str
+    size: u64
+    pack: bd.pack.Pack
+    reader: bd.pack.Reader = bd.pack.Reader {}
+    trip: bd.parcel.Trip = .Hovering
+    /// It was let go over the picture, or pasted.
+    fell: bool = false
+    /// It could not be read because someone changed it.
+    changed: bool = false
+    /// It ended because of what the owner of this computer wants.
+    barred: bool = false
+    pace: bd.parcel.Pace = bd.parcel.Pace {}
+    since_us: u64
+}
+
+pub struct Courier {
+    errands: Vec<Errand> = []
+    last: u32 = 0
+    /// What to say about files that did not even become a parcel, and since when.
+    note: Option<(str, u64)> = .None
+    /// What to tell the other computer.
+    out: Vec<bd.wire.Msg> = []
+}
+
+/// Something is on its way, or about to be.
+pub fn Courier.is_busy(c: Courier) -> bool { c.errands.any { x => !x.trip.is_over() } }
+
+/// Takes in what happened. `takes`: the other computer takes files. Answers what to tell it.
+pub fn Courier.step(mut c: Courier, now: u64, move news: Vec<News>, takes: bool) -> Vec<bd.wire.Msg> needs { std.sys.Fs } {
+    for n in move news {
+        match move n {
+            .Hovers(paths) => if takes {
+                // Nobody has two in their hand.
+                if c.in_hand() is .Some(i) { c.on(now, i, .Withdrawn) }
+                c.pick_up(now, paths, 0)
+            }
+            .Pastes { paths, paste } => if takes { c.pick_up(now, paths, paste) } else { c.sorry(paste, .Denied) }
+            .Falls { x, y, seq } => if c.in_hand() is .Some(i) {
+                c.errands[i].fell = true
+                c.out.push(.ParcelDrop { number: c.errands[i].number, x, y, seq })
+                c.on(now, i, .Dropped)
+            }
+            .Leaves => {
+                if c.in_hand() is .Some(i) { c.on(now, i, .Withdrawn) }
+                // Whatever was wrong with those, they are gone.
+                c.note = .None
+            }
+            .Stop(number) => if c.at(number) is .Some(i) && c.errands[i].fell { c.on(now, i, .Withdrawn) }
+            .Barred => for i in 0..c.errands.len() {
+                if c.errands[i].trip.is_over() { continue }
+                c.errands[i].barred = true
+                c.on(now, i, .Barred)
+            }
+            .Asks(number) => c.hear(now, number, .Asks)
+            .GoesOn { number, bytes, part, seen } => if c.at(number) is .Some(i) && c.errands[i].fell && c.errands[i].again(bytes, part, seen) { c.on(now, i, .Resumed) }
+            .Wants { number, first, count } => if c.at(number) is .Some(i) && c.errands[i].fell && c.errands[i].asked(first, count) { c.on(now, i, .Wants) }
+            .Seen { number, bytes } => if c.at(number) is .Some(i) {
+                c.errands[i].reader.reach(bytes)
+                let seen = c.errands[i].reader.seen
+                c.errands[i].pace.look(now, seen)
+            }
+            .Ends { number, why } => c.hear(now, number, .Ended(why))
+        }
+    }
+    c.errands.retain { x => !x.trip.is_over() || x.last_words().is_some() && now < x.since_us + x.lingers_us() }
+    std.mem.take(mut c.out)
+}
+
+/// The connection is lost, and with it what was still in the hand. The rest waits for the next connection of this visit.
+pub fn Courier.pause(mut c: Courier, now: u64) {
+    for i in 0..c.errands.len() {
+        c.on(now, i, .Lost)
+        // How fast it was says nothing about the next one.
+        c.errands[i].pace = bd.parcel.Pace {}
+    }
+    c.out.clear()
+}
+
+/// There will be no other connection.
+pub fn Courier.give_up(mut c: Courier, now: u64) {
+    for i in 0..c.errands.len() { c.on(now, i, .Ended(.Lost)) }
+    c.out.clear()
+}
+
+/// There is a connection again. The other computer hears what is not over here, and says how much of that it has.
+pub fn Courier.back(mut c: Courier) {
+    c.out.clear()
+    // It never heard of any.
+    if c.last == 0 { return }
+    c.out.push(.ParcelsBack([x.number for x in c.errands if x.trip is .Paused]))
+}
+
+priv fn Courier.at(c: Courier, number: u32) -> Option<u64> { c.errands.find_index { x => x.number == number } }
+priv fn Courier.in_hand(c: Courier) -> Option<u64> { c.errands.find_index { x => x.trip is .Hovering } }
+
+priv fn Courier.hear(mut c: Courier, now: u64, number: u32, e: bd.parcel.Turn) {
+    if c.at(number) is .Some(i) { c.on(now, i, e) }
+}
+
+priv fn Errand.again(mut x: Errand, bytes: u64, part: u64, seen: u64) -> bool { x.reader.again(x.pack, bytes, part, seen) }
+priv fn Errand.asked(mut x: Errand, first: u32, count: u32) -> bool { x.reader.want(x.pack, first, count) }
+
+/// Something happened to one of them.
+priv fn Courier.on(mut c: Courier, now: u64, i: u64, e: bd.parcel.Turn) {
+    let .Some(next) = bd.parcel.follow(c.errands[i].trip, e) else { return }
+    if next != c.errands[i].trip { c.errands[i].since_us = now }
+    c.errands[i].trip = next
+    if e.is_news() && next is .Over(why) { c.out.push(.ParcelGone { number: c.errands[i].number, why }) }
+}
+
+/// Someone waits for what was pasted, and nothing comes. Whoever is asked where it should go hears of nothing.
+priv fn Courier.sorry(mut c: Courier, paste: u32, why: bd.wire.ParcelEnd) {
+    if paste != 0 && paste != bd.wire.PASTE_ASKS { c.out.push(.PasteOver { paste, why }) }
+}
+
+/// Whether this paste has its files already. If they got lost with the connection, nobody there knows of them, and they go again.
+priv fn Courier.has_sent(mut c: Courier, paste: u32) -> bool {
+    if paste == 0 || paste == bd.wire.PASTE_ASKS { return false }
+    c.errands.retain { x => x.paste != paste || !(x.trip is .Paused | .Over(.Lost)) }
+    c.errands.any { x => x.paste == paste && !x.trip.is_over() }
+}
+
+priv fn Courier.pick_up(mut c: Courier, now: u64, paths: [str], paste: u32) needs { std.sys.Fs } {
+    if c.has_sent(paste) { return }
+    if paths.is_empty() {
+        c.note = .Some(("Something else was copied since then", now))
+        c.sorry(paste, .Withdrawn)
+        return
+    }
+    let going: u64 = 0
+    for x in c.errands { if !x.trip.is_over() { going += 1 } }
+    if going >= ERRANDS_MAX || c.errands.len() >= KEPT_MAX {
+        c.note = .Some(("$ERRANDS_MAX transfers are on their way already", now))
+        c.sorry(paste, .Refused)
+        return
+    }
+    match try bd.pack.collect(paths) {
+        .Ok(pack) => {
+            c.last += 1
+            c.note = .None
+            c.out.push(.Parcel { number: c.last, items: pack.items.clone(), paste })
+            c.errands.push(Errand { number: c.last, paste, title: bd.parcel.title(pack.items), size: bd.parcel.size_of(pack.items), pack, trip: if paste != 0 { .Waiting } else { .Hovering }, fell: paste != 0, since_us: now })
+        }
+        .Err(why) => {
+            let text = match why {
+                .TooMany => "More than ${bd.wire.PARCEL_MAX} files can’t be sent at once"
+                .TooLong => "Too many files with long names"
+                _ => "These files can’t be read"
+            }
+            c.note = .Some((text, now))
+            c.sorry(paste, if why is .TooMany | .TooLong { .Refused } else { .Unread })
+        }
+    }
+}
+
+/// The next piece to send, if one is wanted and the other computer has put enough of the last ones away.
+pub fn Courier.pour(mut c: Courier, now: u64) -> Option<bd.wire.Msg> needs { std.sys.Fs } {
+    for i in 0..c.errands.len() {
+        if !(c.errands[i].trip is .Sending) || !c.errands[i].reader.may_go_on() { continue }
+        match try c.errands[i].read() {
+            .Ok(m) => {
+                if c.errands[i].reader.is_done() { c.on(now, i, .Passed) }
+                if m.is_some() { return m }
+            }
+            .Err(why) => {
+                c.errands[i].changed = why is .Changed
+                c.on(now, i, .Unread)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Errand.read(mut x: Errand) -> Option<bd.wire.Msg> needs { std.sys.Fs } fails { bd.pack.Bad } { x.reader.next(x.pack, x.number)? }
+
+/// What to show, about the last one that is still on its way, or else the last one. `chips` are about all of them.
+pub fn Courier.chip(c: Courier, now: u64) -> Option<Chip> {
+    let best: Option<u64> = .None
+    for i in 0..c.errands.len() {
+        if !c.errands[i].shows() { continue }
+        if best is .Some(b) && !c.errands[b].trip.is_over() && c.errands[i].trip.is_over() { continue }
+        best = .Some(i)
+    }
+    if c.note is .Some((text, since_us)) && best.is_none() && now < since_us + FAILED_US { return .Some(Chip { text: text.clone(), short: NOT_SENT }) }
+    c.errands[best?].chip()
+}
+
+pub fn Courier.chips(c: Courier) -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    for x in c.errands { if x.shows() && x.chip() is .Some(it) { out.push(it) } }
+    out
+}
+
+/// Whether there is anything to say about it: not while it is in their hand, and not if they know how it ended.
+priv fn Errand.shows(x: Errand) -> bool { if x.trip.is_over() { x.last_words().is_some() } else { x.fell } }
+
+priv fn Errand.chip(x: Errand) -> Option<Chip> {
+    // Of all there is, whatever was asked for by now: some take one file after the other.
+    let (seen, total) = (x.reader.seen, x.size)
+    let share = if total == 0 { 0u16 } else { bd.parcel.permille(seen, total) }
+    let (number, name) = (x.number, x.title.clone())
+    match x.trip {
+        .Asked => .Some(Chip { number, name, text: "Waiting for an answer", short: "Asked", goes: true })
+        .Sending | .Sent => {
+            let short = "${share / 10} %"
+            let text = if x.pace.left_s(total) is .Some(s) && share < 1_000 { "$short · ${bd.parcel.left_text(s)}" } else { short.clone() }
+            .Some(Chip { number, name, text, short, share, goes: true })
+        }
+        .Paused => .Some(Chip { number, name, text: if share > 0 { "${share / 10} % · Paused" } else { "Paused" }, short: "Paused", share, goes: true, waits: true })
+        .Over(why) => {
+            let (about_it, text) = x.last_words()?
+            let short = match why { .Done => "Sent", .Partly => "In part", _ => NOT_SENT }
+            .Some(Chip { number, name: if about_it { name } else { "" }, text, short, share: if why is .Done | .Partly { 1_000 } else { 0 } })
+        }
+        _ => .Some(Chip { number, name, text: "Sending", short: "Sending", goes: true })
+    }
+}
+
+priv fn Errand.lingers_us(x: Errand) -> u64 { if x.trip is .Over(.Done) { DONE_US } else { FAILED_US } }
+
+/// How it ended, unless the person here knows that, or never let go of it. And whether that needs the name with it.
+priv fn Errand.last_words(x: Errand) -> Option<(bool, str)> {
+    let .Over(why) = x.trip else { return .None }
+    if !x.fell && !(why is .Unread) { return .None }
+    match why {
+        .Done => .Some((true, "Sent"))
+        .Partly => .Some((true, "Sent in part"))
+        .Withdrawn => .None
+        .Stopped => .Some((true, "Cancelled there"))
+        .Refused => .Some((false, "Nothing takes files in that place"))
+        .Declined => .Some((true, "Declined"))
+        .Unanswered => .Some((true, "No answer"))
+        .Denied => if x.barred { .None } else { .Some((false, "You may not send files there")) }
+        .Unwritten => .Some((true, "Could not be saved there"))
+        .Unread => .Some((true, if x.changed { "Changed on the way" } else { "Could not be read here" }))
+        .Lost => .Some((true, "Connection lost"))
+    }
+}

@@ -6,12 +6,16 @@
 #include "../bd_layout.h"
 #include "../bd_sound.h"
 #include "bd_canvas.h"
+#include "bd_helper.h"
 #include "bd_win.h"
 #include <audioclient.h>
 #include <avrt.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <math.h>
+#include <shellapi.h>
+#include <shlguid.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 // One remote screen. Its session's thread opens, feeds and closes it; the main thread shows it.
@@ -1034,6 +1038,116 @@ static BOOL on_mouse(Win *o, Pane *p, UINT msg, WPARAM wp, LPARAM lp) {
     return TRUE;
 }
 
+// ---------------------------------------------------------------- files over the picture
+
+// Nobody drags two things at once, so there is one of each. All of it belongs to the main thread.
+static IDataObject *offered;       // what is over one of our windows, if it is files
+static uint32_t hovers;            // the view that knows of them, or 0
+static uint32_t hover_x, hover_y;  // where, as it knows
+static IDropTargetHelper *painter; // shows the picture that Explorer gave them, which it leaves to whoever is below
+static FORMATETC as_files = {CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+
+static char *paths_of(IDataObject *data, size_t *len) {
+    STGMEDIUM m = {0};
+    if (FAILED(IDataObject_GetData(data, &as_files, &m))) return NULL;
+    char *all = bd_file_paths(m.hGlobal, len);
+    ReleaseStgMedium(&m);
+    return all;
+}
+
+static void stop_hovering(void) {
+    if (hovers) tell(&panes[hovers], BD_DROP, BD_DROP_LEAVES, 0, 0, 0);
+    hovers = 0;
+}
+
+static void forget_files(void) {
+    stop_hovering();
+    DROP(offered);
+}
+
+// Files are at `at`, a place on the desktop. Answers whether the picture there takes them.
+static BOOL hover(const Win *o, POINTL at, DWORD can) {
+    Pane *p = o->front && !o->covered ? &panes[o->front] : NULL;
+    POINT in = {at.x, at.y};
+    uint32_t x = 0, y = 0;
+    BOOL takes = offered && can & DROPEFFECT_COPY && p && p->allowed & 64 && ScreenToClient(o->window, &in) && is_over_picture(o, in) && locate(o, p, in.x, in.y, &x, &y);
+    if (!takes || hovers != o->front) stop_hovering();
+    if (!takes) return FALSE;
+    // It is asked again and again while nothing moves.
+    if (hovers && (x != hover_x || y != hover_y)) tell(p, BD_MOVE, 0, 0, x, y);
+    if (!hovers) {
+        size_t len;
+        char *paths = paths_of(offered, &len);
+        if (!paths) return FALSE;
+        bd_push_owned(&bd_queues[side_of(p)], (BdEvent){.kind = BD_DROP, .a = BD_DROP_HOVERS, .c = x, .d = y, .len = (uint32_t)len}, (uint8_t *)paths);
+        hovers = o->front;
+    }
+    hover_x = x, hover_y = y;
+    return TRUE;
+}
+
+// One for each window, there as long as the program: whoever drags may still hold on to it when the window has gone.
+static IDropTarget takers[BD_WINDOWS];
+
+static HRESULT STDMETHODCALLTYPE taker_is(IDropTarget *t, REFIID what, void **out) {
+    BOOL is = IsEqualGUID(what, &IID_IUnknown) || IsEqualGUID(what, &IID_IDropTarget);
+    *out = is ? t : NULL;
+    return is ? S_OK : E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE taker_held(IDropTarget *t) { return (void)t, 1; }
+
+static HRESULT STDMETHODCALLTYPE files_come(IDropTarget *t, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
+    (void)keys;
+    const Win *o = &wins[t - takers];
+    POINT p = {at.x, at.y};
+    // Whoever dragged before may have died on the way.
+    forget_files();
+    if (IDataObject_QueryGetData(data, &as_files) == S_OK) {
+        offered = data;
+        IDataObject_AddRef(data);
+    }
+    *effect = hover(o, at, *effect) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    if (painter) IDropTargetHelper_DragEnter(painter, o->window, data, &p, *effect);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE files_move(IDropTarget *t, DWORD keys, POINTL at, DWORD *effect) {
+    (void)keys;
+    POINT p = {at.x, at.y};
+    *effect = hover(&wins[t - takers], at, *effect) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    if (painter) IDropTargetHelper_DragOver(painter, &p, *effect);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE files_go(IDropTarget *t) {
+    (void)t;
+    if (painter) IDropTargetHelper_DragLeave(painter);
+    forget_files();
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE files_fall(IDropTarget *t, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
+    (void)keys;
+    POINT p = {at.x, at.y};
+    *effect = hover(&wins[t - takers], at, *effect) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    if (painter) IDropTargetHelper_Drop(painter, data, &p, *effect);
+    if (hovers) tell(&panes[hovers], BD_DROP, BD_DROP_FALLS, 0, hover_x, hover_y);
+    hovers = 0;
+    forget_files();
+    return S_OK;
+}
+
+static void await_files(const Win *o) {
+    static IDropTargetVtbl how = {taker_is, taker_held, taker_held, files_come, files_move, files_go, files_fall};
+    static BOOL begun;
+    if (!begun && FAILED(OleInitialize(NULL))) return;
+    begun = TRUE;
+    if (!painter && FAILED(CoCreateInstance(&CLSID_DragDropHelper, NULL, CLSCTX_INPROC_SERVER, &IID_IDropTargetHelper, (void **)&painter))) painter = NULL;
+    IDropTarget *t = &takers[o - wins];
+    t->lpVtbl = &how;
+    RegisterDragDrop(o->window, t);
+}
+
 // ---------------------------------------------------------------- window
 
 static void measure(Win *o) {
@@ -1170,6 +1284,7 @@ void bd_window_fold(uint32_t window) { (void)window; }
 // Nobody sees or hears this one any more.
 static void put_away(uint32_t view) {
     if (!view) return;
+    if (hovers == view) stop_hovering();
     let_go(&panes[view]);
     InterlockedExchange(&panes[view].at, 0);
     hush(view);
@@ -1178,6 +1293,7 @@ static void put_away(uint32_t view) {
 // The window has closed, or never opened.
 static void forget(Win *o) {
     HWND corner = o->corner;
+    if (o->window) RevokeDragDrop(o->window);
     put_away(o->front);
     close_layer(o);
     if (corner) DestroyWindow(corner);
@@ -1324,6 +1440,7 @@ static void move_in(Win *o, HWND w) {
         if (icon) SendMessageW(w, WM_SETICON, (WPARAM)big, (LPARAM)icon);
     }
     measure(o);
+    await_files(o);
 }
 
 // Sees the toolkit's windows right before they appear, so that nobody ever sees their title bar.
@@ -1378,6 +1495,7 @@ int32_t bd_view_show(uint32_t window, uint32_t view, uint32_t under) {
     if (o->covered != (under != 0)) {
         o->covered = under != 0;
         o->over_picture = FALSE;
+        if (before && o->covered && hovers == before) stop_hovering();
         if (before && o->covered) let_go(&panes[before]);
     }
     if (before != view) {

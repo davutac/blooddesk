@@ -102,6 +102,8 @@ pub struct HostConfig {
     pub server: str = ""
     /// What that server wants to know before it does anything. Empty for the one of BloodDesk.
     pub server_key: str = ""
+    /// Where on this screen the cards about files are, as `bd.native.CARDS_*`. Also those about files from elsewhere.
+    pub cards_at: u32 = bd.native.CARDS_BOTTOM
 }
 
 @derive(std.Json, Eq, Show)
@@ -181,6 +183,7 @@ pub fn load_host(home: str) -> HostConfig needs { std.sys.Fs } {
     let c = load(home, "host.json", HostConfig {})
     c.allow = joined(c.allow)
     for r in mut c.visitors { r.allow = joined(r.allow) }
+    if c.cards_at > bd.native.CARDS_BOTTOM_RIGHT { c.cards_at = bd.native.CARDS_BOTTOM }
     c
 }
 

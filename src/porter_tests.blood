@@ -1,0 +1,1015 @@
+namespace bd.porter
+
+/// A desktop that pulls nothing, and says what it was told.
+priv struct Desktop {
+    done: Vec<str> = []
+    /// What goes into whatever took a parcel, and whether there is room for it.
+    got: Vec<u8> = []
+    full: bool = false
+    /// The last text of the card, and how full its bar is.
+    card: str = ""
+    share: u16 = 0
+}
+
+priv layer Pretend(move desktop: std.sync.Shared<std.sync.Mutex<Desktop>>): bd.native.Drags {
+    fn next(_side: u32, _ms: u32) -> Option<bd.native.Fate> { .None }
+    fn wake(_side: u32) {}
+    fn lift(parcel: u32, list: str) { note(desktop, "lift $parcel $list") }
+    fn let_go(parcel: u32, x: u16, y: u16) { note(desktop, "let go $parcel at $x, $y") }
+    fn abort(parcel: u32) { note(desktop, "abort $parcel") }
+    fn put(_parcel: u32, _item: u32, data: [u8], _last: bool) -> bool {
+        std.sync.Shared.with_mutex<Desktop, bool>(desktop, |mut d: Desktop| -> bool {
+            if !d.full { d.got.push_bytes(data) }
+            !d.full
+        })
+    }
+    fn done(parcel: u32, item: u32, ok: bool) { note(desktop, "done $parcel $item $ok") }
+    fn card(_parcel: u32, what: u32, share: u16, text: str) {
+        std.sync.Shared.with_mutex<Desktop, ()>(desktop, |mut d: Desktop| {
+            d.card = "$what $text"
+            d.share = share
+        })
+    }
+    fn downloads() -> str { "/downloads" }
+    fn mark(path: str) { note(desktop, "mark $path") }
+    fn compose(text: str) -> str { text.replace("u\u{308}", "ü") }
+    fn clipboard() -> u64 { 0 }
+    fn has_copied() -> bool { false }
+    fn copied() -> Vec<str> { [] }
+    fn offer(_side: u32, _whose: u32, _which: u32) -> u64 { 0 }
+    fn withdraw() {}
+    fn in_front() -> bool { false }
+}
+
+priv fn note(desktop: std.sync.Shared<std.sync.Mutex<Desktop>>, what: str) {
+    std.sync.Shared.with_mutex<Desktop, ()>(desktop, |mut d: Desktop| { d.done.push(what.clone()) })
+}
+
+/// It as it is now.
+priv fn seen(desktop: std.sync.Shared<std.sync.Mutex<Desktop>>) -> Desktop {
+    std.sync.Shared.with_mutex<Desktop, Desktop>(desktop, |mut d: Desktop| -> Desktop { Desktop { done: d.done.clone(), got: d.got.clone(), full: d.full, card: d.card.clone(), share: d.share } })
+}
+
+priv fn fill(desktop: std.sync.Shared<std.sync.Mutex<Desktop>>, full: bool) {
+    std.sync.Shared.with_mutex<Desktop, ()>(desktop, |mut d: Desktop| { d.full = full })
+}
+
+priv const ALL: u8 = bd.wire.ALLOW_MOUSE | bd.wire.ALLOW_FILES
+priv const MS: u64 = 1_000
+
+priv struct Play {
+    porter: Porter = Porter {}
+    now: u64 = 1_000_000
+    /// What the visitor may do. None once they are gone.
+    gets: Option<u8> = .Some(ALL)
+    /// Their connection. None while it is lost.
+    session: Option<u32> = .Some(7)
+}
+
+priv fn Play.go(mut p: Play, ms: u64, fate: Option<bd.native.Fate>, move news: Vec<(u32, u32, News)>) -> Vec<bd.wire.Msg> needs { bd.native.Drags, std.sys.Fs } {
+    p.now += ms * MS
+    let ways: Vec<Way> = []
+    if p.gets is .Some(gets) { ways.push(Way { visit: 3, session: p.session, gets }) }
+    let slips: Vec<Slip> = []
+    for (session, number, n) in move news { slips.push(Slip { visit: 3, session, number, news: move n }) }
+    p.porter.step(p.now, fate, move slips, ways).map { x => x.1.clone() }
+}
+
+/// The visitor says something about parcel 1.
+priv fn Play.say(mut p: Play, move n: News) -> Vec<bd.wire.Msg> needs { bd.native.Drags, std.sys.Fs } { p.go(1, .None, [(p.session ?? 7, 1, move n)]) }
+priv fn Play.fate(mut p: Play, what: u32, item: u32 = 0, path: str = "") -> Vec<bd.wire.Msg> needs { bd.native.Drags, std.sys.Fs } {
+    p.go(1, .Some(bd.native.Fate { parcel: 1, what, item, path: path.clone() }), [])
+}
+/// What stands in for the files of the visitor was pasted into a folder. They are those of their fifth copy.
+priv fn Play.lands(mut p: Play, folder: str) -> Vec<bd.wire.Msg> needs { bd.native.Drags, std.sys.Fs } {
+    p.go(1, .Some(bd.native.Fate { parcel: 3, what: bd.native.PARCEL_LANDED, item: 5, path: folder.clone() }), [])
+}
+priv fn Play.wait(mut p: Play, ms: u64) -> Vec<bd.wire.Msg> needs { bd.native.Drags, std.sys.Fs } { p.go(ms, .None, []) }
+
+/// They are asked for the files of that.
+priv fn asked(paste: u32) -> bd.wire.Msg { .PasteFiles { paste, copied: 5 } }
+
+priv fn things() -> Vec<bd.wire.Item> {
+    [bd.wire.Item { name: "a.txt", size: 5 }, bd.wire.Item { name: "Photos", kind: .Folder }, bd.wire.Item { name: "1.jpg", up: 2, size: 3 }]
+}
+priv fn offer() -> News { .Offer { items: things(), name: "Ann", paste: 0 } }
+priv fn drop() -> News { .Drop(.Some((5, 6))) }
+priv fn bytes(item: u32, text: str, last: bool = true) -> News { .Bytes { item, data: std.bytes.of_str(text), last } }
+priv fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "?" } }
+
+/// What the card says, and everything else that the desktop was told.
+priv fn card(d: std.sync.Shared<std.sync.Mutex<Desktop>>) -> str { seen(d).card }
+priv fn told(d: std.sync.Shared<std.sync.Mutex<Desktop>>) -> Vec<str> { seen(d).done }
+
+/// Whether these are the ones, in that order. A list of its own knows what it is a list of.
+priv fn are<T: Eq>(all: Vec<T>, these: Vec<T>) -> bool { all == these }
+
+/// With the people here asked, as the visitor has no mouse, and all of it wanted in that folder.
+priv fn Play.accepted(mut p: Play) needs { bd.native.Drags, std.sys.Fs } {
+    p.gets = .Some(bd.wire.ALLOW_FILES)
+    let _ = p.say(offer())
+    let _ = p.say(drop())
+    let _ = p.fate(bd.native.PARCEL_ACCEPTED, 0, "/downloads")
+}
+
+test "files are written where each of them is taken to, and the system hears of each" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        assert p.say(offer()).is_empty()
+        assert told(d)[0].starts_with("lift 1 F 5 a.txt\nD 0 Photos\n")
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.say(drop())
+        assert told(d)[1] == "let go 1 at 5, 6"
+        assert are(p.fate(bd.native.PARCEL_TAKEN, 0, "/desk/a.txt"), [.ParcelWants { number: 1, first: 0, count: 1 }])
+        assert are(p.fate(bd.native.PARCEL_TAKEN, 1, "/desk/Photos"), [.ParcelWants { number: 1, first: 1, count: 2 }])
+        // One that is in a folder, and one that is not there at all.
+        assert p.fate(bd.native.PARCEL_TAKEN, 2, "/desk/x").is_empty() && p.fate(bd.native.PARCEL_TAKEN, 9, "/desk/y").is_empty()
+        let _ = p.say(bytes(0, "hello"))
+        let _ = p.say(bytes(1, ""))
+        assert are(p.say(bytes(2, "one")), [.ParcelSeen { number: 1, bytes: 8 }, .ParcelOver { number: 1, why: .Done }])
+        // On a Mac a program is a folder, so only there a folder gets the mark, too.
+        let all: Vec<str> = ["done 1 2 false", "done 1 9 false", "mark /desk/a.txt", "done 1 0 true", "mark /desk/Photos", "mark /desk/Photos/1.jpg", "done 1 1 true", "abort 1"]
+        assert are(told(d)[2..].to_vec(), [x.clone() for x in all if !p.porter.windows || x != "mark /desk/Photos"])
+        assert text("/desk/a.txt") == "hello" && text("/desk/Photos/1.jpg") == "one"
+        assert card(d) == "3 2 items\nReceived from Ann"
+        let _ = p.wait(4_000)
+        assert card(d) == "0 " && p.porter.parcels.is_empty()
+    }
+}
+
+test "names are what this computer takes, also those from another system" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        // As a Mac has them.
+        let items: Vec<bd.wire.Item> = [bd.wire.Item { name: "Gru\u{308}ße?", kind: .Folder }, bd.wire.Item { name: "aux.txt", up: 1, size: 5 }, bd.wire.Item { name: "Grüße?", kind: .Folder }]
+        for windows in [false, true] {
+            let p = Play { porter: Porter { windows } }
+            let _ = p.say(.Offer { items: items.clone(), name: "Ann", paste: 0 })
+        }
+        assert are(told(d), ["lift 1 D 0 Grüße?\nF 5 Grüße?/aux.txt\nD 0 Grüße? 2\n", "lift 1 D 0 Grüße_\nF 5 Grüße_/_aux.txt\nD 0 Grüße_ 2\n"])
+        // Those would become others.
+        assert whole("\u{FA19}u\u{308}\u{FA19}") == "\u{FA19}ü\u{FA19}" && whole("") == ""
+    }
+}
+
+test "what is too deep for Windows to pull is asked about, and can be saved all the same" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let long = "x".repeat(200)
+        let p = Play { porter: Porter { windows: true } }
+        let _ = p.say(.Offer { items: [bd.wire.Item { name: long.clone(), kind: .Folder }, bd.wire.Item { name: long.clone(), up: 1, size: 5 }], name: "Ann", paste: 0 })
+        let _ = p.wait(1_000)
+        assert told(d).is_empty()
+        assert are(p.say(drop()), [.ParcelAsks(1)])
+        assert are(p.fate(bd.native.PARCEL_ACCEPTED, 0, "/downloads"), [.ParcelWants { number: 1, first: 0, count: 2 }])
+        let _ = p.say(bytes(0, ""))
+        assert p.say(bytes(1, "hello")).contains(.ParcelOver { number: 1, why: .Done })
+        assert text("/downloads/$long/$long") == "hello"
+    }
+}
+
+test "files land where they were let go, also when the system was slower than the visitor" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.say(drop())
+        assert told(d).len() == 1
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        assert told(d)[1] == "let go 1 at 5, 6"
+        let _ = p.fate(bd.native.PARCEL_SPURNED)
+        // Someone here took the mouse, and nobody took note of that yet.
+        let _ = p.go(1, .None, [(7, 2, offer())])
+        let _ = p.go(1, .Some(bd.native.Fate { parcel: 2, what: bd.native.PARCEL_LIFTED }), [])
+        assert are(p.go(1, .None, [(7, 2, .Drop(.None))]), [.ParcelAsks(2)]) && told(d)[told(d).len() - 1] == "abort 2"
+    }
+}
+
+test "what takes them one after the other has time for the next one, however long the last one took" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.say(drop())
+        let _ = p.fate(bd.native.PARCEL_TAKEN, 0, "/desk/a.txt")
+        let _ = p.say(bytes(0, "hel", false))
+        let _ = p.wait(60_000)
+        assert are(p.say(bytes(0, "lo")), [.ParcelSeen { number: 1, bytes: 5 }])
+        assert p.wait(2_000).is_empty()
+        assert are(p.fate(bd.native.PARCEL_TAKEN, 1, "/desk/Photos"), [.ParcelWants { number: 1, first: 1, count: 2 }])
+        let _ = p.say(bytes(1, ""))
+        assert p.say(bytes(2, "one")).contains(.ParcelOver { number: 1, why: .Done })
+        assert text("/desk/a.txt") == "hello" && text("/desk/Photos/1.jpg") == "one"
+    }
+}
+
+test "one that is taken while the connection is lost comes with the others, and only once" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.say(drop())
+        let _ = p.fate(bd.native.PARCEL_TAKEN, 0, "/desk/a.txt")
+        let _ = p.say(bytes(0, "hel", false))
+        p.session = .None
+        let _ = p.wait(1)
+        assert card(d).starts_with("5 ") && p.fate(bd.native.PARCEL_TAKEN, 1, "/desk/Photos").is_empty()
+        p.session = .Some(8)
+        assert are(p.say(.Back([1])), [
+            .ParcelGoOn { number: 1, bytes: 3, part: 3, seen: 3 }, .ParcelWants { number: 1, first: 0, count: 1 }, .ParcelWants { number: 1, first: 1, count: 2 },
+        ])
+        let said = p.go(1, .None, [(8, 1, bytes(0, "lo")), (8, 1, bytes(1, "")), (8, 1, bytes(2, "one"))])
+        assert said.contains(.ParcelOver { number: 1, why: .Done }) && text("/desk/a.txt") == "hello" && text("/desk/Photos/1.jpg") == "one"
+        assert told(d).contains("done 1 0 true") && told(d).contains("done 1 1 true")
+    }
+}
+
+test "whoever took them may still find that it cannot keep them" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.say(drop())
+        let _ = p.fate(bd.native.PARCEL_TAKEN)
+        let _ = p.go(1, .None, [(7, 1, bytes(0, "hello")), (7, 1, bytes(1, "")), (7, 1, bytes(2, "one"))])
+        // All of it is here, which is not the same as there.
+        assert p.wait(60_000).is_empty() && card(d) == "2 2 items\nFrom Ann · Finishing\nCancel"
+        assert are(p.fate(bd.native.PARCEL_SPURNED), [.ParcelOver { number: 1, why: .Unwritten }]) && card(d) == "4 2 items\nIt could not be saved there"
+    }
+}
+
+test "whatever takes only some of them gets those, and nobody is told that it was all" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.say(drop())
+        let _ = p.fate(bd.native.PARCEL_TAKEN, 0, "/desk/a.txt")
+        assert are(p.say(bytes(0, "hello")), [.ParcelSeen { number: 1, bytes: 5 }])
+        assert are(p.wait(4_000), [.ParcelOver { number: 1, why: .Partly }])
+        assert text("/desk/a.txt") == "hello" && card(d) == "3 2 items\nReceived in part from Ann"
+    }
+}
+
+test "without the mouse the people here decide, and choose the folder" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play { gets: .Some(bd.wire.ALLOW_FILES) }
+        let _ = p.say(offer())
+        assert are(p.say(drop()), [.ParcelAsks(1)])
+        assert told(d).is_empty() && card(d) == "1 2 items\nAnn wants to send you this · 8 bytes\nDecline\nChoose Folder…\nSave to Downloads"
+        assert are(p.fate(bd.native.PARCEL_ACCEPTED, 0, "/downloads"), [.ParcelWants { number: 1, first: 0, count: 3 }])
+        let _ = p.say(bytes(0, "hello"))
+        let _ = p.wait(200)
+        assert seen(d).share == 625 && card(d) == "2 2 items\nFrom Ann · 5 of 8 bytes\nCancel"
+        let _ = p.say(bytes(1, ""))
+        assert p.say(bytes(2, "one")).contains(.ParcelOver { number: 1, why: .Done })
+        assert text("/downloads/Photos/1.jpg") == "one" && card(d) == "3 2 items\nSaved to downloads"
+    }
+}
+
+test "pasted files are written to the folder where that happened, next to what is there" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.write_text("/desk/a.txt", "old")?
+        let p = Play {}
+        assert are(p.lands("/desk"), [asked(2)]) && card(d) == ""
+        assert are(p.say(.Offer { items: things(), name: "Ann", paste: 2 }), [.ParcelWants { number: 1, first: 0, count: 3 }])
+        // Whatever comes of the mouse now is nothing to them.
+        p.gets = .Some(bd.wire.ALLOW_FILES)
+        let _ = p.say(bytes(0, "hello"))
+        let _ = p.say(bytes(1, ""))
+        assert p.say(bytes(2, "one")).contains(.ParcelOver { number: 1, why: .Done })
+        assert text("/desk/a.txt") == "old" && text("/desk/a 2.txt") == "hello" && text("/desk/Photos/1.jpg") == "one"
+        assert told(d).all({ x => !x.starts_with("lift") }) && card(d) == "3 2 items\nSaved to desk"
+    }
+}
+
+test "of several pastes each goes to its own folder, once, and not much later" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        for f in ["/one", "/two", "/three"] { std.sys.Fs.make_dir_all(f)? }
+        let p = Play {}
+        assert are(p.lands("/one"), [asked(2)]) && are(p.lands("/two"), [asked(3)]) && are(p.lands("/three"), [asked(4)])
+        // The visitor did not mean the first one, and says nothing to it.
+        assert are(p.go(1, .None, [(7, 1, .Offer { items: things(), name: "Ann", paste: 3 })]), [.ParcelWants { number: 1, first: 0, count: 3 }])
+        let _ = p.go(1, .None, [(7, 1, bytes(0, "hello"))])
+        assert text("/two/a.txt") == "hello" && text("/one/a.txt") == "?"
+        // The same number again, one that nobody was told, and one from long ago: the people here are asked.
+        assert are(p.go(1, .None, [(7, 2, .Offer { items: things(), name: "Ann", paste: 3 })]), [.ParcelAsks(2)])
+        assert are(p.go(1, .None, [(7, 3, .Offer { items: things(), name: "Ann", paste: 9 })]), [.ParcelAsks(3)])
+        let _ = p.wait(LANDED_US / MS + 1_000)
+        assert are(p.go(1, .None, [(7, 4, .Offer { items: things(), name: "Ann", paste: 4 })]), [.ParcelAsks(4)])
+        // Nobody is told of it who may not send files, and nobody else either.
+        p.gets = .Some(bd.wire.ALLOW_MOUSE)
+        assert !p.lands("/one").any({ m => m is .PasteFiles { .. } })
+    }
+}
+
+/// Someone here visits the computer "Attic", copied something there, and pasted it here into `/desk`.
+priv fn fetches() -> Play { Play { porter: Porter.fetching() } }
+priv fn theirs(paste: u32) -> News { .Offer { items: things(), name: "Attic", paste } }
+
+test "files that were copied on a visited computer go where they are pasted here" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = fetches()
+        assert are(p.lands("/desk"), [asked(2)])
+        assert are(p.say(theirs(2)), [.ParcelWants { number: 1, first: 0, count: 3 }])
+        let _ = p.say(bytes(0, "hello"))
+        let _ = p.wait(200)
+        assert card(d).contains("From Attic · 5 of 8 bytes")
+        let _ = p.say(bytes(1, ""))
+        assert p.say(bytes(2, "one")).contains(.ParcelOver { number: 1, why: .Done })
+        assert text("/desk/a.txt") == "hello" && text("/desk/Photos/1.jpg") == "one" && card(d) == "3 2 items\nSaved to desk"
+    }
+}
+
+test "a visited computer puts nothing here that nobody pasted, and nobody is asked about it" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = fetches()
+        let _ = p.lands("/desk")
+        // Over the picture, asking the people here, for a paste that never was, and twice for the same one.
+        for (number, paste) in [(1u32, 0u32), (2, bd.wire.PASTE_ASKS), (3, 9)] {
+            assert are(p.go(1, .None, [(7, number, theirs(paste))]), [.ParcelOver { number, why: .Refused }])
+        }
+        assert are(p.go(1, .None, [(7, 4, theirs(2))]), [.ParcelWants { number: 4, first: 0, count: 3 }])
+        assert are(p.go(1, .None, [(7, 5, theirs(2))]), [.ParcelOver { number: 5, why: .Refused }])
+        assert told(d).all({ x => !x.starts_with("lift") })
+        // The card of the one that was pasted is the only one that there ever was.
+        let _ = p.wait(200)
+        assert card(d).contains("From Attic")
+    }
+}
+
+test "whoever pasted files that do not come hears why, until they have read it" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = fetches()
+        let paste: u32 = 1
+        for (why, line) in [
+            (bd.wire.ParcelEnd.Refused, "That is more than can be sent at once"), (.Unread, "It could not be read on Attic"),
+            (.Denied, "You may not take files from Attic"), (.Withdrawn, "Something else was copied on Attic since then"),
+        ] {
+            paste += 1
+            assert are(p.lands("/desk"), [asked(paste)])
+            assert p.go(1, .None, [(7, paste, .Nothing { why, name: "Attic" })]).is_empty()
+            assert card(d) == "${bd.native.CARD_FAILED} Nothing was pasted\n$line"
+            // After that nothing comes for it any more.
+            assert are(p.go(1, .None, [(7, 1, theirs(paste))]), [.ParcelOver { number: 1, why: .Refused }])
+            let _ = p.wait(FAILED_US / MS + 1)
+            assert card(d) == "0 "
+        }
+        // They can also put it away. What nobody pasted is not worth a word.
+        let _ = p.lands("/desk")
+        let _ = p.go(1, .None, [(7, paste + 1, .Nothing { why: .Unread, name: "Attic" })])
+        let id = p.porter.notes[0].id
+        assert card(d) != "0 " && id & bd.native.FETCHED != 0
+        let _ = p.go(1, .Some(bd.native.Fate { parcel: id, what: bd.native.PARCEL_CANCELLED }), [])
+        assert card(d) == "0 " && p.porter.notes.is_empty()
+        let _ = p.go(1, .None, [(7, 77, .Nothing { why: .Unread, name: "Attic" })])
+        assert card(d) == "0 "
+        // Nor is it left when the program ends.
+        let _ = p.lands("/desk")
+        let _ = p.go(1, .None, [(7, paste + 2, .Nothing { why: .Unread, name: "Attic" })])
+        assert card(d) != "0 "
+        p.porter.close()
+        assert card(d) == "0 "
+    }
+}
+
+test "at the host only the visitor hears that nothing comes of what they pasted" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        let p = Play {}
+        let _ = p.lands("/desk")
+        assert p.go(1, .None, [(7, 2, .Nothing { why: .Unread, name: "Ann" })]).is_empty() && card(d) == ""
+    }
+}
+
+test "what is on its way from a visited computer ends with a word about it, and leaves nothing half done" {
+    for (news, line, gone) in [
+        (Option.Some(bd.wire.ParcelEnd.Withdrawn), "Cancelled on Attic", false), (.Some(.Unread), "It could not be read on Attic", false),
+        (.Some(.Denied), "You may not take files from Attic any more", false), (.None, "The visit to Attic ended", true),
+    ] {
+        let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+        defer std.sync.Shared.release_mutex<Desktop>(move d)
+        let handle = d.share()
+        provide { Pretend(move handle), std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/desk")?
+            let p = fetches()
+            let _ = p.lands("/desk")
+            let _ = p.say(theirs(2))
+            let _ = p.say(bytes(0, "hello"))
+            assert text("/desk/a.txt") == "hello"
+            if news is .Some(why) {
+                // They know already.
+                assert p.say(.Over(why)).is_empty()
+            }
+            if gone {
+                p.gets = .None
+                let _ = p.wait(1)
+            }
+            assert text("/desk/a.txt") == "?" && card(d) == "${bd.native.CARD_FAILED} 2 items\n$line"
+        }
+    }
+}
+
+test "where nobody knows of a folder the people here are asked about pasted files" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        assert are(p.say(.Offer { items: things(), name: "Ann", paste: bd.wire.PASTE_ASKS }), [.ParcelAsks(1)])
+        assert card(d).starts_with("1 2 items\nAnn wants to send you this")
+        assert p.fate(bd.native.PARCEL_ACCEPTED, 0, "/downloads").len() == 1
+        let _ = p.say(bytes(0, "hello"))
+        assert text("/downloads/a.txt") == "hello"
+    }
+}
+
+test "they can also say no, or nothing" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play { gets: .Some(bd.wire.ALLOW_FILES) }
+        let _ = p.say(offer())
+        let _ = p.say(drop())
+        assert are(p.fate(bd.native.PARCEL_DECLINED), [.ParcelOver { number: 1, why: .Declined }]) && card(d) == "0 "
+        let _ = p.go(1, .None, [(7, 2, offer())])
+        let _ = p.go(1, .None, [(7, 2, drop())])
+        assert p.wait(60_000).is_empty() && are(p.wait(61_000), [.ParcelOver { number: 2, why: .Unanswered }]) && card(d) == "0 "
+    }
+}
+
+test "whoever is told no again and again does not get to ask all the time" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play { gets: .Some(bd.wire.ALLOW_FILES) }
+        // Once more at once is fine. After that it takes longer each time, but never longer than a minute.
+        let n: u32 = 0
+        for wait in [0u64, 0, 5_000, 10_000, 20_000, 40_000, 60_000, 60_000] {
+            if wait > 0 {
+                let _ = p.wait(wait - 100)
+                n += 1
+                assert p.asks(n) == .ParcelOver { number: n, why: .Declined } && card(d) == ""
+                let _ = p.wait(100)
+            }
+            n += 1
+            assert p.asks(n) == .ParcelAsks(n) && card(d).starts_with("1 2 items")
+            let _ = p.go(0, .Some(bd.native.Fate { parcel: n, what: bd.native.PARCEL_DECLINED, item: 0, path: "" }), [])
+            reset(d)
+        }
+        // Someone took one after all.
+        let _ = p.wait(60_000)
+        n += 1
+        assert p.asks(n) == .ParcelAsks(n)
+        let _ = p.go(0, .Some(bd.native.Fate { parcel: n, what: bd.native.PARCEL_ACCEPTED, item: 0, path: "/downloads" }), [])
+        n += 1
+        assert p.asks(n) == .ParcelAsks(n)
+    }
+}
+
+/// The visitor offers a new one and lets go of it. Answers what they hear last.
+priv fn Play.asks(mut p: Play, n: u32) -> bd.wire.Msg needs { bd.native.Drags, std.sys.Fs } {
+    let _ = p.go(0, .None, [(7, n, offer())])
+    let all = p.go(0, .None, [(7, n, drop())])
+    if all.is_empty() { .ParcelsBack([]) } else { all[all.len() - 1].clone() }
+}
+/// Nobody has seen a card yet.
+priv fn reset(desktop: std.sync.Shared<std.sync.Mutex<Desktop>>) {
+    std.sync.Shared.with_mutex<Desktop, ()>(desktop, |mut d: Desktop| { d.card = "" })
+}
+
+test "one that waits for an answer stays when the visitor is back, whatever was said no to" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        let p = Play { gets: .Some(bd.wire.ALLOW_FILES) }
+        for n in 1..=3u32 { let _ = p.asks(n) }
+        for n in 1..=2u32 { let _ = p.go(1, .Some(bd.native.Fate { parcel: n, what: bd.native.PARCEL_DECLINED, item: 0, path: "" }), []) }
+        p.session = .None
+        let _ = p.wait(1)
+        p.session = .Some(8)
+        assert are(p.go(1, .None, [(8, 0, .Back([3]))]), [.ParcelAsks(3)])
+    }
+}
+
+test "what a visitor takes back does not pile up, however fast" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        let p = Porter {}
+        let way = Way { visit: 3, session: .Some(7), gets: bd.wire.ALLOW_FILES }
+        for n in 1..=20u32 {
+            p.on_slip(1, way, Slip { visit: 3, session: 7, number: n, news: offer() })
+            p.on_slip(1, way, Slip { visit: 3, session: 7, number: n, news: .Over(.Withdrawn) })
+            assert p.parcels.len() == 1
+        }
+    }
+}
+
+test "the people here hear of programs before they say yes, and of what hides" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play { porter: Porter { windows: false }, gets: .Some(bd.wire.ALLOW_FILES) }
+        let items: Vec<bd.wire.Item> = [bd.wire.Item { name: "1.jpg", size: 3 }, bd.wire.Item { name: "Setup.command", kind: .Program, size: 4 }, bd.wire.Item { name: ".zshenv", size: 1 }]
+        let _ = p.say(.Offer { items, name: "Ann", paste: 0 })
+        let _ = p.say(drop())
+        assert card(d).starts_with("1 3 files · 1 hidden · 1 program\nAnn wants to send you this · 8 bytes\n")
+        let _ = p.fate(bd.native.PARCEL_ACCEPTED, 0, "/downloads")
+        let _ = p.wait(200)
+        assert card(d).starts_with("${bd.native.CARD_ARRIVES} 3 files · 1 hidden\nFrom Ann")
+    }
+}
+
+test "each file says where it is from before there is anything in it" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hel", false))
+        assert are(told(d), ["mark /downloads/a.txt"])
+        // Once is enough.
+        let _ = p.say(bytes(0, "lo"))
+        assert are(told(d), ["mark /downloads/a.txt"]) && text("/downloads/a.txt") == "hello"
+    }
+}
+
+test "someone here can stop it, and then nothing of it is left" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hello"))
+        assert text("/downloads/a.txt") == "hello"
+        assert are(p.fate(bd.native.PARCEL_CANCELLED), [.ParcelOver { number: 1, why: .Stopped }])
+        assert text("/downloads/a.txt") == "?" && card(d) == "0 "
+        // What was on its way.
+        assert p.say(bytes(1, "")).is_empty()
+    }
+}
+
+test "a visitor who is gone leaves nothing half done" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hel", false))
+        p.gets = .None
+        let _ = p.wait(1)
+        assert !std.sys.Fs.exists("/downloads/a.txt")? && card(d) == "4 2 items\nThe connection to Ann was lost"
+    }
+}
+
+test "a visitor who only lost the connection goes on where they were, and nothing comes twice" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hel", false))
+        p.session = .None
+        let _ = p.wait(1)
+        assert card(d) == "5 2 items\nWaiting for Ann to come back · 3 of 8 bytes\nCancel" && seen(d).share == 375
+        // For as long as the host says that they may come back.
+        assert p.wait(300_000).is_empty() && text("/downloads/a.txt") != "?"
+        // Something from the last connection was still waiting somewhere.
+        p.session = .Some(8)
+        assert p.go(1, .None, [(7, 1, bytes(0, "lo")), (8, 1, bytes(0, "lo"))]).is_empty() && card(d).starts_with("5 ")
+        assert are(p.say(.Back([1])), [
+            .ParcelGoOn { number: 1, bytes: 3, part: 3, seen: 3 }, .ParcelWants { number: 1, first: 0, count: 3 },
+        ])
+        assert card(d).starts_with("2 ")
+        let _ = p.go(1, .None, [(8, 1, bytes(0, "lo")), (8, 1, bytes(1, "")), (8, 1, bytes(2, "one"))])
+        assert text("/downloads/a.txt") == "hello" && text("/downloads/Photos/1.jpg") == "one" && card(d) == "3 2 items\nSaved to downloads"
+    }
+}
+
+test "a new connection counts also when nobody noticed that the last one was lost" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.say(drop())
+        let _ = p.fate(bd.native.PARCEL_TAKEN)
+        // Nothing takes what came, so it waits here, and is not asked for again.
+        fill(d, true)
+        let _ = p.say(bytes(0, "hello"))
+        p.session = .Some(8)
+        assert are(p.say(.Back([1])), [
+            .ParcelGoOn { number: 1, bytes: 5, part: 0, seen: 0 }, .ParcelWants { number: 1, first: 1, count: 2 },
+        ])
+        // Lost again, and what is here goes on to where it belongs.
+        p.session = .None
+        fill(d, false)
+        assert p.wait(1).is_empty() && std.text.from_utf8_lossy(seen(d).got) == "hello"
+        p.session = .Some(9)
+        assert are(p.say(.Back([1])), [
+            .ParcelGoOn { number: 1, bytes: 5, part: 0, seen: 5 }, .ParcelWants { number: 1, first: 1, count: 2 },
+        ])
+    }
+}
+
+test "whoever comes back hears what happened in the meantime" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play { gets: .Some(bd.wire.ALLOW_FILES) }
+        let _ = p.say(offer())
+        let _ = p.say(drop())
+        p.session = .None
+        let _ = p.wait(1)
+        assert card(d).starts_with("1 ")
+        p.session = .Some(8)
+        assert are(p.say(.Back([1])), [.ParcelAsks(1)])
+        // Someone here says yes while nobody is there to send it.
+        p.session = .None
+        assert p.fate(bd.native.PARCEL_ACCEPTED, 0, "/downloads").is_empty() && card(d).starts_with("5 ")
+        p.session = .Some(9)
+        assert are(p.say(.Back([1])), [.ParcelGoOn { number: 1, bytes: 0, part: 0, seen: 0 }, .ParcelWants { number: 1, first: 0, count: 3 }])
+        // Or does not want to wait any longer.
+        p.session = .None
+        let _ = p.wait(1)
+        assert p.fate(bd.native.PARCEL_CANCELLED).is_empty() && p.porter.parcels.is_empty()
+        p.session = .Some(10)
+        // Of the second one nobody here ever heard.
+        assert are(p.say(.Back([1, 2])), [.ParcelOver { number: 1, why: .Stopped }, .ParcelOver { number: 2, why: .Lost }])
+    }
+}
+
+test "what a visitor gave up while they were away does not wait for them" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hel", false))
+        p.session = .Some(8)
+        assert p.say(.Back([])).is_empty()
+        assert text("/downloads/a.txt") == "?" && card(d) == "4 2 items\nAnn cancelled the transfer"
+        // What was in the hand is not there any more either.
+        p.gets = .Some(ALL)
+        let _ = p.go(1, .None, [(8, 2, offer())])
+        p.session = .None
+        let _ = p.wait(1)
+        assert told(d)[told(d).len() - 1] == "abort 2"
+    }
+}
+
+test "nothing more comes from someone who may not send anything any more" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hel", false))
+        p.gets = .Some(0)
+        let _ = p.wait(1)
+        assert !std.sys.Fs.exists("/downloads/a.txt")? && card(d) == "4 2 items\nAnn may not send files any more"
+    }
+}
+
+test "nobody can send more than they said" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hel", false))
+        let _ = p.say(bytes(0, "lo and more"))
+        assert !std.sys.Fs.exists("/downloads/a.txt")? && card(d) == "4 2 items\nIt could not be saved there"
+    }
+}
+
+test "a visitor can change their mind" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hel", false))
+        let _ = p.say(.Over(.Withdrawn))
+        assert !std.sys.Fs.exists("/downloads/a.txt")? && card(d) == "4 2 items\nAnn cancelled the transfer"
+    }
+}
+
+test "the system gets all of them at once where it wants that, as fast as it takes them" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.say(drop())
+        assert are(p.fate(bd.native.PARCEL_TAKEN), [.ParcelWants { number: 1, first: 0, count: 3 }]) && p.fate(bd.native.PARCEL_TAKEN).is_empty()
+        fill(d, true)
+        let _ = p.say(bytes(0, "hello"))
+        assert p.wait(500).is_empty() && p.porter.pause() == FULL_MS
+        fill(d, false)
+        assert are(p.wait(5), [.ParcelSeen { number: 1, bytes: 5 }])
+        let _ = p.say(bytes(1, ""))
+        let _ = p.say(bytes(2, "one"))
+        // Whoever takes them may still be busy, for as long as they want.
+        let _ = p.wait(200)
+        assert p.wait(60_000).is_empty()
+        assert are(p.fate(bd.native.PARCEL_FETCHED), [.ParcelOver { number: 1, why: .Done }])
+        assert std.text.from_utf8_lossy(seen(d).got) == "helloone"
+    }
+}
+
+test "the visitor hears when what is there already was kept" {
+    // How many files were left out, of the two that have something in them.
+    for (left, why, says) in [(0u32, bd.wire.ParcelEnd.Done, "3 2 items\nReceived from Ann"), (1, .Partly, "3 2 items\nReceived in part from Ann"), (2, .Declined, "0 ")] {
+        let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+        defer std.sync.Shared.release_mutex<Desktop>(move d)
+        let handle = d.share()
+        provide { Pretend(move handle), std.sys.MemFs } {
+            let p = Play {}
+            let _ = p.say(offer())
+            let _ = p.fate(bd.native.PARCEL_LIFTED)
+            let _ = p.say(drop())
+            let _ = p.fate(bd.native.PARCEL_TAKEN)
+            let _ = p.say(bytes(0, "hello"))
+            let _ = p.wait(500)
+            assert are(p.fate(bd.native.PARCEL_FETCHED, left), [.ParcelOver { number: 1, why }])
+            assert card(d) == says
+        }
+    }
+}
+
+test "while someone here uses the mouse, the files wait in the visitor's hand" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        p.gets = .Some(bd.wire.ALLOW_FILES)
+        let _ = p.wait(1)
+        let _ = p.wait(1)
+        p.gets = .Some(ALL)
+        let _ = p.wait(1)
+        let _ = p.wait(1)
+        assert told(d).len() == 3 && told(d)[1] == "abort 1" && told(d)[2].starts_with("lift 1")
+        // A system that cannot do it is not asked over and over.
+        let _ = p.fate(bd.native.PARCEL_STUCK)
+        let _ = p.wait(1)
+        assert told(d).len() == 4 && are(p.say(drop()), [.ParcelAsks(1)])
+    }
+}
+
+test "nobody has more in their hand than one, or more on the way than makes sense" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play { gets: .Some(bd.wire.ALLOW_FILES) }
+        let refused: u64 = 0
+        for n in 1..=PARCELS_MAX + 1 {
+            refused += p.go(1, .None, [(7, n.to_u32(), offer())]).len()
+            let _ = p.go(1, .None, [(7, n.to_u32(), drop())])
+        }
+        assert refused == 1 && p.porter.parcels.len() == PARCELS_MAX
+        p.porter = Porter {}
+        let _ = p.go(1, .None, [(7, 1, offer())])
+        let _ = p.go(1, .None, [(7, 2, offer())])
+        assert p.porter.parcels.len() == 1 && p.porter.parcels[0].number == 2
+    }
+}
+
+test "nothing is left when sharing ends" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hello"))
+        p.porter.close()
+        assert text("/downloads/a.txt") == "?" && card(d) == "0 "
+    }
+}
+
+priv fn slip(move news: News) -> Slip { Slip { visit: 3, session: 7, number: 1, news } }
+
+test "news wake the porter once, and nobody can fill the memory with them" {
+    let d = Dock {}
+    assert d.leave(slip(offer())) && !d.leave(slip(drop()))
+    assert d.take().len() == 2 && d.take().is_empty()
+    let n: u64 = 0
+    while n < 100 {
+        let data: Vec<u8> = Vec.filled(1_048_576, 0)
+        let _ = d.leave(slip(.Bytes { item: 0, data, last: false }))
+        n += 1
+    }
+    assert d.take().len() <= 64
+    assert d.leave(slip(.Over(.Withdrawn)))
+}
+
+test "what was pasted just before the connection was lost is asked for again, for as long as they may come back" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = fetches()
+        assert are(p.lands("/desk"), [asked(2)]) && p.wait(1_000).is_empty()
+        p.session = .None
+        // Nobody can answer for all of that time.
+        for _i in 0..4 { assert p.wait(LANDED_US / MS / 2).is_empty() }
+        // It is noticed a moment later that something was pasted. That is asked for as soon as someone is there.
+        assert p.lands("/desk").is_empty() && card(d) == ""
+        p.session = .Some(8)
+        assert are(p.wait(1), [asked(2), asked(3)]) && p.wait(1_000).is_empty()
+        // The same again, without anyone noticing that it was lost.
+        p.session = .Some(9)
+        assert are(p.wait(1), [asked(2), asked(3)])
+        assert are(p.go(1, .None, [(9, 1, theirs(2))]), [.ParcelWants { number: 1, first: 0, count: 3 }])
+        // One of them has its files, and the other one is still waited for.
+        p.session = .Some(10)
+        assert are(p.go(1, .None, [(10, 0, .Back([1]))]), [asked(3), .ParcelGoOn { number: 1, bytes: 0, part: 0, seen: 0 }, .ParcelWants { number: 1, first: 0, count: 3 }])
+    }
+}
+
+test "whoever pasted something hears that no answer came, or that the visit is over" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        let p = fetches()
+        let _ = p.lands("/desk")
+        let _ = p.wait(LANDED_US / MS + 1)
+        assert card(d) == "${bd.native.CARD_FAILED} Nothing was pasted\nThe other computer did not answer" && p.porter.landings.is_empty()
+        let _ = p.wait(FAILED_US / MS + 1)
+        let _ = p.lands("/desk")
+        p.gets = .None
+        let _ = p.wait(1)
+        assert card(d) == "${bd.native.CARD_FAILED} Nothing was pasted\nThe visit ended before that" && p.porter.landings.is_empty()
+        // At the host the visitor pasted it.
+        let host = Play {}
+        let _ = host.wait(FAILED_US / MS + 1)
+        let _ = host.lands("/desk")
+        host.gets = .None
+        let _ = p.wait(FAILED_US / MS + 1)
+        let _ = host.wait(1)
+        assert card(d) == "0 " && host.porter.landings.is_empty()
+    }
+}
+
+test "pasted files leave alone what the visitor has in their hand" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.Fs.make_dir_all("/one")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.lands("/one")
+        assert are(p.go(1, .None, [(7, 2, .Offer { items: things(), name: "Ann", paste: 2 })]), [.ParcelWants { number: 2, first: 0, count: 3 }])
+        let _ = p.say(drop())
+        assert told(d)[1] == "let go 1 at 5, 6"
+        assert are(p.fate(bd.native.PARCEL_TAKEN, 0, "/desk/a.txt"), [.ParcelWants { number: 1, first: 0, count: 1 }])
+    }
+}
+
+test "of files that are taken one after the other the card says how much of all of them is there" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        let p = Play {}
+        let _ = p.say(offer())
+        let _ = p.fate(bd.native.PARCEL_LIFTED)
+        let _ = p.say(drop())
+        let _ = p.fate(bd.native.PARCEL_TAKEN, 0, "/desk/a.txt")
+        let _ = p.say(bytes(0, "hello"))
+        let _ = p.wait(200)
+        assert seen(d).share == 625 && card(d) == "2 2 items\nFrom Ann · 5 of 8 bytes\nCancel"
+        let _ = p.fate(bd.native.PARCEL_TAKEN, 1, "/desk/Photos")
+        let _ = p.wait(200)
+        assert seen(d).share == 625 && card(d) == "2 2 items\nFrom Ann · 5 of 8 bytes\nCancel"
+    }
+}
+
+test "a file that someone changed here stays when the rest is taken back" {
+    let d = std.sync.Shared.new_mutex<Desktop>(Desktop {})
+    defer std.sync.Shared.release_mutex<Desktop>(move d)
+    let handle = d.share()
+    provide { Pretend(move handle), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let p = Play {}
+        p.accepted()
+        let _ = p.say(bytes(0, "hello"))
+        let _ = p.say(bytes(1, ""))
+        std.sys.write_text("/downloads/a.txt", "hello, and my notes")?
+        let _ = p.fate(bd.native.PARCEL_CANCELLED)
+        assert text("/downloads/a.txt") == "hello, and my notes" && !std.sys.Fs.exists("/downloads/Photos")?
+    }
+}

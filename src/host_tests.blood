@@ -3,7 +3,7 @@ namespace bd.host
 test "whoever sits at the computer has the mouse first" {
     let held = granted(bd.wire.ALLOW_ALL, 0)
     assert held & bd.wire.ALLOW_MOUSE == 0
-    assert held == bd.wire.ALLOW_KEYBOARD | bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_AUDIO | bd.wire.ALLOW_TERMINAL | bd.wire.MOUSE_TAKEN
+    assert held == bd.wire.ALLOW_KEYBOARD | bd.wire.ALLOW_CLIPBOARD | bd.wire.ALLOW_AUDIO | bd.wire.ALLOW_TERMINAL | bd.wire.ALLOW_FILES | bd.wire.MOUSE_TAKEN
     assert granted(bd.wire.ALLOW_ALL, HAND_MS - 1) == held
     assert granted(bd.wire.ALLOW_ALL, HAND_MS) == bd.wire.ALLOW_ALL
     assert granted(bd.wire.ALLOW_ALL, std.u32.MAX) == bd.wire.ALLOW_ALL
@@ -176,7 +176,7 @@ const HERE: Options = Options { port: 0, ip: std.sys.Ipv4Addr.LOCALHOST, synthet
 
 @tag("video")
 test "what one visitor may do is nothing to the others" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let (home, ann) = (bd.crypt.random32()?, bd.crypt.Identity.from_seed(bd.crypt.random32()?))
         let known = std.enc.hex_str(ann.known_to(bd.crypt.Identity.from_seed(home).public))
         let config = bd.config.HostConfig { seed: std.enc.hex_str(home), allow: bd.wire.ALLOW_KEYBOARD }
@@ -232,7 +232,7 @@ test "what one visitor may do is nothing to the others" {
 
 @tag("video")
 test "only who sees the picture has a say in its codec" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let (new, old) = (bd.wire.CODEC_HEVC | bd.wire.CODECS_H264, bd.wire.CODECS_H264)
         let both = bd.native.Native.encoders() & bd.native.Native.decoders()
         // Nothing to choose from here.
@@ -288,7 +288,7 @@ test "only who sees the picture has a say in its codec" {
 
 @tag("video")
 test "what a visitor does not want stays off, also the next time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let home = std.test.TempDir.with_prefix("blooddesk")?
         defer home.close_quiet()
         let me = bd.crypt.Identity.from_seed(bd.crypt.random32()?)
@@ -395,7 +395,7 @@ priv fn come_late(desk: Desk, port: u16, password: str, meanwhile: () -> bool, i
 }
 
 test "a password is good for nothing once there is a new one, also for someone who has said hello" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
         defer desk.close()
         scope {
@@ -468,7 +468,7 @@ test "only those on the tailnet whom the owner means get in without a password" 
     let state = std.sync.Shared.new_mutex<bd.tailnet.Pretense>(bd.tailnet.Pretense { said: bd.tailnet.status("Running", there) })
     defer std.sync.Shared.release_mutex<bd.tailnet.Pretense>(move state)
     let (tunnel, joined, program) = (state.share(), state.share(), state.share())
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.tailnet.Joined(move joined), bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         provide { bd.tailnet.Tunnel(move tunnel), bd.tailnet.Program(move program) } {
             let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
             defer desk.close()
@@ -566,7 +566,7 @@ test "while the computer names no monitor, nobody gets more than they had" {
 
 @tag("video")
 test "nobody is in before it is known who they are, and then they see what the owner last wrote down for them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let dir = std.r#test.TempDir.with_prefix("blooddesk")?
         defer dir.close_quiet()
         let home = dir.path()
@@ -658,7 +658,7 @@ test "whoever comes to a monitor that is not for them hears nothing of how thing
     let private = bd.wire.AWAY_PRIVATE
     // What Ann may see, what Bob may, and what he hears of it while a program in front keeps input out.
     let cases: [([u32], [u32], [u8]); 3] = [([101], [102], [private]), ([101], [101], [2]), ([101, 102], [102], [private, 2])]
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         for (hers, his, reasons) in cases {
             let seed = bd.crypt.random32()?
             let me = bd.crypt.Identity.from_seed(seed)
@@ -714,7 +714,7 @@ test "whoever comes to a monitor that is not for them hears nothing of how thing
 }
 
 test "whoever goes on with a visit by code has to prove that it was theirs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalRoutes, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.code.Nowhere } {
         let desk = Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?) }, "Attic")
         defer desk.close()
         let me = bd.crypt.Identity.from_seed([7; 32])

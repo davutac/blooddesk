@@ -1,0 +1,185 @@
+/// Hands files that were copied here to visitors who paste them on their own computer. Each of them has a `bd.courier.Courier`,
+/// which lists the files, reads them and says how it goes. This shows the people here that something leaves, and lets them
+/// stop it.
+///
+/// All of it is in the hands of one task, `bd.host.hand_over`. What visitors say about these files gets there by way of `Tray`,
+/// and what they may do counts here, whatever anyone else thinks.
+namespace bd.clerk
+
+/// What it takes to be told of files here and to get them. Going on with some that are on their way takes only the first.
+pub const GETS: u8 = bd.wire.ALLOW_FILES | bd.wire.ALLOW_CLIPBOARD
+
+/// Between changes of a card.
+priv const CARD_US: u64 = 100_000
+/// So much may wait in `Tray`. Nobody who follows the rules gets there.
+priv const TRAY_MAX: u64 = 4_096
+
+/// Whose it is, what to call them, on which of their connections they said it, and what about their files.
+pub struct Slip {
+    pub visit: u32
+    pub session: u32
+    pub name: str
+    pub news: bd.courier.News
+}
+
+/// Where the others leave that.
+pub struct Tray {
+    slips: Vec<Slip> = []
+    /// Cards that someone here clicked.
+    clicks: Vec<u32> = []
+}
+
+pub fn Tray.leave(mut t: Tray, move s: Slip) { if t.slips.len() < TRAY_MAX { t.slips.push(move s) } }
+pub fn Tray.click(mut t: Tray, card: u32) { t.clicks.push(card) }
+
+/// What the people here see of it.
+@derive(Eq)
+priv struct Card {
+    what: u32
+    share: u16
+    text: str
+}
+
+/// One that goes to a visitor.
+priv struct Bill {
+    /// Which one that is of theirs, and the number of its card. No other card ever had that.
+    parcel: u32
+    id: u32
+    card: Option<Card> = .None
+    card_us: u64 = 0
+    /// Someone here has seen enough of it.
+    waved: bool = false
+}
+
+/// A visitor who got some.
+priv struct Counter {
+    visit: u32
+    name: str
+    /// Their connection. None while it is lost, or once they are gone.
+    session: Option<u32>
+    courier: bd.courier.Courier = bd.courier.Courier {}
+    /// What it has yet to hear.
+    news: Vec<bd.courier.News> = []
+    bills: Vec<Bill> = []
+}
+
+pub struct Clerk {
+    counters: Vec<Counter> = []
+    last: u32 = bd.native.LEAVING
+}
+
+/// Goes on with everything after what was left in the tray. Answers what to tell visitors, by their sessions. `ways` are as they
+/// were after that.
+pub fn Clerk.step(mut c: Clerk, now: u64, move tray: Tray, ways: [bd.porter.Way]) -> Vec<(u32, bd.wire.Msg)> needs { bd.native.Drags, std.sys.Fs } {
+    for i in 0..c.counters.len() { c.counters[i].follow(now, bd.porter.way_of(ways, c.counters[i].visit)) }
+    let Tray { slips, clicks } = move tray
+    for id in clicks { for i in 0..c.counters.len() { c.counters[i].click(id) } }
+    for s in move slips {
+        // What someone said on a connection that is lost by now is not what they say on the next one.
+        if !(bd.porter.way_of(ways, s.visit) is .Some(w)) || w.session != .Some(s.session) { continue }
+        let Slip { visit, session, name, news } = move s
+        let at = c.counters.find_index { x => x.visit == visit }
+        if at.is_none() {
+            // Whoever got nothing yet has nothing to say about it.
+            if !(news is .Pastes { .. }) { continue }
+            c.counters.push(Counter { visit, name, session: .Some(session) })
+        }
+        c.counters[at ?? c.counters.len() - 1].news.push(move news)
+    }
+    let out: Vec<(u32, bd.wire.Msg)> = []
+    for i in 0..c.counters.len() {
+        let gets = if bd.porter.way_of(ways, c.counters[i].visit) is .Some(w) { w.gets } else { 0 }
+        let said = c.counters[i].turn(now, gets)
+        if c.counters[i].session is .Some(session) { for m in move said { out.push((session, move m)) } }
+        c.last = c.counters[i].show(now, c.last)
+    }
+    // Those who are still here may get more, and then the numbers go on.
+    c.counters.retain { x => bd.porter.way_of(ways, x.visit).is_some() || !x.bills.is_empty() }
+    out
+}
+
+/// The sessions of those who get something right now.
+pub fn Clerk.sessions(c: Clerk) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in c.counters { if x.session is .Some(session) && x.courier.is_busy() { out.push(session) } }
+    out
+}
+
+/// The next piece for one of those, if there is one and it may go out by now.
+pub fn Clerk.pour(mut c: Clerk, now: u64, session: u32) -> Option<bd.wire.Msg> needs { std.sys.Fs } {
+    let i = c.counters.find_index({ x => x.session == .Some(session) })?
+    c.counters[i].courier.pour(now)
+}
+
+/// Leaves no card behind.
+pub fn Clerk.close(mut c: Clerk) needs { bd.native.Drags } {
+    for x in c.counters { for b in x.bills { b.put_away() } }
+    c.counters.clear()
+}
+
+/// Takes note of another connection, or of none.
+priv fn Counter.follow(mut x: Counter, now: u64, w: Option<bd.porter.Way>) {
+    let session: Option<u32> = if w is .Some(way) { way.session } else { .None }
+    if session != x.session {
+        x.news.clear()
+        x.courier.pause(now)
+        x.session = session
+        if session.is_some() { x.courier.back() }
+    }
+    if w.is_none() { x.courier.give_up(now) }
+}
+
+priv fn Counter.turn(mut x: Counter, now: u64, gets: u8) -> Vec<bd.wire.Msg> needs { std.sys.Fs } {
+    let news = std.mem.take(mut x.news)
+    if gets & bd.wire.ALLOW_FILES == 0 { news.push(.Barred) }
+    x.courier.step(now, move news, gets & GETS == GETS)
+}
+
+/// Someone here clicked the card with this number: on the cross while something is on its way, and else because they have seen
+/// enough of it. Whatever else goes to that visitor is not meant.
+priv fn Counter.click(mut x: Counter, id: u32) {
+    let .Some(i) = x.bills.find_index({ b => b.id == id }) else { return }
+    x.bills[i].waved = true
+    x.news.push(.Stop(x.bills[i].parcel))
+}
+
+/// Shows the people here how it goes, as far as that is new to them. Cards have numbers after `last`. Answers the last one of them.
+priv fn Counter.show(mut x: Counter, now: u64, last: u32) -> u32 needs { bd.native.Drags } {
+    // What cannot be sent at all only the visitor has to know. They hear of it.
+    let chips = x.courier.chips()
+    for b in x.bills { if !chips.any({ it => it.number == b.parcel }) { b.put_away() } }
+    x.bills.retain { b => chips.any({ it => it.number == b.parcel }) }
+    let number = last
+    for it in chips {
+        let at = x.bills.find_index { b => b.parcel == it.number }
+        if at.is_none() {
+            number += 1
+            x.bills.push(Bill { parcel: it.number, id: number })
+        }
+        let next = card_of(it, x.name)
+        x.bills[at ?? x.bills.len() - 1].show(now, !it.goes, move next)
+    }
+    number
+}
+
+priv fn Bill.put_away(b: Bill) needs { bd.native.Drags } { if b.card.is_some() { bd.native.Drags.card(b.id, bd.native.CARD_GONE, 0, "") } }
+
+/// `over`: nothing can be stopped any more, so whoever waved it away does not get to see it again.
+priv fn Bill.show(mut b: Bill, now: u64, over: bool, move next: Card) needs { bd.native.Drags } {
+    if over && b.waved {
+        b.put_away()
+        b.card = .None
+        return
+    }
+    if b.card is .Some(old) && (old == next || old.what == next.what && now < b.card_us + CARD_US) { return }
+    bd.native.Drags.card(b.id, next.what, next.share, next.text)
+    b.card = .Some(move next)
+    b.card_us = now
+}
+
+priv fn card_of(it: bd.courier.Chip, name: str) -> Card {
+    let line = "To $name · ${it.text}"
+    if it.waits { return Card { what: bd.native.CARD_PAUSED, share: it.share, text: "${it.name}\n$line\nCancel" } }
+    if it.goes { return Card { what: bd.native.CARD_ARRIVES, share: it.share, text: "${it.name}\n$line\nCancel" } }
+    Card { what: if it.share == 0 { bd.native.CARD_FAILED } else { bd.native.CARD_DONE }, share: 1_000, text: "${it.name}\n$line" }
+}

@@ -68,6 +68,10 @@ const GREEN: u32 = 0x81C672
 const BLOOD: u32 = 0xC4121F
 const BLOOD_LIT: u32 = 0xD91C29
 const BLOOD_DEEP: u32 = 0x9C0D18
+/// What files fill up with, from the start to where they are, and small text on that. As in `native/bd_card.h`.
+const FILLED: u32 = 0x5E0B16
+const FILLING: u32 = 0xB01220
+const ON_BLOOD: u32 = 0xF0D9DC
 /// For what is small: a dot, the cursor in a field, the time in a tab. The same as `BD_TRAY_RED`.
 const FRESH: u32 = 0xE5232B
 /// Something did not work, or needs a look.
@@ -107,6 +111,8 @@ const UPDATE_W: f32 = 84.0 + NEAR
 const ATTACH_W: f32 = 100.0
 /// What the name of a computer needs next to the limits.
 const NAME_W: f32 = 100.0
+/// What is left of it at least while files are on their way.
+const NAME_LEAST: f32 = 20.0
 /// The panel under that button, and what is in it.
 const PANEL_W: f32 = 344.0
 const PANEL_PAD: f32 = 8.0
@@ -114,6 +120,10 @@ const PANEL_ROW: f32 = 38.0
 /// Between the panel and the band, and at least that much under it.
 const PANEL_AIR: f32 = 6.0
 const LIMITS_W: f32 = 100.0
+/// How it goes with files that are on their way, the same where there is only room for a word, and where there is none.
+const FILES_W: f32 = 260.0
+const FILES_SNUG: f32 = 100.0
+const FILES_LEAST: f32 = TAB_H + TAB_GAP
 const VIEW_ONLY: str = "View only"
 const BUTTON_W: f32 = 46.0
 /// Left free so that there is always something to drag the window by.
@@ -308,7 +318,7 @@ pub fn prompt_id(a: bd.app.App, win: bd.app.Win = .Main) -> ui.Id {
 const ICON: f32 = 16.0
 
 @derive(Copy)
-priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person, Prompt, Apart, Fill }
+priv enum Icon { Home, Screen, Plus, Cross, Copy, Check, Renew, Pencil, Pointer, Keys, Type, Block, Power, Clip, Sound, Sliders, Dock, Bolt, Bar, Shrink, Back, On, Down, Lock, Shield, Warning, Network, Globe, Arrow, Background, Info, Eye, Person, Prompt, Files, Apart, Fill }
 
 /// Lines on a grid of 16, all as thin as the type beside them.
 priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
@@ -467,6 +477,16 @@ priv fn icon(key: str, which: Icon, color: u32, mut v: ui.View<bd.app.Msg>) {
                 corner(12.5, 8.8, 1.8, 0, s, mut c)
                 path([(12.5, 10.6), (10.9, 10.6)], s, mut c)
             }
+            // Into a tray.
+            .Files => {
+                path([(8.0, 2.2), (8.0, 9.4)], s, mut c)
+                path([(5.0, 6.6), (8.0, 9.6), (11.0, 6.6)], s, mut c)
+                path([(2.2, 9.8), (2.2, 11.6)], s, mut c)
+                corner(4.2, 11.6, 2.0, 1, s, mut c)
+                path([(4.2, 13.6), (11.8, 13.6)], s, mut c)
+                corner(11.8, 11.6, 2.0, 0, s, mut c)
+                path([(13.8, 11.6), (13.8, 9.8)], s, mut c)
+            }
             // The corners of a screen.
             .Fill => {
                 path([(2.0, 5.5), (2.0, 2.0), (5.5, 2.0)], s, mut c)
@@ -580,8 +600,67 @@ priv fn right_w(a: bd.app.App) -> f32 {
     let edge = buttons_w(a, a.full)
     // At home the settings are here.
     let .Some(i) = a.front_tab() else { return edge + OPTIONS_W + (if offers(a) is .Button { UPDATE_W } else { 0.0 }) }
-    if !(a.tabs[i].face.stage is .Live) { return edge + 12.0 }
-    edge + ACTIONS_W + OPTIONS_W + terminal_w(a, i) + limits_w(shown_limits(a, i))
+    if !(a.tabs[i].face.stage is .Live) { return edge + 12.0 + files_w(a, i) }
+    edge + ACTIONS_W + OPTIONS_W - BAND_BUTTON_W + options_w(a, i) + terminal_w(a, i) + files_w(a, i) + limits_w(shown_limits(a, i))
+}
+
+/// Whether there is something to say about files of tab `i`.
+priv fn has_files(a: bd.app.App, i: u64) -> bool { a.tabs[i].face.files.is_some() && a.tabs[i].face.stage.has_picture() }
+
+/// How wide that is. The tabs make some room for it, as one wants to be able to stop them, but none disappears.
+priv fn files_w(a: bd.app.App, i: u64) -> f32 {
+    if !has_files(a, i) { return 0.0 }
+    let (wide, snug) = files_room(a, i)
+    if wide >= FILES_W { FILES_W } else if snug >= FILES_SNUG { FILES_SNUG } else { FILES_LEAST }
+}
+
+/// The button for the options of tab `i`. It goes without its word where files could not be stopped otherwise.
+priv fn options_w(a: bd.app.App, i: u64) -> f32 { if has_files(a, i) && files_room(a, i).1 < FILES_LEAST { TAB_H } else { BAND_BUTTON_W } }
+
+/// The room for files without taking any from something else, and where everything makes as much of it as it can.
+priv fn files_room(a: bd.app.App, i: u64) -> (f32, f32) {
+    let t: view bd.app.Tab = a.tabs[i]
+    let menus = ACTIONS_W + OPTIONS_W
+    let terminal = if t.face.allow & bd.wire.ALLOW_TERMINAL == 0 { 0.0 } else { ACTIONS_W }
+    if t.own is .Some(own) {
+        let room = own.width - band_left(a) - buttons_w(a, own.full) - ATTACH_W - menus - terminal
+        (room - NAME_W, room - NAME_LEAST)
+    } else {
+        let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - buttons_w(a, a.full) - menus
+        let n = a.docked().len().to_f32()
+        (room - terminal - n * (TAB_SNUG + TAB_GAP), room - n * (TAB_MIN + TAB_GAP))
+    }
+}
+
+/// Files that are on their way to the other computer. The whole of it fills up, as the card over there does.
+priv fn draw_files(a: bd.app.App, i: u64, mut v: ui.View<bd.app.Msg>) {
+    let (t, w): (view bd.app.Tab, f32) = (a.tabs[i], files_w(a, i) - TAB_GAP)
+    let .Some(c) = t.face.files else { return }
+    if w <= 0.0 { return }
+    let (snug, least) = (w < FILES_W - TAB_GAP, w <= TAB_H)
+    let full = v.spring("full${t.id}", c.share.to_f32() / 1_000.0, even(0.3))
+    let style = v.style(ui.Style { bg: .Some(rgb(PICKED)), radius: 8.0, clip_children: true, fade_enter: true, fade_exit: true, transition: quick() })
+    v.stack("files", ui.Box { style, w: pt(w), h: pt(TAB_H) }) { mut v =>
+        if full > 0.0 {
+            let blood = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgb(FILLED), to: rgb(FILLING) }) })
+            v.rect("blood", ui.Box { style: blood, w: pt(w * std.num.min(full, 1.0)), h: .Fill })
+        }
+        let stop = bd.app.Msg.StopFiles { tab: t.id, number: c.number }
+        if least {
+            v.col("over", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                if c.goes { icon_button("Cancel ${c.name}", .Cross, 24.0, TEXT, FRAME, stop, mut v); return }
+                icon("end", if c.share > 0 { .Check } else { .Warning }, TEXT, mut v)
+                v.describe_image("${c.name} ${c.text}")
+            }
+            return
+        }
+        v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: NEAR, pad: inset(12.0, 0.0, if c.goes { 4.0 } else { 12.0 }, 0.0) }) { mut v =>
+            let named = !snug && !c.name.is_empty()
+            if named { v.text_box("name", c.name, .Fill, .Hug, label(13.0, TEXT, mut v)) }
+            v.text_box("text", if snug { c.short } else { c.text }, if named { .Hug } else { .Fill }, .Hug, label(12.0, if c.share > 0 { ON_BLOOD } else { SOFT }, mut v))
+            if c.goes { icon_button("Cancel ${c.name}", .Cross, 24.0, TEXT, FRAME, stop, mut v) }
+        }
+    }
 }
 
 /// How the band at home says that there is a newer version.
@@ -613,7 +692,7 @@ priv fn draw_offer(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
 priv fn shown_limits(a: bd.app.App, i: u64) -> str {
     let text = limits(a.tabs[i])
     if text == VIEW_ONLY { return "" }
-    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - terminal_w(a, i) - limits_w(text) - buttons_w(a, a.full)
+    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - terminal_w(a, i) - files_w(a, i) - limits_w(text) - buttons_w(a, a.full)
     // The tabs do not shrink for something that is over in a moment.
     let least = if is_taken(a.tabs[i]) { TAB_MAX } else { TAB_SNUG }
     if room < a.docked().len().to_f32() * (least + TAB_GAP) { "" } else { text }
@@ -624,7 +703,7 @@ priv fn shown_limits(a: bd.app.App, i: u64) -> str {
 priv fn terminal_w(a: bd.app.App, i: u64) -> f32 {
     if a.tabs[i].face.allow & bd.wire.ALLOW_TERMINAL == 0 && a.shelf_of(a.tabs[i].id).is_none() { return 0.0 }
     if a.tabs[i].own.is_some() { return ACTIONS_W }
-    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - ACTIONS_W - buttons_w(a, a.full)
+    let room = a.width - band_left(a) - HOME_W - plus_w(a) - GRIP_MIN - ACTIONS_W - OPTIONS_W - ACTIONS_W - files_w(a, i) - buttons_w(a, a.full)
     if room < a.docked().len().to_f32() * (TAB_MIN + TAB_GAP) { 0.0 } else { ACTIONS_W }
 }
 
@@ -648,13 +727,13 @@ pub fn tab_steps(a: bd.app.App) -> (f32, f32) { (band_left(a) + HOME_W, tab_w(a)
 pub fn own_strip(a: bd.app.App, i: u64, own: bd.app.Own) -> (f32, f32) {
     let edge = buttons_w(a, own.full) + ATTACH_W
     let right = if a.tabs[i].face.stage is .Live { edge + ACTIONS_W + OPTIONS_W + terminal_w(a, i) + limits_w(own_limits(a, i, own)) } else { edge + 12.0 }
-    (band_left(a), right)
+    (band_left(a), right + files_w(a, i))
 }
 
 /// The limits, as long as they leave room for the name.
 priv fn own_limits(a: bd.app.App, i: u64, own: bd.app.Own) -> str {
     let text = limits(a.tabs[i])
-    if own.width - band_left(a) - buttons_w(a, own.full) - ATTACH_W - ACTIONS_W - OPTIONS_W - terminal_w(a, i) - limits_w(text) < NAME_W { "" } else { text }
+    if own.width - band_left(a) - buttons_w(a, own.full) - ATTACH_W - ACTIONS_W - OPTIONS_W - terminal_w(a, i) - files_w(a, i) - limits_w(text) < NAME_W { "" } else { text }
 }
 
 /// The same in the window of a terminal.
@@ -669,7 +748,10 @@ priv fn draw_own_band(a: bd.app.App, t: bd.app.Tab, own: bd.app.Own, mut v: ui.V
             v.text_box("title", t.title(), .Fill, pt(20.0), label(13.0, TEXT, mut v))
             v.describe_heading()
         }
-        if live && a.index_of(t.id) is .Some(i) { draw_limits(own_limits(a, i, own), mut v) }
+        if a.index_of(t.id) is .Some(i) {
+            draw_files(a, i, mut v)
+            if live { draw_limits(own_limits(a, i, own), mut v) }
+        }
         band_button("Attach", .Dock, false, .Attach { tab: t.id }, mut v)
         v.describe(0, "Put back among the tabs")
         if live { draw_menus(a, t.id, mut v) }
@@ -697,6 +779,7 @@ priv fn draw_band(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         if plus_w(a) > 0.0 { icon_button("New tab", .Plus, TAB_H, SOFT, HOVER, .NewTab, mut v) }
         v.spacer("free", .Fill, pt(1.0))
         if a.front_tab() is .Some(i) {
+            draw_files(a, i, mut v)
             if a.tabs[i].face.stage is .Live {
                 draw_limits(shown_limits(a, i), mut v)
                 draw_menus(a, a.front, mut v)
@@ -747,14 +830,14 @@ priv fn place_tab(a: bd.app.App, id: u32, x: f32, w: f32, away: bool, mut v: ui.
 }
 
 /// What can be set for the page in front, at the same place for all of them.
-priv fn band_button(name: str, which: Icon, on: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>, dot: bool = false) {
+priv fn band_button(name: str, which: Icon, on: bool, move msg: bd.app.Msg, mut v: ui.View<bd.app.Msg>, dot: bool = false, w: f32 = BAND_BUTTON_W) {
     let ink = if on { TEXT } else { SOFT }
-    v.row(name, ui.Box { style: tab_style(on, v.scope_id().child(name), mut v), w: pt(BAND_BUTTON_W), h: pt(TAB_H), align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
+    v.row(name, ui.Box { style: tab_style(on, v.scope_id().child(name), mut v), w: pt(w), h: pt(TAB_H), align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
         v.stack("mark", ui.Box { w: pt(ICON), h: pt(ICON) }) { mut v =>
             icon("icon", which, ink, mut v)
             if dot { draw_badge(FRESH, on, mut v) }
         }
-        v.text_box("label", name, .Hug, .Hug, label(13.0, ink, mut v))
+        if w >= BAND_BUTTON_W { v.text_box("label", name, .Hug, .Hug, label(13.0, ink, mut v)) }
     }
     v.on_click(move msg)
     v.describe(if on { ui.SELECTED } else { 0 }, name)
@@ -777,7 +860,8 @@ priv fn draw_menus(a: bd.app.App, tab: u32, mut v: ui.View<bd.app.Msg>) {
     }
     v.on_click(.Options { tab, sheet: .Actions })
     v.describe(if acts { ui.SELECTED } else { 0 }, "Actions")
-    band_button("Options", .Sliders, open == .Some(.All), .Options { tab, sheet: .All }, mut v)
+    let w = if a.index_of(tab) is .Some(i) { options_w(a, i) } else { BAND_BUTTON_W }
+    band_button("Options", .Sliders, open == .Some(.All), .Options { tab, sheet: .All }, mut v, false, w)
 }
 
 /// Minimise, maximise and close, at the place and in the size Windows has them.
@@ -1206,11 +1290,12 @@ priv fn at_or_blank(code: str, i: u64) -> str {
 /// What a visitor can be allowed to use. `bit` may be several, which only go together.
 priv struct Right { name: str = "", about: str = "", icon: Icon, bit: u8 }
 
-/// The first and the last one take a row of their own, and the two between them share one.
-priv fn rights() -> [Right; 4] {
+/// Those that have something to say about themselves take a row of their own, and the two between them share one.
+priv fn rights() -> [Right; 5] {
     [
         Right { name: "Control", about: "Mouse, keyboard, actions", icon: .Pointer, bit: bd.wire.ALLOW_CONTROL }
         Right { name: "Clipboard", icon: .Clip, bit: bd.wire.ALLOW_CLIPBOARD }, Right { name: "Sound", icon: .Sound, bit: bd.wire.ALLOW_AUDIO }
+        Right { name: "File transfer", about: "To and from this computer", icon: .Files, bit: bd.wire.ALLOW_FILES }
         Right { name: "Terminal", about: "Runs commands as you", icon: .Prompt, bit: bd.wire.ALLOW_TERMINAL }
     ]
 }
@@ -1236,6 +1321,10 @@ priv fn draw_new(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         v.spacer("air3", pt(1.0), pt(8.0))
         v.row("three", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
             for r in rights()[3..4] { draw_right(r, r.is_in(a.choices.allow), .ToggleAllow { bit: r.bit }, mut v) }
+        }
+        v.spacer("air4", pt(1.0), pt(8.0))
+        v.row("four", ui.Box { h: pt(44.0), gap: 8.0 }) { mut v =>
+            for r in rights()[4..5] { draw_right(r, r.is_in(a.choices.allow), .ToggleAllow { bit: r.bit }, mut v) }
         }
         draw_new_monitors(a, mut v)
     }
@@ -1303,15 +1392,18 @@ priv fn draw_guest(a: bd.app.App, g: bd.wire.Visitor, mut v: ui.View<bd.app.Msg>
     }
 }
 
+/// How wide each of the switches of a visitor is.
+const GRANT: f32 = 26.0
+
 /// The switch for one thing one visitor may do.
 priv fn draw_grant(g: bd.wire.Visitor, r: Right, mut v: ui.View<bd.app.Msg>) {
     let on = r.is_in(g.allow)
-    v.stack(r.name, ui.Box { w: pt(32.0), h: pt(32.0) }) { mut v =>
+    v.stack(r.name, ui.Box { w: pt(GRANT), h: pt(32.0) }) { mut v =>
         let style = v.style(ui.Style {
             radius: 8.0, bg: .Some(if on { rgb(PICKED) } else { ui.Color.clear() })
             hover_bg: .Some(rgb(LIT)), pressed_bg: .Some(rgb(EDGE)), focus_for: v.scope_id().child("switch")
         })
-        v.stack("switch", ui.Box { style, w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.stack("switch", ui.Box { style, w: .Fill, h: .Fill, pad: ui.Insets.xy((GRANT - ICON) * 0.5, 8.0) }) { mut v =>
             icon("icon", r.icon, if on { TEXT } else { DIM }, mut v)
             if !on { icon("bar", .Bar, DIM, mut v) }
         }
@@ -1437,8 +1529,8 @@ priv fn stop_button(key: str, text: str, move msg: bd.app.Msg, mut v: ui.View<bd
         bg: .Some(rgb(EDGE)), hover_bg: .Some(rgb(BLOOD)), pressed_bg: .Some(rgb(BLOOD_DEEP))
         focus_for: v.scope_id().child(key)
     })
-    // Five switches of one visitor have to fit beside it.
-    v.button_box(key, text, pt(84.0), pt(32.0), style, move msg)
+    // Six switches of one visitor have to fit beside it.
+    v.button_box(key, text, pt(90.0), pt(32.0), style, move msg)
 }
 
 priv fn draw_connect(a: bd.app.App, shift: f32, mut v: ui.View<bd.app.Msg>) {
@@ -1933,7 +2025,7 @@ priv fn panel_h(d: bd.app.Drawer) -> f32 {
             if !o.sizes.is_empty() { n += 1 }
             if o.hdr.is_some() { n += 1 }
             let picture = n.to_f32() * (PANEL_ROW + 1.0) - 1.0 + if o.scale >= 10 { PANEL_ROW } else { 0.0 }
-            let control = 4.0 * PANEL_ROW + 3.0
+            let control = 5.0 * PANEL_ROW + 4.0
             let about: f32 = if o.about.is_empty() { 0.0 } else { ABOUT_H }
             return 5.0 * PANEL_PAD + PANEL_ROW + picture + control + WINDOW_H + about
         }
@@ -2010,9 +2102,10 @@ priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, w
     let h = std.num.min(panel_h(d), height - BAND - 2.0 * PANEL_AIR)
     let menu = d.sheet.menu()
     // Where the two buttons are, as `draw_menus` has them.
-    let options = width - edge - BAND_BUTTON_W
+    let wide = if a.index_of(d.tab) is .Some(i) { options_w(a, i) } else { BAND_BUTTON_W }
+    let options = width - edge - wide
     let acts = options - TAB_GAP - TAB_H
-    let (other, from, to) = if menu is .All { (bd.app.Sheet.Actions, acts, acts + TAB_H) } else { (bd.app.Sheet.All, options, options + BAND_BUTTON_W) }
+    let (other, from, to) = if menu is .All { (bd.app.Sheet.Actions, acts, acts + TAB_H) } else { (bd.app.Sheet.All, options, options + wide) }
     let right = if menu is .All { width - edge } else { std.num.max(acts + TAB_H, PANEL_W + PANEL_AIR) }
     v.stack(if menu is .All { "options" } else { "actions" }, ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: way.open }), w: .Fill, h: .Fill }) { mut v =>
         if way.open {
@@ -2046,7 +2139,7 @@ priv fn draw_options(a: bd.app.App, d: bd.app.Drawer, width: f32, height: f32, w
 
 priv fn draw_choices(a: bd.app.App, tab: u32, o: bd.viewer.Options, mut v: ui.View<bd.app.Msg>) {
     let all = rights()
-    let (control, clipboard, sound, terminal) = (all[0].clone(), all[1].clone(), all[2].clone(), all[3].clone())
+    let (control, clipboard, sound, files, terminal) = (all[0].clone(), all[1].clone(), all[2].clone(), all[3].clone(), all[4].clone())
     group("hearing", mut v) { mut v => draw_sound(sound, o, mut v) }
     v.spacer("air", pt(1.0), pt(PANEL_PAD))
     group("picture", mut v) { mut v => draw_picture(o, mut v) }
@@ -2070,6 +2163,14 @@ priv fn draw_choices(a: bd.app.App, tab: u32, o: bd.viewer.Options, mut v: ui.Vi
         option_switch("swap", if a.own_buttons { "Swap Control and Windows key" } else { "Swap ⌘ and Control" }, o.swap, bd.native.MENU_SWAP, mut v, typing, AFTER_ICON)
         line("line3", mut v)
         option_right(clipboard, "", o, mut v)
+        line("line4", mut v)
+        // Nothing to switch: whoever wants none drops and pastes none. But nobody would know that they can.
+        let can = files.is_in(o.may)
+        v.row("files", ui.Box { style: v.style(ui.Style { opacity: if can { 1.0 } else { 0.45 } }), h: pt(PANEL_ROW), align: .Center, gap: 8.0, pad: ui.Insets.xy(PANEL_PAD, 0.0) }) { mut v =>
+            icon("icon", files.icon, TEXT, mut v)
+            v.text_box("label", files.name, .Fill, .Hug, label(13.0, TEXT, mut v))
+            v.text_box("about", if can { "Drag, or copy and paste" } else { "Not allowed there" }, .Hug, .Hug, label(12.0, QUIET, mut v))
+        }
     }
     v.spacer("air3", pt(1.0), pt(PANEL_PAD))
     v.row("do", ui.Box { h: pt(WINDOW_H), gap: PANEL_PAD }) { mut v =>
@@ -2679,6 +2780,8 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         }
     }
     v.spacer("gap2", pt(1.0), pt(INSIDE))
+    v.col("files", card) { mut v => draw_place(a, mut v) }
+    v.spacer("gap4", pt(1.0), pt(INSIDE))
     v.col("online", card) { mut v => draw_server(a, mut v) }
     if a.can_update || !a.fingerprint.is_empty() {
         v.spacer("gap3", pt(1.0), pt(INSIDE))
@@ -2768,6 +2871,65 @@ priv fn draw_switch(key: str, symbol: Icon, title: str, note: str, on: bool, mov
     }
     v.on_click(move msg)
     v.describe_switch(on)
+}
+
+/// Where the cards about files can be, in the order of `bd.native.CARDS_*`.
+const PLACES: [str; 6] = ["Top left", "Top middle", "Top right", "Bottom left", "Bottom middle", "Bottom right"]
+/// Six small screens next to each other are as wide as the settings, which are always `LIST_W`.
+const SPOT_W: f32 = (LIST_W - 2.0 * INSIDE - 5.0 * NEAR) / 6.0
+const SPOT_RIM: f32 = 2.0
+const DESK_W: f32 = SPOT_W - 2.0 * SPOT_RIM
+const DESK_H: f32 = 54.0
+/// The card on one of them. It is larger than it would be, so that one sees it, and that far from the edges.
+const SLIP_W: f32 = 28.0
+const SLIP_H: f32 = 10.0
+const SLIP_EDGE: f32 = 4.5
+
+/// Where the card is on small screen `i`: from its left, and from its top.
+priv fn slip_at(i: u64, mac: bool) -> (f32, f32) {
+    let u = unit(DESK_W, DESK_H)
+    let x = match i % 3 { 0 => SLIP_EDGE, 1 => (DESK_W - SLIP_W) / 2.0, _ => DESK_W - SLIP_W - SLIP_EDGE }
+    // Clear of the bars of the system, as `draw_desktop` has them.
+    let (above, below): (f32, f32) = if mac { (6.0 * u, 14.5 * u) } else { (0.0, 11.5 * u) }
+    (x, if i < 3 { above + SLIP_EDGE } else { DESK_H - below - SLIP_EDGE - SLIP_H })
+}
+
+/// Where on this screen the cards about files are: a small screen for each place, with the card on it.
+priv fn draw_place(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
+    let chosen = std.num.min(a.choices.cards_at.to_u64(), PLACES.len() - 1)
+    v.col("place", ui.Box { pad: inset(0.0, 14.0, 0.0, 16.0) }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            icon("icon", .Files, QUIET, mut v)
+            draw_words("Transfer pop-ups", "Where this screen shows files that are on their way.", mut v)
+        }
+        v.spacer("air", pt(1.0), pt(14.0))
+        v.row("places", ui.Box { gap: NEAR }) { mut v =>
+            for i in 0..PLACES.len() { draw_spot(i, !a.own_buttons, i == chosen, mut v) }
+        }
+    }
+}
+
+/// One of those places. Blood fills the screen of the one that is chosen, as it does with a monitor that is shared.
+priv fn draw_spot(i: u64, mac: bool, on: bool, mut v: ui.View<bd.app.Msg>) {
+    let name = PLACES[i]
+    let id = v.scope_id().child(name)
+    v.col(name, ui.Box { w: pt(SPOT_W), gap: NEAR }) { mut v =>
+        let lit = v.spring("lit", if on { 1.0 } else { 0.0 }, even(0.4))
+        let style = v.style(ui.Style {
+            bg: .Some(rgb(if on { BLOOD_LIT } else { FRAME })), hover_bg: .Some(rgb(if on { BLOOD_LIT } else { DIM })), pressed_bg: .Some(rgb(if on { BLOOD_LIT } else { QUIET }))
+            radius: screen_radius(DESK_H) + SPOT_RIM, focus_for: id, inherit_hover: true, animate: true, transition: quick()
+        })
+        v.stack("screen", ui.Box { style, w: pt(SPOT_W), h: pt(DESK_H + 2.0 * SPOT_RIM), pad: ui.Insets.all(SPOT_RIM) }) { mut v =>
+            draw_screen("picture", DESK_W, DESK_H, if mac { bd.wire.OS_MAC } else { bd.wire.OS_WINDOWS }, lit, mut v)
+            let (x, y) = slip_at(i, mac)
+            mark("card", x, y, SLIP_W, SLIP_H, 3.0, ui.Color.mix_srgb(rgb(DIM), rgb(TEXT), lit), mut v)
+        }
+        let said = v.style(ui.Style { font: centred(12.0, ui.FACE_REGULAR), color: .Some(rgb(if on { TEXT } else { QUIET })), text_trim: .Cap })
+        v.text_box("name", name, .Fill, .Hug, said)
+    }
+    v.on_click(.PlaceCards { at: i.to_u32() })
+    v.describe_label("Transfer pop-ups at the ${std.text.ascii_lower_str(name)}")
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
 }
 
 /// Who on the tailnet gets in without a password. Every button says all of what it means, so a click cannot mean another

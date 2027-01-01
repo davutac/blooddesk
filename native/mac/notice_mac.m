@@ -12,7 +12,7 @@
 @property CALayer *layer;
 - (instancetype)initWithNews:(const BdNews *)n scale:(double)k;
 - (void)look:(BdNoticeLook)l;
-- (int)moveOn:(double)now newer:(int)newer crowded:(BOOL)crowded; // as bd_notice_step
+- (int)moveOn:(double)now newer:(int)newer room:(double)room crowded:(BOOL)crowded; // as bd_notice_step
 @end
 
 @implementation BdPill {
@@ -66,8 +66,8 @@
     CGImageRelease(picture);
 }
 
-- (int)moveOn:(double)now newer:(int)newer crowded:(BOOL)crowded {
-    int calm = bd_is_calm(), how = bd_notice_step(&time, now, newer, crowded, calm);
+- (int)moveOn:(double)now newer:(int)newer room:(double)room crowded:(BOOL)crowded {
+    int calm = bd_is_calm(), how = bd_notice_step(&time, now, newer, room, crowded, calm);
     BOOL still = bd_notice_rests(&time, now);
     if (!still || !rests) [self look:bd_notice_now(&time, now, calm)];
     rests = still;
@@ -88,6 +88,7 @@ static BdNewsLine line;
 static NSPanel *panel; // room for all of them, so that only layers have to move
 static NSMutableArray<BdPill *> *pills; // the oldest first
 static CADisplayLink *frames;
+static double below;  // what the cards under them take
 static uint32_t turn; // counts the plans to look again, so that only the last one counts
 
 static void after(double seconds, dispatch_block_t f) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), f); }
@@ -147,10 +148,10 @@ static void add_next(double now) {
     if (!pills) pills = [NSMutableArray new];
     if (!pills.count) {
         NSRect room = on.visibleFrame;
-        double w = 640, h = bd_notice_high() + (BD_NOTICE_MAX - 1) * BD_NOTICE_STEP;
+        double w = 640, h = bd_notice_high() + (BD_NOTICE_MAX - 1) * BD_NOTICE_STEP + BD_NOTICE_ROOM;
         [panel setFrame:NSMakeRect(round(NSMidX(room) - w / 2), NSMinY(room) + BD_NOTICE_LOW - BD_NOTICE_BELOW, w, h) display:NO];
     }
-    pill->time = (BdNoticeTime){.came = now, .at = now};
+    pill->time = (BdNoticeTime){.came = now, .at = now, .up = below};
     [pills addObject:pill];
     [panel.contentView.layer addSublayer:pill.layer];
     [panel orderFrontRegardless];
@@ -170,7 +171,7 @@ static void add_next(double now) {
     for (NSUInteger i = 0; i < pills.count;) {
         BdPill *p = pills[i];
         BOOL first = crowded && !i;
-        int how = [p moveOn:now newer:(int)(pills.count - 1 - i) crowded:first];
+        int how = [p moveOn:now newer:(int)(pills.count - 1 - i) room:below crowded:first];
         if (!how) {
             [p.layer removeFromSuperlayer];
             [pills removeObjectAtIndex:i];
@@ -189,6 +190,13 @@ static void add_next(double now) {
     if (next < INFINITY) look_again(next - now);
 }
 @end
+
+void bd_notice_room(double points) {
+    double room = fmin(points, BD_NOTICE_ROOM);
+    if (room == below) return;
+    below = room;
+    if (pills.count) run_frames();
+}
 
 void bd_notice(uint32_t who, uint32_t came, const uint8_t *name, size_t name_len, const uint8_t *words, size_t words_len) {
     BdNews n = bd_news_of(who, came, name, name_len, words, words_len);

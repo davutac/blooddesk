@@ -10,6 +10,9 @@ pub struct Link {
     pub rtt_us: u64 = 20_000
     pub sealer: bd.crypt.Sealer
     pub outbox: bd.channel.Outbox = bd.channel.Outbox {}
+    /// Files, which nothing else waits for, and how much of them the connection takes.
+    pub bulk: bd.channel.Outbox = bd.channel.Outbox.bulk()
+    pub flow: bd.channel.Flow = bd.channel.Flow {}
     /// What the viewer may do right now and wants to, as `bd.wire.ALLOW_*`.
     pub gets: u8 = 0
     /// Only on the host: the monitors this viewer may see. No picture of another one goes out here, whoever asks.
@@ -79,6 +82,35 @@ pub fn Link.on_ack(mut l: Link, sock: Sockets, body: [u8]) needs { std.sys.Net, 
     if body.len() != 12 { return }
     l.outbox.on_ack(std.bytes.load_u32_le(body, 0), std.bytes.load_u64_le(body, 4), now_us(), l.rtt_us)
     l.flush(sock)
+}
+
+/// Most of these that go out at once. What someone clicks in the meantime waits for no more than that.
+priv const BULK_BURST: u64 = 64
+
+/// Sends what is due of the files.
+pub fn Link.flush_bulk(mut l: Link, sock: Sockets) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
+    if l.bulk.is_idle() { return }
+    l.bulk.window = l.flow.window
+    let due: Vec<Vec<u8>> = []
+    l.bulk.flush(now_us(), l.rtt_us, mut l.body, BULK_BURST) { p => due.push(p.to_vec()) }
+    for p in due { l.send(sock, p) }
+}
+
+/// Whether more of them should be there to be sent, so that the connection does not run dry.
+pub fn Link.wants_bulk(l: Link) -> bool { l.bulk.waiting() < l.flow.window * 2 }
+
+/// Another round trip was measured. `queue_us` is how long packets wait on their way.
+pub fn Link.on_trip(mut l: Link, rtt_us: u32, queue_us: u32) needs { std.sys.Clock } {
+    l.rtt_us = rtt_us.to_u64()
+    // While there are none, whatever waits on its way says nothing about them.
+    if !l.bulk.is_idle() { l.flow.look(l.bulk, queue_us, now_us(), l.rtt_us) }
+}
+
+/// Takes in the body of an `F_BULK_ACK` frame, after its type byte.
+pub fn Link.on_bulk_ack(mut l: Link, sock: Sockets, body: [u8]) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, bd.native.Native } {
+    if body.len() < 4 { return }
+    l.bulk.on_bits(std.bytes.load_u32_le(body, 0), body[4..], now_us(), l.rtt_us)
+    l.flush_bulk(sock)
 }
 
 /// Opens a UDP socket that never blocks, with buffers fit for video.

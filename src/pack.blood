@@ -1,0 +1,151 @@
+/// What a visitor picks up to drop it on the picture: a list of it, and what is in it, a little at a time.
+namespace bd.pack
+
+/// So much is read at once. The messages carry less.
+priv const READ: u64 = 1_048_576
+
+/// Why something cannot be sent.
+@derive(Copy, Eq, Show)
+pub enum Bad {
+    Unreadable
+    /// More than one parcel may have, or folders within folders without end.
+    TooMany
+    /// Not too many, but the list of their names is too long for a message.
+    TooLong
+    /// It is not what it was when it was picked up.
+    Changed
+}
+
+@derive(Eq)
+pub struct Pack {
+    /// As the other computer gets to see it.
+    pub items: Vec<bd.wire.Item> = []
+    /// Where each of them is here, and when it was last changed before it was picked up.
+    paths: Vec<str> = []
+    times: Vec<std.time.Timestamp> = []
+}
+
+/// Looks through everything that was picked up. A link that was picked up stands for what it leads to. One within a
+/// folder is left out, as it may lead anywhere.
+pub fn collect(picked: [str]) -> Pack needs { std.sys.Fs } fails { Bad } {
+    let p = Pack {}
+    for path in picked {
+        let about = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => fail Bad.Unreadable }
+        p.add(path.clone(), name_of(path), 0, about)?
+    }
+    if p.items.is_empty() { fail .Unreadable }
+    if !bd.parcel.is_sound(p.items) { fail .TooMany }
+    if bd.wire.encode(.Parcel { number: std.u32.MAX, items: p.items.clone(), paste: std.u32.MAX }).len() > bd.wire.MSG_MAX { fail .TooLong }
+    p
+}
+
+priv fn Pack.add(mut p: Pack, move path: str, move name: str, up: u32, about: std.sys.Stat) needs { std.sys.Fs } fails { Bad } {
+    if p.items.len() >= bd.wire.PARCEL_MAX { fail .TooMany }
+    let folder = path.clone()
+    match about.kind {
+        .File => {
+            let kind: bd.wire.ItemKind = if about.mode & 73 != 0 { .Program } else { .File }
+            p.items.push(bd.wire.Item { name, up, kind, size: about.len })
+            p.paths.push(path)
+            p.times.push(about.modified)
+        }
+        .Dir => {
+            p.items.push(bd.wire.Item { name, up, kind: .Folder, size: 0 })
+            p.paths.push(path)
+            p.times.push(about.modified)
+            let here = p.items.len().to_u32()
+            let within = std.sys.Fs.list_lossless(folder) catch { _ => fail Bad.Unreadable }
+            // Something has a name that is no text. Nobody would notice that it is missing over there.
+            if !within.invalid.is_empty() { fail .Unreadable }
+            for x in within.entries {
+                // Only the Finder of a Mac has a use for these.
+                if x.name == ".DS_Store" || x.name == "Icon\r" { continue }
+                let inner = std.path.join(folder, x.name)
+                let its = std.sys.Fs.stat(inner) catch { _ => fail Bad.Unreadable }
+                p.add(inner, x.name.clone(), here, its)?
+            }
+        }
+        _ => if up == 0 { fail .Unreadable }
+    }
+}
+
+priv fn name_of(path: str) -> str {
+    let name = bd.parcel.last_name(path, std.os.target() is .Windows)
+    if name.is_empty() { "Disk" } else { name }
+}
+
+/// Reads what the other computer asks for, in that order.
+pub struct Reader {
+    /// From which one to before which.
+    ranges: Vec<(u64, u64)> = []
+    /// Where in the first one it is.
+    at: u64 = 0
+    /// What was read of it, from `at` on.
+    ahead: Vec<u8> = []
+    /// How much was sent of all that, and how much of it the other computer says it has.
+    pub sent: u64 = 0
+    pub seen: u64 = 0
+}
+
+/// Answers false if there is nothing like that. The other computer says these numbers. Nobody has to say more often than there are
+/// items what they want.
+pub fn Reader.want(mut r: Reader, p: Pack, first: u32, count: u32) -> bool {
+    let (from, end) = (first.to_u64(), first.to_u64() + count.to_u64())
+    if count == 0 || end > p.items.len() || r.ranges.len() >= p.items.len() || r.ranges.is_empty() && r.at > p.items[from].size { return false }
+    r.ranges.push((from, end))
+    true
+}
+
+/// The other computer got so many bytes in all before the connection was lost, the last `part` of them in what it wants
+/// first from now on, and has put `seen` away. It says what that is with `want`. Answers false if that cannot be.
+pub fn Reader.again(mut r: Reader, p: Pack, bytes: u64, part: u64, seen: u64) -> bool {
+    if bytes > bd.parcel.size_of(p.items) || part > bytes || seen > bytes { return false }
+    r = Reader { at: part, sent: bytes, seen }
+    true
+}
+
+/// The other computer has this much.
+pub fn Reader.reach(mut r: Reader, bytes: u64) { r.seen = std.num.clamp(bytes, r.seen, r.sent) }
+
+/// Everything that was asked for is on its way.
+pub fn Reader.is_done(r: Reader) -> bool { r.ranges.is_empty() }
+
+/// More may be on its way right now.
+pub fn Reader.may_go_on(r: Reader) -> bool { !r.ranges.is_empty() && r.sent < r.seen + bd.wire.PARCEL_AHEAD }
+
+/// The next piece, or none if nothing more is wanted. A file that was changed since it was picked up is not sent to its
+/// end: with some of it from before and some from after, it would become one that never was.
+pub fn Reader.next(mut r: Reader, p: Pack, number: u32) -> Option<bd.wire.Msg> needs { std.sys.Fs } fails { Bad } {
+    if r.ranges.is_empty() { return .None }
+    let (item, end) = r.ranges[0]
+    let rest = p.items[item].size - r.at
+    if r.ahead.is_empty() && !(p.items[item].kind is .Folder) { r.ahead = p.read(item, r.at, std.num.min(rest, READ))? }
+    let n = std.num.min(r.ahead.len(), bd.wire.PARCEL_CHUNK)
+    let data = r.ahead[..n].to_vec()
+    let left = r.ahead[n..].to_vec()
+    r.ahead = left
+    r.at += n
+    r.sent += n
+    let last = n == rest
+    if last {
+        r.at = 0
+        r.ahead.clear()
+        if item + 1 < end { r.ranges[0] = (item + 1, end) } else { let _ = r.ranges.try_remove(0) }
+    }
+    .Some(.ParcelBytes { number, item: item.to_u32(), data, last })
+}
+
+/// Some of what is in one of them. Fails if it was changed since it was picked up, also while this read it.
+priv fn Pack.read(p: Pack, item: u64, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    let broke = false
+    if len > 0 {
+        let fd = std.sys.Fs.open(p.paths[item], .ReadNonBlock) catch { _ => fail Bad.Unreadable }
+        broke = (try std.sys.Fs.read_at(fd, at, len, mut out)).is_err()
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    let now = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p.paths[item])) catch { _ => fail Bad.Unreadable }
+    if now.modified != p.times[item] || now.len != p.items[item].size { fail .Changed }
+    if broke || out.len() != len { fail .Unreadable }
+    std.bytes.Bytes.into_vec(move out)
+}

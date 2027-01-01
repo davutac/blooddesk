@@ -190,6 +190,21 @@ test "settings stay as they were left, and survive a damaged file" {
     }
 }
 
+test "the cards about files stay where they were put, and are at the bottom until then" {
+    provide { std.sys.MemFs } {
+        for at in 0u32..6 {
+            save_host("/home", HostConfig { cards_at: at })?
+            assert load_host("/home").cards_at == at
+        }
+        // From before there was a choice, and from a version that may know more places.
+        for text in ["{\"seed\":\"ab\"}", "{\"seed\":\"ab\",\"cards_at\":6}"] {
+            std.sys.write_text("/home/host.json", text)?
+            let c = load_host("/home")
+            assert c.cards_at == bd.native.CARDS_BOTTOM && c.seed == "ab"
+        }
+    }
+}
+
 test "settings from before the numbers over the picture are kept" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/viewer.json", "{\"known\":[{\"addr\":\"10.0.0.2:47800\",\"identity\":\"aa\",\"name\":\"Attic\",\"os\":2}],\"profile\":1,\"scale\":0,\"sound\":true,\"swap\":null}")?

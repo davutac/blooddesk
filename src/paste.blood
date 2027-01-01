@@ -1,0 +1,289 @@
+/// Files that were copied on one of the two computers and are pasted on the other.
+///
+/// The other computer only hears that there are some, with `bd.wire.Msg.Copied`. Then it has something on its clipboard that
+/// stands in for them. Whoever pastes that into a folder, with whatever menu or key there is for it, wants the files there,
+/// and the other computer says so with `Msg.PasteFiles`.
+///
+/// Meanwhile something else may be copied, on either side. So each side numbers its copies, and `Known` tells which is the last
+/// one of both: only that one is on both clipboards, and nobody gets other files than those that someone pasted.
+///
+/// A host gets them only if the visitor did something over the picture just before. The keys for pasting go there as
+/// `Msg.Paste`: where they would do nothing, the files come all the same, and the people there are asked where to put them.
+/// That is what `Paster` is for. What a visitor pastes on their own computer they pasted themselves, but what they have on
+/// their clipboard is theirs, so `Stand` knows when to leave that alone. Nothing here does anything.
+namespace bd.paste
+
+/// How long after a click or a key files may be asked for. Whatever pastes them then was the person here.
+priv const ANSWER_US: u64 = 10_000_000
+/// So many of those count at most, and so many answers are remembered.
+priv const ACTS_MAX: u32 = 8
+priv const GRANTED_MAX: u64 = 8
+
+priv const V: u16 = 0x19
+
+/// Whether the person here may have pasted something over there.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// They did nothing, or files were asked for as often since.
+    Resting
+    /// They clicked or pressed a key there so many times, the last time then. All that was after the copy with the number `of`, and
+    /// before the next one: what they do before they copy something cannot be a paste of that.
+    Acted { of: u32, since_us: u64, count: u32 }
+    /// They did when the connection was lost. It counts until that is back, and for a while after it, as nothing could be asked
+    /// for in between.
+    Kept { of: u32, count: u32 }
+}
+
+/// What a key is for the other computer.
+@derive(Copy, Eq, Show)
+pub enum Press {
+    /// A key like any other.
+    Passes
+    /// The last of those for pasting. It hears `Msg.Paste` instead.
+    Pastes
+    /// The rest of such a press: held down, or let go. It hears nothing, as it does not know that this one is down.
+    Stays
+}
+
+/// A key that went down or came up, by its HID usage.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub hid: u16
+    pub down: bool
+}
+
+pub struct Paster {
+    pub state: State = .Resting
+    /// Those that are down and change what others mean, as the other computer knows them.
+    held: Vec<u16> = []
+    /// V is down here, and the other computer does not know.
+    keeps: bool = false
+    /// The files here that it knows of.
+    pub known: Known = Known {}
+    /// The last copy here when the person last did something over the picture.
+    seen: u32 = 0
+    /// What it asked for lately and may have: which paste, and of which copy.
+    granted: Vec<(u32, u32)> = []
+}
+
+/// Whether this press is the one for pasting over there: V while nothing else is held but Control, or Command on a Mac.
+pub fn Paster.is_paste(p: Paster, key: Key, mac: bool) -> bool {
+    if key.hid != V || !key.down || p.keeps || p.held.is_empty() { return false }
+    p.held.all { k => if mac { k == 0xE3 || k == 0xE7 } else { k == 0xE0 || k == 0xE4 } }
+}
+
+/// What to do about a key. `files`: this is `is_paste`, there are files on the clipboard here, and that computer takes some.
+pub fn Paster.press(mut p: Paster, now: u64, key: Key, files: bool) -> Press {
+    if key.hid >= 0xE0 && key.hid <= 0xE7 {
+        p.held.retain { k => k != key.hid }
+        if key.down { p.held.push(key.hid) }
+        // A Mac may keep to itself that V came up while Command was still down.
+        p.keeps = false
+        return .Passes
+    }
+    if key.down { p.act(now) }
+    if key.hid != V { return .Passes }
+    if files {
+        p.keeps = true
+        return .Pastes
+    }
+    if !p.keeps { return .Passes }
+    p.keeps = key.down
+    .Stays
+}
+
+/// The person here clicked or pressed something over the picture.
+pub fn Paster.act(mut p: Paster, now: u64) {
+    let last = p.known.last
+    p.seen = last
+    let before: u32 = if p.state is .Acted { of, since_us, count } && of == last && now <= since_us + ANSWER_US { count } else { 0 }
+    p.state = .Acted { of: last, since_us: now, count: std.num.min(before + 1, ACTS_MAX) }
+}
+
+/// The other computer says what it has, as in `Known.hear`. Files that the person here copied stay on their clipboard until they
+/// did something over the picture: before that nobody can have copied anything over there for them, whatever that computer says.
+pub fn Paster.hear(mut p: Paster, theirs: Word) -> Age {
+    let age = p.known.hear(theirs, false)
+    if p.known.is_mine() && p.seen != p.known.last { .Older } else { age }
+}
+
+/// All keys count as let go, as the window is not in front any more.
+pub fn Paster.let_go(mut p: Paster) {
+    p.held.clear()
+    p.keeps = false
+}
+
+/// The other computer wants the files of the copy with the number `copied`, for this `paste`. Answers whether the person here can
+/// have pasted them: each thing they do is good for one answer, and nobody gets files because they say so.
+pub fn Paster.is_asked_for(mut p: Paster, now: u64, paste: u32, copied: u32) -> bool {
+    // The last answer may have been lost with the connection.
+    if p.granted.contains((paste, copied)) { return true }
+    let (next, may): (State, bool) = match p.state {
+        .Acted { of, since_us, count } => (if count > 1 { .Acted { of, since_us, count: count - 1 } } else { .Resting }, of == copied && now <= since_us + ANSWER_US)
+        .Kept { of, count } => (if count > 1 { .Kept { of, count: count - 1 } } else { .Resting }, of == copied)
+        .Resting => (.Resting, false)
+    }
+    if may { p.state = next }
+    if may && paste != bd.wire.PASTE_ASKS {
+        if p.granted.len() >= GRANTED_MAX { let _ = p.granted.try_remove(0) }
+        p.granted.push((paste, copied))
+    }
+    may
+}
+
+/// The connection is lost, and this is when the other computer was last heard. If it comes back to this visit it may still ask for
+/// what was pasted just before that, but it has to hear anew what there is.
+pub fn Paster.lose(mut p: Paster, heard_us: u64) {
+    p.let_go()
+    p.known.told = .None
+    match p.state {
+        .Acted { of, since_us, count } => p.state = if heard_us <= since_us + ANSWER_US { .Kept { of, count } } else { .Resting }
+        .Resting | .Kept { .. } => {}
+    }
+}
+
+/// It is back.
+pub fn Paster.back(mut p: Paster, now: u64) { if p.state is .Kept { of, count } { p.state = .Acted { of, since_us: now, count } } }
+
+/// What one of the two says about the files on its clipboard, as in `bd.wire.Msg.Copied`.
+@derive(Copy, Eq, Show)
+pub struct Word {
+    /// Which of its copies that is, or 0 if there are none.
+    pub number: u32
+    /// The last copy of the other one that it had heard of by then.
+    pub after: u32
+}
+
+pub fn Word.said(w: Word) -> bd.wire.Msg { .Copied { number: w.number, after: w.after } }
+
+/// How the files that are on the clipboard over there compare with what is on the one here.
+@derive(Copy, Eq, Show)
+pub enum Age {
+    /// They were copied last.
+    Newest
+    /// They were, but that was said before, and the connection may have been lost since. Something else than files may have been
+    /// copied here in the meantime.
+    Again
+    /// There are none, or files were copied here after them.
+    Older
+}
+
+/// What the other computer knows of files that were copied here, and what was heard of those that were copied there.
+@derive(Copy)
+pub struct Known {
+    /// Which clipboard it knows to have files on it.
+    told: Option<u64> = .None
+    /// What was on this one was there before the visit, and is not for anyone else.
+    before: Option<u64> = .None
+    /// The last copy here: its number, the clipboard that has it, and the last one of the other computer that was heard of by then.
+    last: u32 = 0
+    on: Option<u64> = .None
+    after: u32 = 0
+    /// The last one of the other computer that was heard of.
+    heard: u32 = 0
+}
+
+/// No clipboard has this number. It is told of someone who may think that there are files, and nobody knows.
+priv const UNSURE: u64 = std.u64.MAX
+
+/// Of a visitor who has just come, and hears only of what is copied from now on.
+pub fn Known.since(clipboard: u64) -> Known { Known { before: .Some(clipboard) } }
+
+/// The same visitor has another connection. Whatever there is to say is said again, also that there are none.
+pub fn Known.again(k: Known) -> Known { Known { told: .Some(UNSURE), ..k } }
+
+/// What to tell the other computer, if it is news: that files were copied here, or that they are not on the clipboard any
+/// more. `clipboard`: which one that is now, if there are files on it and that computer takes some.
+pub fn Known.news(mut k: Known, clipboard: Option<u64>) -> Option<Word> {
+    let now: Option<u64> = if clipboard == k.before { .None } else { clipboard }
+    if k.told == now { return .None }
+    k.told = now
+    if now.is_none() { return .Some(Word { number: 0, after: k.heard }) }
+    // The same copy keeps its number, however often it is said.
+    if now != k.on {
+        k.last += 1
+        k.on = now
+        k.after = k.heard
+    }
+    .Some(Word { number: k.last, after: k.after })
+}
+
+/// The other computer says what it has. Whatever is `news` here has to be said first, so that both go by the same. `wins`: its
+/// files are the ones that count if both copied some before they heard of each other, which only one of the two may think.
+pub fn Known.hear(mut k: Known, theirs: Word, wins: bool) -> Age {
+    if theirs.number == 0 { return .Older }
+    let again = theirs.number <= k.heard
+    k.heard = std.num.max(k.heard, theirs.number)
+    if k.is_mine() && theirs.after < k.last && (k.after >= theirs.number || !wins) { return .Older }
+    if again { .Again } else { .Newest }
+}
+
+/// Whether the last files that were copied here are on the clipboard, and the other computer knows that.
+pub fn Known.is_mine(k: Known) -> bool { k.told.is_some() && k.told == k.on }
+
+/// Whether the copy with this number, of which it was told, is the one on this clipboard.
+pub fn Known.has(k: Known, number: u32, clipboard: u64) -> bool { number != 0 && number == k.last && k.told == .Some(clipboard) && k.on == k.told }
+
+/// What there is on the clipboard of a visitor of files that were copied at the host.
+@derive(Copy, Eq, Show)
+pub enum Stand {
+    Empty
+    /// Something stands in for those of the copy with this number on this clipboard, unless something else was copied since.
+    Stands { on: u64, number: u32 }
+    /// The connection is lost, and this was the clipboard then. Files that were copied there before can be pasted again once
+    /// it is back, but not in place of what was copied here in the meantime.
+    Waits { on: u64 }
+    /// The same while the host gives none, or the person here keeps their clipboard to themselves. The host may not even
+    /// notice if that is short, so nobody says anything again after that.
+    Withheld { on: u64, number: u32 }
+}
+
+/// What can happen about them.
+@derive(Copy, Eq, Show)
+pub enum Cue {
+    /// The host says that there are some, and which of its copies that is, or with 0 that there are none any more. The same goes
+    /// for those that are older than what was copied here: see `Age`.
+    Copied(u32)
+    /// The host gives none any more, or the person here keeps their clipboard to themselves now.
+    Barred
+    /// Neither is so any more, and the host did not say anything new.
+    Freed
+    /// The connection is lost, or the visit is over.
+    Lost
+}
+
+/// What there is to do about the clipboard.
+@derive(Copy, Eq, Show)
+pub enum Deed {
+    Nothing
+    /// The files of the copy with this number.
+    Offer(u32)
+    Withdraw
+}
+
+/// What a cue leads to, and what is to be done. `clipboard` is which one it is now.
+pub fn Stand.hear(s: Stand, cue: Cue, clipboard: u64) -> (Stand, Deed) {
+    match (s, cue) {
+        (.Stands { on, .. }, .Copied(0)) => (.Empty, if on == clipboard { .Withdraw } else { .Nothing })
+        (_, .Copied(0)) => (.Empty, .Nothing)
+        // What stands in for others is no good: whoever pastes that may get none.
+        (.Stands { on, number }, .Copied(n)) => if on == clipboard && number == n { (s, .Nothing) } else { (s, .Offer(n)) }
+        (.Waits { on } | .Withheld { on, .. }, .Copied(n)) => if on == clipboard { (s, .Offer(n)) } else { (.Empty, .Nothing) }
+        (.Empty, .Copied(n)) => (s, .Offer(n))
+        (.Stands { on, number }, .Barred) => (.Withheld { on, number }, if on == clipboard { .Withdraw } else { .Nothing })
+        (.Withheld { on, number }, .Freed) => if on == clipboard { (s, .Offer(number)) } else { (.Empty, .Nothing) }
+        (.Stands { on, .. }, .Lost) => (.Waits { on }, if on == clipboard { .Withdraw } else { .Nothing })
+        (.Withheld { on, .. }, .Lost) => (.Waits { on }, .Nothing)
+        (_, .Barred | .Freed | .Lost) => (s, .Nothing)
+    }
+}
+
+/// It was done, and this is which clipboard it is now. 0: there is nothing on it for them.
+pub fn Stand.after(s: Stand, d: Deed, clipboard: u64) -> Stand {
+    match (s, d) {
+        (_, .Offer(number)) => if clipboard == 0 { .Empty } else { .Stands { on: clipboard, number } }
+        (.Waits { .. }, .Withdraw) => .Waits { on: clipboard }
+        (.Withheld { number, .. }, .Withdraw) => .Withheld { on: clipboard, number }
+        _ => s
+    }
+}

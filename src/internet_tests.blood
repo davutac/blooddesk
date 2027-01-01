@@ -333,7 +333,7 @@ test "another code works while someone is here, also after this computer got ano
         let routers = std.sync.Shared.new_mutex<Routers>(Routers { broken: if on == .Six { .Some(.Four) } else { .None } })
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
-        provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, Moving(move moving), bd.code.Memory(move door) } {
+        provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, Moving(move moving), bd.code.Memory(move door) } {
             provide { BehindRouters(move handle), Names(true, "stun.cloudflare.com") } {
                 let desk = bd.host.Desk.new(bd.config.HostConfig { seed: std.enc.hex_str(bd.crypt.random32()?), allow: 0 }, "Attic")
                 defer desk.close()
@@ -405,7 +405,7 @@ test "a code leads through two routers to a background host, whose owner only ha
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
@@ -483,7 +483,7 @@ test "either side can end it before the visit, and hears when the other one does
     let rooms = std.sync.Shared.new_mutex<bd.code.Rooms>(bd.code.Rooms {})
     defer std.sync.Shared.release_mutex<bd.code.Rooms>(move rooms)
     let door = rooms.share()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Memory(move door) } {
         let routers = std.sync.Shared.new_mutex<Routers>(Routers {})
         defer std.sync.Shared.release_mutex<Routers>(move routers)
         let handle = routers.share()
@@ -649,7 +649,7 @@ priv fn try_route(host: bd.native.Network, visitor: bd.native.Network, mapped: b
 
 @tag("video")
 test "a visitor's temporary mapping lets an outbound-only host connect" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(bd.native.Network { ipv4: 0x0A00_0002 }, WIFI, true, .Connected)?
     }
 }
@@ -658,14 +658,14 @@ test "a visitor's temporary mapping lets an outbound-only host connect" {
 test "two IPv6 peers punch both firewalls without a mapping" {
     let a = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
     let b = bd.native.Network { ipv6: std.sys.Ipv6Addr.parse("2a01:321::87")?.octets() }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(a, b, false, .Connected)?
     }
 }
 
 @tag("video")
 test "a server of one's own is the only one that both computers ask" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected, Routers {}, true, "desk.example.com:8443")?
         // One that relays has nothing to do where the two find each other.
         try_route(HOME, AWAY, false, .Connected, Routers { relay: true }, true, "http://desk.example.com:8787")?
@@ -674,14 +674,14 @@ test "a server of one's own is the only one that both computers ask" {
 
 @tag("video")
 test "a server of one's own carries the visit where no NAT opens" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true }, true, "desk.example.com")?
     }
 }
 
 @tag("video")
 test "a server of one's own does nothing for a host or a visitor without its key, and they hear why" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for wrong in ["another-key-than-that", ""] {
             try_route(HOME, AWAY, false, .NoRoute, Routers { host_key: wrong.clone() }, true, "desk.example.com")?
             try_route(HOME, AWAY, false, .NoRoute, Routers { guest_key: wrong.clone() }, true, "desk.example.com")?
@@ -691,7 +691,7 @@ test "a server of one's own does nothing for a host or a visitor without its key
 
 @tag("video")
 test "a direct route for small packets alone does not keep the visit from the server" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected, Routers { narrow: true, relay: true }, true, "desk.example.com")?
     }
 }
@@ -706,7 +706,7 @@ process.stdin.on("end", () => process.exit()).resume()
 
 @tag("video", "node")
 test "the real server of one's own passes on codes and visits, but only with its key, and learns nothing about the host" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         let node = std.sys.command("node")
         node.args = ["--input-type=module", "--eval", NODE.clone(), KEY.clone()]
         let child = std.sys.spawn_io(node, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: false })?
@@ -742,7 +742,7 @@ priv const AWAY: bd.native.Network = bd.native.Network { ipv4: 0xAC10_0102 }
 
 @tag("video")
 test "two NATs open for each other once both sides know what the other one shows" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Connected)?
         // One side may take another port for each destination, if the other is not strict about that.
         for odd in [HOME, AWAY] { try_route(HOME, AWAY, false, .Connected, Routers { symmetric: [odd.ipv4], lenient: true })? }
@@ -751,7 +751,7 @@ test "two NATs open for each other once both sides know what the other one shows
 
 @tag("video")
 test "NATs that take another port for each destination and are strict end in a clear refusal" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .Stuck, Routers { symmetric: [HOME.ipv4, AWAY.ipv4] })?
         // Only a server of one's own carries anything, whatever another one says.
         try_route(HOME, AWAY, false, .Stuck, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true })?
@@ -760,7 +760,7 @@ test "NATs that take another port for each destination and are strict end in a c
 
 @tag("video")
 test "without the server that tells what a NAT shows, two closed networks cannot meet" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(HOME, AWAY, false, .NoRoute, Routers {}, false)?
         // A mapped port does not need it.
         try_route(HOME, WIFI, true, .Connected, Routers {}, false)?
@@ -769,7 +769,7 @@ test "without the server that tells what a NAT shows, two closed networks cannot
 
 @tag("video")
 test "a public IPv4 listener lets a private visitor dial out with no mapping" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(bd.native.Network { ipv4: 0x0D01_0102 }, WIFI, false, .Connected)?
         // A firewall there opens once the host knows where the visitor is.
         try_route(bd.native.Network { ipv4: 0x0D01_0102 }, WIFI, false, .Connected, Routers { walled: true })?
@@ -779,7 +779,7 @@ test "a public IPv4 listener lets a private visitor dial out with no mapping" {
 @tag("video")
 test "a visitor without IPv6 can supply an IPv4 mapping in reply to an IPv6 invite" {
     let host = bd.native.Network { ipv4: 0x0A00_0002, ipv6: std.sys.Ipv6Addr.parse("2601:123::99")?.octets() }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_route(host, WIFI, true, .Connected)?
     }
 }
@@ -791,7 +791,7 @@ test "with IPv4 and IPv6 on both sides, the one that works carries the visit" {
     // Either side may be the one whose router maps a port.
     let near = bd.native.Network { ipv4: WIFI.ipv4, gateway: WIFI.gateway, ipv6: six }
     let far = bd.native.Network { ipv4: 0x0A00_0002, ipv6: six_away }
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for broken in [Family.Four, Family.Six] {
             try_route(near, far, true, .Connected, Routers { broken: .Some(broken) })?
             try_route(far, near, true, .Connected, Routers { broken: .Some(broken) })?
@@ -972,28 +972,28 @@ priv fn try_return(host: bd.native.Network, visitor: bd.native.Network, move wor
 
 @tag("video")
 test "a visit with a code goes on after both NATs have forgotten it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(HOME, AWAY)?
     }
 }
 
 @tag("video")
 test "a visit with a code goes on though the host's NAT shows another port" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(HOME, AWAY, Routers { lenient: true }, "", .OtherPort)?
     }
 }
 
 @tag("video")
 test "a visit with a code goes on almost until five minutes are over, with a port that has to be mapped again" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(WIFI, AWAY, Routers {}, "", .Later(290))?
     }
 }
 
 @tag("video")
 test "a visit with a code is over after five minutes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(HOME, AWAY, Routers {}, "", .Later(300))?
     }
 }
@@ -1002,7 +1002,7 @@ test "a visit with a code is over after five minutes" {
 test "a visit with a code goes on over IPv6" {
     let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
     let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(bd.native.Network { ipv6: six }, bd.native.Network { ipv6: six_away })?
     }
 }
@@ -1011,7 +1011,7 @@ test "a visit with a code goes on over IPv6" {
 test "a visit with a code goes on over IPv4 when IPv6 breaks" {
     let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
     let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         // The first time it is the host whose router maps a port, and then the visitor. The host's NAT shows others another
         // port then than it showed the server, so it only works if the visitor asks for the mapped one again.
         try_return(bd.native.Network { ipv6: six, ..WIFI }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Four) }, "", .OtherFamily)?
@@ -1023,21 +1023,21 @@ test "a visit with a code goes on over IPv4 when IPv6 breaks" {
 test "a visit with a code goes on over IPv6 when IPv4 breaks" {
     let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
     let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(bd.native.Network { ipv6: six, ..HOME }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Six) }, "", .OtherFamily)?
     }
 }
 
 @tag("video")
 test "a visit that a server of one's own carries goes on after that has forgotten it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(HOME, AWAY, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true }, "desk.example.com")?
     }
 }
 
 @tag("video")
 test "a visit that a server of one's own carries goes on while there is another code" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(HOME, AWAY, Routers { symmetric: [HOME.ipv4, AWAY.ipv4], relay: true }, "desk.example.com", .NewCode)?
     }
 }
@@ -1139,35 +1139,35 @@ priv fn try_second(relayed: bool, deaf: bool = false) needs { bd.native.System }
 
 @tag("video")
 test "whoever a server of one's own carried has it back before someone who was there directly" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_second(true)?
     }
 }
 
 @tag("video")
 test "someone who does not come back keeps a server of one's own from others only for a while" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_second(false)?
     }
 }
 
 @tag("video")
 test "someone who cannot hear the host does not keep a server of one's own from others" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_second(false, true)?
     }
 }
 
 @tag("video")
 test "someone who cannot hear the host does not keep a server of one's own from someone with a new code" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_second(true, true)?
     }
 }
 
 @tag("video")
 test "a visit with a code goes on though someone asked for another one while there was no network" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(HOME, AWAY, Routers {}, "", .NoNetwork)?
     }
 }
@@ -1176,7 +1176,7 @@ test "a visit with a code goes on though someone asked for another one while the
 test "a visit with a code goes on over IPv4 though another program has the visitor's port" {
     let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
     let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(bd.native.Network { ipv6: six, ..WIFI }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Four) }, "", .PortTaken)?
     }
 }
@@ -1185,7 +1185,7 @@ test "a visit with a code goes on over IPv4 though another program has the visit
 test "another code can use a port that the router did not map for the first one" {
     let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
     let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(bd.native.Network { ipv6: six, ..WIFI }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Four), excessive: true }, "", .MappedLater)?
     }
 }
@@ -1194,14 +1194,14 @@ test "another code can use a port that the router did not map for the first one"
 test "another code does not count on a port that the router has forgotten" {
     let six = std.sys.Ipv6Addr.parse("2601:123::99")?.octets()
     let six_away = std.sys.Ipv6Addr.parse("2a01:321::87")?.octets()
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         try_return(bd.native.Network { ipv6: six, ..WIFI }, bd.native.Network { ipv6: six_away, ..AWAY }, Routers { broken: .Some(.Four) }, "", .Forgotten)?
         try_return(WIFI, AWAY, Routers {}, "", .Forgotten)?
     }
 }
 
 test "a port that the router forgot is mapped again, elsewhere if it does not want to give the same one" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for (pmp, picky, checks) in [(false, false, true), (false, true, true), (false, true, false), (true, false, true), (true, true, true), (true, true, false)] {
             let router = std.sync.Shared.new_mutex<Routers>(Routers { pmp })
             defer std.sync.Shared.release_mutex<Routers>(move router)
@@ -1239,7 +1239,7 @@ test "a port that the router forgot is mapped again, elsewhere if it does not wa
 }
 
 test "a port that the router did not renew is asked for again, but not one that it never gave" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for given in [true, false] {
             let router = std.sync.Shared.new_mutex<Routers>(Routers { cut: !given })
             defer std.sync.Shared.release_mutex<Routers>(move router)
@@ -1266,7 +1266,7 @@ test "a port that the router did not renew is asked for again, but not one that 
 }
 
 test "active leases renew, closing releases them, and long leases are removed immediately" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bd.native.Native, bd.native.LocalHands, bd.native.LocalDrags, pty.PtySys, std.os.Libc, bd.gateway.Route(WIFI), bd.code.Nowhere } {
         for (pmp, excessive) in [(false, false), (true, false), (false, true)] {
             let router = std.sync.Shared.new_mutex<Routers>(Routers { pmp, excessive })
             defer std.sync.Shared.release_mutex<Routers>(move router)
