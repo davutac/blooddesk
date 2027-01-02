@@ -1271,7 +1271,7 @@ priv fn draw_lock(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
         } else if own {
             "Set by you"
         } else {
-            "New after each visit"
+            "New after each use"
         }
         part_label(.Lock, "Password", hint, mut v)
         v.row("code", ui.Box { style: recess(mut v), h: pt(WHEEL_H), align: .Center, pad: inset(14.0, 0.0, 4.0, 0.0) }) { mut v =>
@@ -1470,7 +1470,7 @@ priv fn draw_access(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let text = match step {
         .Done => return
         .Ask { what } if what == bd.native.CAN_CAPTURE => "Allow Screen Recording so visitors can see this Mac’s screen."
-        .Ask { what } if what == bd.native.WALLED => "Windows Firewall is blocking BloodDesk on private networks."
+        .Ask { what } if what == bd.native.WALLED => "Windows Firewall is blocking BloodDesk. “Allow” lets it through on private and company networks, and turns off rules that block it, also for public networks."
         .Ask { what } if what == bd.native.PUBLIC => "Windows hides this computer on public networks."
         .Ask { .. } => "Allow Accessibility so visitors can use the mouse and keyboard."
         .Reopen => "After granting access in System Settings, reopen BloodDesk."
@@ -2955,7 +2955,7 @@ priv fn draw_cards(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
             if !a.fingerprint.is_empty() { draw_fingerprint(a, mut v) }
             if a.can_update {
                 if !a.fingerprint.is_empty() { rule("rule8", mut v) }
-                draw_switch("looks", .Renew, "Look for updates", "Checks GitHub every 10 minutes, and asks first.", a.looks, .ToggleLooks, mut v)
+                draw_switch("looks", .Renew, "Look for updates", "Checks GitHub while this window is open. Installs only when you click.", a.looks, .ToggleLooks, mut v)
                 rule("rule9", mut v)
                 draw_version(a, mut v)
             }
@@ -3117,7 +3117,7 @@ priv fn draw_kind(a: bd.app.App, mut v: ui.View<bd.app.Msg>) {
     let own = a.choices.own || a.choosing
     v.row("password", setting_row()) { mut v =>
         icon("icon", .Lock, QUIET, mut v)
-        let note = if a.choosing { "Use at least ${bd.password.MIN_LEN} characters." } else if own { "The same for every visit." } else { "Changes after each visit." }
+        let note = if a.choosing { "Use at least ${bd.password.MIN_LEN} characters." } else if own { "The same for every visit." } else { "Changes after each visit that uses it." }
         draw_words("Password", note, mut v)
         choice("kind", ["Rotating", "My own"], .Some(if own { 1 } else { 0 }), 84.0, 32.0, mut v) { i => if i == 0 { bd.app.Msg.UseRotating } else { bd.app.Msg.UseOwn } }
     }

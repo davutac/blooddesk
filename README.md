@@ -20,7 +20,7 @@ and click Allow. There’s no account and no manual port forwarding.
   computers and paste on the other, for visitors you allow that
 - [Terminals](docs/usage.md#terminal) of the other computer in tabs below its picture, for visitors you allow that
 - [Actions](docs/usage.md#actions) such as Ctrl+Alt+Del, locking the screen or a restart
-- Encrypted, with a password that is new after every visit unless you set your own
+- Encrypted, with a password that is new after every visit that used it, unless you set your own
 - Visits without an open window, and without a monitor on Windows
 
 ## Install
@@ -31,8 +31,9 @@ and click Allow. There’s no account and no manual port forwarding.
 | Windows 10 or 11, x64 | [Setup](https://github.com/davutac/blooddesk/releases/latest/download/BloodDesk-windows-setup.exe) or [portable](https://github.com/davutac/blooddesk/releases/latest/download/BloodDesk-windows-portable.exe) |
 
 BloodDesk is made for graphics chips that handle AV1, HEVC or H.264: the shared computer has to encode it, and the other one
-to decode it. Most chips of the last ten years do. Where one cannot, Windows lets the processor do it. That is slower,
-warms up the computer and drains its battery.
+to decode it. Not every chip can do both: a GeForce GT 1030, for example,
+[has no encoder](https://developer.nvidia.com/video-encode-decode-support-matrix). Where one cannot, Windows lets the
+processor do it. That is slower, warms up the computer and drains its battery.
 
 The Windows files have no certificate, so Windows warns about them the first time. On a Mac you want to
 control, allow Screen Recording and Accessibility when BloodDesk asks.
